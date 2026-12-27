@@ -3,6 +3,8 @@
 #include "common/bw_memory.h"
 #include "common/bw_signatures.h"
 #include "hook/bw_build_info.h"
+#include "hook/bw_runtime.h"
+#include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
@@ -11,11 +13,14 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -149,6 +154,11 @@ void TestConfigParser() {
     EXPECT(defaults.fixRefusedFrames == true);
     EXPECT(defaults.skipIntro == true);
     EXPECT(defaults.fixMissingSounds == true);
+    EXPECT(defaults.cameraExpandLimits == true);
+    EXPECT(std::fabs(defaults.cameraMinHeight - 1.5f) < 1e-6f);
+    EXPECT(std::fabs(defaults.cameraMaxHeight - 150.0f) < 1e-6f);
+    EXPECT(defaults.cameraFixZoomDrift == true);
+    EXPECT(std::fabs(defaults.cameraFastMultiplier - 5.0f) < 1e-6f);
     EXPECT(defaults.logVerbose == false);
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Borderless)) == "borderless");
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Windowed)) == "windowed");
@@ -244,8 +254,77 @@ void TestConfigParser() {
     const bw::Config soundsOn = bw::ParseConfigText("[QoL]\nFixMissingSounds = true\n");
     EXPECT(soundsOn.fixMissingSounds == true);
 
+    // [Camera] section parsing, validation, and clamping.
+    {
+        const bw::Config camCustom = bw::ParseConfigText(
+            "[Camera]\n"
+            "CameraExpandLimits = 0\n"
+            "CameraMinHeight = +2.25\n"
+            "CameraMaxHeight = 240.5\n"
+            "CameraFixZoomDrift = false\n"
+            "CameraFastMultiplier = 3.5\n"
+        );
+        EXPECT(camCustom.cameraExpandLimits == false);
+        EXPECT(std::fabs(camCustom.cameraMinHeight - 2.25f) < 1e-6f);
+        EXPECT(std::fabs(camCustom.cameraMaxHeight - 240.5f) < 1e-6f);
+        EXPECT(camCustom.cameraFixZoomDrift == false);
+        EXPECT(std::fabs(camCustom.cameraFastMultiplier - 3.5f) < 1e-6f);
+
+        // Non-finite and malformed floats fall back to defaults.
+        const bw::Config camBad = bw::ParseConfigText(
+            "[Camera]\n"
+            "CameraMinHeight = nan\n"
+            "CameraMaxHeight = inf\n"
+            "CameraFastMultiplier = 1.5xyz\n"
+        );
+        EXPECT(std::fabs(camBad.cameraMinHeight - 1.5f) < 1e-6f);
+        EXPECT(std::fabs(camBad.cameraMaxHeight - 150.0f) < 1e-6f);
+        EXPECT(std::fabs(camBad.cameraFastMultiplier - 5.0f) < 1e-6f);
+
+        // Inverted or equal bounds are clamped so min < max strictly.
+        const bw::Config camInverted = bw::ParseConfigText(
+            "[Camera]\n"
+            "CameraMinHeight = 200.0\n"
+            "CameraMaxHeight = 50.0\n"
+            "CameraFastMultiplier = 0.25\n"
+        );
+        EXPECT(camInverted.cameraMinHeight < camInverted.cameraMaxHeight);
+        EXPECT(std::fabs(camInverted.cameraMinHeight - 200.0f) < 1e-6f);
+        EXPECT(std::fabs(camInverted.cameraMaxHeight - 201.0f) < 1e-6f);
+        EXPECT(std::fabs(camInverted.cameraFastMultiplier - 1.0f) < 1e-6f);
+
+        const bw::Config camEqual = bw::ParseConfigText(
+            "[Camera]\n"
+            "CameraMinHeight = 30.0\n"
+            "CameraMaxHeight = 30.0\n"
+        );
+        EXPECT(camEqual.cameraMinHeight < camEqual.cameraMaxHeight);
+
+        // Extreme negative / huge values clamp cleanly to finite range with min < max.
+        const bw::Config camNeg = bw::ParseConfigText(
+            "[Camera]\n"
+            "CameraMinHeight = -10.0\n"
+            "CameraMaxHeight = -2.0\n"
+            "CameraFastMultiplier = -5.0\n"
+        );
+        EXPECT(camNeg.cameraMinHeight > 0.0f);
+        EXPECT(camNeg.cameraMinHeight < camNeg.cameraMaxHeight);
+        EXPECT(std::fabs(camNeg.cameraFastMultiplier - 1.0f) < 1e-6f);
+
+        const bw::Config camHuge = bw::ParseConfigText(
+            "[Camera]\n"
+            "CameraMinHeight = 99999.0\n"
+            "CameraMaxHeight = 99999.0\n"
+            "CameraFastMultiplier = 999.0\n"
+        );
+        EXPECT(std::isfinite(camHuge.cameraMinHeight) && std::isfinite(camHuge.cameraMaxHeight));
+        EXPECT(camHuge.cameraMinHeight < camHuge.cameraMaxHeight);
+        EXPECT(camHuge.cameraMaxHeight <= 1000.0f);
+        EXPECT(camHuge.cameraFastMultiplier >= 1.0f && camHuge.cameraFastMultiplier <= 50.0f);
+    }
+
     // Verify LoadConfig writes DisplayMode=borderless (without redundant BorderlessWindow),
-    // FixRefusedFrames=1, SkipIntro=1, FixMissingSounds=1, and LiveLog=1 in default INI.
+    // FixRefusedFrames=1, SkipIntro=1, FixMissingSounds=1, LiveLog=1, and [Camera] defaults.
     const auto dir = MakeUniqueTempDir(L"cfg");
     const auto iniPath = dir / L"soa_bw.ini";
     const bw::Config loaded = bw::LoadConfig(iniPath.wstring());
@@ -256,6 +335,11 @@ void TestConfigParser() {
     EXPECT(loaded.fixRefusedFrames == true);
     EXPECT(loaded.skipIntro == true);
     EXPECT(loaded.fixMissingSounds == true);
+    EXPECT(loaded.cameraExpandLimits == true);
+    EXPECT(std::fabs(loaded.cameraMinHeight - 1.5f) < 1e-6f);
+    EXPECT(std::fabs(loaded.cameraMaxHeight - 150.0f) < 1e-6f);
+    EXPECT(loaded.cameraFixZoomDrift == true);
+    EXPECT(std::fabs(loaded.cameraFastMultiplier - 5.0f) < 1e-6f);
     const std::string written = ReadTextFile(iniPath);
     EXPECT(written.find("LiveLog=1") != std::string::npos);
     EXPECT(written.find("DisplayMode=borderless") != std::string::npos);
@@ -264,6 +348,12 @@ void TestConfigParser() {
     EXPECT(written.find("FixRefusedFrames=1") != std::string::npos);
     EXPECT(written.find("SkipIntro=1") != std::string::npos);
     EXPECT(written.find("FixMissingSounds=1") != std::string::npos);
+    EXPECT(written.find("[Camera]") != std::string::npos);
+    EXPECT(written.find("CameraExpandLimits=1") != std::string::npos);
+    EXPECT(written.find("CameraMinHeight=1.5") != std::string::npos);
+    EXPECT(written.find("CameraMaxHeight=150.0") != std::string::npos);
+    EXPECT(written.find("CameraFixZoomDrift=1") != std::string::npos);
+    EXPECT(written.find("CameraFastMultiplier=5.0") != std::string::npos);
     EXPECT(written.find("\xE2\x80\x94") == std::string::npos); // zero em dashes
 
     const bw::Config reloaded = bw::LoadConfig(iniPath.wstring());
@@ -271,6 +361,11 @@ void TestConfigParser() {
     EXPECT(reloaded.borderlessWindow == true);
     EXPECT(reloaded.keepFocus == true);
     EXPECT(reloaded.liveLog == true);
+    EXPECT(reloaded.cameraExpandLimits == true);
+    EXPECT(std::fabs(reloaded.cameraMinHeight - 1.5f) < 1e-6f);
+    EXPECT(std::fabs(reloaded.cameraMaxHeight - 150.0f) < 1e-6f);
+    EXPECT(reloaded.cameraFixZoomDrift == true);
+    EXPECT(std::fabs(reloaded.cameraFastMultiplier - 5.0f) < 1e-6f);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -832,6 +927,208 @@ void TestMissingSoundsLogic() {
     EXPECT(!bw::InstallMissingSoundsPatch(disabledCfg));
 }
 
+void TestCameraLogic() {
+    constexpr float kMinZ = 1.5f;
+    constexpr float kMaxZ = 150.0f;
+    const bw::Vec3 downDir{0.3f, 0.6f, -0.8f};
+
+    // 1. Boundary pre-check (ShouldSkipZoomRayAtBoundary).
+    {
+        // At or below minZ pushing further down (distance > 0 with dir.z < 0) -> skip.
+        EXPECT(bw::ShouldSkipZoomRayAtBoundary({10.0f, 20.0f, 1.5f}, downDir, 8.0f, kMinZ, kMaxZ));
+        EXPECT(bw::ShouldSkipZoomRayAtBoundary({10.0f, 20.0f, 1.0f}, downDir, 8.0f, kMinZ, kMaxZ));
+        // At minZ zooming back out (distance < 0 with dir.z < 0 -> +z) -> allow.
+        EXPECT(!bw::ShouldSkipZoomRayAtBoundary({10.0f, 20.0f, 1.5f}, downDir, -8.0f, kMinZ, kMaxZ));
+
+        // At or above maxZ pushing further up (distance < 0 with dir.z < 0 -> +z) -> skip.
+        EXPECT(bw::ShouldSkipZoomRayAtBoundary({10.0f, 20.0f, 150.0f}, downDir, -8.0f, kMinZ, kMaxZ));
+        EXPECT(bw::ShouldSkipZoomRayAtBoundary({10.0f, 20.0f, 160.0f}, downDir, -8.0f, kMinZ, kMaxZ));
+        // At maxZ zooming back in (distance > 0 with dir.z < 0 -> -z) -> allow.
+        EXPECT(!bw::ShouldSkipZoomRayAtBoundary({10.0f, 20.0f, 150.0f}, downDir, 8.0f, kMinZ, kMaxZ));
+
+        // Strictly inside (minZ, maxZ) -> allow both directions.
+        EXPECT(!bw::ShouldSkipZoomRayAtBoundary({10.0f, 20.0f, 20.0f}, downDir, 8.0f, kMinZ, kMaxZ));
+        EXPECT(!bw::ShouldSkipZoomRayAtBoundary({10.0f, 20.0f, 20.0f}, downDir, -8.0f, kMinZ, kMaxZ));
+
+        // Zero distance, zero dir.z, inverted bounds, or NaN -> never skip.
+        EXPECT(!bw::ShouldSkipZoomRayAtBoundary({10.0f, 20.0f, 1.5f}, downDir, 0.0f, kMinZ, kMaxZ));
+        EXPECT(!bw::ShouldSkipZoomRayAtBoundary({10.0f, 20.0f, 1.5f}, {1.0f, 0.0f, 0.0f}, 8.0f, kMinZ, kMaxZ));
+        EXPECT(!bw::ShouldSkipZoomRayAtBoundary({10.0f, 20.0f, 1.5f}, downDir, 8.0f, kMaxZ, kMinZ));
+        EXPECT(!bw::ShouldSkipZoomRayAtBoundary(
+            {10.0f, 20.0f, std::numeric_limits<float>::quiet_NaN()}, downDir, 8.0f, kMinZ, kMaxZ));
+    }
+
+    // 2. Ray-pullback math (CorrectZoomRayPosition).
+    {
+        // Inside bounds: untouched and returns false.
+        bw::Vec3 inside{10.0f, 20.0f, 25.0f};
+        EXPECT(!bw::CorrectZoomRayPosition(inside, {10.0f, 20.0f, 30.0f}, downDir, kMinZ, kMaxZ));
+        EXPECT(std::fabs(inside.x - 10.0f) < 1e-5f);
+        EXPECT(std::fabs(inside.y - 20.0f) < 1e-5f);
+        EXPECT(std::fabs(inside.z - 25.0f) < 1e-5f);
+
+        // Overshoot below minZ along non-unit view ray dir = (3, 4, -5).
+        const bw::Vec3 before{100.0f, 200.0f, 3.5f};
+        const bw::Vec3 dir{3.0f, 4.0f, -5.0f};
+        const float len = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+        const float wheelDist = 8.0f;
+        bw::Vec3 pos{
+            before.x + (dir.x / len) * wheelDist,
+            before.y + (dir.y / len) * wheelDist,
+            before.z + (dir.z / len) * wheelDist
+        };
+        EXPECT(pos.z < kMinZ);
+        EXPECT(bw::CorrectZoomRayPosition(pos, before, dir, kMinZ, kMaxZ));
+        // Expected exact ray intersection at z = kMinZ: t = (kMinZ - before.z) / dir.z.
+        const float tMin = (kMinZ - before.z) / dir.z;
+        EXPECT(std::fabs(pos.x - (before.x + tMin * dir.x)) < 1e-4f);
+        EXPECT(std::fabs(pos.y - (before.y + tMin * dir.y)) < 1e-4f);
+        EXPECT(std::fabs(pos.z - kMinZ) < 1e-5f);
+
+        // Overshoot above maxZ along diagonal view ray.
+        const bw::Vec3 beforeHigh{50.0f, -20.0f, 148.0f};
+        bw::Vec3 posHigh{
+            beforeHigh.x + (dir.x / len) * (-8.0f),
+            beforeHigh.y + (dir.y / len) * (-8.0f),
+            beforeHigh.z + (dir.z / len) * (-8.0f)
+        };
+        EXPECT(posHigh.z > kMaxZ);
+        EXPECT(bw::CorrectZoomRayPosition(posHigh, beforeHigh, dir, kMinZ, kMaxZ));
+        const float tMax = (kMaxZ - beforeHigh.z) / dir.z;
+        EXPECT(std::fabs(posHigh.x - (beforeHigh.x + tMax * dir.x)) < 1e-4f);
+        EXPECT(std::fabs(posHigh.y - (beforeHigh.y + tMax * dir.y)) < 1e-4f);
+        EXPECT(std::fabs(posHigh.z - kMaxZ) < 1e-5f);
+
+        // Small |dir.z| guard (|dir.z| <= 1e-5f): restores (before.x, before.y) with zero NaN/Inf.
+        const bw::Vec3 flatBefore{12.0f, 34.0f, 1.5f};
+        for (float tinyDz : {0.0f, 1e-6f, -1e-6f, 1e-5f, -1e-5f}) {
+            bw::Vec3 flatPos{99.0f, -88.0f, 0.5f};
+            const bw::Vec3 flatDir{1.0f, 0.5f, tinyDz};
+            EXPECT(bw::CorrectZoomRayPosition(flatPos, flatBefore, flatDir, kMinZ, kMaxZ));
+            EXPECT(std::isfinite(flatPos.x) && std::isfinite(flatPos.y) && std::isfinite(flatPos.z));
+            EXPECT(std::fabs(flatPos.x - flatBefore.x) < 1e-6f);
+            EXPECT(std::fabs(flatPos.y - flatBefore.y) < 1e-6f);
+            EXPECT(std::fabs(flatPos.z - kMinZ) < 1e-6f);
+        }
+
+        // Non-finite or inverted bounds do not corrupt pos.
+        bw::Vec3 safePos{1.0f, 2.0f, 0.5f};
+        EXPECT(!bw::CorrectZoomRayPosition(safePos, flatBefore, dir, kMaxZ, kMinZ));
+        EXPECT(std::fabs(safePos.x - 1.0f) < 1e-6f && std::fabs(safePos.z - 0.5f) < 1e-6f);
+    }
+
+    // 3. Shift fast-pan/zoom guard predicate (ShouldBoostCamera).
+    {
+        bw::CameraBoostContext ok{};
+        ok.fastMultiplier = 5.0f;
+        ok.shiftHeld = true;
+        ok.isActiveMissionCamera = true;
+        ok.cameraMode = 0;
+        ok.cameraInputBlocked = false;
+        ok.missionInputAllowed = true;
+        ok.modalUiOpen = false;
+        EXPECT(bw::ShouldBoostCamera(ok));
+
+        auto copy = ok; copy.fastMultiplier = 1.0f; EXPECT(!bw::ShouldBoostCamera(copy));
+        copy = ok; copy.fastMultiplier = 0.5f; EXPECT(!bw::ShouldBoostCamera(copy));
+        copy = ok; copy.fastMultiplier = std::numeric_limits<float>::quiet_NaN(); EXPECT(!bw::ShouldBoostCamera(copy));
+        copy = ok; copy.shiftHeld = false; EXPECT(!bw::ShouldBoostCamera(copy));
+        copy = ok; copy.isActiveMissionCamera = false; EXPECT(!bw::ShouldBoostCamera(copy));
+        copy = ok; copy.cameraMode = 1; EXPECT(!bw::ShouldBoostCamera(copy));
+        copy = ok; copy.cameraInputBlocked = true; EXPECT(!bw::ShouldBoostCamera(copy));
+        copy = ok; copy.missionInputAllowed = false; EXPECT(!bw::ShouldBoostCamera(copy));
+        copy = ok; copy.modalUiOpen = true; EXPECT(!bw::ShouldBoostCamera(copy));
+    }
+
+    // 4. Shift dt scaling & uint32_t overflow clamping + wheel distance scaling.
+    {
+        EXPECT(bw::ScaleCameraDeltaMs(0u, 5.0f) == 0u);
+        EXPECT(bw::ScaleCameraDeltaMs(16u, 5.0f) == 80u);
+        EXPECT(bw::ScaleCameraDeltaMs(33u, 2.5f) == 83u);
+        EXPECT(bw::ScaleCameraDeltaMs(1u, 1.2f) == 1u);
+        EXPECT(bw::ScaleCameraDeltaMs(1u, 1.6f) == 2u);
+        EXPECT(bw::ScaleCameraDeltaMs(16u, 1.0f) == 16u);
+        EXPECT(bw::ScaleCameraDeltaMs(16u, 0.5f) == 16u);
+        EXPECT(bw::ScaleCameraDeltaMs(16u, std::numeric_limits<float>::quiet_NaN()) == 16u);
+        EXPECT(bw::ScaleCameraDeltaMs(16u, std::numeric_limits<float>::infinity()) == 16u);
+
+        // Overflow clamp to UINT32_MAX (never wraps around).
+        constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+        EXPECT(bw::ScaleCameraDeltaMs(0x40000000u, 5.0f) == kMaxU32);
+        EXPECT(bw::ScaleCameraDeltaMs(kMaxU32, 5.0f) == kMaxU32);
+        EXPECT(bw::ScaleCameraDeltaMs(kMaxU32, 1.01f) == kMaxU32);
+
+        // Mouse-wheel distance scaling.
+        EXPECT(std::fabs(bw::ScaleCameraWheelDistance(8.0f, 5.0f) - 40.0f) < 1e-5f);
+        EXPECT(std::fabs(bw::ScaleCameraWheelDistance(-8.0f, 5.0f) - (-40.0f)) < 1e-5f);
+        EXPECT(std::fabs(bw::ScaleCameraWheelDistance(8.0f, 1.0f) - 8.0f) < 1e-5f);
+        EXPECT(std::fabs(bw::ScaleCameraWheelDistance(8.0f, 0.5f) - 8.0f) < 1e-5f);
+        EXPECT(bw::ScaleCameraWheelDistance(std::numeric_limits<float>::max(), 5.0f) ==
+               std::numeric_limits<float>::max());
+        EXPECT(bw::ScaleCameraWheelDistance(-std::numeric_limits<float>::max(), 5.0f) ==
+               -std::numeric_limits<float>::max());
+    }
+
+    // 5. Shared mission lifecycle tracker state transitions.
+    {
+        static int s_cbCount = 0;
+        static void* s_lastPrev = nullptr;
+        static void* s_lastCurr = nullptr;
+        s_cbCount = 0;
+        s_lastPrev = nullptr;
+        s_lastCurr = nullptr;
+
+        auto cb = +[](void* prev, void* curr) {
+            ++s_cbCount;
+            s_lastPrev = prev;
+            s_lastCurr = curr;
+        };
+
+        bw::ResetTrackedMission();
+        EXPECT(bw::GetActiveMission() == nullptr);
+        EXPECT(bw::RegisterMissionLifecycleCallback(cb));
+
+        void* const m1 = reinterpret_cast<void*>(0x1000);
+        void* const m2 = reinterpret_cast<void*>(0x2000);
+
+        bw::TrackMissionTick(m1);
+        EXPECT(bw::GetActiveMission() == m1);
+        EXPECT(s_cbCount == 1 && s_lastPrev == nullptr && s_lastCurr == m1);
+
+        // Repeated ticks for the same mission do not re-fire lifecycle callback.
+        bw::TrackMissionTick(m1);
+        EXPECT(s_cbCount == 1);
+
+        // Switching to a new mission notifies with (m1, m2).
+        bw::TrackMissionTick(m2);
+        EXPECT(bw::GetActiveMission() == m2);
+        EXPECT(s_cbCount == 2 && s_lastPrev == m1 && s_lastCurr == m2);
+
+        // Stale cleanup for m1 does not clear m2.
+        bw::TrackMissionEnded(m1);
+        EXPECT(bw::GetActiveMission() == m2);
+        EXPECT(s_cbCount == 2);
+
+        // Cleanup for m2 clears active mission and fires (m2, nullptr).
+        bw::TrackMissionEnded(m2);
+        EXPECT(bw::GetActiveMission() == nullptr);
+        EXPECT(s_cbCount == 3 && s_lastPrev == m2 && s_lastCurr == nullptr);
+
+        bw::UnregisterMissionLifecycleCallback(cb);
+        bw::TrackMissionTick(m1);
+        EXPECT(s_cbCount == 3);
+        bw::ResetTrackedMission();
+        EXPECT(bw::GetActiveMission() == nullptr);
+    }
+
+    // 6. Config toggle: disabling all camera features installs nothing.
+    bw::Config disabledCfg{};
+    disabledCfg.cameraExpandLimits = false;
+    disabledCfg.cameraFixZoomDrift = false;
+    disabledCfg.cameraFastMultiplier = 1.0f;
+    EXPECT(!bw::InstallCameraPatch(disabledCfg));
+}
+
 void TestBuildClassifier() {
     EXPECT(bw::ClassifyBuild(0x0035CEBCu, false) == bw::GameBuild::Retail_112178_RU);
     EXPECT(bw::ClassifyBuild(0x0035CEFCu, true) == bw::GameBuild::Retail_112178_EN);
@@ -1184,6 +1481,50 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         }
     }
 
+    // Verify all REQ-8 camera & shared mission signatures resolve uniquely and that
+    // CAM_INTEGRATE calls CAM_CONTINUOUS_RAY via a rel32 E8 call instruction.
+    const auto camTickVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kCamTick.pattern);
+    const auto camWheelRayVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kCamWheelRay.pattern);
+    const auto camContinuousRayVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kCamContinuousRay.pattern);
+    const auto camIntegrateVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kCamIntegrate.pattern);
+    const auto missionInputAllowedVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionInputAllowed.pattern);
+    const auto uiModalQueryVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kUiModalQuery.pattern);
+    const auto missionTickVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionTick.pattern);
+    const auto missionCleanupVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionCleanup.pattern);
+    const auto missionDestructorVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionDestructor.pattern);
+    EXPECT(camTickVa.has_value());
+    EXPECT(camWheelRayVa.has_value());
+    EXPECT(camContinuousRayVa.has_value());
+    EXPECT(camIntegrateVa.has_value());
+    EXPECT(missionInputAllowedVa.has_value());
+    EXPECT(uiModalQueryVa.has_value());
+    EXPECT(missionTickVa.has_value());
+    EXPECT(missionCleanupVa.has_value());
+    EXPECT(missionDestructorVa.has_value());
+
+    if (camIntegrateVa && camContinuousRayVa) {
+        const uint64_t secBaseVa =
+            static_cast<uint64_t>(textSec->imageBase) + static_cast<uint64_t>(textSec->virtualAddress);
+        EXPECT(*camIntegrateVa >= secBaseVa);
+        const size_t startIdx = static_cast<size_t>(*camIntegrateVa - secBaseVa);
+        const size_t scanEnd = std::min(textSec->bytes.size(), startIdx + 0x140);
+        bool foundContinuousCall = false;
+        for (size_t i = startIdx; i + 5 <= scanEnd; ++i) {
+            if (textSec->bytes[i] == 0xE8) {
+                int32_t rel32 = 0;
+                std::memcpy(&rel32, textSec->bytes.data() + i + 1, sizeof(rel32));
+                const uint32_t nextVa = static_cast<uint32_t>(secBaseVa + i + 5);
+                const uint32_t decodedTarget =
+                    static_cast<uint32_t>(static_cast<int64_t>(nextVa) + static_cast<int64_t>(rel32));
+                if (decodedTarget == *camContinuousRayVa) {
+                    foundContinuousCall = true;
+                    break;
+                }
+            }
+        }
+        EXPECT(foundContinuousCall);
+    }
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -1210,6 +1551,7 @@ int main() {
     TestDdrawFrameLogic();
     TestSkipIntroLogic();
     TestMissingSoundsLogic();
+    TestCameraLogic();
     TestBuildClassifier();
     TestLiveLogHelpersAndHook();
     TestOfflinePeAoBVerification();

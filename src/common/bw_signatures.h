@@ -97,7 +97,63 @@ inline constexpr SignatureSpec kSoundLookupCall{
 inline constexpr uintptr_t kSoundLookupCallOffset = 0x06;
 inline constexpr uintptr_t kSoundLookupReturnOffset = 0x0B;
 
-inline constexpr std::array<SignatureSpec, 12> kAllSignatures{{
+// Stage 1 Slice 2 (REQ-8 Camera QoL & shared mission lifecycle tracking)
+
+inline constexpr SignatureSpec kCamTick{
+    "CAM_TICK",
+    ".text",
+    "A0 ?? ?? ?? ?? 81 EC C0 00 00 00 A8 20 53 55 56 57 8B E9 74"
+};
+
+inline constexpr SignatureSpec kCamWheelRay{
+    "CAM_WHEEL_RAY",
+    ".text",
+    "83 EC ?? 8D 41 18 56 8B D0 D9 41 24 8B 32 89 74"
+};
+
+inline constexpr SignatureSpec kCamContinuousRay{
+    "CAM_CONTINUOUS_RAY",
+    ".text",
+    "83 EC ?? 8B 44 24 1C 8B C8 8B 11 89 54 24 0C 8B 51 04 89 54 24 10 8B 49 08 89 4C 24 14 8B 4C"
+};
+
+inline constexpr SignatureSpec kCamIntegrate{
+    "CAM_INTEGRATE",
+    ".text",
+    "83 EC 08 53 55 8B 6C 24 20 56 57 8B F1 55 32 DB E8 ?? ?? ?? ??"
+};
+
+inline constexpr SignatureSpec kMissionInputAllowed{
+    "MISSION_INPUT_ALLOWED",
+    ".text",
+    "56 8B F1 E8 ?? ?? ?? ?? 84 C0 75 14 8B 86 68 02 00 00 8A 48 58"
+};
+
+inline constexpr SignatureSpec kUiModalQuery{
+    "UI_MODAL_QUERY",
+    ".text",
+    "8B 91 74 01 00 00 85 D2 75 ?? 33 C0 33 C9 3B C8 1B C0 F7 D8 C3"
+};
+
+inline constexpr SignatureSpec kMissionTick{
+    "MISSION_TICK",
+    ".text",
+    "A0 ?? ?? ?? ?? 83 EC 08 A8 20 56 8B F1 74 33 68 B0 D5 85 00"
+};
+
+inline constexpr SignatureSpec kMissionCleanup{
+    "MISSION_CLEANUP",
+    ".text",
+    "56 8B F1 8B 8E 70 02 00 00 E8 ?? ?? ?? ?? 8B 8E 44 02 00 00"
+};
+
+inline constexpr SignatureSpec kMissionDestructor{
+    "MISSION_DESTRUCTOR",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 08 53 56 8B F1 89 74 24 0C C7 06 68 05 7D 00"
+};
+
+inline constexpr std::array<SignatureSpec, 21> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -110,6 +166,15 @@ inline constexpr std::array<SignatureSpec, 12> kAllSignatures{{
     kIntroCheck,
     kArchiveOpen,
     kSoundLookupCall,
+    kCamTick,
+    kCamWheelRay,
+    kCamContinuousRay,
+    kCamIntegrate,
+    kMissionInputAllowed,
+    kUiModalQuery,
+    kMissionTick,
+    kMissionCleanup,
+    kMissionDestructor,
 }};
 
 } // namespace bw::sig

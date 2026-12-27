@@ -23,6 +23,11 @@ struct Config {
     bool widescreenHud = true;
     bool activePause = true;
     bool fixMissingSounds = true;
+    bool cameraExpandLimits = true;
+    float cameraMinHeight = 1.5f;
+    float cameraMaxHeight = 150.0f;
+    bool cameraFixZoomDrift = true;
+    float cameraFastMultiplier = 5.0f;
     bool logVerbose = false;
 };
 

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <fstream>
 #include <optional>
 #include <sstream>
@@ -39,6 +41,58 @@ std::optional<DisplayMode> ParseDisplayMode(const std::string& v) {
     return std::nullopt;
 }
 
+float ParseFloat(const std::string& v, float fallback) {
+    std::string trimmed = Trim(v);
+    if (trimmed.empty()) return fallback;
+    if (trimmed.front() == '+') {
+        trimmed.erase(trimmed.begin());
+        if (trimmed.empty() || trimmed.front() == '+' || trimmed.front() == '-') {
+            return fallback;
+        }
+    }
+
+    float parsed = 0.0f;
+    const char* const begin = trimmed.data();
+    const char* const end = begin + trimmed.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+    if (ec != std::errc{} || ptr != end || !std::isfinite(parsed)) {
+        return fallback;
+    }
+    return parsed;
+}
+
+constexpr float kCameraHeightMinBound = 0.1f;
+constexpr float kCameraHeightMaxBound = 1000.0f;
+constexpr float kCameraHeightMinSpan = 1.0f;
+constexpr float kCameraFastMultMin = 1.0f;
+constexpr float kCameraFastMultMax = 50.0f;
+
+void SanitizeCameraConfig(Config& cfg) {
+    if (!std::isfinite(cfg.cameraMinHeight)) cfg.cameraMinHeight = 1.5f;
+    if (!std::isfinite(cfg.cameraMaxHeight)) cfg.cameraMaxHeight = 150.0f;
+    if (!std::isfinite(cfg.cameraFastMultiplier)) cfg.cameraFastMultiplier = 5.0f;
+
+    cfg.cameraMinHeight = std::clamp(
+        cfg.cameraMinHeight,
+        kCameraHeightMinBound,
+        kCameraHeightMaxBound - kCameraHeightMinSpan
+    );
+    cfg.cameraMaxHeight = std::clamp(
+        cfg.cameraMaxHeight,
+        kCameraHeightMinBound + kCameraHeightMinSpan,
+        kCameraHeightMaxBound
+    );
+    if (cfg.cameraMinHeight >= cfg.cameraMaxHeight) {
+        cfg.cameraMaxHeight = std::min(kCameraHeightMaxBound, cfg.cameraMinHeight + kCameraHeightMinSpan);
+    }
+
+    cfg.cameraFastMultiplier = std::clamp(
+        cfg.cameraFastMultiplier,
+        kCameraFastMultMin,
+        kCameraFastMultMax
+    );
+}
+
 constexpr const char* kDefaultIni =
     "; Soldiers of Anarchy: Basov Works configuration\n"
     "[General]\n"
@@ -55,7 +109,14 @@ constexpr const char* kDefaultIni =
     "[QoL]\n"
     "SkipIntro=1\n"
     "ActivePause=1\n"
-    "FixMissingSounds=1\n";
+    "FixMissingSounds=1\n"
+    "\n"
+    "[Camera]\n"
+    "CameraExpandLimits=1\n"
+    "CameraMinHeight=1.5\n"
+    "CameraMaxHeight=150.0\n"
+    "CameraFixZoomDrift=1\n"
+    "CameraFastMultiplier=5.0\n";
 
 } // namespace
 
@@ -119,6 +180,18 @@ Config ParseConfigText(const std::string& text) {
             if (key == "skipintro") cfg.skipIntro = ParseBool(val, cfg.skipIntro);
             else if (key == "activepause") cfg.activePause = ParseBool(val, cfg.activePause);
             else if (key == "fixmissingsounds") cfg.fixMissingSounds = ParseBool(val, cfg.fixMissingSounds);
+        } else if (section == "camera") {
+            if (key == "cameraexpandlimits") {
+                cfg.cameraExpandLimits = ParseBool(val, cfg.cameraExpandLimits);
+            } else if (key == "cameraminheight") {
+                cfg.cameraMinHeight = ParseFloat(val, cfg.cameraMinHeight);
+            } else if (key == "cameramaxheight") {
+                cfg.cameraMaxHeight = ParseFloat(val, cfg.cameraMaxHeight);
+            } else if (key == "camerafixzoomdrift") {
+                cfg.cameraFixZoomDrift = ParseBool(val, cfg.cameraFixZoomDrift);
+            } else if (key == "camerafastmultiplier") {
+                cfg.cameraFastMultiplier = ParseFloat(val, cfg.cameraFastMultiplier);
+            }
         }
     }
 
@@ -126,6 +199,7 @@ Config ParseConfigText(const std::string& text) {
         cfg.displayMode = cfg.borderlessWindow ? DisplayMode::Borderless : DisplayMode::Fullscreen;
     }
     cfg.borderlessWindow = (cfg.displayMode == DisplayMode::Borderless);
+    SanitizeCameraConfig(cfg);
     return cfg;
 }
 

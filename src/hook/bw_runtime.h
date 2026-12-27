@@ -5,6 +5,27 @@
 
 namespace bw {
 
+// Callback invoked when the tracked active CY2KMission pointer changes
+// (e.g. mission start, mission switch, or mission cleanup/destruction).
+using MissionLifecycleCallback = void (*)(void* previousMission, void* currentMission);
+
+// Shared active-mission tracker (reused by REQ-8 camera QoL and REQ-9 active pause).
+// Installs lightweight MinHook observers on Mission::Tick, MissionCleanup, and MissionDestructor.
+bool InstallMissionTracker();
+void UninstallMissionTracker();
+
+// Returns the currently active CY2KMission* (or nullptr outside a mission / after teardown).
+void* GetActiveMission();
+
+// Pure state-transition helpers (also exposed for unit tests).
+void TrackMissionTick(void* mission);
+void TrackMissionEnded(void* mission);
+void ResetTrackedMission();
+
+// Registers/unregisters a mission lifecycle change listener.
+bool RegisterMissionLifecycleCallback(MissionLifecycleCallback callback);
+void UnregisterMissionLifecycleCallback(MissionLifecycleCallback callback);
+
 class Runtime {
 public:
     // Called synchronously on the main thread right before WinMainCRTStartup finishes

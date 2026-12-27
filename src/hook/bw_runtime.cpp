@@ -1,6 +1,9 @@
 #include "hook/bw_runtime.h"
 
+#include "common/bw_aob.h"
 #include "common/bw_logger.h"
+#include "common/bw_signatures.h"
+#include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
@@ -10,16 +13,74 @@
 #include <MinHook.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace bw {
 
 namespace {
 
+using MissionTickFn = void(__thiscall*)(void* mission, uint32_t dt);
+using MissionVoidFn = void(__thiscall*)(void* mission);
+
 std::atomic<bool> g_initialized{false};
 Config g_config{};
 BuildInfo g_buildInfo{};
+
+std::atomic<bool> g_missionTrackerInstalled{false};
+std::atomic<void*> g_activeMission{nullptr};
+
+void* g_missionTickTarget = nullptr;
+void* g_missionCleanupTarget = nullptr;
+void* g_missionDestructorTarget = nullptr;
+
+std::atomic<MissionTickFn> g_origMissionTick{nullptr};
+std::atomic<MissionVoidFn> g_origMissionCleanup{nullptr};
+std::atomic<MissionVoidFn> g_origMissionDestructor{nullptr};
+
+std::mutex g_missionCallbacksMutex;
+std::vector<MissionLifecycleCallback> g_missionCallbacks;
+
+void NotifyMissionLifecycle(void* previousMission, void* currentMission) {
+    std::vector<MissionLifecycleCallback> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(g_missionCallbacksMutex);
+        snapshot = g_missionCallbacks;
+    }
+    for (MissionLifecycleCallback cb : snapshot) {
+        if (cb) {
+            cb(previousMission, currentMission);
+        }
+    }
+}
+
+void __fastcall HookedMissionTick(void* mission, void* /*edx*/, uint32_t dt) {
+    TrackMissionTick(mission);
+    MissionTickFn orig = g_origMissionTick.load(std::memory_order_acquire);
+    if (orig) {
+        orig(mission, dt);
+    }
+}
+
+void __fastcall HookedMissionCleanup(void* mission, void* /*edx*/) {
+    TrackMissionEnded(mission);
+    MissionVoidFn orig = g_origMissionCleanup.load(std::memory_order_acquire);
+    if (orig) {
+        orig(mission);
+    }
+}
+
+void __fastcall HookedMissionDestructor(void* mission, void* /*edx*/) {
+    TrackMissionEnded(mission);
+    MissionVoidFn orig = g_origMissionDestructor.load(std::memory_order_acquire);
+    if (orig) {
+        orig(mission);
+    }
+}
 
 std::wstring GetExecutableDirectory() {
     wchar_t path[MAX_PATH]{};
@@ -31,6 +92,143 @@ std::wstring GetExecutableDirectory() {
 }
 
 } // namespace
+
+void* GetActiveMission() {
+    return g_activeMission.load(std::memory_order_acquire);
+}
+
+void TrackMissionTick(void* mission) {
+    if (!mission) {
+        return;
+    }
+    void* const prev = g_activeMission.load(std::memory_order_acquire);
+    if (prev == mission) {
+        return;
+    }
+    g_activeMission.store(mission, std::memory_order_release);
+    NotifyMissionLifecycle(prev, mission);
+}
+
+void TrackMissionEnded(void* mission) {
+    if (!mission) {
+        return;
+    }
+    void* expected = mission;
+    if (g_activeMission.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+        NotifyMissionLifecycle(mission, nullptr);
+    }
+}
+
+void ResetTrackedMission() {
+    void* const prev = g_activeMission.exchange(nullptr, std::memory_order_acq_rel);
+    if (prev != nullptr) {
+        NotifyMissionLifecycle(prev, nullptr);
+    }
+}
+
+bool RegisterMissionLifecycleCallback(MissionLifecycleCallback callback) {
+    if (!callback) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_missionCallbacksMutex);
+    if (std::find(g_missionCallbacks.begin(), g_missionCallbacks.end(), callback) != g_missionCallbacks.end()) {
+        return true;
+    }
+    g_missionCallbacks.push_back(callback);
+    return true;
+}
+
+void UnregisterMissionLifecycleCallback(MissionLifecycleCallback callback) {
+    if (!callback) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_missionCallbacksMutex);
+    g_missionCallbacks.erase(
+        std::remove(g_missionCallbacks.begin(), g_missionCallbacks.end(), callback),
+        g_missionCallbacks.end()
+    );
+}
+
+bool InstallMissionTracker() {
+    bool expected = false;
+    if (!g_missionTrackerInstalled.compare_exchange_strong(expected, true)) {
+        return true;
+    }
+
+    void* const exeBase = GetModuleHandleW(nullptr);
+    const auto tickAddr =
+        ScanModuleSectionUnique(exeBase, sig::kMissionTick.section, sig::kMissionTick.pattern);
+    const auto cleanupAddr =
+        ScanModuleSectionUnique(exeBase, sig::kMissionCleanup.section, sig::kMissionCleanup.pattern);
+    const auto dtorAddr =
+        ScanModuleSectionUnique(exeBase, sig::kMissionDestructor.section, sig::kMissionDestructor.pattern);
+
+    if (!tickAddr || !cleanupAddr || !dtorAddr) {
+        BW_LOG_WARN(
+            "MissionTracker: failed to resolve required signatures (TICK=%d, CLEANUP=%d, DTOR=%d).",
+            tickAddr.has_value() ? 1 : 0,
+            cleanupAddr.has_value() ? 1 : 0,
+            dtorAddr.has_value() ? 1 : 0
+        );
+        g_missionTrackerInstalled.store(false, std::memory_order_release);
+        return false;
+    }
+
+    auto installOne = [](uintptr_t addr, void* detour, void*& targetSlot, auto& origAtomic, const char* label) -> bool {
+        void* const target = reinterpret_cast<void*>(addr);
+        void* orig = nullptr;
+        const MH_STATUS createSt = MH_CreateHook(target, detour, &orig);
+        if (createSt != MH_OK) {
+            BW_LOG_ERROR("MissionTracker: MH_CreateHook(%s) failed: %d", label, static_cast<int>(createSt));
+            return false;
+        }
+        targetSlot = target;
+        using FnType = decltype(origAtomic.load());
+        origAtomic.store(reinterpret_cast<FnType>(orig), std::memory_order_release);
+
+        const MH_STATUS enableSt = MH_EnableHook(target);
+        if (enableSt != MH_OK) {
+            BW_LOG_ERROR("MissionTracker: MH_EnableHook(%s) failed: %d", label, static_cast<int>(enableSt));
+            return false;
+        }
+        return true;
+    };
+
+    if (!installOne(*tickAddr, reinterpret_cast<void*>(&HookedMissionTick), g_missionTickTarget, g_origMissionTick, "Mission::Tick") ||
+        !installOne(*cleanupAddr, reinterpret_cast<void*>(&HookedMissionCleanup), g_missionCleanupTarget, g_origMissionCleanup, "MissionCleanup") ||
+        !installOne(*dtorAddr, reinterpret_cast<void*>(&HookedMissionDestructor), g_missionDestructorTarget, g_origMissionDestructor, "MissionDestructor")) {
+        UninstallMissionTracker();
+        return false;
+    }
+
+    BW_LOG_INFO(
+        "MissionTracker: hooks installed (Tick=0x%08X, Cleanup=0x%08X, Dtor=0x%08X).",
+        static_cast<unsigned>(*tickAddr),
+        static_cast<unsigned>(*cleanupAddr),
+        static_cast<unsigned>(*dtorAddr)
+    );
+    return true;
+}
+
+void UninstallMissionTracker() {
+    if (!g_missionTrackerInstalled.exchange(false)) {
+        return;
+    }
+
+    auto removeOne = [](void*& targetSlot, auto& origAtomic) {
+        if (targetSlot) {
+            MH_DisableHook(targetSlot);
+            MH_RemoveHook(targetSlot);
+            targetSlot = nullptr;
+        }
+        origAtomic.store(nullptr, std::memory_order_release);
+    };
+
+    removeOne(g_missionDestructorTarget, g_origMissionDestructor);
+    removeOne(g_missionCleanupTarget, g_origMissionCleanup);
+    removeOne(g_missionTickTarget, g_origMissionTick);
+    ResetTrackedMission();
+}
 
 void Runtime::Initialize() {
     bool expected = false;
@@ -69,11 +267,13 @@ void Runtime::Initialize() {
         return;
     }
 
+    InstallMissionTracker();
     InstallLiveLogPatch(g_config);
     InstallWindowFocusPatch(g_config);
     InstallDdrawFramePatch(g_config);
     InstallSkipIntroPatch(g_config);
     InstallMissingSoundsPatch(g_config);
+    InstallCameraPatch(g_config);
 
     BW_LOG_INFO("MinHook ready; runtime patch modules active.");
 }
@@ -82,11 +282,13 @@ void Runtime::Shutdown() {
     if (!g_initialized.exchange(false)) {
         return;
     }
+    UninstallCameraPatch();
     UninstallMissingSoundsPatch();
     UninstallSkipIntroPatch();
     UninstallDdrawFramePatch();
     UninstallWindowFocusPatch();
     UninstallLiveLogPatch();
+    UninstallMissionTracker();
     MH_DisableHook(MH_ALL_HOOKS);
     MH_Uninitialize();
     BW_LOG_INFO("Soldiers of Anarchy: Basov Works shutdown complete.");
