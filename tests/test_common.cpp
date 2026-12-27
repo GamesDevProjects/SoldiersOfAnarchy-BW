@@ -4,6 +4,7 @@
 #include "common/bw_signatures.h"
 #include "hook/bw_build_info.h"
 #include "hook/bw_runtime.h"
+#include "hook/patch_active_pause.h"
 #include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
@@ -153,6 +154,7 @@ void TestConfigParser() {
     EXPECT(defaults.keepFocus == true);
     EXPECT(defaults.fixRefusedFrames == true);
     EXPECT(defaults.skipIntro == true);
+    EXPECT(defaults.activePause == true);
     EXPECT(defaults.fixMissingSounds == true);
     EXPECT(defaults.cameraExpandLimits == true);
     EXPECT(std::fabs(defaults.cameraMinHeight - 1.5f) < 1e-6f);
@@ -254,6 +256,12 @@ void TestConfigParser() {
     const bw::Config soundsOn = bw::ParseConfigText("[QoL]\nFixMissingSounds = true\n");
     EXPECT(soundsOn.fixMissingSounds == true);
 
+    const bw::Config pauseOff = bw::ParseConfigText("[QoL]\nActivePause = 0\n");
+    EXPECT(pauseOff.activePause == false);
+
+    const bw::Config pauseOn = bw::ParseConfigText("[QoL]\nActivePause = true\n");
+    EXPECT(pauseOn.activePause == true);
+
     // [Camera] section parsing, validation, and clamping.
     {
         const bw::Config camCustom = bw::ParseConfigText(
@@ -347,6 +355,7 @@ void TestConfigParser() {
     EXPECT(written.find("KeepFocus=1") != std::string::npos);
     EXPECT(written.find("FixRefusedFrames=1") != std::string::npos);
     EXPECT(written.find("SkipIntro=1") != std::string::npos);
+    EXPECT(written.find("ActivePause=1") != std::string::npos);
     EXPECT(written.find("FixMissingSounds=1") != std::string::npos);
     EXPECT(written.find("[Camera]") != std::string::npos);
     EXPECT(written.find("CameraExpandLimits=1") != std::string::npos);
@@ -1129,6 +1138,236 @@ void TestCameraLogic() {
     EXPECT(!bw::InstallCameraPatch(disabledCfg));
 }
 
+void TestActivePauseLogic() {
+    constexpr uintptr_t kSpPauseRet = 0x005EA2AAu;
+    constexpr uintptr_t kTimerPartialPauseRet = 0x004C2DADu;
+    void* const m1 = reinterpret_cast<void*>(0x11110000);
+    void* const m2 = reinterpret_cast<void*>(0x22220000);
+
+    // 1. State machine: SP pause toggle on/off, scoping, MP guard, and full lifecycle resets.
+    {
+        bw::ActivePauseController ctrl{};
+        EXPECT(!ctrl.IsPaused());
+        EXPECT(ctrl.PausedMission() == nullptr);
+        EXPECT(!ctrl.EvaluateEngaged(m1, false));
+
+        // Feature disabled -> forward to stock without toggling.
+        EXPECT(ctrl.HandlePauseCommand(false, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ForwardToStock);
+        EXPECT(!ctrl.IsPaused());
+
+        // Wrong command ID -> forward to stock without toggling.
+        EXPECT(ctrl.HandlePauseCommand(true, 0x0Cu, kSpPauseRet, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ForwardToStock);
+        EXPECT(ctrl.HandlePauseCommand(true, 0x0Eu, kSpPauseRet, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ForwardToStock);
+        EXPECT(!ctrl.IsPaused());
+
+        // Wrong return address or unresolved return address -> forward to stock without toggling.
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet + 4, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ForwardToStock);
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, 0, 0, false, m1) ==
+               bw::PauseCommandDecision::ForwardToStock);
+        EXPECT(!ctrl.IsPaused());
+
+        // Null mission -> forward to stock safely.
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, false, nullptr) ==
+               bw::PauseCommandDecision::ForwardToStock);
+        EXPECT(!ctrl.IsPaused());
+
+        // Valid SP pause command toggles ON cleanly.
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ToggledOn);
+        EXPECT(ctrl.IsPaused());
+        EXPECT(ctrl.PausedMission() == m1);
+        EXPECT(ctrl.EvaluateEngaged(m1, false));
+
+        // Non-pause commands while paused still forward to stock and preserve active pause state.
+        EXPECT(ctrl.HandlePauseCommand(true, 0x01u, kSpPauseRet + 0x10, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ForwardToStock);
+        EXPECT(ctrl.IsPaused());
+        EXPECT(ctrl.EvaluateEngaged(m1, false));
+
+        // Second valid SP pause command toggles OFF cleanly.
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ToggledOff);
+        EXPECT(!ctrl.IsPaused());
+        EXPECT(ctrl.PausedMission() == nullptr);
+        EXPECT(!ctrl.EvaluateEngaged(m1, false));
+
+        // Multiplayer guard: MP pause command never intercepts and clears any lingering pause.
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ToggledOn);
+        EXPECT(ctrl.IsPaused());
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, true, m1) ==
+               bw::PauseCommandDecision::ForwardToStock);
+        EXPECT(!ctrl.IsPaused());
+        EXPECT(!ctrl.EvaluateEngaged(m1, false));
+
+        // MP transition during active pause auto-resets via EvaluateEngaged.
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ToggledOn);
+        EXPECT(!ctrl.EvaluateEngaged(m1, true));
+        EXPECT(!ctrl.IsPaused());
+
+        // OnMissionStartFinal resets active pause EVEN when mission pointer is unchanged.
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ToggledOn);
+        EXPECT(ctrl.OnMissionStartFinal(m1) == true);
+        EXPECT(!ctrl.IsPaused());
+        EXPECT(ctrl.OnMissionStartFinal(m1) == false);
+
+        // Mission lifecycle change (switch m1 -> m2 or teardown m1 -> nullptr) resets active pause.
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ToggledOn);
+        EXPECT(ctrl.OnMissionLifecycleChanged(m1, m2) == true);
+        EXPECT(!ctrl.IsPaused());
+
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, false, m2) ==
+               bw::PauseCommandDecision::ToggledOn);
+        EXPECT(ctrl.OnMissionLifecycleChanged(m2, nullptr) == true);
+        EXPECT(!ctrl.IsPaused());
+
+        // EvaluateEngaged auto-resets if activeMission changes or becomes null without callback.
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ToggledOn);
+        EXPECT(!ctrl.EvaluateEngaged(m2, false));
+        EXPECT(!ctrl.IsPaused());
+
+        EXPECT(ctrl.HandlePauseCommand(true, bw::kPauseBreakCommandId, kSpPauseRet, kSpPauseRet, false, m1) ==
+               bw::PauseCommandDecision::ToggledOn);
+        EXPECT(!ctrl.EvaluateEngaged(nullptr, false));
+        EXPECT(!ctrl.IsPaused());
+    }
+
+    // 2. Mission::IsPartialPaused caller scoping (CMissionTimerPanel ONLY; hotkeys unblocked).
+    {
+        EXPECT(bw::ShouldFreezePartialPauseQuery(true, kTimerPartialPauseRet, kTimerPartialPauseRet));
+        EXPECT(!bw::ShouldFreezePartialPauseQuery(false, kTimerPartialPauseRet, kTimerPartialPauseRet));
+        EXPECT(!bw::ShouldFreezePartialPauseQuery(true, kTimerPartialPauseRet, 0));
+        EXPECT(!bw::ShouldFreezePartialPauseQuery(true, 0, 0));
+        // Order/command hotkey call sites must NOT be frozen.
+        EXPECT(!bw::ShouldFreezePartialPauseQuery(true, 0x005EA1D8u, kTimerPartialPauseRet));
+        EXPECT(!bw::ShouldFreezePartialPauseQuery(true, 0x004BFD3Au, kTimerPartialPauseRet));
+        EXPECT(!bw::ShouldFreezePartialPauseQuery(true, 0x004D3001u, kTimerPartialPauseRet));
+        EXPECT(!bw::ShouldFreezePartialPauseQuery(true, 0x004D4ADEu, kTimerPartialPauseRet));
+    }
+
+    // 3. Landscape::Tick dt=0 split helper.
+    {
+        EXPECT(bw::EffectiveLandscapeDeltaMs(33u, true) == 0u);
+        EXPECT(bw::EffectiveLandscapeDeltaMs(0u, true) == 0u);
+        EXPECT(bw::EffectiveLandscapeDeltaMs(33u, false) == 33u);
+        EXPECT(bw::EffectiveLandscapeDeltaMs(16u, false) == 16u);
+    }
+
+    // 4. ScopedKiMissionPartialPause RAII guard on kiMission + 0x11.
+    {
+        std::array<uint8_t, 0x40> fakeKi{};
+        fakeKi[bw::kKiMissionPartialPauseOffset] = 0;
+
+        // Engaged with stock flag == 0: sets to 1 inside scope, restores 0 on exit.
+        EXPECT(bw::ScopedKiMissionPartialPause::ActiveGuardedKiMissionOnCurrentThread() == nullptr);
+        {
+            bw::ScopedKiMissionPartialPause guard(fakeKi.data(), true);
+            EXPECT(guard.Modified());
+            EXPECT(fakeKi[bw::kKiMissionPartialPauseOffset] == 1);
+            EXPECT(bw::ScopedKiMissionPartialPause::ActiveGuardedKiMissionOnCurrentThread() == fakeKi.data());
+        }
+        EXPECT(fakeKi[bw::kKiMissionPartialPauseOffset] == 0);
+        EXPECT(bw::ScopedKiMissionPartialPause::ActiveGuardedKiMissionOnCurrentThread() == nullptr);
+
+        // Engaged when stock flag is ALREADY 1: does not modify and does NOT clear to 0 on exit.
+        fakeKi[bw::kKiMissionPartialPauseOffset] = 1;
+        {
+            bw::ScopedKiMissionPartialPause guard(fakeKi.data(), true);
+            EXPECT(!guard.Modified());
+            EXPECT(fakeKi[bw::kKiMissionPartialPauseOffset] == 1);
+            EXPECT(bw::ScopedKiMissionPartialPause::ActiveGuardedKiMissionOnCurrentThread() == nullptr);
+        }
+        EXPECT(fakeKi[bw::kKiMissionPartialPauseOffset] == 1);
+
+        // Not engaged: leaves flag untouched.
+        fakeKi[bw::kKiMissionPartialPauseOffset] = 0;
+        {
+            bw::ScopedKiMissionPartialPause guard(fakeKi.data(), false);
+            EXPECT(!guard.Modified());
+            EXPECT(fakeKi[bw::kKiMissionPartialPauseOffset] == 0);
+        }
+        EXPECT(fakeKi[bw::kKiMissionPartialPauseOffset] == 0);
+
+        // Null pointer safety.
+        {
+            bw::ScopedKiMissionPartialPause guard(nullptr, true);
+            EXPECT(!guard.Modified());
+        }
+    }
+
+    // 5. Dynamic operand & E8 rel32 call target decoding helpers.
+    {
+        // Negative rel32: 0x005EA28B + 5 + (-0x001031F0) = 0x004E70A0 (Network::IsMultiplayer).
+        const uint8_t negCall[5] = {0xE8, 0x10, 0xCE, 0xEF, 0xFF};
+        const auto negTarget = bw::DecodeRel32CallTarget(negCall, sizeof(negCall), 0x005EA28Bu);
+        EXPECT(negTarget.has_value() && *negTarget == 0x004E70A0u);
+
+        // Positive rel32: 0x004C2DA8 + 5 + (+0x0012D903) = 0x005F06B0 (Mission::IsPartialPaused).
+        const uint8_t posCall[5] = {0xE8, 0x03, 0xD9, 0x12, 0x00};
+        const auto posTarget = bw::DecodeRel32CallTarget(posCall, sizeof(posCall), 0x004C2DA8u);
+        EXPECT(posTarget.has_value() && *posTarget == 0x005F06B0u);
+
+        // Invalid opcode, truncated buffer, null pointer, or underflow target -> nullopt.
+        const uint8_t badOp[5] = {0xE9, 0x00, 0x00, 0x00, 0x00};
+        EXPECT(!bw::DecodeRel32CallTarget(badOp, sizeof(badOp), 0x00401000u).has_value());
+        EXPECT(!bw::DecodeRel32CallTarget(posCall, 4, 0x004C2DA8u).has_value());
+        EXPECT(!bw::DecodeRel32CallTarget(nullptr, 5, 0x004C2DA8u).has_value());
+        const uint8_t underflowCall[5] = {0xE8, 0x00, 0x00, 0x00, 0x80};
+        EXPECT(!bw::DecodeRel32CallTarget(underflowCall, sizeof(underflowCall), 0x00401000u).has_value());
+
+        // mov ecx, [0x008739AC]
+        const uint8_t movEcx[6] = {0x8B, 0x0D, 0xAC, 0x39, 0x87, 0x00};
+        const auto glob = bw::DecodeMovEcxIndirectGlobal(movEcx, sizeof(movEcx));
+        EXPECT(glob.has_value() && *glob == 0x008739ACu);
+        const uint8_t movZero[6] = {0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00};
+        EXPECT(!bw::DecodeMovEcxIndirectGlobal(movZero, sizeof(movZero)).has_value());
+        EXPECT(!bw::DecodeMovEcxIndirectGlobal(movEcx, 5).has_value());
+        const uint8_t badMov[6] = {0x8B, 0x05, 0xAC, 0x39, 0x87, 0x00};
+        EXPECT(!bw::DecodeMovEcxIndirectGlobal(badMov, sizeof(badMov)).has_value());
+
+        // Synthetic PAUSE_SP_MP_BRANCH buffer.
+        const uint8_t synthBranch[19] = {
+            0x81, 0x3F, 0x19, 0x04, 0x00, 0x00,
+            0x75, 0x25,
+            0x8B, 0x0D, 0xBC, 0x39, 0x87, 0x00,
+            0xE8, 0x10, 0xCE, 0xEF, 0xFF
+        };
+        const auto spMp = bw::ResolvePauseSpMpTargets(synthBranch, sizeof(synthBranch), 0x005EA27Du);
+        EXPECT(spMp.has_value());
+        if (spMp) {
+            EXPECT(spMp->networkGlobalPtrAddr == 0x008739BCu);
+            EXPECT(spMp->isMultiplayerAddr == 0x004E70A0u);
+        }
+        EXPECT(!bw::ResolvePauseSpMpTargets(synthBranch, 18, 0x005EA27Du).has_value());
+
+        // Synthetic MISSION_TIMER_PARTIAL_PAUSE buffer.
+        const uint8_t synthTimer[11] = {
+            0x8B, 0x0D, 0x94, 0x5A, 0x87, 0x00,
+            0xE8, 0x03, 0xD9, 0x12, 0x00
+        };
+        const auto timer = bw::ResolveMissionTimerPauseTargets(synthTimer, sizeof(synthTimer), 0x004C2DA2u);
+        EXPECT(timer.has_value());
+        if (timer) {
+            EXPECT(timer->isPartialPausedAddr == 0x005F06B0u);
+            EXPECT(timer->timerReturnAddr == 0x004C2DADu);
+        }
+        EXPECT(!bw::ResolveMissionTimerPauseTargets(synthTimer, 10, 0x004C2DA2u).has_value());
+    }
+
+    // 6. Config toggle: ActivePause=0 installs nothing.
+    bw::Config disabledCfg{};
+    disabledCfg.activePause = false;
+    EXPECT(!bw::InstallActivePausePatch(disabledCfg));
+}
+
 void TestBuildClassifier() {
     EXPECT(bw::ClassifyBuild(0x0035CEBCu, false) == bw::GameBuild::Retail_112178_RU);
     EXPECT(bw::ClassifyBuild(0x0035CEFCu, true) == bw::GameBuild::Retail_112178_EN);
@@ -1525,6 +1764,103 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         EXPECT(foundContinuousCall);
     }
 
+    // Verify all REQ-9 active pause signatures resolve uniquely and dynamic operand decoding
+    // resolves g_network (.data), Network::IsMultiplayer (.text), Mission::IsPartialPaused (.text),
+    // and PAUSE_SP_CALL_BLOCK -> MISSION_COMMAND_FORWARD cleanly on both RU and EN builds.
+    const auto pauseSpCallBlockVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kPauseSpCallBlock.pattern);
+    const auto pauseSpMpBranchVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kPauseSpMpBranch.pattern);
+    const auto missionCmdFwdVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionCommandForward.pattern);
+    const auto missionTimerPauseVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionTimerPartialPause.pattern);
+    const auto kiMissionTickVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kKiMissionTick.pattern);
+    const auto landscapeTickVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kLandscapeTick.pattern);
+    const auto weatherTickVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kWeatherTick.pattern);
+    const auto globalEffectsTickVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kGlobalEffectsTick.pattern);
+    const auto missionStartFinalVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionStartFinal.pattern);
+    EXPECT(pauseSpCallBlockVa.has_value());
+    EXPECT(pauseSpMpBranchVa.has_value());
+    EXPECT(missionCmdFwdVa.has_value());
+    EXPECT(missionTimerPauseVa.has_value());
+    EXPECT(kiMissionTickVa.has_value());
+    EXPECT(landscapeTickVa.has_value());
+    EXPECT(weatherTickVa.has_value());
+    EXPECT(globalEffectsTickVa.has_value());
+    EXPECT(missionStartFinalVa.has_value());
+
+    const uint64_t textBaseVa =
+        static_cast<uint64_t>(textSec->imageBase) + static_cast<uint64_t>(textSec->virtualAddress);
+    const uint64_t dataBaseVa =
+        static_cast<uint64_t>(dataSec->imageBase) + static_cast<uint64_t>(dataSec->virtualAddress);
+
+    if (pauseSpCallBlockVa && pauseSpMpBranchVa && missionCmdFwdVa) {
+        EXPECT(*pauseSpCallBlockVa == *pauseSpMpBranchVa + static_cast<uint32_t>(bw::sig::kPauseSpMpSpBlockOffset));
+
+        const size_t callIdx =
+            static_cast<size_t>((*pauseSpCallBlockVa - textBaseVa) + bw::sig::kPauseSpCallOffset);
+        EXPECT(callIdx + 5 <= textSec->bytes.size());
+        if (callIdx + 5 <= textSec->bytes.size()) {
+            const auto decodedFwd = bw::DecodeRel32CallTarget(
+                textSec->bytes.data() + callIdx,
+                textSec->bytes.size() - callIdx,
+                static_cast<uintptr_t>(*pauseSpCallBlockVa + bw::sig::kPauseSpCallOffset)
+            );
+            EXPECT(decodedFwd.has_value() && *decodedFwd == static_cast<uintptr_t>(*missionCmdFwdVa));
+        }
+
+        const size_t branchIdx = static_cast<size_t>(*pauseSpMpBranchVa - textBaseVa);
+        EXPECT(branchIdx + bw::sig::kPauseSpMpIsMultiplayerNextOffset <= textSec->bytes.size());
+        if (branchIdx + bw::sig::kPauseSpMpIsMultiplayerNextOffset <= textSec->bytes.size()) {
+            const auto spMp = bw::ResolvePauseSpMpTargets(
+                textSec->bytes.data() + branchIdx,
+                textSec->bytes.size() - branchIdx,
+                static_cast<uintptr_t>(*pauseSpMpBranchVa)
+            );
+            EXPECT(spMp.has_value());
+            if (spMp) {
+                // g_network global pointer slot must lie in .data.
+                EXPECT(spMp->networkGlobalPtrAddr >= dataBaseVa);
+                EXPECT(spMp->networkGlobalPtrAddr < dataBaseVa + dataSec->bytes.size());
+
+                // Network::IsMultiplayer must lie in .text and match "mov al, [ecx+0x5F1]; ret".
+                EXPECT(spMp->isMultiplayerAddr >= textBaseVa);
+                const size_t mpIdx = static_cast<size_t>(spMp->isMultiplayerAddr - textBaseVa);
+                EXPECT(mpIdx + 7 <= textSec->bytes.size());
+                if (mpIdx + 7 <= textSec->bytes.size()) {
+                    const uint8_t expectedIsMp[7] = {0x8A, 0x81, 0xF1, 0x05, 0x00, 0x00, 0xC3};
+                    EXPECT(std::memcmp(textSec->bytes.data() + mpIdx, expectedIsMp, sizeof(expectedIsMp)) == 0);
+                }
+            }
+        }
+    }
+
+    if (missionTimerPauseVa) {
+        const size_t timerIdx = static_cast<size_t>(*missionTimerPauseVa - textBaseVa);
+        EXPECT(timerIdx + bw::sig::kMissionTimerPartialPauseReturnOffset <= textSec->bytes.size());
+        if (timerIdx + bw::sig::kMissionTimerPartialPauseReturnOffset <= textSec->bytes.size()) {
+            const auto timer = bw::ResolveMissionTimerPauseTargets(
+                textSec->bytes.data() + timerIdx,
+                textSec->bytes.size() - timerIdx,
+                static_cast<uintptr_t>(*missionTimerPauseVa)
+            );
+            EXPECT(timer.has_value());
+            if (timer) {
+                EXPECT(timer->timerReturnAddr ==
+                       static_cast<uintptr_t>(*missionTimerPauseVa + bw::sig::kMissionTimerPartialPauseReturnOffset));
+                EXPECT(timer->isPartialPausedAddr >= textBaseVa);
+                const size_t ppIdx = static_cast<size_t>(timer->isPartialPausedAddr - textBaseVa);
+                EXPECT(ppIdx + 14 <= textSec->bytes.size());
+                if (ppIdx + 14 <= textSec->bytes.size()) {
+                    // mov eax, [ecx+0x250]; test eax, eax; jz +4; mov al, [eax+0x11]; ret
+                    const uint8_t expectedIsPp[14] = {
+                        0x8B, 0x81, 0x50, 0x02, 0x00, 0x00,
+                        0x85, 0xC0, 0x74, 0x04,
+                        0x8A, 0x40, 0x11, 0xC3
+                    };
+                    EXPECT(std::memcmp(textSec->bytes.data() + ppIdx, expectedIsPp, sizeof(expectedIsPp)) == 0);
+                }
+            }
+        }
+    }
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -1552,6 +1888,7 @@ int main() {
     TestSkipIntroLogic();
     TestMissingSoundsLogic();
     TestCameraLogic();
+    TestActivePauseLogic();
     TestBuildClassifier();
     TestLiveLogHelpersAndHook();
     TestOfflinePeAoBVerification();

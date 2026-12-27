@@ -3,6 +3,7 @@
 #include "common/bw_aob.h"
 #include "common/bw_logger.h"
 #include "common/bw_signatures.h"
+#include "hook/patch_active_pause.h"
 #include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
@@ -274,6 +275,7 @@ void Runtime::Initialize() {
     InstallSkipIntroPatch(g_config);
     InstallMissingSoundsPatch(g_config);
     InstallCameraPatch(g_config);
+    InstallActivePausePatch(g_config);
 
     BW_LOG_INFO("MinHook ready; runtime patch modules active.");
 }
@@ -282,6 +284,7 @@ void Runtime::Shutdown() {
     if (!g_initialized.exchange(false)) {
         return;
     }
+    UninstallActivePausePatch();
     UninstallCameraPatch();
     UninstallMissingSoundsPatch();
     UninstallSkipIntroPatch();

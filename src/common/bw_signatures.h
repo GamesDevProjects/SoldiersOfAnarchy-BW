@@ -153,7 +153,72 @@ inline constexpr SignatureSpec kMissionDestructor{
     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 08 53 56 8B F1 89 74 24 0C C7 06 68 05 7D 00"
 };
 
-inline constexpr std::array<SignatureSpec, 21> kAllSignatures{{
+// Stage 1 Slice 2 (REQ-9 Single-Player Tactical Active Pause)
+
+inline constexpr SignatureSpec kPauseSpCallBlock{
+    "PAUSE_SP_CALL_BLOCK",
+    ".text",
+    "6A 00 6A 00 6A 0D 8B CE E8 ?? ?? ?? ?? 81 3F 08 04 00 00"
+};
+inline constexpr uintptr_t kPauseSpCallOffset = 0x08;
+inline constexpr uintptr_t kPauseSpReturnOffset = 0x0D;
+
+inline constexpr SignatureSpec kPauseSpMpBranch{
+    "PAUSE_SP_MP_BRANCH",
+    ".text",
+    "81 3F 19 04 00 00 75 25 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 74 09 8B CE E8 ?? ?? ?? ?? EB 0D 6A 00 6A 00 6A 0D 8B CE E8 ?? ?? ?? ??"
+};
+inline constexpr uintptr_t kPauseSpMpNetworkMovOffset = 0x08;
+inline constexpr uintptr_t kPauseSpMpNetworkGlobalOffset = 0x0A;
+inline constexpr uintptr_t kPauseSpMpIsMultiplayerCallOffset = 0x0E;
+inline constexpr uintptr_t kPauseSpMpIsMultiplayerNextOffset = 0x13;
+inline constexpr uintptr_t kPauseSpMpSpBlockOffset = 0x20;
+
+inline constexpr SignatureSpec kMissionCommandForward{
+    "MISSION_COMMAND_FORWARD",
+    ".text",
+    "8B 44 24 0C 8B 54 24 08 8B 89 1C 02 00 00 50 8B 44 24 08 52 ??"
+};
+
+inline constexpr SignatureSpec kMissionTimerPartialPause{
+    "MISSION_TIMER_PARTIAL_PAUSE",
+    ".text",
+    "8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 75 23 8B 86 1C 01 00 00 2B C7"
+};
+inline constexpr uintptr_t kMissionTimerPartialPauseCallOffset = 0x06;
+inline constexpr uintptr_t kMissionTimerPartialPauseReturnOffset = 0x0B;
+
+inline constexpr SignatureSpec kKiMissionTick{
+    "KI_MISSION_TICK",
+    ".text",
+    "A0 ?? ?? ?? ?? 56 A8 20 57 8B F1 74 33 68 BC B3 85 00"
+};
+
+inline constexpr SignatureSpec kLandscapeTick{
+    "LANDSCAPE_TICK",
+    ".text",
+    "A0 ?? ?? ?? ?? 56 A8 20 8B F1 74 33 68 44 38 86 00"
+};
+
+inline constexpr SignatureSpec kWeatherTick{
+    "WEATHER_TICK",
+    ".text",
+    "A0 ?? ?? ?? ?? 56 A8 20 8B F1 74 33 68 70 F6 85 00"
+};
+
+inline constexpr SignatureSpec kGlobalEffectsTick{
+    "GLOBAL_EFFECTS_TICK",
+    ".text",
+    "A0 ?? ?? ?? ?? 53 55 56 A8 20 8B D9 74 30 68 EC 54 86 00"
+};
+
+inline constexpr SignatureSpec kMissionStartFinal{
+    "MISSION_START_FINAL",
+    ".text",
+    "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 A1 ?? ?? ?? ?? 64 89 25 00 00 00 00 81 EC F4 05 00 00 A9 00 00 00 01 56 8B F1 74 33 68 CC D8 85 00"
+};
+
+inline constexpr std::array<SignatureSpec, 30> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -175,6 +240,15 @@ inline constexpr std::array<SignatureSpec, 21> kAllSignatures{{
     kMissionTick,
     kMissionCleanup,
     kMissionDestructor,
+    kPauseSpCallBlock,
+    kPauseSpMpBranch,
+    kMissionCommandForward,
+    kMissionTimerPartialPause,
+    kKiMissionTick,
+    kLandscapeTick,
+    kWeatherTick,
+    kGlobalEffectsTick,
+    kMissionStartFinal,
 }};
 
 } // namespace bw::sig

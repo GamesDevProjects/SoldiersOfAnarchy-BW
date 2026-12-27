@@ -112,6 +112,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_missing_sounds.cpp
     src/hook/patch_camera.h
     src/hook/patch_camera.cpp
+    src/hook/patch_active_pause.h
+    src/hook/patch_active_pause.cpp
 )
 target_include_directories(bw_hook_core PUBLIC src)
 target_link_libraries(bw_hook_core PUBLIC bw_common user32 advapi32)
