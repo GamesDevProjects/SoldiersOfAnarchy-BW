@@ -232,6 +232,9 @@ public:
     void SetShadowsConfigOverride(bool enabled, const ShadowsConfig& cfg) noexcept;
     ShadowsConfig GetEffectiveShadowsConfig() const noexcept;
 
+    void SetTerrainConfigOverride(bool enabled, const TerrainConfig& cfg) noexcept;
+    TerrainConfig GetEffectiveTerrainConfig() const noexcept;
+
     // Creates or resizes the DXGI swapchain for the given HWND and target dimensions.
     bool EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, bool exclusiveFullscreen);
 
@@ -391,6 +394,8 @@ private:
 
     bool overrideShadowsConfig_ = false;
     ShadowsConfig shadowsConfigOverride_{};
+    bool overrideTerrainConfig_ = false;
+    TerrainConfig terrainConfigOverride_{};
 
     std::vector<uint8_t> uploadScratch_;
     std::vector<uint8_t> readbackScratch_;

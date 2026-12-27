@@ -467,6 +467,18 @@ ShadowsConfig D3D11Backend::GetEffectiveShadowsConfig() const noexcept {
     return GetDx7Config().shadows;
 }
 
+void D3D11Backend::SetTerrainConfigOverride(bool enabled, const TerrainConfig& cfg) noexcept {
+    overrideTerrainConfig_ = enabled;
+    terrainConfigOverride_ = cfg;
+}
+
+TerrainConfig D3D11Backend::GetEffectiveTerrainConfig() const noexcept {
+    if (overrideTerrainConfig_) {
+        return terrainConfigOverride_;
+    }
+    return GetDx7Config().terrain;
+}
+
 void D3D11Backend::CheckDeviceRemoved(HRESULT hr) noexcept {
     if (IsDeviceRemovedHr(hr)) {
         deviceLost_.store(true, std::memory_order_release);

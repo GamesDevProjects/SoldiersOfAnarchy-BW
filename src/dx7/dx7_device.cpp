@@ -114,6 +114,80 @@ uint32_t TruncatePrimitiveCount(DWORD dptPrimitiveType, uint32_t count) noexcept
     return count;
 }
 
+// Classifies 3D terrain draws consistently on both Recorded (Mission CSM) and Immediate
+// (Bunker, Shadows=0, standalone) paths while strictly excluding RTT targets.
+bool ClassifyTerrainDraw(
+    const Dx7Surface* renderTarget,
+    const Dx7Surface* mainBackbuffer,
+    const FvfLayout& layout,
+    DWORD fvf,
+    const FfpState& drawState,
+    bool fromProcessVerticesLink
+) noexcept {
+    return (renderTarget == mainBackbuffer) &&
+           !layout.isTransformed &&
+           ((fromProcessVerticesLink && fvf == 0x252u) ||
+            GetBridgePassTag() == dx7_bridge::PassTag::LandscapeTerrain ||
+            (fvf == 0x252u && drawState.stages[1].colorOp == kD3DTOP_MODULATE2X));
+}
+
+// Extracts world-space camera position from drawState.view and directional sun direction
+// from light 0 (falling back to capturedSunDir_ if available) for non-CSM paths.
+void ExtractCameraAndSunFromState(
+    const FfpState& drawState,
+    bool hasCapturedSun,
+    const D3DVECTOR& capturedSunDir,
+    float outCamPos[3],
+    bool& outHasCamPos,
+    float outSunDir[3],
+    bool& outHasSunDir
+) noexcept {
+    outHasCamPos = false;
+    outHasSunDir = false;
+    outCamPos[0] = outCamPos[1] = outCamPos[2] = 0.0f;
+    outSunDir[0] = outSunDir[1] = outSunDir[2] = 0.0f;
+
+    D3DMATRIX invView{};
+    if (InvertD3DMatrix(drawState.view, invView)) {
+        const float cx = invView.m[3][0];
+        const float cy = invView.m[3][1];
+        const float cz = invView.m[3][2];
+        if (std::isfinite(cx) && std::isfinite(cy) && std::isfinite(cz)) {
+            outCamPos[0] = cx;
+            outCamPos[1] = cy;
+            outCamPos[2] = cz;
+            outHasCamPos = true;
+        }
+    }
+
+    if ((drawState.lightSetMask & 1u) != 0u &&
+        (drawState.lightEnabledMask & 1u) != 0u &&
+        drawState.lights[0].dltType == kD3DLIGHT_DIRECTIONAL) {
+        const D3DVECTOR& d = drawState.lights[0].dvDirection;
+        const float lenSq = d.x * d.x + d.y * d.y + d.z * d.z;
+        if (std::isfinite(lenSq) && lenSq > 1.0e-8f) {
+            const float invLen = 1.0f / std::sqrt(lenSq);
+            outSunDir[0] = d.x * invLen;
+            outSunDir[1] = d.y * invLen;
+            outSunDir[2] = d.z * invLen;
+            outHasSunDir = true;
+        }
+    }
+
+    if (!outHasSunDir && hasCapturedSun) {
+        const float lenSq = capturedSunDir.x * capturedSunDir.x +
+                            capturedSunDir.y * capturedSunDir.y +
+                            capturedSunDir.z * capturedSunDir.z;
+        if (std::isfinite(lenSq) && lenSq > 1.0e-8f) {
+            const float invLen = 1.0f / std::sqrt(lenSq);
+            outSunDir[0] = capturedSunDir.x * invLen;
+            outSunDir[1] = capturedSunDir.y * invLen;
+            outSunDir[2] = capturedSunDir.z * invLen;
+            outHasSunDir = true;
+        }
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1021,6 +1095,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     }
 
     // Pass 2: Replay every recorded Clear and Draw command in exact submission order.
+    const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
     HRESULT replayHr = kD3D_OK;
     for (const RecordedCommand& cmd : recordedCommands_) {
         if (cmd.kind == RecordedCmdKind::Clear) {
@@ -1067,6 +1142,22 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                   draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u &&
                   draw.state.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] == 0u));
 
+            float fallbackCamPos[3]{};
+            float fallbackSunDir[3]{};
+            bool hasFallbackCam = false;
+            bool hasFallbackSun = false;
+            if (!csmActiveForReplay && draw.isTerrainDraw) {
+                ExtractCameraAndSunFromState(
+                    draw.state,
+                    hasCapturedSun_,
+                    capturedSunDir_,
+                    fallbackCamPos,
+                    hasFallbackCam,
+                    fallbackSunDir,
+                    hasFallbackSun
+                );
+            }
+
             CsmTerrainConstants csmCb{};
             PopulateCsmTerrainConstants(
                 csmActiveForReplay ? &csmFrame : nullptr,
@@ -1074,7 +1165,10 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                 draw.isTerrainDraw,
                 draw.isTransformed2D,
                 layout.hasNormal,
-                csmCb
+                csmCb,
+                &terrainCfg,
+                hasFallbackCam ? fallbackCamPos : nullptr,
+                hasFallbackSun ? fallbackSunDir : nullptr
             );
 
             replayHr = SubmitNormalizedDrawToBackend(
@@ -1216,11 +1310,9 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         if (GetBridgeSceneMode() == dx7_bridge::SceneMode::Mission) {
             missionPassLatched_ = true;
         }
-        const bool isTerrainDraw =
-            !layout.isTransformed &&
-            ((fromProcessVerticesLink && fvf == 0x252u) ||
-             GetBridgePassTag() == dx7_bridge::PassTag::LandscapeTerrain ||
-             (fvf == 0x252u && drawState.stages[1].colorOp == kD3DTOP_MODULATE2X));
+        const bool isTerrainDraw = ClassifyTerrainDraw(
+            renderTarget_, mainBackbuffer_, layout, fvf, drawState, fromProcessVerticesLink
+        );
 
         const bool isTriangleTopology =
             (topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
@@ -1311,6 +1403,42 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     }
     SurfaceReleaseGuard zGuard(zbufRaw);
 
+    const CsmTerrainConstants* immediateCsmCb = nullptr;
+    CsmTerrainConstants localCsmCb{};
+    if (renderTarget_ == mainBackbuffer_) {
+        const bool isTerrainDraw = ClassifyTerrainDraw(
+            renderTarget_, mainBackbuffer_, layout, fvf, drawState, fromProcessVerticesLink
+        );
+        const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
+        float camPos[3]{};
+        float sunDir[3]{};
+        bool hasCamPos = false;
+        bool hasSunDir = false;
+        if (isTerrainDraw) {
+            ExtractCameraAndSunFromState(
+                drawState,
+                hasCapturedSun_,
+                capturedSunDir_,
+                camPos,
+                hasCamPos,
+                sunDir,
+                hasSunDir
+            );
+        }
+        PopulateCsmTerrainConstants(
+            nullptr,
+            /*csmActiveForDraw=*/false,
+            isTerrainDraw,
+            layout.isTransformed,
+            layout.hasNormal,
+            localCsmCb,
+            &terrainCfg,
+            hasCamPos ? camPos : nullptr,
+            hasSunDir ? sunDir : nullptr
+        );
+        immediateCsmCb = &localCsmCb;
+    }
+
     return SubmitNormalizedDrawToBackend(
         backend,
         rtv,
@@ -1323,7 +1451,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         submitVertCount,
         submitIndices,
         submitIndexCount,
-        nullptr
+        immediateCsmCb
     );
 }
 

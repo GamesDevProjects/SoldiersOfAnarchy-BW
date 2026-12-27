@@ -109,7 +109,7 @@ static_assert(sizeof(FfpPsConstants) % 16 == 0, "FfpPsConstants must be 16-byte 
 inline constexpr uint32_t kCsmFlagActive            = 1u << 0;
 inline constexpr uint32_t kCsmFlagIsTerrainDraw     = 1u << 1;
 inline constexpr uint32_t kCsmFlagIsTransformed2D   = 1u << 2;
-inline constexpr uint32_t kCsmFlagMicroDetailEnable = 1u << 3; // Reserved for s2-9 [Terrain] micro-detail
+inline constexpr uint32_t kCsmFlagMicroDetailEnable = 1u << 3;
 
 struct alignas(16) CsmTerrainConstants {
     D3DMATRIX lightViewProj[kCsmCascadeCount]; // 128 bytes: Cascade 0 & Cascade 1 world -> light clip
@@ -482,14 +482,17 @@ inline void PopulateFfpConstants(
     outPs.psExtra[3] = 0u;
 }
 
-// Populates CsmTerrainConstants (b2) from a computed CsmFrameData and per-draw flags.
+// Populates CsmTerrainConstants (b2) from a computed CsmFrameData, TerrainConfig, and per-draw flags.
 inline void PopulateCsmTerrainConstants(
     const CsmFrameData* csm,
     bool csmActiveForDraw,
     bool isTerrainDraw,
     bool isTransformed2D,
     bool hasNormal,
-    CsmTerrainConstants& outCb
+    CsmTerrainConstants& outCb,
+    const TerrainConfig* terrainCfg = nullptr,
+    const float* fallbackCameraWorldPos = nullptr,
+    const float* fallbackSunDirWorld = nullptr
 ) noexcept {
     std::memset(&outCb, 0, sizeof(outCb));
     uint32_t flags = 0u;
@@ -524,6 +527,65 @@ inline void PopulateCsmTerrainConstants(
 
         if (csmActiveForDraw && !isTransformed2D) {
             flags |= kCsmFlagActive;
+        }
+    } else {
+        if (fallbackCameraWorldPos != nullptr &&
+            std::isfinite(fallbackCameraWorldPos[0]) &&
+            std::isfinite(fallbackCameraWorldPos[1]) &&
+            std::isfinite(fallbackCameraWorldPos[2])) {
+            outCb.cameraWorldPos[0] = fallbackCameraWorldPos[0];
+            outCb.cameraWorldPos[1] = fallbackCameraWorldPos[1];
+            outCb.cameraWorldPos[2] = fallbackCameraWorldPos[2];
+            outCb.cameraWorldPos[3] = 0.0f;
+        }
+
+        if (fallbackSunDirWorld != nullptr) {
+            const float sx = fallbackSunDirWorld[0];
+            const float sy = fallbackSunDirWorld[1];
+            const float sz = fallbackSunDirWorld[2];
+            const float lenSq = sx * sx + sy * sy + sz * sz;
+            if (std::isfinite(lenSq) && lenSq > 1.0e-12f) {
+                const float invLen = 1.0f / std::sqrt(lenSq);
+                outCb.sunDirWorld[0] = sx * invLen;
+                outCb.sunDirWorld[1] = sy * invLen;
+                outCb.sunDirWorld[2] = sz * invLen;
+                outCb.sunDirWorld[3] = 0.0f;
+            }
+        }
+    }
+
+    if (terrainCfg != nullptr) {
+        const float detailStr = std::isfinite(terrainCfg->microDetailStrength)
+            ? std::clamp(terrainCfg->microDetailStrength, 0.0f, 1.0f)
+            : 0.22f;
+        const float normalStr = std::isfinite(terrainCfg->microNormalStrength)
+            ? std::clamp(terrainCfg->microNormalStrength, 0.0f, 1.0f)
+            : 0.18f;
+        const float scale = std::isfinite(terrainCfg->microDetailScale)
+            ? std::clamp(terrainCfg->microDetailScale, 0.1f, 16.0f)
+            : 1.6f;
+        const float fadeStart = std::isfinite(terrainCfg->microDetailFadeStart)
+            ? std::max(0.0f, terrainCfg->microDetailFadeStart)
+            : 35.0f;
+        const float fadeEnd = std::isfinite(terrainCfg->microDetailFadeEnd)
+            ? std::max(fadeStart, terrainCfg->microDetailFadeEnd)
+            : 95.0f;
+
+        outCb.terrainParams[0] = detailStr;
+        outCb.terrainParams[1] = normalStr;
+        outCb.terrainParams[2] = scale;
+        outCb.terrainParams[3] = 0.0f;
+
+        outCb.terrainFadeParams[0] = fadeStart;
+        outCb.terrainFadeParams[1] = fadeEnd;
+        outCb.terrainFadeParams[2] = 0.0f;
+        outCb.terrainFadeParams[3] = 0.0f;
+
+        if (terrainCfg->microDetail &&
+            isTerrainDraw &&
+            !isTransformed2D &&
+            (detailStr > 0.0f || normalStr > 0.0f)) {
+            flags |= kCsmFlagMicroDetailEnable;
         }
     }
 
@@ -1004,14 +1066,120 @@ float ComputeCsmVisibility(float3 worldPos, float3 worldNormal, float viewDepth)
     return vis;
 }
 
+// Deterministic integer lattice hash mapping 2D integer cell to exact zero-mean [-1, +1].
+float TerrainHash21(int2 cell)
+{
+    uint ux = asuint(cell.x);
+    uint uy = asuint(cell.y);
+    uint h = ux * 374761393u + uy * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return ((float)(h & 0x00FFFFFFu) * (1.0f / 8388607.5f)) - 1.0f;
+}
+
+// 2D C2 quintic value noise with exact analytical gradient:
+// returns float3(zero-mean value in [-1, 1], dValue/dx, dValue/dy).
+float3 TerrainValueNoise2D(float2 p)
+{
+    float2 fl = floor(p);
+    float2 f = p - fl;
+    int2 cell = int2((int)fl.x, (int)fl.y);
+
+    float a = TerrainHash21(cell + int2(0, 0));
+    float b = TerrainHash21(cell + int2(1, 0));
+    float c = TerrainHash21(cell + int2(0, 1));
+    float d = TerrainHash21(cell + int2(1, 1));
+
+    float2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    float2 du = 30.0f * f * f * (f * (f - 2.0f) + 1.0f);
+
+    float k0 = a;
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+
+    float val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    float ddx = du.x * (k1 + k3 * u.y);
+    float ddy = du.y * (k2 + k3 * u.x);
+    return float3(val, ddx, ddy);
+}
+
+// World-space procedural terrain micro-detail (SoA Z-up ground plane: worldPos.xy, normal Z).
+// Preserves mean brightness (zero-mean multi-octave noise) and fades smoothly with camera distance.
+float3 ApplyTerrainMicroDetail(float3 colorRgb, float3 worldPos, float3 worldNormal, bool hasNormal, float sunVis)
+{
+    float nLenSq = dot(worldNormal, worldNormal);
+    bool validNormal = hasNormal && (nLenSq > 1.0e-6f);
+    float3 unitNormal = validNormal ? (worldNormal * rsqrt(nLenSq)) : float3(0.0f, 0.0f, 1.0f);
+
+    // Attenuate planar XY projection on steep vertical cliffs where abs(unitNormal.z) -> 0.
+    float slopeWeight = hasNormal ? (validNormal ? smoothstep(0.15f, 0.50f, abs(unitNormal.z)) : 0.0f) : 1.0f;
+
+    float camDist = distance(gCameraWorldPos.xyz, worldPos);
+    float fadeStart = gTerrainFadeParams.x;
+    float fadeEnd = gTerrainFadeParams.y;
+    float distFade = (fadeEnd > fadeStart + 1.0e-4f)
+        ? (1.0f - smoothstep(fadeStart, fadeEnd, camDist))
+        : ((camDist <= fadeStart) ? 1.0f : 0.0f);
+
+    float fade = distFade * slopeWeight;
+    if (fade <= 1.0e-4f)
+    {
+        return colorRgb;
+    }
+
+    float2 p0 = worldPos.xy * gTerrainParams.z;
+
+    // 3 rotated octaves (exact 3-4-5 orthonormal rotations to avoid axis-aligned grid artifacts).
+    float3 n0 = TerrainValueNoise2D(p0);
+
+    float2 q1 = float2(0.8f * p0.x - 0.6f * p0.y, 0.6f * p0.x + 0.8f * p0.y) * 2.13f;
+    float3 n1 = TerrainValueNoise2D(q1);
+    float2 g1 = float2(0.8f * n1.y + 0.6f * n1.z, -0.6f * n1.y + 0.8f * n1.z);
+
+    float2 q2 = float2(0.6f * p0.x + 0.8f * p0.y, -0.8f * p0.x + 0.6f * p0.y) * 4.51f;
+    float3 n2 = TerrainValueNoise2D(q2);
+    float2 g2 = float2(0.6f * n2.y - 0.8f * n2.z, 0.8f * n2.y + 0.6f * n2.z);
+
+    float detail = 0.55f * n0.x + 0.30f * n1.x + 0.15f * n2.x;
+    float2 grad = 0.55f * n0.yz + 0.45f * g1 + 0.35f * g2;
+
+    // Zero-mean micro-albedo contrast modulation preserving 2002 terrain luminance & palette.
+    float albedoMod = 1.0f + detail * gTerrainParams.x * fade;
+
+    // Subtle tangent-plane procedural micro-normal directional sun lighting modulation.
+    // Projecting perturbedNormal onto the tangent plane perpendicular to unitNormal yields an
+    // exact odd (zero-mean) bounded tilt vector so average terrain luminance never drifts darker.
+    float normalMod = 1.0f;
+    float sunLenSq = dot(gSunDirWorld.xyz, gSunDirWorld.xyz);
+    if (gTerrainParams.y > 1.0e-4f && sunLenSq > 1.0e-6f && sunVis > 1.0e-4f)
+    {
+        float3 L = -gSunDirWorld.xyz * rsqrt(sunLenSq);
+        float baseNdotL = max(0.0f, dot(unitNormal, L));
+        float litWeight = smoothstep(0.0f, 0.20f, baseNdotL) * saturate(sunVis);
+        if (litWeight > 1.0e-4f)
+        {
+            float3 rawGrad3 = float3(grad.x, grad.y, 0.0f);
+            float3 tangentPerturb = rawGrad3 - unitNormal * dot(rawGrad3, unitNormal);
+            float3 perturbedNormal = normalize(unitNormal - tangentPerturb * (gTerrainParams.y * fade));
+            float3 tangentTilt = perturbedNormal - unitNormal * dot(perturbedNormal, unitNormal);
+            normalMod = 1.0f + dot(tangentTilt, L) * litWeight;
+        }
+    }
+
+    return saturate(colorRgb * max(0.0f, albedoMod * normalMod));
+}
+
 float4 FfpPSMain(VSOut i) : SV_Target
 {
     float4 current = i.diffuse;
-    bool csmActive         = (gCsmFlags.x & CSM_FLAG_ACTIVE) != 0u;
-    bool isTerrainDraw     = (gCsmFlags.x & CSM_FLAG_IS_TERRAIN_DRAW) != 0u;
-    bool isTransformed2D   = (gCsmFlags.x & CSM_FLAG_IS_TRANSFORMED_2D) != 0u;
+    bool csmActive          = (gCsmFlags.x & CSM_FLAG_ACTIVE) != 0u;
+    bool isTerrainDraw      = (gCsmFlags.x & CSM_FLAG_IS_TERRAIN_DRAW) != 0u;
+    bool isTransformed2D    = (gCsmFlags.x & CSM_FLAG_IS_TRANSFORMED_2D) != 0u;
+    bool microDetailEnable  = (gCsmFlags.x & CSM_FLAG_MICRO_DETAIL_ENABLE) != 0u;
+    bool hasNormal          = (gCsmFlags.y != 0u);
     bool stage1IsModulate2X = (gStage1.x == 5u);
-    bool bypassStage1Blob  = csmActive && isTerrainDraw && stage1IsModulate2X;
+    bool bypassStage1Blob   = csmActive && isTerrainDraw && stage1IsModulate2X;
 
     // Stage 0
     if (gStage0.x != 1u) // != D3DTOP_DISABLE
@@ -1060,7 +1228,8 @@ float4 FfpPSMain(VSOut i) : SV_Target
                 float4 ca2 = ResolveTexArg(gStage1.z, current, i.diffuse, i.specular, tex1, gTextureFactor);
                 s1Rgb = ApplyTexOp(gStage1.x, ca1, ca2, current, i.diffuse, tex1, gTextureFactor).rgb;
             }
-            if (gStage1Alpha.x != 1u && !s1AlphaSkip)
+            // Per D3D7 stage-disable cascade rules (f4), Stage 0 ALPHAOP == DISABLE blocks Stage 1 alpha.
+            if (gStage0Alpha.x != 1u && gStage1Alpha.x != 1u && !s1AlphaSkip)
             {
                 float4 aa1 = ResolveTexArg(gStage1Alpha.y, current, i.diffuse, i.specular, tex1, gTextureFactor);
                 float4 aa2 = ResolveTexArg(gStage1Alpha.z, current, i.diffuse, i.specular, tex1, gTextureFactor);
@@ -1080,11 +1249,18 @@ float4 FfpPSMain(VSOut i) : SV_Target
     }
 
     // 2-cascade PCF shadow darkening (ambient-preserving) on Mission terrain and 3D objects
+    float csmVis = 1.0f;
     if (csmActive && !isTransformed2D)
     {
-        float vis = ComputeCsmVisibility(i.worldPos, i.worldNormal, i.fogData.z);
-        float shadowFactor = lerp(1.0f - saturate(gShadowParams.x), 1.0f, vis);
+        csmVis = ComputeCsmVisibility(i.worldPos, i.worldNormal, i.fogData.z);
+        float shadowFactor = lerp(1.0f - saturate(gShadowParams.x), 1.0f, csmVis);
         current.rgb *= shadowFactor;
+    }
+
+    // LOD-independent world-space procedural terrain micro-detail (3D terrain only, never 2D UI/HUD)
+    if (microDetailEnable && isTerrainDraw && !isTransformed2D)
+    {
+        current.rgb = ApplyTerrainMicroDetail(current.rgb, i.worldPos, i.worldNormal, hasNormal, csmVis);
     }
 
     // Optional specular color add
