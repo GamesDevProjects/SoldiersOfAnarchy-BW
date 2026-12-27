@@ -95,7 +95,7 @@ void SanitizeDx7Config(Dx7Config& cfg) {
     if (!std::isfinite(cfg.shadows.cascade0Distance)) cfg.shadows.cascade0Distance = 40.0f;
     if (!std::isfinite(cfg.shadows.cascade1Distance)) cfg.shadows.cascade1Distance = 140.0f;
     if (!std::isfinite(cfg.shadows.softness)) cfg.shadows.softness = 1.0f;
-    if (!std::isfinite(cfg.shadows.strength)) cfg.shadows.strength = 0.65f;
+    if (!std::isfinite(cfg.shadows.strength)) cfg.shadows.strength = 0.85f;
 
     cfg.shadows.cascade0Distance = std::clamp(cfg.shadows.cascade0Distance, 5.0f, 500.0f);
     cfg.shadows.cascade1Distance = std::clamp(cfg.shadows.cascade1Distance, 15.0f, 1000.0f);

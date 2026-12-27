@@ -672,11 +672,11 @@ void TestDx7ConfigAndLogging() {
     EXPECT(def.renderer.vsync == true);
     EXPECT(def.renderer.debugLayer == false);
     EXPECT(def.shadows.enabled == true);
-    EXPECT(def.shadows.resolution == 2048u);
+    EXPECT(def.shadows.resolution == 4096u);
     EXPECT(std::fabs(def.shadows.cascade0Distance - 40.0f) < 0.001f);
     EXPECT(std::fabs(def.shadows.cascade1Distance - 140.0f) < 0.001f);
     EXPECT(std::fabs(def.shadows.softness - 1.0f) < 0.001f);
-    EXPECT(std::fabs(def.shadows.strength - 0.65f) < 0.001f);
+    EXPECT(std::fabs(def.shadows.strength - 0.85f) < 0.001f);
     EXPECT(def.shadows.skipStockShadowRtt == false);
     EXPECT(def.terrain.microDetail == true);
     EXPECT(std::fabs(def.terrain.microDetailStrength - 0.22f) < 0.001f);
@@ -763,7 +763,15 @@ void TestDx7ConfigAndLogging() {
     const auto missingIni = tempDir / L"soa_bw.ini";
     const bw::dx7::Dx7Config missingCfg = bw::dx7::LoadDx7Config(missingIni.wstring());
     EXPECT(missingCfg.renderer.anisotropy == 16u);
+    EXPECT(missingCfg.shadows.resolution == 4096u);
+    EXPECT(std::fabs(missingCfg.shadows.strength - 0.85f) < 0.001f);
     EXPECT(!std::filesystem::exists(missingIni));
+
+    // Verify invalid strength falls back to default 0.85f and 2048 resolution parses cleanly.
+    const bw::dx7::Dx7Config fallbackCheck = bw::dx7::ParseDx7ConfigText(
+        "[Shadows]\nResolution=2048\nStrength=nan\n");
+    EXPECT(fallbackCheck.shadows.resolution == 2048u);
+    EXPECT(std::fabs(fallbackCheck.shadows.strength - 0.85f) < 0.001f);
 
     // Existing INI on disk + log output without em dashes.
     {
@@ -5891,12 +5899,11 @@ void TestCsmCascadeMathAndTexelSnapping() {
     D3DMATRIX singularOut{};
     EXPECT(!InvertD3DMatrix(zeroMat, singularOut));
 
-    // 3. 2-cascade calculation with default splits (40m / 140m) and vertical sun fallback (both Y-up and Z-up).
+    // 3. 2-cascade calculation with default splits (40m / 140m), default 4096 resolution,
+    //    and vertical sun fallback (both Y-up and Z-up).
     ShadowsConfig cfg{};
-    cfg.enabled = true;
-    cfg.resolution = 2048u;
-    cfg.cascade0Distance = 40.0f;
-    cfg.cascade1Distance = 140.0f;
+    EXPECT(cfg.resolution == 4096u);
+    EXPECT(std::fabs(cfg.strength - 0.85f) < 1.0e-5f);
 
     const D3DVECTOR suns[3] = {
         {0.5f, -0.8f, 0.3f},   // Angled sun
@@ -5906,7 +5913,8 @@ void TestCsmCascadeMathAndTexelSnapping() {
     for (const D3DVECTOR& sun : suns) {
         const CsmFrameData frame = ComputeCsmCascades(viewA, projA, sun, cfg);
         EXPECT(frame.valid);
-        EXPECT(frame.resolution == 2048u);
+        EXPECT(frame.resolution == 4096u);
+        EXPECT(std::fabs(frame.strength - 0.85f) < 1.0e-5f);
         EXPECT(std::fabs(frame.splitDistances[0] - 40.0f) < 1.0e-3f);
         EXPECT(std::fabs(frame.splitDistances[1] - 140.0f) < 1.0e-3f);
         EXPECT(frame.cascades[0].worldUnitsPerTexel > 0.0f);
@@ -5914,6 +5922,28 @@ void TestCsmCascadeMathAndTexelSnapping() {
         EXPECT(std::fabs(frame.cameraWorldPos[0] - 0.0f) < 1.0e-3f);
         EXPECT(std::fabs(frame.cameraWorldPos[1] - 20.0f) < 1.0e-3f);
         EXPECT(std::fabs(frame.cameraWorldPos[2] - (-25.0f)) < 1.0e-3f);
+    }
+
+    // 3b. Verify doubling resolution 2048 -> 4096 halves worldUnitsPerTexel, invRes, normalBias, and depthBias.
+    {
+        ShadowsConfig cfg2048 = cfg;
+        cfg2048.resolution = 2048u;
+        const CsmFrameData f2048 = ComputeCsmCascades(viewA, projA, suns[0], cfg2048);
+        const CsmFrameData f4096 = ComputeCsmCascades(viewA, projA, suns[0], cfg);
+        EXPECT(f2048.valid && f4096.valid);
+        EXPECT(std::fabs(f4096.cascades[0].worldUnitsPerTexel * 2.0f - f2048.cascades[0].worldUnitsPerTexel) < 1.0e-5f);
+        EXPECT(std::fabs(f4096.cascades[1].worldUnitsPerTexel * 2.0f - f2048.cascades[1].worldUnitsPerTexel) < 1.0e-5f);
+
+        CsmTerrainConstants cb2048{};
+        CsmTerrainConstants cb4096{};
+        PopulateCsmTerrainConstants(&f2048, true, false, false, true, cb2048);
+        PopulateCsmTerrainConstants(&f4096, true, false, false, true, cb4096);
+        EXPECT(std::fabs(cb4096.cascadeSplits[2] - (1.0f / 4096.0f)) < 1.0e-7f);
+        EXPECT(std::fabs(cb4096.cascadeSplits[2] * 2.0f - cb2048.cascadeSplits[2]) < 1.0e-7f);
+        EXPECT(std::fabs(cb4096.shadowParams[1] * 2.0f - cb2048.shadowParams[1]) < 1.0e-5f);
+        EXPECT(std::fabs(cb4096.shadowParams[2] * 2.0f - cb2048.shadowParams[2]) < 1.0e-5f);
+        EXPECT(std::fabs(cb4096.shadowParams[3] - (1.0f / 4096.0f)) < 1.0e-7f);
+        EXPECT(std::fabs(cb4096.shadowParams[3] * 2.0f - cb2048.shadowParams[3]) < 1.0e-7f);
     }
 
     // 4. Extended light-space near plane captures tall off-frustum casters behind camera toward sun.
@@ -6043,7 +6073,7 @@ void TestD3D11WarpCsmRecorderAndShadowPass() {
         shadowCfg.cascade0Distance = 40.0f;
         shadowCfg.cascade1Distance = 140.0f;
         shadowCfg.softness = 1.0f;
-        shadowCfg.strength = 0.65f;
+        shadowCfg.strength = 0.85f;
         shadowCfg.skipStockShadowRtt = true;
         backend->SetShadowsConfigOverride(true, shadowCfg);
 
@@ -6240,7 +6270,7 @@ void TestD3D11WarpCsmRecorderAndShadowPass() {
 
                 // Lit terrain bypasses Stage 1 dark blob -> stays near base 240!
                 EXPECT(pxLit[0] >= 220u && pxLit[1] >= 220u && pxLit[2] >= 220u);
-                // Shadowed terrain darkened by ambient-preserving factor (~0.35 * 240 = ~84, not black!).
+                // Shadowed terrain darkened by default strength=0.85 (~0.422 * 240 = ~101, not black!).
                 EXPECT(pxShadow[0] >= 55u && pxShadow[0] <= 125u);
                 EXPECT(static_cast<int>(pxLit[0]) - static_cast<int>(pxShadow[0]) >= 90);
                 // Ground where skyNonCaster's shadow would have landed stays lit!
@@ -6589,10 +6619,13 @@ void TestD3D11WarpCsmRecorderAndShadowPass() {
         opts.vsyncValue = false;
         EXPECT(csmBackend.Initialize(opts));
         EXPECT(csmBackend.AreShadowShadersReady());
-        EXPECT(csmBackend.EnsureCsmResources(2048u));
-        EXPECT(csmBackend.GetCsmResolution() == 2048u);
+        EXPECT(csmBackend.EnsureCsmResources(4096u));
+        EXPECT(csmBackend.GetCsmResolution() == 4096u);
         EXPECT(csmBackend.GetCsmSrv() != nullptr);
-        EXPECT(csmBackend.BeginCsmCascadePass(0u, 2048u));
+        EXPECT(csmBackend.BeginCsmCascadePass(0u, 4096u));
+        csmBackend.EndCsmCascadePass();
+        EXPECT(csmBackend.BeginCsmCascadePass(1u, 2048u)); // Reallocate cleanly to 2048
+        EXPECT(csmBackend.GetCsmResolution() == 2048u);
         csmBackend.EndCsmCascadePass();
         EXPECT(csmBackend.BeginCsmCascadePass(1u, 1024u)); // Reallocate cleanly to 1024
         EXPECT(csmBackend.GetCsmResolution() == 1024u);
@@ -7003,7 +7036,7 @@ void TestD3D11WarpTerrainMicroDetailAndFollowupF4() {
                     shadowCfg.resolution = 1024u;
                     shadowCfg.cascade0Distance = 40.0f;
                     shadowCfg.cascade1Distance = 140.0f;
-                    shadowCfg.strength = 0.65f;
+                    shadowCfg.strength = 0.85f;
                     backend->SetShadowsConfigOverride(true, shadowCfg);
                     SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
 
@@ -7073,8 +7106,8 @@ void TestD3D11WarpTerrainMicroDetailAndFollowupF4() {
                     std::vector<uint8_t> imgShadowedNorm;
                     EXPECT(readSurfaceImage(mainRt, imgShadowedNorm, rw, rh));
                     const RegionStats stShadowedNorm = computeChannelStats(imgShadowedNorm, rw, 40u, 40u, 88u, 88u, 0u);
-                    // Shadowed center is darkened (~0.35 * 160 = ~56) and has zero direct-sun micro-normal ripple!
-                    EXPECT(stShadowedNorm.mean >= 40.0 && stShadowedNorm.mean <= 80.0);
+                    // Shadowed center is darkened (~0.422 * 160 = ~68) and has zero direct-sun micro-normal ripple!
+                    EXPECT(stShadowedNorm.mean >= 45.0 && stShadowedNorm.mean <= 85.0);
                     EXPECT(stShadowedNorm.stddev < 0.5);
                 }
 
@@ -7878,35 +7911,79 @@ void TestS211AuditLightingCsmCastersAndNyquistDetail() {
             worldToMainPixel(2.0f, 0.5f, 0.0f, pxShadX, pxShadY);
             worldToMainPixel(5.0f, 0.5f, 0.0f, pxLitX, pxLitY);
 
-            // Strength = 1.0 on lit object: ambient+emissive = (0.2+0.1+0.15, 0.2+0.1+0.05, 0.2+0.1+0.0)
-            // = (0.45, 0.35, 0.30) -> (115, 89, 77) preserved verbatim while direct sun (0.601) is removed!
+            // Strength = 1.0 on lit object: direct sun (0.601) is removed and ambient+emissive
+            // (0.45, 0.35, 0.30) receives gentle 45% sky-occlusion dimming -> retains 55%:
+            // (0.2475, 0.1925, 0.165) -> (63, 49, 42), preserving emissive tint and non-zero floor!
             renderLitShadowPair(true);
             uint8_t pxLitFull[4]{}, pxShadFull[4]{};
             EXPECT(readSurfacePx(mainRt, pxLitX, pxLitY, pxLitFull));
             EXPECT(readSurfacePx(mainRt, pxShadX, pxShadY, pxShadFull));
             EXPECT(PixelNear(pxLitFull, 255u, 243u, 230u, 255u, 6u));
-            EXPECT(PixelNear(pxShadFull, 115u, 89u, 77u, 255u, 6u));
+            EXPECT(PixelNear(pxShadFull, 63u, 49u, 42u, 255u, 6u));
             EXPECT(pxShadFull[0] > pxShadFull[1] && pxShadFull[1] > pxShadFull[2]); // Emissive tint preserved!
 
-            // Strength = 0.65 on lit object: direct sun scales by 0.35 -> (0.45+0.21, 0.35+0.21, 0.30+0.21) ~= (168, 143, 130).
-            shadowCfg.strength = 0.65f;
+            // Default Strength = 0.85 on lit object: direct sun scales by 0.15, ambient retains 61.75%:
+            // (0.45*0.6175+0.0902, 0.35*0.6175+0.0902, 0.30*0.6175+0.0902) = (0.368, 0.306, 0.275) -> (94, 78, 70).
+            shadowCfg.strength = 0.85f;
             backend->SetShadowsConfigOverride(true, shadowCfg);
             renderLitShadowPair(true);
-            uint8_t pxShadPartial[4]{};
-            EXPECT(readSurfacePx(mainRt, pxShadX, pxShadY, pxShadPartial));
-            EXPECT(PixelNear(pxShadPartial, 168u, 143u, 130u, 255u, 8u));
-            EXPECT(pxShadPartial[0] > pxShadFull[0] + 30u);
-            EXPECT(pxShadPartial[0] < pxLitFull[0] - 50u);
+            uint8_t pxShadDefault[4]{};
+            EXPECT(readSurfacePx(mainRt, pxShadX, pxShadY, pxShadDefault));
+            EXPECT(PixelNear(pxShadDefault, 94u, 78u, 70u, 255u, 8u));
+            EXPECT(pxShadDefault[0] > pxShadFull[0] + 20u);
+            EXPECT(pxShadDefault[0] < pxLitFull[0] - 140u);
 
-            // Unlit receiver at Strength = 1.0 must respect the unlit ambient floor (>= 0.15 * 255 = 38), never black!
+            // Retail SoA high ambient (~0.5 / 0xFF7F7F7F) at default Strength = 0.85:
+            // litTotal = saturate(0.498 + 0.601) = 1.0 (255),
+            // shadowedTotal = 0.498 * 0.6175 + 0.601 * 0.15 = 0.398 (~101): deep contrast, never pitch black!
+            {
+                D3DMATERIAL7 highAmbMat = mat;
+                highAmbMat.emissive = {0.0f, 0.0f, 0.0f, 0.0f};
+                D3DLIGHT7 highAmbSun = sun;
+                highAmbSun.dcvAmbient = {0.0f, 0.0f, 0.0f, 1.0f};
+
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, const_cast<D3DMATRIX*>(&idMat)) == kD3D_OK);
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_VIEW, const_cast<D3DMATRIX*>(&camView)) == kD3D_OK);
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, const_cast<D3DMATRIX*>(&camProj)) == kD3D_OK);
+                EXPECT(dev->SetMaterial(&highAmbMat) == kD3D_OK);
+                EXPECT(dev->SetLight(0u, &highAmbSun) == kD3D_OK);
+                EXPECT(dev->LightEnable(0u, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF7F7F7Fu) == kD3D_OK); // ~0.498
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_NORMALIZENORMALS, TRUE) == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+                EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(dev->BeginScene() == kD3D_OK);
+                EXPECT(dev->DrawIndexedPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<MeshV112*>(litReceiver), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+                EXPECT(dev->DrawIndexedPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<MeshV112*>(casterQuad), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+                EXPECT(dev->EndScene() == kD3D_OK);
+
+                uint8_t pxHighAmbLit[4]{}, pxHighAmbShad[4]{};
+                EXPECT(readSurfacePx(mainRt, pxLitX, pxLitY, pxHighAmbLit));
+                EXPECT(readSurfacePx(mainRt, pxShadX, pxShadY, pxHighAmbShad));
+                EXPECT(pxHighAmbLit[0] >= 248u);
+                EXPECT(PixelNear(pxHighAmbShad, 101u, 101u, 101u, 255u, 8u));
+                EXPECT(static_cast<int>(pxHighAmbLit[0]) - static_cast<int>(pxHighAmbShad[0]) >= 140);
+            }
+
+            // Unlit receiver at default Strength = 0.85 drops to ~42.2% (108), and at max Strength = 1.0
+            // retains a readable 32% ambient floor (~82), never crushing to pitch black!
+            renderLitShadowPair(false);
+            uint8_t pxUnlitDefShad[4]{}, pxUnlitLit[4]{};
+            EXPECT(readSurfacePx(mainRt, pxLitX, pxLitY, pxUnlitLit));
+            EXPECT(readSurfacePx(mainRt, pxShadX, pxShadY, pxUnlitDefShad));
+            EXPECT(pxUnlitLit[0] >= 250u);
+            EXPECT(pxUnlitDefShad[0] >= 98u && pxUnlitDefShad[0] <= 118u);
+
             shadowCfg.strength = 1.0f;
             backend->SetShadowsConfigOverride(true, shadowCfg);
             renderLitShadowPair(false);
-            uint8_t pxUnlitShad[4]{}, pxUnlitLit[4]{};
-            EXPECT(readSurfacePx(mainRt, pxLitX, pxLitY, pxUnlitLit));
+            uint8_t pxUnlitShad[4]{};
             EXPECT(readSurfacePx(mainRt, pxShadX, pxShadY, pxUnlitShad));
-            EXPECT(pxUnlitLit[0] >= 250u);
-            EXPECT(pxUnlitShad[0] >= 35u && pxUnlitShad[0] <= 45u);
+            EXPECT(pxUnlitShad[0] >= 74u && pxUnlitShad[0] <= 90u);
         }
 
         // -------------------------------------------------------------------
@@ -8076,7 +8153,7 @@ void TestS211AuditLightingCsmCastersAndNyquistDetail() {
             shadowCfg.cascade0Distance = 40.0f;
             shadowCfg.cascade1Distance = 140.0f;
             shadowCfg.softness = 1.0f;
-            shadowCfg.strength = 0.65f;
+            shadowCfg.strength = 0.85f;
             backend->SetShadowsConfigOverride(true, shadowCfg);
 
             TerrainConfig detailOn{};

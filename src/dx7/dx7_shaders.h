@@ -503,17 +503,19 @@ inline void PopulateCsmTerrainConstants(
         outCb.lightViewProj[0] = csm->cascades[0].lightViewProj;
         outCb.lightViewProj[1] = csm->cascades[1].lightViewProj;
 
+        const float invRes = (csm->resolution > 0u)
+            ? (1.0f / static_cast<float>(csm->resolution))
+            : (1.0f / 4096.0f);
+
         outCb.cascadeSplits[0] = csm->splitDistances[0];
         outCb.cascadeSplits[1] = csm->splitDistances[1];
-        outCb.cascadeSplits[2] = (csm->resolution > 0u)
-            ? (1.0f / static_cast<float>(csm->resolution))
-            : (1.0f / 2048.0f);
+        outCb.cascadeSplits[2] = invRes;
         outCb.cascadeSplits[3] = csm->softness;
 
         outCb.shadowParams[0] = csm->strength;
         outCb.shadowParams[1] = 1.5f * csm->cascades[0].worldUnitsPerTexel;
         outCb.shadowParams[2] = 1.5f * csm->cascades[1].worldUnitsPerTexel;
-        outCb.shadowParams[3] = 0.0005f;
+        outCb.shadowParams[3] = invRes;
 
         outCb.sunDirWorld[0] = csm->sunDirection[0];
         outCb.sunDirWorld[1] = csm->sunDirection[1];
@@ -1286,18 +1288,21 @@ float4 FfpPSMain(VSOut i) : SV_Target
         }
     }
 
-    // 2-cascade PCF shadow darkening (ambient-preserving) on Mission terrain and 3D objects
+    // 2-cascade PCF shadow darkening (ambient-preserving with gentle sky-occlusion) on Mission terrain and 3D objects
     float csmVis = 1.0f;
     if (csmActive && !isTransformed2D)
     {
         csmVis = ComputeCsmVisibility(i.worldPos, i.worldNormal, i.fogData.z);
+        float strength = saturate(gShadowParams.x);
         if (i.ambientLight.w > 0.5f)
         {
-            // HW-lit geometry: modulate ONLY direct directional sun diffuse by shadow visibility
-            // (scaled by shadowStrength), keeping ambient + emissive + point/spot lighting intact.
-            float sunScale = lerp(1.0f - saturate(gShadowParams.x), 1.0f, csmVis);
+            // HW-lit geometry: attenuate direct directional sun by strength and apply gentle
+            // sky-occlusion dimming to ambient in shadow so high retail ambient (~0.5) still
+            // produces crisp, rich shadows while preserving a clean non-zero ambient floor.
+            float sunScale = lerp(1.0f - strength, 1.0f, csmVis);
+            float ambientFactor = lerp(1.0f - saturate(strength * 0.45f), 1.0f, csmVis);
             float3 litTotal = saturate(i.ambientLight.rgb + i.directLight);
-            float3 shadowedTotal = saturate(i.ambientLight.rgb + i.directLight * sunScale);
+            float3 shadowedTotal = saturate(i.ambientLight.rgb * ambientFactor + i.directLight * sunScale);
             float3 shadowRatio = float3(
                 (litTotal.r > 1.0e-4f) ? (shadowedTotal.r / litTotal.r) : 1.0f,
                 (litTotal.g > 1.0e-4f) ? (shadowedTotal.g / litTotal.g) : 1.0f,
@@ -1307,9 +1312,8 @@ float4 FfpPSMain(VSOut i) : SV_Target
         }
         else
         {
-            // Unlit vertices / terrain diffuse without HW lighting: ambient-floored shadow factor.
-            float minUnlitFactor = max(0.15f, 1.0f - saturate(gShadowParams.x));
-            float shadowFactor = lerp(minUnlitFactor, 1.0f, csmVis);
+            // Unlit / pre-lit terrain or vertices: deep contrast with a readable non-zero floor.
+            float shadowFactor = lerp(1.0f - saturate(strength * 0.68f), 1.0f, csmVis);
             current.rgb *= shadowFactor;
         }
     }
