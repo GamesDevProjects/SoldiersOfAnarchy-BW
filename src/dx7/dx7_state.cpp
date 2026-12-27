@@ -658,6 +658,46 @@ HRESULT ValidateFfpDevice(const FfpState& state, DWORD* outNumPasses) noexcept {
 // StateBlockRecord & StateBlockManager
 // ---------------------------------------------------------------------------
 
+StateBlockRecord::~StateBlockRecord() noexcept {
+    ReleaseTextures();
+}
+
+StateBlockRecord::StateBlockRecord(StateBlockRecord&& other) noexcept
+    : renderStates(std::move(other.renderStates)),
+      tss(std::move(other.tss)),
+      textures(std::move(other.textures)),
+      transforms(std::move(other.transforms)),
+      hasMaterial(other.hasMaterial),
+      material(other.material),
+      lights(std::move(other.lights)),
+      lightEnables(std::move(other.lightEnables)),
+      hasViewport(other.hasViewport),
+      viewport(other.viewport) {
+    other.textures.clear();
+    other.hasMaterial = false;
+    other.hasViewport = false;
+}
+
+StateBlockRecord& StateBlockRecord::operator=(StateBlockRecord&& other) noexcept {
+    if (this != &other) {
+        ReleaseTextures();
+        renderStates = std::move(other.renderStates);
+        tss = std::move(other.tss);
+        textures = std::move(other.textures);
+        transforms = std::move(other.transforms);
+        hasMaterial = other.hasMaterial;
+        material = other.material;
+        lights = std::move(other.lights);
+        lightEnables = std::move(other.lightEnables);
+        hasViewport = other.hasViewport;
+        viewport = other.viewport;
+        other.textures.clear();
+        other.hasMaterial = false;
+        other.hasViewport = false;
+    }
+    return *this;
+}
+
 void StateBlockRecord::ReleaseTextures() noexcept {
     for (auto& entry : textures) {
         if (entry.texture) {

@@ -44,6 +44,22 @@ bool IsBridgeCsmReady() noexcept {
     return g_csmReady.load(std::memory_order_acquire);
 }
 
+bool IsBridgeCsmActive() {
+    if (GetBridgeSceneMode() != dx7_bridge::SceneMode::Mission) {
+        return false;
+    }
+    if (!IsBridgeCsmReady()) {
+        return false;
+    }
+
+    if (g_shadowConfigOverrideActive.load(std::memory_order_acquire)) {
+        return g_shadowOverrideEnabled.load(std::memory_order_acquire);
+    }
+
+    const Dx7Config cfg = GetDx7Config();
+    return cfg.shadows.enabled;
+}
+
 bool ShouldSkipStockShadowRtt() {
     // Fast lock-free checks first so non-Mission or pre-CSM calls avoid touching config mutex.
     if (GetBridgeSceneMode() != dx7_bridge::SceneMode::Mission) {

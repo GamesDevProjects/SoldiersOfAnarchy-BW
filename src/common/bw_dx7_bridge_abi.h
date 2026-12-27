@@ -23,11 +23,13 @@ enum class PassTag : uint32_t {
 // Undecorated WINAPI export names exposed by ddraw.dll.
 inline constexpr const char* kExportSetSceneMode = "bw_dx7_set_scene_mode";
 inline constexpr const char* kExportSetPassTag = "bw_dx7_set_pass_tag";
+inline constexpr const char* kExportIsCsmActive = "bw_dx7_is_csm_active";
 inline constexpr const char* kExportShouldSkipStockShadowRtt = "bw_dx7_should_skip_stock_shadow_rtt";
 
 // Win32 x86 __stdcall (WINAPI) function pointer typedefs for dynamic GetProcAddress resolution.
 using SetSceneModeFn = void(WINAPI*)(uint32_t mode);
 using SetPassTagFn = void(WINAPI*)(uint32_t tag);
+using IsCsmActiveFn = uint32_t(WINAPI*)(void);
 using ShouldSkipStockShadowRttFn = uint32_t(WINAPI*)(void);
 
 // Sanitizes raw uint32_t ABI values against valid enum ranges (unknown values map to default).

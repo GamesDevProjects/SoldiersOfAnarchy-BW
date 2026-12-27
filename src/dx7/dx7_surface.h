@@ -19,21 +19,8 @@ struct ID3D11Texture2D;
 
 namespace bw::dx7 {
 
-// Additional DirectDraw 7 HRESULTs and flags for surface operations.
-constexpr HRESULT kDDERR_CANNOTATTACHSURFACE = MakeDDHResult(10);
-constexpr HRESULT kDDERR_CANNOTDETACHSURFACE = MakeDDHResult(20);
-constexpr HRESULT kDDERR_INVALIDCLIPLIST = MakeDDHResult(115);
-constexpr HRESULT kDDERR_NOCOLORKEY = MakeDDHResult(215);
-constexpr HRESULT kDDERR_NOTFLIPPABLE = MakeDDHResult(250);
-constexpr HRESULT kDDERR_SURFACEALREADYATTACHED = MakeDDHResult(330);
-constexpr HRESULT kDDERR_SURFACENOTATTACHED = MakeDDHResult(340);
-constexpr HRESULT kDDERR_LOCKEDSURFACES = MakeDDHResult(435);
-constexpr HRESULT kDDERR_CLIPPERISUSINGHWND = MakeDDHResult(567);
-constexpr HRESULT kDDERR_NOTLOCKED = MakeDDHResult(584);
-constexpr HRESULT kDDERR_NODC = MakeDDHResult(586);
-constexpr HRESULT kDDERR_DCALREADYCREATED = MakeDDHResult(620);
-constexpr HRESULT kDDERR_NOTPAGELOCKED = MakeDDHResult(680);
-constexpr HRESULT kDDERR_MOREDATA = MakeDDHResult(690);
+// Additional DirectDraw 7 flags for surface enumeration and private data.
+// (All kDDERR_* HRESULTs are consolidated in dx7_abi.h.)
 
 constexpr DWORD kDDENUMSURFACES_ALL = 0x00000001u;
 constexpr DWORD kDDENUMSURFACES_MATCH = 0x00000002u;

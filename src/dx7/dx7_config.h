@@ -20,7 +20,7 @@ struct ShadowsConfig {
     float cascade1Distance = 140.0f;
     float softness = 1.0f;
     float strength = 0.65f;
-    bool skipStockShadowRtt = true;
+    bool skipStockShadowRtt = false;
 };
 
 struct TerrainConfig {

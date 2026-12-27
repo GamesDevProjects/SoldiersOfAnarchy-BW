@@ -58,6 +58,10 @@ extern "C" void WINAPI bw_dx7_set_pass_tag(uint32_t tag) {
     bw::dx7::SetBridgePassTag(tag);
 }
 
+extern "C" uint32_t WINAPI bw_dx7_is_csm_active(void) {
+    return bw::dx7::IsBridgeCsmActive() ? 1u : 0u;
+}
+
 extern "C" uint32_t WINAPI bw_dx7_should_skip_stock_shadow_rtt(void) {
     return bw::dx7::ShouldSkipStockShadowRtt() ? 1u : 0u;
 }

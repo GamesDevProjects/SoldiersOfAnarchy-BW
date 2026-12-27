@@ -354,11 +354,16 @@ D3D11Backend::~D3D11Backend() {
 
 bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
     if (IsInitialized()) {
+        if (renderThreadId_.load(std::memory_order_acquire) == 0u) {
+            renderThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
+        }
         return true;
     }
 
     options_ = options;
     deviceLost_.store(false, std::memory_order_release);
+    renderThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
+    loggedNonRenderThreadReadback_.store(false, std::memory_order_release);
     lastShutdownDeviceRefCount_ = 0;
 
     if (!CreateDeviceAndContext(options)) {
@@ -421,6 +426,8 @@ void D3D11Backend::Shutdown() {
     readbackScratch_.clear();
     readbackScratch_.shrink_to_fit();
     deviceLost_.store(false, std::memory_order_release);
+    renderThreadId_.store(0u, std::memory_order_release);
+    loggedNonRenderThreadReadback_.store(false, std::memory_order_release);
 }
 
 bool D3D11Backend::IsDeviceLost() const noexcept {
@@ -2114,6 +2121,24 @@ bool D3D11Backend::ReadbackSurfaceMip0ToCpu(Dx7Surface* surface) {
         return true;
     }
 
+    // Render-thread ownership guard: never touch ID3D11DeviceContext from background threads
+    // (such as CDXAStateApp::LoadThread), and preserve gpuAuthoritative since GPU mip 0 was
+    // not read back.
+    const DWORD curTid = GetCurrentThreadId();
+    const DWORD rtid = renderThreadId_.load(std::memory_order_acquire);
+    if (rtid != 0u && curTid != rtid) {
+        rejectedNonRenderThreadReadbacks_.fetch_add(1u, std::memory_order_relaxed);
+        if (!loggedNonRenderThreadReadback_.exchange(true, std::memory_order_acq_rel)) {
+            BW_LOG_WARN(
+                "ReadbackSurfaceMip0ToCpu rejected on non-render thread %lu (renderThread=%lu); "
+                "skipping ID3D11DeviceContext access and preserving GPU-authoritative surface",
+                static_cast<unsigned long>(curTid),
+                static_cast<unsigned long>(rtid)
+            );
+        }
+        return false;
+    }
+
     uint32_t rbW = 0u;
     uint32_t rbH = 0u;
     if (!ReadbackTexture2D(gpu.texture, 0u, readbackScratch_, rbW, rbH)) {
@@ -2173,6 +2198,10 @@ bool D3D11Backend::ReadbackTexture2D(
     uint32_t& outHeight
 ) {
     if (!IsInitialized() || IsDeviceLost() || !srcTex) return false;
+    const DWORD rtid = renderThreadId_.load(std::memory_order_acquire);
+    if (rtid != 0u && GetCurrentThreadId() != rtid) {
+        return false;
+    }
 
     D3D11_TEXTURE2D_DESC srcDesc{};
     srcTex->GetDesc(&srcDesc);

@@ -449,8 +449,12 @@ HRESULT Dx7DirectDraw::PresentFromPrimaryBlt(
 bool Dx7DirectDraw::ReadbackSurfaceMip0ToCpu(Dx7Surface* surface) {
     if (!surface) return false;
     std::lock_guard<std::mutex> backendLock(backendMutex_);
-    if (!d3d11Backend_ || !d3d11Backend_->IsInitialized() || d3d11Backend_->IsDeviceLost()) {
+    if (!d3d11Backend_ || !d3d11Backend_->IsInitialized()) {
         surface->ClearGpuAuthoritative();
+        return false;
+    }
+    if (d3d11Backend_->IsDeviceLost()) {
+        surface->SetLost(true);
         return false;
     }
     return d3d11Backend_->ReadbackSurfaceMip0ToCpu(surface);

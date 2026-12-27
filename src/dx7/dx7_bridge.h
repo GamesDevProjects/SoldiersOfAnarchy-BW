@@ -17,6 +17,10 @@ dx7_bridge::PassTag GetBridgePassTag() noexcept;
 void SetBridgeCsmReady(bool ready) noexcept;
 bool IsBridgeCsmReady() noexcept;
 
+// Returns true when sceneMode == Mission, csmReady == true, and active shadow config
+// has shadows.enabled == true (matching REQ-8 / REQ-10).
+bool IsBridgeCsmActive();
+
 // Returns true ONLY when sceneMode == Mission, csmReady == true, and active shadow config
 // has both shadows.enabled and shadows.skipStockShadowRtt enabled.
 bool ShouldSkipStockShadowRtt();

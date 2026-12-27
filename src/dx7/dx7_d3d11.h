@@ -31,6 +31,7 @@ struct D3D11SurfaceSyncStats {
     uint64_t presentCalls = 0;
     uint64_t resizeCalls = 0;
     uint64_t gpuReadbacks = 0;
+    uint64_t rejectedNonRenderThreadReadbacks = 0;
     uint64_t csmPassesRendered = 0;
     uint64_t csmCasterDraws = 0;
 };
@@ -111,6 +112,11 @@ public:
     bool IsInitialized() const noexcept { return device_ != nullptr && context_ != nullptr; }
     bool IsDeviceLost() const noexcept;
     void SimulateDeviceLostForTest() noexcept;
+    DWORD GetRenderThreadId() const noexcept { return renderThreadId_.load(std::memory_order_acquire); }
+    bool IsOnRenderThread() const noexcept {
+        const DWORD rtid = renderThreadId_.load(std::memory_order_acquire);
+        return rtid != 0u && rtid == GetCurrentThreadId();
+    }
 
     ID3D11Device* GetDevice() const noexcept { return device_; }
     ID3D11DeviceContext* GetContext() const noexcept { return context_; }
@@ -224,7 +230,11 @@ public:
 
     uint32_t GetLastPresentSyncInterval() const noexcept { return lastPresentSyncInterval_; }
     ULONG GetLastShutdownDeviceRefCount() const noexcept { return lastShutdownDeviceRefCount_; }
-    D3D11SurfaceSyncStats GetStats() const noexcept { return stats_; }
+    D3D11SurfaceSyncStats GetStats() const noexcept {
+        D3D11SurfaceSyncStats out = stats_;
+        out.rejectedNonRenderThreadReadbacks = rejectedNonRenderThreadReadbacks_.load(std::memory_order_acquire);
+        return out;
+    }
 
     void SetVSyncOverride(bool enabled, bool vsyncValue) noexcept;
     bool GetEffectiveVSync() const noexcept;
@@ -401,6 +411,9 @@ private:
     std::vector<uint8_t> readbackScratch_;
 
     mutable std::atomic<bool> deviceLost_{false};
+    std::atomic<DWORD> renderThreadId_{0u};
+    std::atomic<bool> loggedNonRenderThreadReadback_{false};
+    std::atomic<uint64_t> rejectedNonRenderThreadReadbacks_{0u};
     uint32_t lastPresentSyncInterval_ = 0;
     ULONG lastShutdownDeviceRefCount_ = 0;
     D3D11SurfaceSyncStats stats_{};

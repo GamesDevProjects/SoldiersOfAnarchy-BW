@@ -1177,7 +1177,9 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Blt(
                 static_cast<uint32_t>(dstRect.bottom) == height_;
 
             if (!isDepthFill && !isFullDstRect) {
-                EnsureCpuCoherentFromGpu();
+                if (!EnsureCpuCoherentFromGpu()) {
+                    return surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDDERR_SURFACEBUSY;
+                }
             }
 
             while (true) {
@@ -1278,9 +1280,13 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Blt(
             static_cast<uint32_t>(dstRect.bottom) == height_;
 
         // Coherent GPU -> CPU readback outside all surface mutexes before CPU pixel access.
-        src->EnsureCpuCoherentFromGpu();
+        if (!src->EnsureCpuCoherentFromGpu()) {
+            return src->surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDDERR_SURFACEBUSY;
+        }
         if (this != src && !isFullOpaqueOverwrite) {
-            EnsureCpuCoherentFromGpu();
+            if (!EnsureCpuCoherentFromGpu()) {
+                return surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDDERR_SURFACEBUSY;
+            }
         }
 
         const uint32_t srcRectW = static_cast<uint32_t>(srcRect.right - srcRect.left);
@@ -1316,7 +1322,9 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Blt(
 
         // If src colorkey was discovered under src->mutex_ and dst wasn't readback yet, ensure dst coherence.
         if (this != src && bltParams.useSrcColorKey && isFullOpaqueOverwrite) {
-            EnsureCpuCoherentFromGpu();
+            if (!EnsureCpuCoherentFromGpu()) {
+                return surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDDERR_SURFACEBUSY;
+            }
         }
 
         bltParams.srcRect = RECT{0, 0, static_cast<LONG>(srcRectW), static_cast<LONG>(srcRectH)};
@@ -1691,7 +1699,9 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::GetDC(HDC* lphDC) {
     }
 
     // Read back GPU mip 0 into CPU pixels before populating the GDI DIB section.
-    EnsureCpuCoherentFromGpu();
+    if (!EnsureCpuCoherentFromGpu()) {
+        return surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDDERR_SURFACEBUSY;
+    }
 
     HDC createdDc = nullptr;
     {
@@ -1824,7 +1834,9 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Lock(
         ((dwFlags & kDDLOCK_READONLY) == 0u);
 
     if (!isFullDiscardWrite) {
-        EnsureCpuCoherentFromGpu();
+        if (!EnsureCpuCoherentFromGpu()) {
+            return surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDDERR_SURFACEBUSY;
+        }
     }
 
     while (true) {
