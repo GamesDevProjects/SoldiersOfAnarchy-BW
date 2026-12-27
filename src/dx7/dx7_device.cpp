@@ -12,6 +12,7 @@
 #include "dx7/dx7_vb.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -45,8 +46,22 @@ struct VbReleaseGuard {
     explicit VbReleaseGuard(Dx7VertexBuffer* p) noexcept : ptr(p) {}
 };
 
-bool ValidateAttachedZBuffer(Dx7Surface* target, Dx7Surface*& outZBuffer) noexcept {
+struct ZBufferMismatchInfo {
+    uint32_t zWidth = 0u;
+    uint32_t zHeight = 0u;
+    PixelFormat zFormat = PixelFormat::Unknown;
+    bool zIsDepth = false;
+};
+
+bool ValidateAttachedZBuffer(
+    Dx7Surface* target,
+    Dx7Surface*& outZBuffer,
+    ZBufferMismatchInfo* outMismatch = nullptr
+) noexcept {
     outZBuffer = nullptr;
+    if (outMismatch) {
+        *outMismatch = ZBufferMismatchInfo{};
+    }
     if (!target) {
         return false;
     }
@@ -54,11 +69,21 @@ bool ValidateAttachedZBuffer(Dx7Surface* target, Dx7Surface*& outZBuffer) noexce
     if (!zbuf) {
         return true;
     }
+    const PixelFormat zFmt = zbuf->GetPixelFormatEnum();
+    const bool zIsDepth = IsDepthFormat(zFmt);
+    const uint32_t zW = zbuf->GetWidth();
+    const uint32_t zH = zbuf->GetHeight();
     const bool valid =
-        IsDepthFormat(zbuf->GetPixelFormatEnum()) &&
-        (zbuf->GetWidth() == target->GetWidth()) &&
-        (zbuf->GetHeight() == target->GetHeight());
+        zIsDepth &&
+        (zW == target->GetWidth()) &&
+        (zH == target->GetHeight());
     if (!valid) {
+        if (outMismatch) {
+            outMismatch->zWidth = zW;
+            outMismatch->zHeight = zH;
+            outMismatch->zFormat = zFmt;
+            outMismatch->zIsDepth = zIsDepth;
+        }
         zbuf->Release();
         return false;
     }
@@ -229,8 +254,18 @@ HRESULT Dx7Direct3DDevice::Create(
     }
 
     Dx7Surface* zbufRaw = nullptr;
-    if (!ValidateAttachedZBuffer(renderTarget, zbufRaw)) {
-        BW_LOG_WARN("IDirect3D7::CreateDevice rejected target with incompatible attached Z-buffer");
+    ZBufferMismatchInfo zMismatch{};
+    if (!ValidateAttachedZBuffer(renderTarget, zbufRaw, &zMismatch)) {
+        BW_LOG_WARN(
+            "IDirect3D7::CreateDevice rejected %ux%u target with incompatible attached Z-buffer "
+            "(z=%ux%u, fmt=%u, depth=%d)",
+            static_cast<unsigned>(renderTarget->GetWidth()),
+            static_cast<unsigned>(renderTarget->GetHeight()),
+            static_cast<unsigned>(zMismatch.zWidth),
+            static_cast<unsigned>(zMismatch.zHeight),
+            static_cast<unsigned>(zMismatch.zFormat),
+            zMismatch.zIsDepth ? 1 : 0
+        );
         return kDDERR_INVALIDPARAMS;
     }
     SurfaceReleaseGuard zGuard(zbufRaw);
@@ -371,7 +406,44 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EnumTextureFormats(
     return kD3D_OK;
 }
 
+bool Dx7Direct3DDevice::CanProceedOnDeviceLocked(DWORD curTid) const noexcept {
+    if (inScene_ && sceneOwnerThreadId_ != 0u && sceneOwnerThreadId_ != curTid) {
+        return false;
+    }
+    if (rttOwnerThreadId_ != 0u && rttOwnerThreadId_ != curTid) {
+        return false;
+    }
+    if (stateBlocks_.IsRecording() && stateBlockOwnerThreadId_ != 0u && stateBlockOwnerThreadId_ != curTid) {
+        return false;
+    }
+    return true;
+}
+
+void Dx7Direct3DDevice::WaitForDeviceTurnLocked(std::unique_lock<std::mutex>& lock, DWORD curTid) {
+    if (CanProceedOnDeviceLocked(curTid)) {
+        return;
+    }
+    const bool ready = deviceTurnCv_.wait_for(
+        lock,
+        std::chrono::milliseconds(5000),
+        [this, curTid]() { return CanProceedOnDeviceLocked(curTid); }
+    );
+    if (!ready) {
+        BW_LOG_WARN(
+            "Dx7Direct3DDevice: timed out waiting for cross-thread turn (curTid=%lu, sceneOwner=%lu, rttOwner=%lu, sbOwner=%lu)",
+            static_cast<unsigned long>(curTid),
+            static_cast<unsigned long>(sceneOwnerThreadId_),
+            static_cast<unsigned long>(rttOwnerThreadId_),
+            static_cast<unsigned long>(stateBlockOwnerThreadId_)
+        );
+    }
+}
+
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
+
     if (inScene_) {
         return kD3DERR_INBEGIN;
     }
@@ -380,6 +452,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
     missionPassLatched_ = false;
     capturedCameraPriority_ = 0u;
     inScene_ = true;
+    sceneOwnerThreadId_ = curTid;
 
     if (renderTarget_ == mainBackbuffer_) {
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
@@ -404,6 +477,10 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
+
     if (!inScene_) {
         return kD3DERR_NOTINBEGIN;
     }
@@ -416,16 +493,22 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
             ClearRecordedFrame();
             SetBridgeCsmReady(false);
             inScene_ = false;
+            sceneOwnerThreadId_ = 0u;
             csmRenderedThisScene_ = false;
             missionPassLatched_ = false;
+            devLock.unlock();
+            deviceTurnCv_.notify_all();
             return kDDERR_GENERIC;
         }
         if (backend->IsDeviceLost()) {
             ClearRecordedFrame();
             SetBridgeCsmReady(false);
             inScene_ = false;
+            sceneOwnerThreadId_ = 0u;
             csmRenderedThisScene_ = false;
             missionPassLatched_ = false;
+            devLock.unlock();
+            deviceTurnCv_.notify_all();
             return kDDERR_SURFACELOST;
         }
         result = FlushRecordedFrame(backend, /*isEndOfScene=*/true);
@@ -436,8 +519,11 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
     }
 
     inScene_ = false;
+    sceneOwnerThreadId_ = 0u;
     csmRenderedThisScene_ = false;
     missionPassLatched_ = false;
+    devLock.unlock();
+    deviceTurnCv_.notify_all();
     return result;
 }
 
@@ -474,12 +560,22 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
         return kDDERR_INVALIDPIXELFORMAT;
     }
 
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
+
     Dx7Surface* zbufRaw = nullptr;
-    if (!ValidateAttachedZBuffer(newRt, zbufRaw)) {
+    ZBufferMismatchInfo zMismatch{};
+    if (!ValidateAttachedZBuffer(newRt, zbufRaw, &zMismatch)) {
         BW_LOG_WARN(
-            "IDirect3DDevice7::SetRenderTarget rejected %ux%u target due to mismatched Z-buffer",
+            "IDirect3DDevice7::SetRenderTarget rejected %ux%u target due to incompatible attached Z-buffer "
+            "(z=%ux%u, fmt=%u, depth=%d)",
             static_cast<unsigned>(newRt->GetWidth()),
-            static_cast<unsigned>(newRt->GetHeight())
+            static_cast<unsigned>(newRt->GetHeight()),
+            static_cast<unsigned>(zMismatch.zWidth),
+            static_cast<unsigned>(zMismatch.zHeight),
+            static_cast<unsigned>(zMismatch.zFormat),
+            zMismatch.zIsDepth ? 1 : 0
         );
         return kDDERR_INVALIDPARAMS;
     }
@@ -504,6 +600,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
     }
 
     // Ensure GPU views exist and unbind active PS SRVs / OM RTVs to prevent D3D11 hazards.
+    // Supports both Strategy 0 RTT (matching attached Z-buffer) and Z-less RTT (no attached Z-buffer).
     if (!backend->EnsureSurfaceRtv(newRt)) {
         return kDDERR_GENERIC;
     }
@@ -512,13 +609,11 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
     }
     backend->UnbindPipelineViews();
 
+    Dx7Surface* oldRtToRelease = nullptr;
     if (newRt != renderTarget_) {
         newRt->AddRef();
-        Dx7Surface* oldRt = renderTarget_;
+        oldRtToRelease = renderTarget_;
         renderTarget_ = newRt;
-        if (oldRt) {
-            oldRt->Release();
-        }
     }
 
     // Per Direct3D 7 spec, SetRenderTarget resets viewport to the full new target dimensions.
@@ -529,6 +624,22 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
     liveState_.viewport.dvMinZ = 0.0f;
     liveState_.viewport.dvMaxZ = 1.0f;
 
+    bool restoredMainRt = false;
+    if (renderTarget_ != mainBackbuffer_) {
+        rttOwnerThreadId_ = curTid;
+    } else if (rttOwnerThreadId_ != 0u) {
+        rttOwnerThreadId_ = 0u;
+        restoredMainRt = true;
+    }
+
+    devLock.unlock();
+    if (oldRtToRelease) {
+        oldRtToRelease->Release();
+    }
+    if (restoredMainRt) {
+        deviceTurnCv_.notify_all();
+    }
+
     return kD3D_OK;
 }
 
@@ -536,6 +647,10 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetRenderTarget(IDirectDrawSurface7
     if (!lplpRenderTarget) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
+
     *lplpRenderTarget = renderTarget_;
     if (renderTarget_) {
         renderTarget_->AddRef();
@@ -559,6 +674,11 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Clear(
     if ((dwFlags & ~kValidClearFlags) != 0u || (dwFlags & kValidClearFlags) == 0u) {
         return kDDERR_INVALIDPARAMS;
     }
+
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
+
     if (!renderTarget_ || !ddraw_) {
         return kDDERR_GENERIC;
     }
@@ -710,10 +830,16 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetTransform(DWORD dtstTransformSta
     if (!lpD3DMatrix) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return DispatchSetTransform(liveState_, stateBlocks_, dtstTransformStateType, *lpD3DMatrix);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetTransform(DWORD dtstTransformStateType, D3DMATRIX* lpD3DMatrix) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return GetLiveTransform(liveState_, dtstTransformStateType, lpD3DMatrix);
 }
 
@@ -721,6 +847,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::MultiplyTransform(DWORD dtstTransfo
     if (!lpD3DMatrix) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return MultiplyLiveTransform(liveState_, dtstTransformStateType, *lpD3DMatrix);
 }
 
@@ -728,10 +857,16 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetViewport(D3DVIEWPORT7* lpViewpor
     if (!lpViewport) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return DispatchSetViewport(liveState_, stateBlocks_, *lpViewport);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetViewport(D3DVIEWPORT7* lpViewport) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return GetLiveViewport(liveState_, lpViewport);
 }
 
@@ -739,10 +874,16 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetMaterial(D3DMATERIAL7* lpMateria
     if (!lpMaterial) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return DispatchSetMaterial(liveState_, stateBlocks_, *lpMaterial);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetMaterial(D3DMATERIAL7* lpMaterial) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return GetLiveMaterial(liveState_, lpMaterial);
 }
 
@@ -750,6 +891,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetLight(DWORD dwLightIndex, D3DLIG
     if (!lpLight) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     const HRESULT hr = DispatchSetLight(liveState_, stateBlocks_, dwLightIndex, *lpLight);
     if (SUCCEEDED(hr) && dwLightIndex == 0u && !stateBlocks_.IsRecording()) {
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
@@ -758,10 +902,16 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetLight(DWORD dwLightIndex, D3DLIG
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetLight(DWORD dwLightIndex, D3DLIGHT7* lpLight) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return GetLiveLight(liveState_, dwLightIndex, lpLight);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::LightEnable(DWORD dwLightIndex, BOOL bEnable) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     const HRESULT hr = DispatchSetLightEnable(liveState_, stateBlocks_, dwLightIndex, bEnable);
     if (SUCCEEDED(hr) && dwLightIndex == 0u && !stateBlocks_.IsRecording()) {
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/!inScene_);
@@ -770,46 +920,93 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::LightEnable(DWORD dwLightIndex, BOO
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetLightEnable(DWORD dwLightIndex, BOOL* pbEnable) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return GetLiveLightEnable(liveState_, dwLightIndex, pbEnable);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderState(DWORD dwRenderStateType, DWORD dwRenderState) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return DispatchSetRenderState(liveState_, stateBlocks_, dwRenderStateType, dwRenderState);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetRenderState(DWORD dwRenderStateType, LPDWORD lpdwRenderState) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return GetLiveRenderState(liveState_, dwRenderStateType, lpdwRenderState);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetTexture(DWORD dwStage, IDirectDrawSurface7** lplpTexture) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return GetLiveTexture(liveState_, dwStage, lplpTexture);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetTexture(DWORD dwStage, IDirectDrawSurface7* lpTexture) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return DispatchSetTexture(liveState_, stateBlocks_, dwStage, lpTexture);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetTextureStageState(DWORD dwStage, DWORD dwState, LPDWORD lpdwValue) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return GetLiveTextureStageState(liveState_, dwStage, dwState, lpdwValue);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetTextureStageState(DWORD dwStage, DWORD dwState, DWORD dwValue) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return DispatchSetTextureStageState(liveState_, stateBlocks_, dwStage, dwState, dwValue);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::ValidateDevice(LPDWORD lpdwPasses) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return ValidateFfpDevice(liveState_, lpdwPasses);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginStateBlock() {
-    return stateBlocks_.BeginStateBlock();
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
+    const HRESULT hr = stateBlocks_.BeginStateBlock();
+    if (SUCCEEDED(hr)) {
+        stateBlockOwnerThreadId_ = curTid;
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndStateBlock(LPDWORD lpdwBlockHandle) {
-    return stateBlocks_.EndStateBlock(lpdwBlockHandle);
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
+    const HRESULT hr = stateBlocks_.EndStateBlock(lpdwBlockHandle);
+    bool ended = false;
+    if (!stateBlocks_.IsRecording() && stateBlockOwnerThreadId_ != 0u) {
+        stateBlockOwnerThreadId_ = 0u;
+        ended = true;
+    }
+    devLock.unlock();
+    if (ended) {
+        deviceTurnCv_.notify_all();
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::ApplyStateBlock(DWORD dwBlockHandle) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     const HRESULT hr = stateBlocks_.ApplyStateBlock(dwBlockHandle, liveState_);
     if (SUCCEEDED(hr)) {
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
@@ -818,14 +1015,23 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::ApplyStateBlock(DWORD dwBlockHandle
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::CaptureStateBlock(DWORD dwBlockHandle) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return stateBlocks_.CaptureStateBlock(dwBlockHandle, liveState_);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DeleteStateBlock(DWORD dwBlockHandle) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return stateBlocks_.DeleteStateBlock(dwBlockHandle);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::CreateStateBlock(DWORD d3dsbtype, LPDWORD lpdwBlockHandle) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return stateBlocks_.CreateStateBlock(d3dsbtype, liveState_, lpdwBlockHandle);
 }
 
@@ -837,6 +1043,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::PreLoad(IDirectDrawSurface7* lpddsT
     if (!surf) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     D3D11Backend* backend = ddraw_ ? ddraw_->EnsureD3D11Backend() : nullptr;
     if (backend && !backend->IsDeviceLost() && !IsDepthFormat(surf->GetPixelFormatEnum())) {
         backend->SyncSurfaceTexture(surf, false);
@@ -1046,6 +1255,9 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         if (csmFrame.valid) {
             bool shadowPassOk = true;
             for (uint32_t c = 0u; c < kCsmCascadeCount && shadowPassOk; ++c) {
+                // Keep the entire cascade pass atomic on D3D11Backend::contextMutex_ so
+                // concurrent swapchain presents cannot disturb shadow-pass OM/VS/PS bindings.
+                auto ctxLock = backend->AcquireContextLock();
                 if (!backend->BeginCsmCascadePass(c, csmFrame.resolution)) {
                     shadowPassOk = false;
                     break;
@@ -1606,6 +1818,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawPrimitive(
     if (dwVertexCount > 0u && !lpvVertices) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     IDirectDrawSurface7* const drawTextures[kMaxTextureStages] = {
         liveState_.textures[0],
         liveState_.textures[1],
@@ -1647,6 +1862,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawIndexedPrimitive(
     if (!lpvVertices || !lpwIndices) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     IDirectDrawSurface7* const drawTextures[kMaxTextureStages] = {
         liveState_.textures[0],
         liveState_.textures[1],
@@ -1671,6 +1889,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawPrimitiveVB(
     DWORD dwNumVertices,
     DWORD /*dwFlags*/
 ) {
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return SubmitVertexBufferDraw(
         d3dptPrimitiveType,
         lpd3dVertexBuffer,
@@ -1705,6 +1926,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawIndexedPrimitiveVB(
     if (!lpwIndices) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     return SubmitVertexBufferDraw(
         d3dptPrimitiveType,
         lpd3dVertexBuffer,
@@ -1723,6 +1947,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetClipStatus(D3DCLIPSTATUS* lpD3DC
     if (!lpD3DClipStatus) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     clipStatus_ = *lpD3DClipStatus;
     return kD3D_OK;
 }
@@ -1731,6 +1958,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetClipStatus(D3DCLIPSTATUS* lpD3DC
     if (!lpD3DClipStatus) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     *lpD3DClipStatus = clipStatus_;
     return kD3D_OK;
 }
@@ -1808,6 +2038,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetClipPlane(DWORD dwIndex, float* 
     if (!pPlaneEquation || dwIndex >= 6u) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     std::memcpy(clipPlanes_[dwIndex], pPlaneEquation, sizeof(float) * 4u);
     return kD3D_OK;
 }
@@ -1816,6 +2049,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetClipPlane(DWORD dwIndex, float* 
     if (!pPlaneEquation || dwIndex >= 6u) {
         return kDDERR_INVALIDPARAMS;
     }
+    const DWORD curTid = GetCurrentThreadId();
+    std::unique_lock<std::mutex> devLock(deviceMutex_);
+    WaitForDeviceTurnLocked(devLock, curTid);
     std::memcpy(pPlaneEquation, clipPlanes_[dwIndex], sizeof(float) * 4u);
     return kD3D_OK;
 }

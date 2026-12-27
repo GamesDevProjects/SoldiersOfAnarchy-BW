@@ -31,7 +31,7 @@ struct D3D11SurfaceSyncStats {
     uint64_t presentCalls = 0;
     uint64_t resizeCalls = 0;
     uint64_t gpuReadbacks = 0;
-    uint64_t rejectedNonRenderThreadReadbacks = 0;
+    uint64_t backgroundThreadReadbacks = 0;
     uint64_t csmPassesRendered = 0;
     uint64_t csmCasterDraws = 0;
 };
@@ -87,10 +87,14 @@ private:
 };
 
 // Manages the D3D11 device, immediate context, DXGI swapchain, fullscreen present quad
-// pipeline (compiled via d3dcompiler_47), and render-thread lazy surface GPU synchronization.
+// pipeline (compiled via d3dcompiler_47), and lazy surface GPU synchronization.
 //
 // Threading contract:
-// - All methods touching ID3D11DeviceContext MUST be called on the render thread only.
+// - All methods touching ID3D11DeviceContext, scratch buffers, dynamic rings, constant
+//   buffers, stateCache_, or stats_ are serialized under contextMutex_ (and
+//   ID3D10Multithread::SetMultithreadProtected(TRUE) is enabled as defense-in-depth).
+// - Strict lock order: Dx7Direct3DDevice::deviceMutex_ -> Dx7DirectDraw::backendMutex_ ->
+//   D3D11Backend::contextMutex_ -> Dx7Surface::gpuMutex_ -> Dx7Surface::mutex_.
 // - Surface GPU COM objects (ID3D11Texture2D / SRV / RTV / DSV) are owned by Dx7Surface
 //   and released deterministically before ID3D11Device teardown.
 class D3D11Backend final {
@@ -109,9 +113,19 @@ public:
     // Callers should release all live surface GPU resources prior to calling Shutdown().
     void Shutdown();
 
-    bool IsInitialized() const noexcept { return device_ != nullptr && context_ != nullptr; }
+    bool IsInitialized() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return device_ != nullptr && context_ != nullptr;
+    }
     bool IsDeviceLost() const noexcept;
     void SimulateDeviceLostForTest() noexcept;
+    bool IsMultithreadProtected() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return multithreadProtected_;
+    }
+    std::unique_lock<std::recursive_mutex> AcquireContextLock() const {
+        return std::unique_lock<std::recursive_mutex>(contextMutex_);
+    }
     DWORD GetRenderThreadId() const noexcept { return renderThreadId_.load(std::memory_order_acquire); }
     bool IsOnRenderThread() const noexcept {
         const DWORD rtid = renderThreadId_.load(std::memory_order_acquire);
@@ -149,8 +163,14 @@ public:
 
     D3D11StateCache& GetStateCache() noexcept { return stateCache_; }
     const D3D11StateCache& GetStateCache() const noexcept { return stateCache_; }
-    DynamicRingStats GetVertexRingStats() const noexcept { return vertexRing_.GetStats(); }
-    DynamicRingStats GetIndexRingStats() const noexcept { return indexRing_.GetStats(); }
+    DynamicRingStats GetVertexRingStats() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return vertexRing_.GetStats();
+    }
+    DynamicRingStats GetIndexRingStats() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return indexRing_.GetStats();
+    }
 
     // Dynamic vertex/index ring upload helpers (D3D11_USAGE_DYNAMIC DISCARD / NO_OVERWRITE).
     bool UploadDynamicVertices(
@@ -228,12 +248,14 @@ public:
     uint32_t GetSwapChainHeight() const noexcept { return swapChainHeight_; }
     bool IsSwapChainExclusiveFullscreen() const noexcept { return swapChainExclusive_; }
 
-    uint32_t GetLastPresentSyncInterval() const noexcept { return lastPresentSyncInterval_; }
+    uint32_t GetLastPresentSyncInterval() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return lastPresentSyncInterval_;
+    }
     ULONG GetLastShutdownDeviceRefCount() const noexcept { return lastShutdownDeviceRefCount_; }
     D3D11SurfaceSyncStats GetStats() const noexcept {
-        D3D11SurfaceSyncStats out = stats_;
-        out.rejectedNonRenderThreadReadbacks = rejectedNonRenderThreadReadbacks_.load(std::memory_order_acquire);
-        return out;
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return stats_;
     }
 
     void SetVSyncOverride(bool enabled, bool vsyncValue) noexcept;
@@ -303,8 +325,9 @@ public:
         const RECT* dstRect
     );
 
-    // Render-thread GPU -> CPU mip 0 readback for GPU-authoritative surfaces before readable CPU
-    // access (Lock / GetDC / software Blt). Enforces strict lock ordering (gpuMutex_ before mutex_).
+    // Serialized GPU -> CPU mip 0 readback for GPU-authoritative surfaces before readable CPU
+    // access (Lock / GetDC / software Blt). Enforces strict lock ordering
+    // (contextMutex_ -> gpuMutex_ -> mutex_). Safe from any thread (including LoadThread).
     bool ReadbackSurfaceMip0ToCpu(Dx7Surface* surface);
 
     // Syncs srcSurface, renders srcRect -> dstRect on the swapchain backbuffer, and calls Present().
@@ -407,13 +430,14 @@ private:
     bool overrideTerrainConfig_ = false;
     TerrainConfig terrainConfigOverride_{};
 
+    mutable std::recursive_mutex contextMutex_;
+
     std::vector<uint8_t> uploadScratch_;
     std::vector<uint8_t> readbackScratch_;
 
     mutable std::atomic<bool> deviceLost_{false};
     std::atomic<DWORD> renderThreadId_{0u};
-    std::atomic<bool> loggedNonRenderThreadReadback_{false};
-    std::atomic<uint64_t> rejectedNonRenderThreadReadbacks_{0u};
+    bool multithreadProtected_ = false;
     uint32_t lastPresentSyncInterval_ = 0;
     ULONG lastShutdownDeviceRefCount_ = 0;
     D3D11SurfaceSyncStats stats_{};

@@ -5,7 +5,9 @@
 #include "dx7/dx7_state.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 namespace bw::dx7 {
@@ -136,6 +138,9 @@ private:
     );
     ~Dx7Direct3DDevice();
 
+    bool CanProceedOnDeviceLocked(DWORD curTid) const noexcept;
+    void WaitForDeviceTurnLocked(std::unique_lock<std::mutex>& lock, DWORD curTid);
+
     bool ShouldRecordCurrentPass(D3D11Backend* backend) const noexcept;
     void RefreshCapturedSunFromLiveState(bool clearIfDisabled) noexcept;
     void CaptureMainSceneCamera(const FfpState& drawState, bool isTerrainDraw, bool isCasterCandidate) noexcept;
@@ -180,6 +185,15 @@ private:
     );
 
     std::atomic<LONG> refCount_{1};
+
+    // Device-level serialization acquired strictly BEFORE backendMutex_ / contextMutex_.
+    // Coordinates cross-thread RTT probes (e.g. LoadThread DXATextureRender self-test) with
+    // main-thread RenderFrame so scene/RTT state transitions never interleave or corrupt liveState_.
+    mutable std::mutex deviceMutex_;
+    std::condition_variable deviceTurnCv_;
+    DWORD sceneOwnerThreadId_ = 0u;
+    DWORD rttOwnerThreadId_ = 0u;
+    DWORD stateBlockOwnerThreadId_ = 0u;
 
     Dx7DirectDraw* ddraw_ = nullptr;         // AddRef'd
     Dx7Surface* renderTarget_ = nullptr;     // AddRef'd

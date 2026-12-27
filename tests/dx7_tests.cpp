@@ -7360,7 +7360,7 @@ void TestRetailSoaAbiBitChecksRenderThreadAndStateBlockRaii() {
         }
     }
 
-    // --- Part B: P0-04 Render-thread ownership & EnsureCpuCoherentFromGpu() error propagation ---
+    // --- Part B: S2-12 Multithreaded GPU Readback, ID3D10Multithread & Device-Lost Propagation ---
     {
         IDirectDraw7* dd7 = nullptr;
         EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
@@ -7378,6 +7378,7 @@ void TestRetailSoaAbiBitChecksRenderThreadAndStateBlockRaii() {
             if (backend) {
                 EXPECT(backend->GetRenderThreadId() == GetCurrentThreadId());
                 EXPECT(backend->IsOnRenderThread());
+                EXPECT(backend->IsMultithreadProtected());
 
                 auto makeSurf32 = [&](DWORD w, DWORD h, DWORD caps) -> IDirectDrawSurface7* {
                     DDSURFACEDESC2 d{};
@@ -7411,122 +7412,118 @@ void TestRetailSoaAbiBitChecksRenderThreadAndStateBlockRaii() {
                 if (greenSrc && gpuRtt && cpuDst && keyCpuSrc) {
                     Dx7Surface* gpuImpl = Dx7Surface::FromInterface(gpuRtt);
                     EXPECT(fillSolid(gpuRtt, 0xFFFF0000u));     // CPU backing is stale RED
-                    EXPECT(fillSolid(greenSrc, 0xFF00FF00u));   // GPU render will paint GREEN
+                    EXPECT(fillSolid(greenSrc, 0xFF00FF00u));   // GPU render paints GREEN
                     EXPECT(fillSolid(cpuDst, 0xFF112233u));
                     EXPECT(fillSolid(keyCpuSrc, 0xFF0000FFu));
                     DDCOLORKEY srcCk{0xFFFF00FFu, 0xFFFF00FFu};
                     EXPECT(keyCpuSrc->SetColorKey(kDDCKEY_SRCBLT, &srcCk) == kDD_OK);
+
+                    const uint64_t rbBefore = backend->GetStats().gpuReadbacks;
+                    const uint64_t bgRbBefore = backend->GetStats().backgroundThreadReadbacks;
 
                     // Render GREEN onto gpuRtt on the render thread -> marks gpuRtt GPU-authoritative.
                     EXPECT(backend->RenderSurfaceToSurface(
                         Dx7Surface::FromInterface(greenSrc), gpuImpl, nullptr, nullptr));
                     EXPECT(gpuImpl->IsGpuAuthoritative());
 
-                    const uint64_t rbBefore = backend->GetStats().gpuReadbacks;
-                    const uint64_t rejBefore = backend->GetStats().rejectedNonRenderThreadReadbacks;
-
                     // Background LoadThread probe:
-                    // - Normal CPU-only surface operations must remain 100% non-blocking and succeed.
-                    // - Every GPU-authoritative readback site (Lock, GetDC, Blt src, Blt colorfill sub-rect,
-                    //   Blt dst sub-rect, Blt colorkey-discovered dst) must return kDDERR_SURFACEBUSY
-                    //   WITHOUT touching ID3D11DeviceContext and WITHOUT clearing gpuAuthoritative.
-                    std::atomic<bool> bgAllPassed{true};
-                    std::thread bgThread([&]() {
-                        if (backend->IsOnRenderThread()) {
-                            bgAllPassed.store(false);
-                        }
+                    // Serialized under contextMutex_, every GPU-authoritative readback path
+                    // (direct ReadbackTexture2D, Lock(0x811), GetDC, Blt src, Blt sub-rect colorfill,
+                    // Blt sub-rect dst, Blt colorkey-discovered dst) must succeed cleanly from a
+                    // non-render thread and observe the exact GPU-rendered GREEN pixel.
+                    auto runOnBgThread = [](auto&& fn) {
+                        bool ok = false;
+                        std::thread th([&]() { ok = fn(); });
+                        th.join();
+                        return ok;
+                    };
 
-                        // 1. CPU-only LoadThread surface create/Lock/Unlock/Blt/Release succeeds cleanly.
-                        DDSURFACEDESC2 td{};
-                        td.dwSize = sizeof(td);
-                        td.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
-                        td.ddsCaps.dwCaps = kDDSCAPS_TEXTURE;
-                        td.dwWidth = 16;
-                        td.dwHeight = 16;
-                        td.ddpfPixelFormat = MakePixelFormat(PixelFormat::R5G6B5);
-                        IDirectDrawSurface7* bgTex = nullptr;
-                        if (dd7->CreateSurface(&td, &bgTex, nullptr) != kDD_OK || !bgTex) {
-                            bgAllPassed.store(false);
-                        } else {
-                            DDSURFACEDESC2 ld{};
-                            ld.dwSize = sizeof(ld);
-                            if (bgTex->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) != kDD_OK ||
-                                bgTex->Unlock(nullptr) != kDD_OK) {
-                                bgAllPassed.store(false);
-                            }
-                            bgTex->Release();
-                        }
+                    // 1. Direct ReadbackTexture2D + Lock(0x811 = WAIT | READONLY | NOSYSLOCK) on background thread.
+                    EXPECT(runOnBgThread([&]() {
+                        if (backend->IsOnRenderThread()) return false;
 
-                        // 2. Lock on GPU-authoritative surface from non-render thread -> kDDERR_SURFACEBUSY.
+                        std::vector<uint8_t> tmpRb;
+                        uint32_t tw = 0u, th = 0u;
+                        if (!backend->ReadbackTexture2D(gpuImpl->GetGpuTexture(), 0u, tmpRb, tw, th)) return false;
+                        if (tw != 32u || th != 32u || !PixelNear(tmpRb.data(), 0u, 255u, 0u, 255u)) return false;
+
                         DDSURFACEDESC2 ld{};
                         ld.dwSize = sizeof(ld);
-                        if (gpuRtt->Lock(nullptr, &ld, kDDLOCK_READONLY | kDDLOCK_WAIT, nullptr) != kDDERR_SURFACEBUSY) {
-                            bgAllPassed.store(false);
+                        if (gpuRtt->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_READONLY | kDDLOCK_NOSYSLOCK, nullptr) != kDD_OK) {
+                            return false;
                         }
+                        const uint32_t px = *reinterpret_cast<const uint32_t*>(ld.lpSurface);
+                        if (gpuRtt->Unlock(nullptr) != kDD_OK) return false;
+                        return px == 0xFF00FF00u && !gpuImpl->IsGpuAuthoritative();
+                    }));
 
-                        // 3. GetDC on GPU-authoritative surface -> kDDERR_SURFACEBUSY.
+                    // 2. GetDC on GPU-authoritative surface from background thread reads back GREEN cleanly.
+                    EXPECT(fillSolid(gpuRtt, 0xFFFF0000u));
+                    EXPECT(backend->RenderSurfaceToSurface(
+                        Dx7Surface::FromInterface(greenSrc), gpuImpl, nullptr, nullptr));
+                    EXPECT(gpuImpl->IsGpuAuthoritative());
+                    EXPECT(runOnBgThread([&]() {
                         HDC hdc = nullptr;
-                        if (gpuRtt->GetDC(&hdc) != kDDERR_SURFACEBUSY || hdc != nullptr) {
-                            bgAllPassed.store(false);
-                        }
+                        if (gpuRtt->GetDC(&hdc) != kDD_OK || !hdc) return false;
+                        const COLORREF c = GetPixel(hdc, 4, 4);
+                        const bool ok = (GetRValue(c) == 0u && GetGValue(c) == 255u && GetBValue(c) == 0u);
+                        if (gpuRtt->ReleaseDC(hdc) != kDD_OK) return false;
+                        return ok && !gpuImpl->IsGpuAuthoritative();
+                    }));
 
-                        // 4. Blt reading FROM GPU-authoritative surface -> kDDERR_SURFACEBUSY.
-                        if (cpuDst->Blt(nullptr, gpuRtt, nullptr, kDDBLT_WAIT, nullptr) != kDDERR_SURFACEBUSY) {
-                            bgAllPassed.store(false);
-                        }
+                    // 3. Blt reading FROM GPU-authoritative surface on background thread copies GREEN.
+                    EXPECT(fillSolid(gpuRtt, 0xFFFF0000u));
+                    EXPECT(backend->RenderSurfaceToSurface(
+                        Dx7Surface::FromInterface(greenSrc), gpuImpl, nullptr, nullptr));
+                    EXPECT(runOnBgThread([&]() {
+                        if (cpuDst->Blt(nullptr, gpuRtt, nullptr, kDDBLT_WAIT, nullptr) != kDD_OK) return false;
+                        DDSURFACEDESC2 ld{};
+                        ld.dwSize = sizeof(ld);
+                        if (cpuDst->Lock(nullptr, &ld, kDDLOCK_READONLY | kDDLOCK_WAIT, nullptr) != kDD_OK) return false;
+                        const uint32_t px = *reinterpret_cast<const uint32_t*>(ld.lpSurface);
+                        if (cpuDst->Unlock(nullptr) != kDD_OK) return false;
+                        return px == 0xFF00FF00u;
+                    }));
 
-                        // 5. Blt sub-rect colorfill ONTO GPU-authoritative surface -> kDDERR_SURFACEBUSY.
+                    // 4. Blt sub-rect colorfill ONTO GPU-authoritative surface on background thread preserves GREEN outside.
+                    EXPECT(fillSolid(gpuRtt, 0xFFFF0000u));
+                    EXPECT(backend->RenderSurfaceToSurface(
+                        Dx7Surface::FromInterface(greenSrc), gpuImpl, nullptr, nullptr));
+                    EXPECT(runOnBgThread([&]() {
                         RECT subRc{0, 0, 16, 16};
                         DDBLTFX fillFx{};
                         fillFx.dwSize = sizeof(fillFx);
                         fillFx.dwFillColor = 0xFFFFFFFFu;
-                        if (gpuRtt->Blt(&subRc, nullptr, nullptr, kDDBLT_COLORFILL | kDDBLT_WAIT, &fillFx) != kDDERR_SURFACEBUSY) {
-                            bgAllPassed.store(false);
+                        if (gpuRtt->Blt(&subRc, nullptr, nullptr, kDDBLT_COLORFILL | kDDBLT_WAIT, &fillFx) != kDD_OK) {
+                            return false;
                         }
+                        DDSURFACEDESC2 ld{};
+                        ld.dwSize = sizeof(ld);
+                        if (gpuRtt->Lock(nullptr, &ld, kDDLOCK_READONLY | kDDLOCK_WAIT, nullptr) != kDD_OK) return false;
+                        const auto* base = static_cast<const uint8_t*>(ld.lpSurface);
+                        const uint32_t pxIn = *reinterpret_cast<const uint32_t*>(base);
+                        const uint32_t pxOut = *reinterpret_cast<const uint32_t*>(base + 24 * ld.lPitch + 24 * 4);
+                        if (gpuRtt->Unlock(nullptr) != kDD_OK) return false;
+                        return pxIn == 0xFFFFFFFFu && pxOut == 0xFF00FF00u;
+                    }));
 
-                        // 6. Blt sub-rect FROM CPU surface ONTO GPU-authoritative surface -> kDDERR_SURFACEBUSY.
-                        if (gpuRtt->Blt(&subRc, greenSrc, &subRc, kDDBLT_WAIT, nullptr) != kDDERR_SURFACEBUSY) {
-                            bgAllPassed.store(false);
-                        }
+                    // 5. Blt with colorkey ONTO GPU-authoritative surface on background thread succeeds cleanly.
+                    EXPECT(fillSolid(gpuRtt, 0xFFFF0000u));
+                    EXPECT(backend->RenderSurfaceToSurface(
+                        Dx7Surface::FromInterface(greenSrc), gpuImpl, nullptr, nullptr));
+                    EXPECT(runOnBgThread([&]() {
+                        return gpuRtt->Blt(nullptr, keyCpuSrc, nullptr, kDDBLT_WAIT | kDDBLT_KEYSRC, nullptr) == kDD_OK;
+                    }));
 
-                        // 7. Full-rect Blt with colorkey discovered under src->mutex_ ONTO GPU-authoritative surface -> kDDERR_SURFACEBUSY.
-                        if (gpuRtt->Blt(nullptr, keyCpuSrc, nullptr, kDDBLT_WAIT | kDDBLT_KEYSRC, nullptr) != kDDERR_SURFACEBUSY) {
-                            bgAllPassed.store(false);
-                        }
-
-                        // Direct ReadbackTexture2D from background thread must also refuse safely.
-                        std::vector<uint8_t> tmpRb;
-                        uint32_t tw = 0u, th = 0u;
-                        if (backend->ReadbackTexture2D(gpuImpl->GetGpuTexture(), 0u, tmpRb, tw, th)) {
-                            bgAllPassed.store(false);
-                        }
-
-                        if (!gpuImpl->IsGpuAuthoritative()) {
-                            bgAllPassed.store(false);
-                        }
-                    });
-                    bgThread.join();
-
-                    EXPECT(bgAllPassed.load());
-                    EXPECT(backend->GetStats().gpuReadbacks == rbBefore);
-                    EXPECT(backend->GetStats().rejectedNonRenderThreadReadbacks == rejBefore + 6u);
-                    EXPECT(gpuImpl->IsGpuAuthoritative());
-
-                    // Render thread readback still succeeds and returns the GPU-rendered GREEN pixel (0xFF00FF00).
-                    DDSURFACEDESC2 ld{};
-                    ld.dwSize = sizeof(ld);
-                    EXPECT(gpuRtt->Lock(nullptr, &ld, kDDLOCK_READONLY | kDDLOCK_WAIT, nullptr) == kDD_OK);
-                    EXPECT(*reinterpret_cast<const uint32_t*>(ld.lpSurface) == 0xFF00FF00u);
-                    EXPECT(gpuRtt->Unlock(nullptr) == kDD_OK);
-                    EXPECT(backend->GetStats().gpuReadbacks == rbBefore + 1u);
-                    EXPECT(!gpuImpl->IsGpuAuthoritative());
+                    EXPECT(backend->GetStats().gpuReadbacks == rbBefore + 5u);
+                    EXPECT(backend->GetStats().backgroundThreadReadbacks == bgRbBefore + 5u);
 
                     // Device-lost readback propagation -> kDDERR_SURFACELOST.
                     EXPECT(backend->RenderSurfaceToSurface(
                         Dx7Surface::FromInterface(greenSrc), gpuImpl, nullptr, nullptr));
                     EXPECT(gpuImpl->IsGpuAuthoritative());
                     backend->SimulateDeviceLostForTest();
-                    ld = {};
+                    DDSURFACEDESC2 ld{};
                     ld.dwSize = sizeof(ld);
                     EXPECT(gpuRtt->Lock(nullptr, &ld, kDDLOCK_READONLY | kDDLOCK_WAIT, nullptr) == kDDERR_SURFACELOST);
                     EXPECT(gpuRtt->IsLost() == kDDERR_SURFACELOST);
@@ -7545,6 +7542,7 @@ void TestRetailSoaAbiBitChecksRenderThreadAndStateBlockRaii() {
                 EXPECT(backend->Initialize(opts));
                 EXPECT(backend->GetRenderThreadId() == GetCurrentThreadId());
                 EXPECT(backend->IsOnRenderThread());
+                EXPECT(backend->IsMultithreadProtected());
             }
 
             dd7->Release();
@@ -8441,6 +8439,366 @@ void TestS211AuditLightingCsmCastersAndNyquistDetail() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// S2-12: Concurrent LoadThread DXATextureRender Strategy 0 RTT Self-Test +
+// Z-less RTT + Main-Thread Loading Screen Render & Present (WARP D3D11)
+// ---------------------------------------------------------------------------
+
+void TestS212ConcurrentLoadThreadRttSelfTest() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineDevs = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurfs = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    ResetBridgeState();
+
+    HiddenTestWindow win;
+    EXPECT(win.Create(128, 96));
+    if (!win.hwnd) return;
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.debugLayer = false;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+
+    EXPECT(dd7->SetCooperativeLevel(win.hwnd, 0x0080u) == kDD_OK);
+    EXPECT(dd7->SetCooperativeLevel(win.hwnd, 0x0808u) == kDD_OK);
+
+    auto createSurf = [&](DWORD w, DWORD h, DWORD caps, PixelFormat fmt) -> IDirectDrawSurface7* {
+        DDSURFACEDESC2 d{};
+        d.dwSize = sizeof(d);
+        d.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        d.ddsCaps.dwCaps = caps;
+        d.dwWidth = w;
+        d.dwHeight = h;
+        d.ddpfPixelFormat = MakePixelFormat(fmt);
+        IDirectDrawSurface7* s = nullptr;
+        EXPECT(dd7->CreateSurface(&d, &s, nullptr) == kDD_OK);
+        return s;
+    };
+
+    DDSURFACEDESC2 priDesc{};
+    priDesc.dwSize = sizeof(priDesc);
+    priDesc.dwFlags = kDDSD_CAPS;
+    priDesc.ddsCaps.dwCaps = kDDSCAPS_PRIMARYSURFACE;
+    IDirectDrawSurface7* primary = nullptr;
+    EXPECT(dd7->CreateSurface(&priDesc, &primary, nullptr) == kDD_OK);
+
+    IDirectDrawClipper* clipper = nullptr;
+    EXPECT(dd7->CreateClipper(0, &clipper, nullptr) == kDD_OK);
+    if (primary && clipper) {
+        EXPECT(clipper->SetHWnd(0, win.hwnd) == kDD_OK);
+        EXPECT(primary->SetClipper(clipper) == kDD_OK);
+        clipper->Release();
+    }
+
+    constexpr uint32_t kMainW = 128u;
+    constexpr uint32_t kMainH = 96u;
+    IDirectDrawSurface7* mainRt = createSurf(kMainW, kMainH, kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE, PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* mainZ = createSurf(kMainW, kMainH, kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY, PixelFormat::Z16);
+    if (mainRt && mainZ) {
+        EXPECT(mainRt->AddAttachedSurface(mainZ) == kDD_OK);
+    }
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd7->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    IDirect3DDevice7* dev = nullptr;
+    if (d3d && mainRt) {
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &dev) == kD3D_OK);
+    }
+
+    D3D11Backend* backend = ddImpl->GetD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized() && backend->IsMultithreadProtected());
+
+    struct V044 {
+        float x, y, z, rhw;
+        DWORD diffuse;
+    };
+
+    if (dev && backend && primary && mainRt) {
+        // 1. Verify Z-less RTT (no attached Z-buffer) works cleanly alongside Strategy 0 RTT.
+        {
+            IDirectDrawSurface7* zlessRtt = createSurf(
+                64u, 64u, kDDSCAPS_TEXTURE | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY, PixelFormat::A8R8G8B8
+            );
+            if (zlessRtt) {
+                IDirectDrawSurface7* saved = nullptr;
+                EXPECT(dev->GetRenderTarget(&saved) == kD3D_OK && saved == mainRt);
+                EXPECT(dev->SetRenderTarget(zlessRtt, 0u) == kD3D_OK);
+                EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF102030u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(dev->BeginScene() == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+                const V044 tri[3] = {
+                    {32.0f,  8.0f, 0.5f, 1.0f, 0xFF20E040u},
+                    {56.0f, 56.0f, 0.5f, 1.0f, 0xFF20E040u},
+                    { 8.0f, 56.0f, 0.5f, 1.0f, 0xFF20E040u},
+                };
+                EXPECT(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x044u, const_cast<V044*>(tri), 3u, 0u) == kD3D_OK);
+                EXPECT(dev->EndScene() == kD3D_OK);
+
+                DDSURFACEDESC2 ld{};
+                ld.dwSize = sizeof(ld);
+                EXPECT(zlessRtt->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_READONLY | kDDLOCK_NOSYSLOCK, nullptr) == kDD_OK);
+                const auto* base = static_cast<const uint8_t*>(ld.lpSurface);
+                const uint32_t centerPx = *reinterpret_cast<const uint32_t*>(base + 32 * ld.lPitch + 32 * 4);
+                const uint32_t cornerPx = *reinterpret_cast<const uint32_t*>(base + 2 * ld.lPitch + 2 * 4);
+                EXPECT(centerPx == 0xFF20E040u);
+                EXPECT(cornerPx == 0xFF102030u);
+                EXPECT(zlessRtt->Unlock(nullptr) == kDD_OK);
+
+                EXPECT(dev->SetRenderTarget(saved, 0u) == kD3D_OK);
+                if (saved) saved->Release();
+                zlessRtt->Release();
+            }
+        }
+
+        // 2. Concurrent LoadThread DXATextureRender Strategy 0 RTT self-test while main thread
+        //    renders & presents loading-screen frames onto the DXGI swapchain.
+        RECT clientRc{};
+        EXPECT(GetClientRect(win.hwnd, &clientRc) != FALSE);
+        POINT tl{clientRc.left, clientRc.top};
+        POINT br{clientRc.right, clientRc.bottom};
+        ClientToScreen(win.hwnd, &tl);
+        ClientToScreen(win.hwnd, &br);
+        RECT screenDst{tl.x, tl.y, br.x, br.y};
+        RECT srcRc{0, 0, static_cast<LONG>(kMainW), static_cast<LONG>(kMainH)};
+
+        constexpr int kWorkerIterations = 12;
+        const uint64_t bgRbBefore = backend->GetStats().backgroundThreadReadbacks;
+
+        std::atomic<bool> workerDone{false};
+        std::atomic<int> workerErrors{0};
+        std::atomic<int> workerSuccesses{0};
+        std::atomic<int> mainErrors{0};
+        std::atomic<int> mainFrames{0};
+
+        std::thread loadThread([&]() {
+            static constexpr uint32_t kTriColors[4] = {
+                0xFFE030A0u,
+                0xFF30E050u,
+                0xFFFF9010u,
+                0xFF40D0FFu,
+            };
+
+            for (int iter = 0; iter < kWorkerIterations; ++iter) {
+                DDSURFACEDESC2 rttDesc{};
+                rttDesc.dwSize = sizeof(rttDesc);
+                rttDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                rttDesc.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+                rttDesc.dwWidth = 128u;
+                rttDesc.dwHeight = 128u;
+                rttDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+
+                DDSURFACEDESC2 zDesc{};
+                zDesc.dwSize = sizeof(zDesc);
+                zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+                zDesc.dwWidth = 128u;
+                zDesc.dwHeight = 128u;
+                zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z16);
+
+                IDirectDrawSurface7* rtt = nullptr;
+                IDirectDrawSurface7* rttZ = nullptr;
+                if (dd7->CreateSurface(&rttDesc, &rtt, nullptr) != kDD_OK || !rtt ||
+                    dd7->CreateSurface(&zDesc, &rttZ, nullptr) != kDD_OK || !rttZ) {
+                    workerErrors.fetch_add(1);
+                    if (rttZ) rttZ->Release();
+                    if (rtt) rtt->Release();
+                    continue;
+                }
+
+                if (rtt->AddAttachedSurface(rttZ) != kDD_OK) {
+                    workerErrors.fetch_add(1);
+                    rttZ->Release();
+                    rtt->Release();
+                    continue;
+                }
+
+                IDirectDrawSurface7* savedRt = nullptr;
+                if (dev->GetRenderTarget(&savedRt) != kD3D_OK || !savedRt) {
+                    workerErrors.fetch_add(1);
+                    rttZ->Release();
+                    rtt->Release();
+                    continue;
+                }
+
+                const uint32_t expectedTriColor = kTriColors[iter & 3];
+                const uint32_t expectedClearColor = 0xFF102030u;
+
+                bool ok = true;
+                if (dev->SetRenderTarget(rtt, 0u) != kD3D_OK) ok = false;
+                if (ok && dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, expectedClearColor, 1.0f, 0u) != kD3D_OK) {
+                    ok = false;
+                }
+                if (ok && dev->BeginScene() != kD3D_OK) ok = false;
+                if (ok) {
+                    dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+                    dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+                    dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                    dev->SetRenderState(kD3DRENDERSTATE_ZFUNC, kD3DCMP_LESSEQUAL);
+                    dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+                    dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+                    dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+                    dev->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+                    dev->SetTexture(0u, nullptr);
+                    dev->SetTexture(1u, nullptr);
+                    dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+                    dev->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+                    const V044 tri[3] = {
+                        { 64.0f,  16.0f, 0.5f, 1.0f, expectedTriColor},
+                        {112.0f, 112.0f, 0.5f, 1.0f, expectedTriColor},
+                        { 16.0f, 112.0f, 0.5f, 1.0f, expectedTriColor},
+                    };
+                    if (dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x044u, const_cast<V044*>(tri), 3u, 0u) != kD3D_OK) {
+                        ok = false;
+                    }
+                    if (dev->EndScene() != kD3D_OK) {
+                        ok = false;
+                    }
+                }
+
+                // Exercise both Lock-before-restore (even iterations) and restore-before-Lock (odd iterations).
+                const bool restoreBeforeLock = ((iter & 1) != 0);
+                if (restoreBeforeLock) {
+                    if (dev->SetRenderTarget(savedRt, 0u) != kD3D_OK) ok = false;
+                }
+
+                if (ok) {
+                    DDSURFACEDESC2 ld{};
+                    ld.dwSize = sizeof(ld);
+                    // Exact soa.exe 0x64DAA5 Lock flags: DDLOCK_WAIT | DDLOCK_READONLY | DDLOCK_NOSYSLOCK (0x811).
+                    if (rtt->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_READONLY | kDDLOCK_NOSYSLOCK, nullptr) != kD3D_OK) {
+                        ok = false;
+                    } else {
+                        const auto* base = static_cast<const uint8_t*>(ld.lpSurface);
+                        const uint32_t centerPx = *reinterpret_cast<const uint32_t*>(base + 64 * ld.lPitch + 64 * 4);
+                        const uint32_t cornerPx = *reinterpret_cast<const uint32_t*>(base + 2 * ld.lPitch + 2 * 4);
+                        if (centerPx != expectedTriColor || cornerPx != expectedClearColor) {
+                            ok = false;
+                        }
+                        if (rtt->Unlock(nullptr) != kD3D_OK) {
+                            ok = false;
+                        }
+                    }
+                }
+
+                if (!restoreBeforeLock) {
+                    if (dev->SetRenderTarget(savedRt, 0u) != kD3D_OK) ok = false;
+                }
+
+                savedRt->Release();
+                rttZ->Release();
+                rtt->Release();
+
+                if (ok) {
+                    workerSuccesses.fetch_add(1);
+                } else {
+                    workerErrors.fetch_add(1);
+                }
+            }
+
+            workerDone.store(true, std::memory_order_release);
+        });
+
+        // Main render thread concurrently draws loading screen frames & presents on swapchain.
+        const V044 loadingBarQuad[6] = {
+            {32.0f, 40.0f, 0.5f, 1.0f, 0xFFFFFF00u},
+            {96.0f, 40.0f, 0.5f, 1.0f, 0xFFFFFF00u},
+            {96.0f, 56.0f, 0.5f, 1.0f, 0xFFFFFF00u},
+            {32.0f, 40.0f, 0.5f, 1.0f, 0xFFFFFF00u},
+            {96.0f, 56.0f, 0.5f, 1.0f, 0xFFFFFF00u},
+            {32.0f, 56.0f, 0.5f, 1.0f, 0xFFFFFF00u},
+        };
+
+        while (!workerDone.load(std::memory_order_acquire) || mainFrames.load() < 4) {
+            bool frameOk = true;
+            if (dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF0040C0u, 1.0f, 0u) != kD3D_OK) {
+                frameOk = false;
+            }
+            if (frameOk && dev->BeginScene() != kD3D_OK) {
+                frameOk = false;
+            }
+            if (frameOk) {
+                dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+                dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+                dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+                dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+                dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+                dev->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+                dev->SetTexture(0u, nullptr);
+                dev->SetTexture(1u, nullptr);
+                dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+                dev->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+                if (dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x044u, const_cast<V044*>(loadingBarQuad), 6u, 0u) != kD3D_OK) {
+                    frameOk = false;
+                }
+                if (dev->EndScene() != kD3D_OK) {
+                    frameOk = false;
+                }
+            }
+            if (frameOk && primary->Blt(&screenDst, mainRt, &srcRc, kDDBLT_WAIT | kDDBLT_DDFX, nullptr) != kDD_OK) {
+                frameOk = false;
+            }
+
+            if (frameOk && (mainFrames.load() % 3 == 0)) {
+                std::vector<uint8_t> rb;
+                uint32_t rw = 0u, rh = 0u;
+                if (!backend->ReadbackSwapChainBackBuffer(rb, rw, rh) || rw != kMainW || rh != kMainH) {
+                    frameOk = false;
+                } else {
+                    if (!PixelNear(&rb[(48 * rw + 64) * 4], 255u, 255u, 0u, 255u) ||
+                        !PixelNear(&rb[(8 * rw + 8) * 4], 0u, 64u, 192u, 255u)) {
+                        frameOk = false;
+                    }
+                }
+            }
+
+            if (!frameOk) {
+                mainErrors.fetch_add(1);
+            }
+            mainFrames.fetch_add(1);
+        }
+
+        loadThread.join();
+
+        EXPECT(workerErrors.load() == 0);
+        EXPECT(workerSuccesses.load() == kWorkerIterations);
+        EXPECT(mainErrors.load() == 0);
+        EXPECT(mainFrames.load() >= 4);
+        EXPECT(backend->GetStats().backgroundThreadReadbacks >= bgRbBefore + static_cast<uint64_t>(kWorkerIterations));
+    }
+
+    if (dev) EXPECT(dev->Release() == 0u);
+    if (mainZ) mainZ->Release();
+    if (mainRt) mainRt->Release();
+    if (primary) primary->Release();
+    if (d3d) d3d->Release();
+    dd7->Release();
+
+    ResetBridgeState();
+
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDevs);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurfs);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -8649,6 +9007,7 @@ int main() {
     TestD3D11WarpTerrainMicroDetailAndFollowupF4();
     TestRetailSoaAbiBitChecksRenderThreadAndStateBlockRaii();
     TestS211AuditLightingCsmCastersAndNyquistDetail();
+    TestS212ConcurrentLoadThreadRttSelfTest();
     TestWindowsSdkDx7AbiCrossCheck();
 
     if (g_failures != 0) {

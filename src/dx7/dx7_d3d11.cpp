@@ -6,6 +6,7 @@
 #include "dx7/dx7_formats.h"
 #include "dx7/dx7_surface.h"
 
+#include <d3d10.h>
 #include <d3dcompiler.h>
 
 #include <algorithm>
@@ -353,6 +354,7 @@ D3D11Backend::~D3D11Backend() {
 }
 
 bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (IsInitialized()) {
         if (renderThreadId_.load(std::memory_order_acquire) == 0u) {
             renderThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
@@ -363,7 +365,7 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
     options_ = options;
     deviceLost_.store(false, std::memory_order_release);
     renderThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
-    loggedNonRenderThreadReadback_.store(false, std::memory_order_release);
+    multithreadProtected_ = false;
     lastShutdownDeviceRefCount_ = 0;
 
     if (!CreateDeviceAndContext(options)) {
@@ -382,16 +384,18 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
     }
 
     BW_LOG_INFO(
-        "D3D11 backend ready: adapter='%s', driver=%s, featureLevel=%s, debugLayer=%d",
+        "D3D11 backend ready: adapter='%s', driver=%s, featureLevel=%s, debugLayer=%d, multithread=%d",
         adapterName_.c_str(),
         DriverTypeToString(driverType_),
         FeatureLevelToString(featureLevel_),
-        debugLayerActive_ ? 1 : 0
+        debugLayerActive_ ? 1 : 0,
+        multithreadProtected_ ? 1 : 0
     );
     return true;
 }
 
 void D3D11Backend::Shutdown() {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     SetBridgeCsmReady(false);
     ReleaseSwapChain();
     ReleaseFfpPipeline();
@@ -420,6 +424,7 @@ void D3D11Backend::Shutdown() {
     driverType_ = D3D_DRIVER_TYPE_UNKNOWN;
     featureLevel_ = D3D_FEATURE_LEVEL_11_0;
     debugLayerActive_ = false;
+    multithreadProtected_ = false;
     adapterName_.clear();
     uploadScratch_.clear();
     uploadScratch_.shrink_to_fit();
@@ -427,13 +432,13 @@ void D3D11Backend::Shutdown() {
     readbackScratch_.shrink_to_fit();
     deviceLost_.store(false, std::memory_order_release);
     renderThreadId_.store(0u, std::memory_order_release);
-    loggedNonRenderThreadReadback_.store(false, std::memory_order_release);
 }
 
 bool D3D11Backend::IsDeviceLost() const noexcept {
     if (deviceLost_.load(std::memory_order_acquire)) {
         return true;
     }
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (device_ != nullptr) {
         const HRESULT reason = device_->GetDeviceRemovedReason();
         if (FAILED(reason)) {
@@ -451,11 +456,13 @@ void D3D11Backend::SimulateDeviceLostForTest() noexcept {
 }
 
 void D3D11Backend::SetVSyncOverride(bool enabled, bool vsyncValue) noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     options_.overrideVSync = enabled;
     options_.vsyncValue = vsyncValue;
 }
 
 bool D3D11Backend::GetEffectiveVSync() const noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (options_.overrideVSync) {
         return options_.vsyncValue;
     }
@@ -463,11 +470,13 @@ bool D3D11Backend::GetEffectiveVSync() const noexcept {
 }
 
 void D3D11Backend::SetShadowsConfigOverride(bool enabled, const ShadowsConfig& cfg) noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     overrideShadowsConfig_ = enabled;
     shadowsConfigOverride_ = cfg;
 }
 
 ShadowsConfig D3D11Backend::GetEffectiveShadowsConfig() const noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (overrideShadowsConfig_) {
         return shadowsConfigOverride_;
     }
@@ -475,11 +484,13 @@ ShadowsConfig D3D11Backend::GetEffectiveShadowsConfig() const noexcept {
 }
 
 void D3D11Backend::SetTerrainConfigOverride(bool enabled, const TerrainConfig& cfg) noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     overrideTerrainConfig_ = enabled;
     terrainConfigOverride_ = cfg;
 }
 
 TerrainConfig D3D11Backend::GetEffectiveTerrainConfig() const noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (overrideTerrainConfig_) {
         return terrainConfigOverride_;
     }
@@ -572,6 +583,23 @@ bool D3D11Backend::CreateDeviceAndContext(const D3D11BackendOptions& options) {
     if (FAILED(hr) || !device_ || !context_) {
         BW_LOG_ERROR("D3D11CreateDevice failed completely (hr=0x%08X)", static_cast<unsigned>(hr));
         return false;
+    }
+
+    // Defense-in-depth: enable D3D11 driver-level multithread protection in addition to contextMutex_.
+    ID3D10Multithread* multithread = nullptr;
+    if (SUCCEEDED(device_->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&multithread))) &&
+        multithread != nullptr) {
+        multithread->SetMultithreadProtected(TRUE);
+        multithreadProtected_ = (multithread->GetMultithreadProtected() != FALSE);
+        SafeRelease(multithread);
+    } else if (SUCCEEDED(context_->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&multithread))) &&
+               multithread != nullptr) {
+        multithread->SetMultithreadProtected(TRUE);
+        multithreadProtected_ = (multithread->GetMultithreadProtected() != FALSE);
+        SafeRelease(multithread);
+    } else {
+        multithreadProtected_ = false;
+        BW_LOG_WARN("ID3D10Multithread not supported on D3D11 device; relying on contextMutex_ serialization");
     }
 
     // Retrieve the parent IDXGIFactory and adapter description from the created device.
@@ -1010,6 +1038,7 @@ bool D3D11Backend::UploadDynamicVertices(
     ID3D11Buffer*& outBuffer,
     uint32_t& outByteOffset
 ) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost()) {
         outBuffer = nullptr;
         outByteOffset = 0u;
@@ -1025,6 +1054,7 @@ bool D3D11Backend::UploadDynamicIndices(
     ID3D11Buffer*& outBuffer,
     uint32_t& outByteOffset
 ) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost()) {
         outBuffer = nullptr;
         outByteOffset = 0u;
@@ -1034,6 +1064,7 @@ bool D3D11Backend::UploadDynamicIndices(
 }
 
 bool D3D11Backend::UpdateFfpConstants(const FfpVsConstants& vsCb, const FfpPsConstants& psCb) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !AreFfpShadersReady()) {
         return false;
     }
@@ -1060,6 +1091,7 @@ bool D3D11Backend::UpdateFfpConstants(const FfpVsConstants& vsCb, const FfpPsCon
 }
 
 bool D3D11Backend::UpdateCsmTerrainConstants(const CsmTerrainConstants& csmCb) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !csmTerrainCb_) {
         return false;
     }
@@ -1075,6 +1107,7 @@ bool D3D11Backend::UpdateCsmTerrainConstants(const CsmTerrainConstants& csmCb) {
 }
 
 bool D3D11Backend::EnsureCsmResources(uint32_t resolution) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !AreShadowShadersReady()) {
         return false;
     }
@@ -1158,6 +1191,7 @@ bool D3D11Backend::EnsureCsmResources(uint32_t resolution) {
 }
 
 bool D3D11Backend::BeginCsmCascadePass(uint32_t cascadeIndex, uint32_t resolution) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (cascadeIndex >= kCsmCascadeCount || !IsInitialized() || IsDeviceLost() || !AreShadowShadersReady()) {
         return false;
     }
@@ -1203,6 +1237,7 @@ bool D3D11Backend::DrawCsmCaster(
     uint32_t indexCount,
     ID3D11ShaderResourceView* tex0
 ) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !AreShadowShadersReady() || !vertices || vertexCount == 0u) {
         return false;
     }
@@ -1273,6 +1308,7 @@ bool D3D11Backend::DrawCsmCaster(
 }
 
 void D3D11Backend::EndCsmCascadePass() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     UnbindPipelineViews();
 }
 
@@ -1286,6 +1322,7 @@ bool D3D11Backend::BindFfpPipeline(
     uint32_t anisotropyOverride,
     const CsmTerrainConstants* csmCb
 ) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !AreFfpShadersReady() || !targetRtv) {
         return false;
     }
@@ -1380,6 +1417,7 @@ bool D3D11Backend::DrawFfpPrimitives(
     uint32_t anisotropyOverride,
     const CsmTerrainConstants* csmCb
 ) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!vertices || vertexCount == 0u) {
         return false;
     }
@@ -1425,6 +1463,7 @@ bool D3D11Backend::DrawFfpPrimitives(
 }
 
 void D3D11Backend::UnbindPipelineViews() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!context_) {
         return;
     }
@@ -1450,6 +1489,7 @@ bool D3D11Backend::ClearSurfaceRects(
     bool clearStencil,
     uint8_t clearStencilValue
 ) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || targetWidth == 0u || targetHeight == 0u) {
         return false;
     }
@@ -1549,6 +1589,7 @@ bool D3D11Backend::ClearSurfaceRects(
 }
 
 void D3D11Backend::ExitFullscreenIfActive() {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!swapChain_) return;
 
     BOOL isFullscreen = FALSE;
@@ -1603,6 +1644,7 @@ bool D3D11Backend::CreateBackBufferRtv() {
 }
 
 bool D3D11Backend::EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, bool exclusiveFullscreen) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost()) return false;
     if (!hwnd || !IsWindow(hwnd) || width == 0u || height == 0u) return false;
 
@@ -1750,6 +1792,7 @@ bool D3D11Backend::EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, b
 // ---------------------------------------------------------------------------
 
 ID3D11ShaderResourceView* D3D11Backend::SyncSurfaceTexture(Dx7Surface* surface, bool wantRenderTarget) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !surface) {
         return nullptr;
     }
@@ -1910,6 +1953,7 @@ ID3D11ShaderResourceView* D3D11Backend::SyncSurfaceTexture(Dx7Surface* surface, 
 }
 
 ID3D11RenderTargetView* D3D11Backend::EnsureSurfaceRtv(Dx7Surface* surface) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!SyncSurfaceTexture(surface, /*wantRenderTarget=*/true)) {
         return nullptr;
     }
@@ -1918,6 +1962,7 @@ ID3D11RenderTargetView* D3D11Backend::EnsureSurfaceRtv(Dx7Surface* surface) {
 }
 
 ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !surface) {
         return nullptr;
     }
@@ -2002,6 +2047,7 @@ bool D3D11Backend::RenderSurfaceToTarget(
     const RECT* srcRect,
     const RECT* dstRect
 ) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !ArePresentShadersReady()) return false;
     if (!srcSurface || !targetRtv || targetWidth == 0u || targetHeight == 0u) return false;
 
@@ -2094,6 +2140,7 @@ bool D3D11Backend::RenderSurfaceToSurface(
     const RECT* srcRect,
     const RECT* dstRect
 ) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!srcSurface || !dstSurface) return false;
     ID3D11RenderTargetView* rtv = EnsureSurfaceRtv(dstSurface);
     if (!rtv) return false;
@@ -2106,14 +2153,18 @@ bool D3D11Backend::RenderSurfaceToSurface(
 }
 
 bool D3D11Backend::ReadbackSurfaceMip0ToCpu(Dx7Surface* surface) {
+    // Strict lock ordering: contextMutex_ -> surface->GpuMutex() -> surface->mutex_.
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !surface) {
+        if (surface && IsDeviceLost()) {
+            surface->SetLost(true);
+        }
         return false;
     }
     if (IsDepthFormat(surface->GetPixelFormatEnum())) {
         return false;
     }
 
-    // Strict lock ordering: acquire surface->GpuMutex() before surface->mutex_.
     std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
     Dx7Surface::GpuCache& gpu = surface->GpuCacheRef();
     if (!gpu.gpuAuthoritative || gpu.texture == nullptr || gpu.deviceTag != device_) {
@@ -2121,27 +2172,12 @@ bool D3D11Backend::ReadbackSurfaceMip0ToCpu(Dx7Surface* surface) {
         return true;
     }
 
-    // Render-thread ownership guard: never touch ID3D11DeviceContext from background threads
-    // (such as CDXAStateApp::LoadThread), and preserve gpuAuthoritative since GPU mip 0 was
-    // not read back.
-    const DWORD curTid = GetCurrentThreadId();
-    const DWORD rtid = renderThreadId_.load(std::memory_order_acquire);
-    if (rtid != 0u && curTid != rtid) {
-        rejectedNonRenderThreadReadbacks_.fetch_add(1u, std::memory_order_relaxed);
-        if (!loggedNonRenderThreadReadback_.exchange(true, std::memory_order_acq_rel)) {
-            BW_LOG_WARN(
-                "ReadbackSurfaceMip0ToCpu rejected on non-render thread %lu (renderThread=%lu); "
-                "skipping ID3D11DeviceContext access and preserving GPU-authoritative surface",
-                static_cast<unsigned long>(curTid),
-                static_cast<unsigned long>(rtid)
-            );
-        }
-        return false;
-    }
-
     uint32_t rbW = 0u;
     uint32_t rbH = 0u;
     if (!ReadbackTexture2D(gpu.texture, 0u, readbackScratch_, rbW, rbH)) {
+        if (IsDeviceLost()) {
+            surface->SetLost(true);
+        }
         BW_LOG_WARN("ReadbackSurfaceMip0ToCpu: ReadbackTexture2D failed");
         return false;
     }
@@ -2151,6 +2187,10 @@ bool D3D11Backend::ReadbackSurfaceMip0ToCpu(Dx7Surface* surface) {
     }
 
     ++stats_.gpuReadbacks;
+    const DWORD rtid = renderThreadId_.load(std::memory_order_acquire);
+    if (rtid != 0u && GetCurrentThreadId() != rtid) {
+        ++stats_.backgroundThreadReadbacks;
+    }
     return true;
 }
 
@@ -2159,6 +2199,7 @@ HRESULT D3D11Backend::PresentSurface(
     const RECT* srcRect,
     const RECT* dstRect
 ) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || !swapChain_ || !backBufferRtv_) {
         return kDDERR_GENERIC;
     }
@@ -2197,11 +2238,8 @@ bool D3D11Backend::ReadbackTexture2D(
     uint32_t& outWidth,
     uint32_t& outHeight
 ) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !srcTex) return false;
-    const DWORD rtid = renderThreadId_.load(std::memory_order_acquire);
-    if (rtid != 0u && GetCurrentThreadId() != rtid) {
-        return false;
-    }
 
     D3D11_TEXTURE2D_DESC srcDesc{};
     srcTex->GetDesc(&srcDesc);
@@ -2229,6 +2267,7 @@ bool D3D11Backend::ReadbackTexture2D(
     ID3D11Texture2D* staging = nullptr;
     HRESULT hr = device_->CreateTexture2D(&stagingDesc, nullptr, &staging);
     if (FAILED(hr) || !staging) {
+        CheckDeviceRemoved(hr);
         return false;
     }
 
@@ -2237,6 +2276,7 @@ bool D3D11Backend::ReadbackTexture2D(
     D3D11_MAPPED_SUBRESOURCE mapped{};
     hr = context_->Map(staging, 0u, D3D11_MAP_READ, 0u, &mapped);
     if (FAILED(hr) || !mapped.pData) {
+        CheckDeviceRemoved(hr);
         SafeRelease(staging);
         return false;
     }
@@ -2262,6 +2302,7 @@ bool D3D11Backend::ReadbackSwapChainBackBuffer(
     uint32_t& outWidth,
     uint32_t& outHeight
 ) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || !swapChain_) return false;
 
     ID3D11Texture2D* backBuf = nullptr;

@@ -1183,7 +1183,8 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Blt(
             }
 
             while (true) {
-                // Strict lock order: gpuMutex_ before mutex_ (release gpuMutex_ before waiting on lockCv_).
+                // Strict lock order: gpuMutex_ before mutex_ (release gpuMutex_ before waiting on lockCv_
+                // and release both locks before calling EnsureCpuCoherentFromGpu).
                 std::unique_lock<std::mutex> gpuLock(gpuMutex_);
                 std::unique_lock<std::mutex> lock(mutex_);
                 if (locked_ || activeDc_ != nullptr) {
@@ -1192,6 +1193,15 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Blt(
                     }
                     gpuLock.unlock();
                     lockCv_.wait(lock, [this]() { return !locked_ && activeDc_ == nullptr; });
+                    continue;
+                }
+
+                if (!isDepthFill && !isFullDstRect && gpuCache_.gpuAuthoritative && gpuCache_.texture != nullptr) {
+                    lock.unlock();
+                    gpuLock.unlock();
+                    if (!EnsureCpuCoherentFromGpu()) {
+                        return surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDDERR_SURFACEBUSY;
+                    }
                     continue;
                 }
 
@@ -1346,6 +1356,7 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Blt(
         };
 
         // Step 2: Blit snapshot into destination under gpuMutex_ -> mutex_ (strict lock ordering).
+        const bool dstNeedsReadback = (this != src) && (!isFullOpaqueOverwrite || bltParams.useSrcColorKey);
         while (true) {
             std::unique_lock<std::mutex> dstGpuLock(gpuMutex_);
             std::unique_lock<std::mutex> dstLock(mutex_);
@@ -1355,6 +1366,15 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Blt(
                 }
                 dstGpuLock.unlock();
                 lockCv_.wait(dstLock, [this]() { return !locked_ && activeDc_ == nullptr; });
+                continue;
+            }
+
+            if (dstNeedsReadback && gpuCache_.gpuAuthoritative && gpuCache_.texture != nullptr) {
+                dstLock.unlock();
+                dstGpuLock.unlock();
+                if (!EnsureCpuCoherentFromGpu()) {
+                    return surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDDERR_SURFACEBUSY;
+                }
                 continue;
             }
 
@@ -1698,19 +1718,29 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::GetDC(HDC* lphDC) {
         return kDDERR_UNSUPPORTED;
     }
 
-    // Read back GPU mip 0 into CPU pixels before populating the GDI DIB section.
+    // Read back GPU mip 0 into CPU pixels before populating the GDI DIB section
+    // (strictly outside gpuMutex_ and mutex_).
     if (!EnsureCpuCoherentFromGpu()) {
         return surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDDERR_SURFACEBUSY;
     }
 
     HDC createdDc = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
+    while (true) {
+        std::unique_lock<std::mutex> gpuLock(gpuMutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         if (activeDc_ != nullptr) {
             return kDDERR_DCALREADYCREATED;
         }
         if (locked_) {
             return kDDERR_SURFACEBUSY;
+        }
+        if (gpuCache_.gpuAuthoritative && gpuCache_.texture != nullptr) {
+            lock.unlock();
+            gpuLock.unlock();
+            if (!EnsureCpuCoherentFromGpu()) {
+                return surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDDERR_SURFACEBUSY;
+            }
+            continue;
         }
 
         HDC memDc = CreateCompatibleDC(nullptr);
@@ -1757,6 +1787,7 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::GetDC(HDC* lphDC) {
         dibOldBitmap_ = oldBmp;
         dibBits_ = dibBits;
         createdDc = memDc;
+        break;
     }
 
     // Register DC outside this->mutex_ so registry mutex is never nested with surface mutex.
@@ -1840,20 +1871,25 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Lock(
     }
 
     while (true) {
-        // Strict lock order: gpuMutex_ before mutex_ when discarding GPU-authoritative contents.
-        std::unique_lock<std::mutex> gpuLock(gpuMutex_, std::defer_lock);
-        if (isFullDiscardWrite) {
-            gpuLock.lock();
-        }
+        // Strict lock order: gpuMutex_ before mutex_ (never hold surface mutex across
+        // EnsureCpuCoherentFromGpu or lockCv_.wait).
+        std::unique_lock<std::mutex> gpuLock(gpuMutex_);
         std::unique_lock<std::mutex> lock(mutex_);
         if (locked_ || activeDc_ != nullptr) {
             if (!waitFlag || lockOwnerThreadId_ == tid || activeDc_ != nullptr) {
                 return kDDERR_SURFACEBUSY;
             }
-            if (gpuLock.owns_lock()) {
-                gpuLock.unlock();
-            }
+            gpuLock.unlock();
             lockCv_.wait(lock, [this]() { return !locked_ && activeDc_ == nullptr; });
+            continue;
+        }
+
+        if (!isFullDiscardWrite && gpuCache_.gpuAuthoritative && gpuCache_.texture != nullptr) {
+            lock.unlock();
+            gpuLock.unlock();
+            if (!EnsureCpuCoherentFromGpu()) {
+                return surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDDERR_SURFACEBUSY;
+            }
             continue;
         }
 
@@ -1879,6 +1915,8 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::ReleaseDC(HDC hDC) {
     if (!hDC) return kDDERR_INVALIDPARAMS;
 
     {
+        // Strict lock order: gpuMutex_ before mutex_.
+        std::lock_guard<std::mutex> gpuLock(gpuMutex_);
         std::lock_guard<std::mutex> lock(mutex_);
         if (activeDc_ == nullptr) {
             return kDDERR_NODC;
@@ -1913,6 +1951,7 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::ReleaseDC(HDC hDC) {
         dibOldBitmap_ = nullptr;
         dibBits_ = nullptr;
 
+        gpuCache_.gpuAuthoritative = false;
         dirtyGen_.fetch_add(1, std::memory_order_release);
     }
 
