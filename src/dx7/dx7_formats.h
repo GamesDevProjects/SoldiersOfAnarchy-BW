@@ -28,8 +28,13 @@ enum class PixelFormat : uint32_t {
     X1R5G5B5,
     A1R5G5B5,
     A4R4G4B4,
+    R8G8B8,       // 24-bit RGB888 (R=0xFF0000, G=0xFF00, B=0xFF; little-endian B,G,R byte order)
+    B8G8R8,       // 24-bit BGR888 (R=0xFF, G=0xFF00, B=0xFF0000; little-endian R,G,B byte order)
     X8R8G8B8,
     A8R8G8B8,
+    GenericRgb16, // 16-bit DDPF_RGB with non-standard bitmasks stored in DDPIXELFORMAT
+    GenericRgb24, // 24-bit DDPF_RGB with non-standard bitmasks stored in DDPIXELFORMAT
+    GenericRgb32, // 32-bit DDPF_RGB with non-standard bitmasks stored in DDPIXELFORMAT
     Z16,
     Z24,    // 24-bit packed depth (3 bytes/pixel)
     Z24X8,  // 32-bit container with 24-bit depth (4 bytes/pixel, mask 0x00FFFFFF or 0xFFFFFF00)
@@ -85,6 +90,7 @@ uint32_t PixelFormatBitCount(PixelFormat fmt) noexcept;
 uint32_t ComputeAlignedPitch(uint32_t width, PixelFormat fmt) noexcept;
 bool IsDepthFormat(PixelFormat fmt) noexcept;
 bool HasAlphaChannel(PixelFormat fmt) noexcept;
+bool HasAlphaChannel(PixelFormat fmt, const DDPIXELFORMAT& pf) noexcept;
 DXGI_FORMAT PixelFormatToDxgi(PixelFormat fmt) noexcept;
 uint32_t PixelFormatColorKeyMask(PixelFormat fmt, const DDPIXELFORMAT& pf) noexcept;
 

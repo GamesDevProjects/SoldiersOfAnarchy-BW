@@ -1,5 +1,6 @@
 #include "dx7/dx7_surface.h"
 
+#include "common/bw_logger.h"
 #include "dx7/dx7_d3d11.h"
 #include "dx7/dx7_ddraw.h"
 #include "dx7/dx7_guids.h"
@@ -15,6 +16,25 @@ namespace bw::dx7 {
 namespace {
 
 std::atomic<int64_t> g_liveSurfaceCount{0};
+
+void LogInvalidPixelFormat(const char* reason, const DDSURFACEDESC2& desc) noexcept {
+    const DDPIXELFORMAT& pf = desc.ddpfPixelFormat;
+    BW_LOG_WARN(
+        "Dx7Surface::Create: DDERR_INVALIDPIXELFORMAT (%s): "
+        "ddpf.dwSize=%lu, dwFlags=0x%08X, dwRGBBitCount=%lu, "
+        "R=0x%08X, G=0x%08X, B=0x%08X, A=0x%08X, dwFourCC=0x%08X, dwCaps=0x%08X",
+        reason ? reason : "unknown",
+        static_cast<unsigned long>(pf.dwSize),
+        static_cast<unsigned>(pf.dwFlags),
+        static_cast<unsigned long>(pf.dwRGBBitCount),
+        static_cast<unsigned>(pf.dwRBitMask),
+        static_cast<unsigned>(pf.dwGBitMask),
+        static_cast<unsigned>(pf.dwBBitMask),
+        static_cast<unsigned>(pf.dwRGBAlphaBitMask),
+        static_cast<unsigned>(pf.dwFourCC),
+        static_cast<unsigned>(desc.ddsCaps.dwCaps)
+    );
+}
 
 bool CapsMatch(const DDSCAPS2& surfaceCaps, const DDSCAPS2& requested) noexcept {
     if (requested.dwCaps == 0u && requested.dwCaps2 == 0u &&
@@ -735,16 +755,20 @@ HRESULT Dx7Surface::Create(
     DDPIXELFORMAT ddpf{};
     if ((desc.dwFlags & kDDSD_PIXELFORMAT) != 0) {
         if (desc.ddpfPixelFormat.dwSize != sizeof(DDPIXELFORMAT)) {
+            LogInvalidPixelFormat("bad ddpf.dwSize", desc);
             return kDDERR_INVALIDPIXELFORMAT;
         }
         fmt = IdentifyPixelFormat(desc.ddpfPixelFormat);
         if (fmt == PixelFormat::Unknown) {
+            LogInvalidPixelFormat("unsupported pixel format", desc);
             return kDDERR_INVALIDPIXELFORMAT;
         }
         if (isZBuffer && !IsDepthFormat(fmt)) {
+            LogInvalidPixelFormat("z-buffer requested non-depth format", desc);
             return kDDERR_INVALIDPIXELFORMAT;
         }
         if (!isZBuffer && IsDepthFormat(fmt)) {
+            LogInvalidPixelFormat("non-z-buffer requested depth format", desc);
             return kDDERR_INVALIDPIXELFORMAT;
         }
         ddpf = desc.ddpfPixelFormat;

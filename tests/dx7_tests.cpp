@@ -943,6 +943,8 @@ void TestPixelFormatsAndColorKey() {
         PixelFormat::X1R5G5B5,
         PixelFormat::A1R5G5B5,
         PixelFormat::A4R4G4B4,
+        PixelFormat::R8G8B8,
+        PixelFormat::B8G8R8,
         PixelFormat::X8R8G8B8,
         PixelFormat::A8R8G8B8,
         PixelFormat::Z16,
@@ -968,6 +970,8 @@ void TestPixelFormatsAndColorKey() {
         PixelFormat::X1R5G5B5,
         PixelFormat::A1R5G5B5,
         PixelFormat::A4R4G4B4,
+        PixelFormat::R8G8B8,
+        PixelFormat::B8G8R8,
         PixelFormat::X8R8G8B8,
         PixelFormat::A8R8G8B8,
     };
@@ -3376,11 +3380,12 @@ void TestVertexBufferAndProcessVertices() {
             DWORD byteSize = 0u;
             EXPECT(vb->Lock(kDDLOCK_WAIT | kDDLOCK_WRITEONLY | kDDLOCK_DISCARDCONTENTS, &ptr, &byteSize) == kD3D_OK);
             EXPECT(ptr != nullptr && byteSize == 16u * entry.stride);
-            // Double lock must fail cleanly.
+            // Same-thread re-entrant Lock and idempotent duplicate Unlock succeed (S2-15: retail D3D7 behavior).
             void* ptr2 = nullptr;
-            EXPECT(vb->Lock(kDDLOCK_WRITEONLY, &ptr2, nullptr) == kD3DERR_VERTEXBUFFERLOCKED);
+            EXPECT(vb->Lock(kDDLOCK_WRITEONLY, &ptr2, nullptr) == kD3D_OK);
+            EXPECT(ptr2 == ptr);
             EXPECT(vb->Unlock() == kD3D_OK);
-            EXPECT(vb->Unlock() == kD3DERR_VERTEXBUFFERUNLOCKFAILED);
+            EXPECT(vb->Unlock() == kD3D_OK);
             EXPECT(vb->Optimize(nullptr, 0u) == kD3D_OK);
             vb->Release();
         }
@@ -9134,6 +9139,530 @@ void TestS212ConcurrentLoadThreadRttSelfTest() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// S2-15 Bug 1: CDXFXParticleSystem::Render (0x650AF0) Double-Unlock &
+// Same-Thread Re-Entrant VB Lock/ProcessVertices vs Cross-Thread Contention
+// ---------------------------------------------------------------------------
+
+void TestS215ParticleDoubleUnlockAndCrossThreadVbContention() {
+    using namespace bw::dx7;
+
+    const int64_t baselineVb = Dx7VertexBuffer::GetLiveVertexBufferCount();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd7->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+    if (!d3d) {
+        dd7->Release();
+        return;
+    }
+
+    D3DMATRIX persp{};
+    persp.m[0][0] = 1.0f;
+    persp.m[1][1] = 1.0f;
+    persp.m[2][2] = 101.0f / 100.0f;
+    persp.m[2][3] = 1.0f;
+    persp.m[3][2] = -101.0f / 100.0f;
+
+    struct DxfxSrcVert {
+        float x, y, z;
+    };
+    struct DxfxDstVert {
+        float sx, sy, sz, rhw;
+        DWORD specular;
+    };
+
+    D3DVERTEXBUFFERDESC srcDesc{sizeof(D3DVERTEXBUFFERDESC), kD3DVBCAPS_SYSTEMMEMORY, 0x002u, 3u};
+    D3DVERTEXBUFFERDESC dstDesc{sizeof(D3DVERTEXBUFFERDESC), kD3DVBCAPS_SYSTEMMEMORY, 0x084u, 3u};
+    IDirect3DVertexBuffer7* srcVb = nullptr;
+    IDirect3DVertexBuffer7* dstVb = nullptr;
+    EXPECT(d3d->CreateVertexBuffer(&srcDesc, &srcVb, 0u) == kD3D_OK && srcVb != nullptr);
+    EXPECT(d3d->CreateVertexBuffer(&dstDesc, &dstVb, 0u) == kD3D_OK && dstVb != nullptr);
+
+    if (srcVb && dstVb) {
+        Dx7VertexBuffer* dstImpl = Dx7VertexBuffer::FromInterface(dstVb);
+        Dx7VertexBuffer* srcImpl = Dx7VertexBuffer::FromInterface(srcVb);
+
+        ProcessVerticesTestDevice dev;
+        dev.world.m[3][2] = 10.0f;
+        dev.proj = persp;
+        dev.viewport = {0u, 0u, 800u, 600u, 0.0f, 1.0f};
+
+        // (a) Exact retail CDXFXParticleSystem::Render (0x650130) two-frame sequence:
+        // Frame 1: src Lock(0x21)/Unlock -> dst ProcessVertices -> dst Lock(0x11) -> duplicate src Unlock (dst leaked locked!).
+        {
+            void* rawSrc = nullptr;
+            EXPECT(srcVb->Lock(kDDLOCK_WAIT | kDDLOCK_WRITEONLY, &rawSrc, nullptr) == kD3D_OK);
+            auto* sv = static_cast<DxfxSrcVert*>(rawSrc);
+            sv[0] = {0.0f, 0.0f, 0.0f};   // world (0,0,10) -> sx=400, sy=300, rhw=0.1
+            sv[1] = {5.0f, 5.0f, 0.0f};   // world (5,5,10) -> sx=600, sy=150, rhw=0.1
+            sv[2] = {-5.0f, -5.0f, 0.0f}; // world (-5,-5,10) -> sx=200, sy=450, rhw=0.1
+            EXPECT(srcVb->Unlock() == kD3D_OK);
+
+            const uint64_t srcGenAfterUnlock = srcImpl->GetDirtyGeneration();
+            EXPECT(dstVb->ProcessVertices(kD3DVOP_TRANSFORM, 0u, 3u, srcVb, 0u, &dev, 0u) == kD3D_OK);
+
+            void* rawDst = nullptr;
+            EXPECT(dstVb->Lock(kDDLOCK_READONLY | kDDLOCK_WAIT, &rawDst, nullptr) == kD3D_OK && rawDst != nullptr);
+            const auto* dv = static_cast<const DxfxDstVert*>(rawDst);
+            EXPECT(std::fabs(dv[0].sx - 400.0f) < 0.01f && std::fabs(dv[0].sy - 300.0f) < 0.01f);
+            EXPECT(std::fabs(dv[1].sx - 600.0f) < 0.01f && std::fabs(dv[1].sy - 150.0f) < 0.01f);
+            EXPECT(std::fabs(dv[2].sx - 200.0f) < 0.01f && std::fabs(dv[2].sy - 450.0f) < 0.01f);
+
+            // Retail typo at 0x650AF0: unlocks src a second time instead of unlocking dst!
+            EXPECT(srcVb->Unlock() == kD3D_OK);
+            EXPECT(srcImpl->GetDirtyGeneration() == srcGenAfterUnlock); // Idempotent: no extra dirtyGen bump.
+        }
+
+        // Frame 2: dst is STILL locked READONLY on this thread! Must succeed without 0x8876080E.
+        {
+            void* rawSrc = nullptr;
+            EXPECT(srcVb->Lock(kDDLOCK_WAIT | kDDLOCK_WRITEONLY, &rawSrc, nullptr) == kD3D_OK);
+            auto* sv = static_cast<DxfxSrcVert*>(rawSrc);
+            sv[0] = {5.0f, -5.0f, 0.0f};  // world (5,-5,10) -> sx=600, sy=450, rhw=0.1
+            sv[1] = {-5.0f, 5.0f, 0.0f};  // world (-5,5,10) -> sx=200, sy=150, rhw=0.1
+            sv[2] = {0.0f, 0.0f, 10.0f};  // world (0,0,20)  -> sx=400, sy=300, rhw=0.05
+            EXPECT(srcVb->Unlock() == kD3D_OK);
+
+            const uint64_t dstGenBefore = dstImpl->GetDirtyGeneration();
+            EXPECT(dstVb->ProcessVertices(kD3DVOP_TRANSFORM, 0u, 3u, srcVb, 0u, &dev, 0u) == kD3D_OK);
+            EXPECT(dstImpl->GetDirtyGeneration() > dstGenBefore);
+
+            void* rawDst2 = nullptr;
+            DWORD dstSize = 0u;
+            EXPECT(dstVb->Lock(kDDLOCK_READONLY | kDDLOCK_WAIT, &rawDst2, &dstSize) == kD3D_OK);
+            EXPECT(rawDst2 != nullptr && dstSize == 3u * sizeof(DxfxDstVert));
+            const auto* dv2 = static_cast<const DxfxDstVert*>(rawDst2);
+            EXPECT(std::fabs(dv2[0].sx - 600.0f) < 0.01f && std::fabs(dv2[0].sy - 450.0f) < 0.01f);
+            EXPECT(std::fabs(dv2[1].sx - 200.0f) < 0.01f && std::fabs(dv2[1].sy - 150.0f) < 0.01f);
+            EXPECT(std::fabs(dv2[2].sx - 400.0f) < 0.01f && std::fabs(dv2[2].rhw - 0.05f) < 0.0001f);
+
+            // Second retail duplicate src->Unlock() still returns S_OK.
+            EXPECT(srcVb->Unlock() == kD3D_OK);
+        }
+
+        // (b) ProcessVerticesLink is still valid under READONLY lock, then same-thread re-entrant
+        // writable Lock clears lockReadOnly_ and invalidates ProcessVerticesLink.
+        {
+            ProcessVerticesLink link{};
+            EXPECT(dstImpl->AcquireProcessVerticesLink(link));
+            EXPECT(link.srcVb == srcImpl);
+            if (link.srcVb) link.srcVb->Release();
+
+            void* writablePtr = nullptr;
+            EXPECT(dstVb->Lock(kDDLOCK_WRITEONLY, &writablePtr, nullptr) == kD3D_OK && writablePtr != nullptr);
+            ProcessVerticesLink staleLink{};
+            EXPECT(!dstImpl->AcquireProcessVerticesLink(staleLink));
+
+            const uint64_t genBeforeUnlock = dstImpl->GetDirtyGeneration();
+            EXPECT(dstVb->Unlock() == kD3D_OK);
+            EXPECT(dstImpl->GetDirtyGeneration() == genBeforeUnlock + 1u);
+
+            // Same-thread ProcessVertices while src is locked READONLY succeeds cleanly.
+            void* srcRo = nullptr;
+            EXPECT(srcVb->Lock(kDDLOCK_READONLY, &srcRo, nullptr) == kD3D_OK);
+            EXPECT(dstVb->ProcessVertices(kD3DVOP_TRANSFORM, 0u, 3u, srcVb, 0u, &dev, 0u) == kD3D_OK);
+            EXPECT(srcVb->Unlock() == kD3D_OK);
+        }
+
+        // (c) Cross-thread Lock and ProcessVertices contention must STILL return D3DERR_VERTEXBUFFERLOCKED.
+        {
+            void* heldDst = nullptr;
+            EXPECT(dstVb->Lock(kDDLOCK_READONLY | kDDLOCK_WAIT, &heldDst, nullptr) == kD3D_OK);
+
+            HRESULT otherLockWrite = kD3D_OK;
+            HRESULT otherLockRead = kD3D_OK;
+            HRESULT otherPvDstLocked = kD3D_OK;
+            std::thread worker1([&]() {
+                void* p = nullptr;
+                otherLockWrite = dstVb->Lock(kDDLOCK_WRITEONLY, &p, nullptr);
+                otherLockRead = dstVb->Lock(kDDLOCK_READONLY, &p, nullptr);
+                otherPvDstLocked = dstVb->ProcessVertices(kD3DVOP_TRANSFORM, 0u, 3u, srcVb, 0u, &dev, 0u);
+            });
+            worker1.join();
+
+            EXPECT(otherLockWrite == kD3DERR_VERTEXBUFFERLOCKED);
+            EXPECT(otherLockRead == kD3DERR_VERTEXBUFFERLOCKED);
+            EXPECT(otherPvDstLocked == kD3DERR_VERTEXBUFFERLOCKED);
+            EXPECT(dstVb->Unlock() == kD3D_OK);
+
+            // Cross-thread ProcessVertices with src locked on another thread returns D3DERR_VERTEXBUFFERLOCKED.
+            void* heldSrc = nullptr;
+            EXPECT(srcVb->Lock(kDDLOCK_WRITEONLY, &heldSrc, nullptr) == kD3D_OK);
+            HRESULT otherPvSrcLocked = kD3D_OK;
+            std::thread worker2([&]() {
+                otherPvSrcLocked = dstVb->ProcessVertices(kD3DVOP_TRANSFORM, 0u, 3u, srcVb, 0u, &dev, 0u);
+            });
+            worker2.join();
+            EXPECT(otherPvSrcLocked == kD3DERR_VERTEXBUFFERLOCKED);
+
+            // Cross-thread Lock(DDLOCK_WAIT) waits until main thread unlocks srcVb, then succeeds.
+            std::atomic<bool> workerStarted{false};
+            std::atomic<bool> workerAcquired{false};
+            HRESULT waitLockHr = E_FAIL;
+            std::thread worker3([&]() {
+                workerStarted.store(true, std::memory_order_release);
+                void* p = nullptr;
+                waitLockHr = srcVb->Lock(kDDLOCK_WAIT | kDDLOCK_WRITEONLY, &p, nullptr);
+                if (waitLockHr == kD3D_OK) {
+                    workerAcquired.store(true, std::memory_order_release);
+                    srcVb->Unlock();
+                }
+            });
+            while (!workerStarted.load(std::memory_order_acquire)) {
+                Sleep(1);
+            }
+            Sleep(15);
+            EXPECT(!workerAcquired.load(std::memory_order_acquire));
+            EXPECT(srcVb->Unlock() == kD3D_OK);
+            worker3.join();
+            EXPECT(waitLockHr == kD3D_OK && workerAcquired.load(std::memory_order_acquire));
+        }
+    }
+
+    if (dstVb) dstVb->Release();
+    if (srcVb) srcVb->Release();
+    d3d->Release();
+    dd7->Release();
+    EXPECT(Dx7VertexBuffer::GetLiveVertexBufferCount() == baselineVb);
+}
+
+// ---------------------------------------------------------------------------
+// S2-15 Bug 2: 24-bit RGB888 / BGR888 BMP Staging Surfaces, Generic 16/24/32
+// Bitmasks, Mask-Aware SoftwareBlt, Invalid Format Logging & WARP GPU Upload
+// ---------------------------------------------------------------------------
+
+void TestS215Rgb24AndGenericBitmaskSurfaces() {
+    using namespace bw::dx7;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    // 1. Format metadata & pitch alignment checks for 24-bit RGB888 / BGR888 and generic RGB bitmasks.
+    {
+        const DDPIXELFORMAT pfRgb24 = MakePixelFormat(PixelFormat::R8G8B8);
+        const DDPIXELFORMAT pfBgr24 = MakePixelFormat(PixelFormat::B8G8R8);
+        EXPECT(IdentifyPixelFormat(pfRgb24) == PixelFormat::R8G8B8);
+        EXPECT(IdentifyPixelFormat(pfBgr24) == PixelFormat::B8G8R8);
+        EXPECT(PixelFormatBytesPerPixel(PixelFormat::R8G8B8) == 3u);
+        EXPECT(PixelFormatBytesPerPixel(PixelFormat::B8G8R8) == 3u);
+        EXPECT(PixelFormatBitCount(PixelFormat::R8G8B8) == 24u);
+        EXPECT(PixelFormatBitCount(PixelFormat::B8G8R8) == 24u);
+        EXPECT(!HasAlphaChannel(PixelFormat::R8G8B8));
+        EXPECT(!HasAlphaChannel(PixelFormat::B8G8R8));
+        EXPECT(PixelFormatToDxgi(PixelFormat::R8G8B8) != DXGI_FORMAT_UNKNOWN);
+        EXPECT(PixelFormatToDxgi(PixelFormat::B8G8R8) != DXGI_FORMAT_UNKNOWN);
+        EXPECT(PixelFormatColorKeyMask(PixelFormat::R8G8B8, pfRgb24) == 0x00FFFFFFu);
+        EXPECT(PixelFormatColorKeyMask(PixelFormat::B8G8R8, pfBgr24) == 0x00FFFFFFu);
+        EXPECT(ComputeAlignedPitch(3u, PixelFormat::R8G8B8) == 12u); // 3*3=9 -> 4-byte aligned 12
+        EXPECT(ComputeAlignedPitch(4u, PixelFormat::R8G8B8) == 12u); // exact 12 bytes, zero padding
+
+        // Generic 16-bit (B5G6R5), 24-bit (G8R8B8), and 32-bit (A8B8G8R8 vs B8G8R8A8).
+        DDPIXELFORMAT pfB5G6R5{};
+        pfB5G6R5.dwSize = sizeof(DDPIXELFORMAT);
+        pfB5G6R5.dwFlags = kDDPF_RGB;
+        pfB5G6R5.dwRGBBitCount = 16u;
+        pfB5G6R5.dwRBitMask = 0x0000001Fu;
+        pfB5G6R5.dwGBitMask = 0x000007E0u;
+        pfB5G6R5.dwBBitMask = 0x0000F800u;
+        EXPECT(IdentifyPixelFormat(pfB5G6R5) == PixelFormat::GenericRgb16);
+        EXPECT(!HasAlphaChannel(PixelFormat::GenericRgb16, pfB5G6R5));
+
+        DDPIXELFORMAT pfAbgr32{};
+        pfAbgr32.dwSize = sizeof(DDPIXELFORMAT);
+        pfAbgr32.dwFlags = kDDPF_RGB | kDDPF_ALPHAPIXELS;
+        pfAbgr32.dwRGBBitCount = 32u;
+        pfAbgr32.dwRBitMask = 0x000000FFu;
+        pfAbgr32.dwGBitMask = 0x0000FF00u;
+        pfAbgr32.dwBBitMask = 0x00FF0000u;
+        pfAbgr32.dwRGBAlphaBitMask = 0xFF000000u;
+        EXPECT(IdentifyPixelFormat(pfAbgr32) == PixelFormat::GenericRgb32);
+        EXPECT(HasAlphaChannel(PixelFormat::GenericRgb32, pfAbgr32));
+
+        DDPIXELFORMAT pfBgra32{};
+        pfBgra32.dwSize = sizeof(DDPIXELFORMAT);
+        pfBgra32.dwFlags = kDDPF_RGB | kDDPF_ALPHAPIXELS;
+        pfBgra32.dwRGBBitCount = 32u;
+        pfBgra32.dwRBitMask = 0x0000FF00u;
+        pfBgra32.dwGBitMask = 0x00FF0000u;
+        pfBgra32.dwBBitMask = 0xFF000000u;
+        pfBgra32.dwRGBAlphaBitMask = 0x000000FFu;
+        EXPECT(IdentifyPixelFormat(pfBgra32) == PixelFormat::GenericRgb32);
+
+        // CRITICAL: SoftwareBlt between two GenericRgb32 buffers with DIFFERENT channel masks
+        // must NOT take the raw memcpy fast path!
+        uint32_t srcPx = 0x80332211u; // ABGR32: R=0x11, G=0x22, B=0x33, A=0x80
+        uint32_t dstPx = 0u;
+        ConstSurfaceBufferView srcView{&srcPx, 1u, 1u, 4u, PixelFormat::GenericRgb32, pfAbgr32};
+        SurfaceBufferView dstView{&dstPx, 1u, 1u, 4u, PixelFormat::GenericRgb32, pfBgra32};
+        SoftwareBltParams blt{};
+        blt.dstRect = {0, 0, 1, 1};
+        blt.srcRect = {0, 0, 1, 1};
+        EXPECT(SoftwareBlt(dstView, srcView, blt));
+        // BGRA32 expected: B=0x33<<24, G=0x22<<16, R=0x11<<8, A=0x80 -> 0x33221180.
+        EXPECT(dstPx == 0x33221180u);
+
+        // Invalid pixel formats (overlapping masks, non-contiguous masks, zero masks) must fail.
+        DDPIXELFORMAT badOverlap = pfRgb24;
+        badOverlap.dwGBitMask = 0x0001FF00u;
+        EXPECT(IdentifyPixelFormat(badOverlap) == PixelFormat::Unknown);
+
+        DDPIXELFORMAT badDisjoint = pfRgb24;
+        badDisjoint.dwRBitMask = 0x00A00000u;
+        EXPECT(IdentifyPixelFormat(badDisjoint) == PixelFormat::Unknown);
+
+        DDPIXELFORMAT badZero{};
+        badZero.dwSize = sizeof(DDPIXELFORMAT);
+        badZero.dwFlags = kDDPF_RGB;
+        badZero.dwRGBBitCount = 24u;
+        EXPECT(IdentifyPixelFormat(badZero) == PixelFormat::Unknown);
+    }
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.debugLayer = false;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+
+    // 2. Odd-width (3x3) 24-bit R8G8B8 and B8G8R8 SYSTEMMEMORY staging surfaces + Lock/Unlock
+    // writing exact raw bytes + Blt into 16-bit and 32-bit GPU textures (non-black crates/vehicles).
+    const Rgba8 kGrid3x3[9] = {
+        {255,   0,   0, 255}, // (0,0) red
+        {  0, 255,   0, 255}, // (1,0) green
+        {  0,   0, 255, 255}, // (2,0) blue
+        {255, 255,   0, 255}, // (0,1) yellow
+        {  0, 255, 255, 255}, // (1,1) cyan
+        {255,   0, 255, 255}, // (2,1) magenta
+        {184, 124,  56, 255}, // (0,2) crate wood brown
+        { 88, 112,  48, 255}, // (1,2) military olive
+        {255, 255, 255, 255}, // (2,2) white
+    };
+
+    auto createSurf = [&](DWORD w, DWORD h, DWORD caps, const DDPIXELFORMAT& pf) -> IDirectDrawSurface7* {
+        DDSURFACEDESC2 desc{};
+        desc.dwSize = sizeof(desc);
+        desc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        desc.dwWidth = w;
+        desc.dwHeight = h;
+        desc.ddsCaps.dwCaps = caps;
+        desc.ddpfPixelFormat = pf;
+        IDirectDrawSurface7* s = nullptr;
+        const HRESULT hr = dd7->CreateSurface(&desc, &s, nullptr);
+        EXPECT(hr == kDD_OK && s != nullptr);
+        return s;
+    };
+
+    IDirectDrawSurface7* stageRgb24 = createSurf(
+        3u, 3u, kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_SYSTEMMEMORY, MakePixelFormat(PixelFormat::R8G8B8));
+    IDirectDrawSurface7* stageBgr24 = createSurf(
+        3u, 3u, kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_SYSTEMMEMORY, MakePixelFormat(PixelFormat::B8G8R8));
+
+    if (stageRgb24 && stageBgr24) {
+        // Populate R8G8B8 with exact little-endian B,G,R bytes (Windows 24-bit BMP layout).
+        {
+            DDSURFACEDESC2 ld{};
+            ld.dwSize = sizeof(ld);
+            EXPECT(stageRgb24->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+            EXPECT(ld.lPitch == 12); // 3 * 3 = 9 aligned up to 12 bytes
+            auto* base = static_cast<uint8_t*>(ld.lpSurface);
+            for (uint32_t y = 0; y < 3u; ++y) {
+                uint8_t* row = base + static_cast<size_t>(y) * static_cast<size_t>(ld.lPitch);
+                for (uint32_t x = 0; x < 3u; ++x) {
+                    const Rgba8& c = kGrid3x3[y * 3u + x];
+                    row[x * 3u + 0u] = c.b;
+                    row[x * 3u + 1u] = c.g;
+                    row[x * 3u + 2u] = c.r;
+                }
+            }
+            EXPECT(stageRgb24->Unlock(nullptr) == kDD_OK);
+        }
+
+        // Populate B8G8R8 with exact little-endian R,G,B bytes.
+        {
+            DDSURFACEDESC2 ld{};
+            ld.dwSize = sizeof(ld);
+            EXPECT(stageBgr24->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+            EXPECT(ld.lPitch == 12);
+            auto* base = static_cast<uint8_t*>(ld.lpSurface);
+            for (uint32_t y = 0; y < 3u; ++y) {
+                uint8_t* row = base + static_cast<size_t>(y) * static_cast<size_t>(ld.lPitch);
+                for (uint32_t x = 0; x < 3u; ++x) {
+                    const Rgba8& c = kGrid3x3[y * 3u + x];
+                    row[x * 3u + 0u] = c.r;
+                    row[x * 3u + 1u] = c.g;
+                    row[x * 3u + 2u] = c.b;
+                }
+            }
+            EXPECT(stageBgr24->Unlock(nullptr) == kDD_OK);
+        }
+
+        // Verify direct CopyPixelsAsRgba8 on both 24-bit staging surfaces.
+        for (IDirectDrawSurface7* srcSurf : {stageRgb24, stageBgr24}) {
+            std::vector<uint8_t> rgba;
+            uint32_t rw = 0, rh = 0;
+            uint64_t gen = 0;
+            EXPECT(Dx7Surface::FromInterface(srcSurf)->CopyPixelsAsRgba8(rgba, rw, rh, gen));
+            EXPECT(rw == 3u && rh == 3u);
+            for (uint32_t i = 0; i < 9u; ++i) {
+                EXPECT(rgba[i * 4u + 0u] == kGrid3x3[i].r);
+                EXPECT(rgba[i * 4u + 1u] == kGrid3x3[i].g);
+                EXPECT(rgba[i * 4u + 2u] == kGrid3x3[i].b);
+                EXPECT(rgba[i * 4u + 3u] == 255u);
+            }
+        }
+
+        // Blt 24-bit R8G8B8 staging surface into 16-bit and 32-bit textures and verify RGB channels.
+        const PixelFormat targetFormats[] = {
+            PixelFormat::R5G6B5,
+            PixelFormat::A1R5G5B5,
+            PixelFormat::X8R8G8B8,
+            PixelFormat::A8R8G8B8,
+        };
+        for (PixelFormat dstFmt : targetFormats) {
+            IDirectDrawSurface7* tex = createSurf(3u, 3u, kDDSCAPS_TEXTURE, MakePixelFormat(dstFmt));
+            if (!tex) continue;
+
+            EXPECT(tex->Blt(nullptr, stageRgb24, nullptr, kDDBLT_WAIT, nullptr) == kDD_OK);
+
+            std::vector<uint8_t> rgba;
+            uint32_t rw = 0, rh = 0;
+            uint64_t gen = 0;
+            EXPECT(Dx7Surface::FromInterface(tex)->CopyPixelsAsRgba8(rgba, rw, rh, gen));
+            EXPECT(rw == 3u && rh == 3u);
+
+            const int tol = (dstFmt == PixelFormat::X8R8G8B8 || dstFmt == PixelFormat::A8R8G8B8) ? 0 : 8;
+            for (uint32_t i = 0; i < 9u; ++i) {
+                const uint8_t* px = &rgba[i * 4u];
+                EXPECT(std::abs(static_cast<int>(px[0]) - static_cast<int>(kGrid3x3[i].r)) <= tol);
+                EXPECT(std::abs(static_cast<int>(px[1]) - static_cast<int>(kGrid3x3[i].g)) <= tol);
+                EXPECT(std::abs(static_cast<int>(px[2]) - static_cast<int>(kGrid3x3[i].b)) <= tol);
+                EXPECT(px[3] == 255u);
+            }
+            tex->Release();
+        }
+
+        // 3. ColorKey Blt on 24-bit R8G8B8 (magenta 0x00FF00FF at (2,1) skipped during Blt).
+        {
+            DDCOLORKEY magKey{0x00FF00FFu, 0x00FF00FFu};
+            EXPECT(stageRgb24->SetColorKey(kDDCKEY_SRCBLT, &magKey) == kDD_OK);
+
+            IDirectDrawSurface7* dstCk = createSurf(3u, 3u, kDDSCAPS_TEXTURE, MakePixelFormat(PixelFormat::X8R8G8B8));
+            if (dstCk) {
+                DDBLTFX fillFx{};
+                fillFx.dwSize = sizeof(fillFx);
+                fillFx.dwFillColor = 0x00112233u; // distinct sentinel background
+                EXPECT(dstCk->Blt(nullptr, nullptr, nullptr, kDDBLT_COLORFILL | kDDBLT_WAIT, &fillFx) == kDD_OK);
+                EXPECT(dstCk->Blt(nullptr, stageRgb24, nullptr, kDDBLT_WAIT | kDDBLT_KEYSRC, nullptr) == kDD_OK);
+
+                std::vector<uint8_t> rgba;
+                uint32_t rw = 0, rh = 0;
+                uint64_t gen = 0;
+                EXPECT(Dx7Surface::FromInterface(dstCk)->CopyPixelsAsRgba8(rgba, rw, rh, gen));
+                // (2,1) index 5 was magenta -> must retain sentinel (R=0x11, G=0x22, B=0x33).
+                EXPECT(rgba[5u * 4u + 0u] == 0x11u && rgba[5u * 4u + 1u] == 0x22u && rgba[5u * 4u + 2u] == 0x33u);
+                // (0,2) index 6 crate brown must have been blitted.
+                EXPECT(rgba[6u * 4u + 0u] == 184u && rgba[6u * 4u + 1u] == 124u && rgba[6u * 4u + 2u] == 56u);
+                dstCk->Release();
+            }
+
+            // CopyPixelsAsRgba8 on stageRgb24 itself turns magenta (index 5) alpha -> 0.
+            std::vector<uint8_t> ckRgba;
+            uint32_t rw = 0, rh = 0;
+            uint64_t gen = 0;
+            EXPECT(Dx7Surface::FromInterface(stageRgb24)->CopyPixelsAsRgba8(ckRgba, rw, rh, gen));
+            EXPECT(ckRgba[5u * 4u + 3u] == 0u);
+            EXPECT(ckRgba[6u * 4u + 3u] == 255u);
+        }
+    }
+
+    if (stageRgb24) stageRgb24->Release();
+    if (stageBgr24) stageBgr24->Release();
+
+    // 4. Exact-buffer-end 4x2 (pitch=12, zero padding) 24-bit R8G8B8 + WARP GPU SRV upload & readback.
+    {
+        IDirectDrawSurface7* tex24 = createSurf(
+            4u, 2u, kDDSCAPS_TEXTURE, MakePixelFormat(PixelFormat::R8G8B8));
+        if (tex24) {
+            DDBLTFX fillFx{};
+            fillFx.dwSize = sizeof(fillFx);
+            fillFx.dwFillColor = 0x00DC8C28u; // R=220, G=140, B=40
+            EXPECT(tex24->Blt(nullptr, nullptr, nullptr, kDDBLT_COLORFILL | kDDBLT_WAIT, &fillFx) == kDD_OK);
+
+            // Overwrite last pixel (3,1) at exact end of 24-byte buffer (bytes 21, 22, 23).
+            DDSURFACEDESC2 ld{};
+            ld.dwSize = sizeof(ld);
+            EXPECT(tex24->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+            EXPECT(ld.lPitch == 12);
+            auto* lastRow = static_cast<uint8_t*>(ld.lpSurface) + ld.lPitch;
+            lastRow[9] = 0x99u;  // B
+            lastRow[10] = 0x66u; // G
+            lastRow[11] = 0x33u; // R
+            EXPECT(tex24->Unlock(nullptr) == kDD_OK);
+
+            D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+            EXPECT(backend != nullptr && backend->IsInitialized());
+            if (backend) {
+                Dx7Surface* impl24 = Dx7Surface::FromInterface(tex24);
+                ID3D11ShaderResourceView* srv = backend->SyncSurfaceTexture(impl24);
+                EXPECT(srv != nullptr);
+
+                std::vector<uint8_t> rb;
+                uint32_t rw = 0, rh = 0;
+                EXPECT(backend->ReadbackTexture2D(impl24->GetGpuTexture(), 0u, rb, rw, rh));
+                EXPECT(rw == 4u && rh == 2u);
+                EXPECT(PixelNear(&rb[0], 220, 140, 40, 255));
+                EXPECT(PixelNear(&rb[(1u * rw + 3u) * 4u], 0x33, 0x66, 0x99, 255));
+            }
+            tex24->Release();
+        }
+    }
+
+    // 5. Diagnostic warning logged when CreateSurface returns DDERR_INVALIDPIXELFORMAT (no em dashes).
+    {
+        const auto tmpDir = MakeUniqueTempDir(L"s215_invalid_pf");
+        const auto logPath = tmpDir / L"invalid_pf.log";
+        bw::Logger::Init(logPath.wstring());
+
+        DDSURFACEDESC2 badDesc{};
+        badDesc.dwSize = sizeof(badDesc);
+        badDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        badDesc.dwWidth = 8u;
+        badDesc.dwHeight = 8u;
+        badDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_SYSTEMMEMORY;
+        badDesc.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+        badDesc.ddpfPixelFormat.dwFlags = kDDPF_FOURCC;
+        badDesc.ddpfPixelFormat.dwFourCC = 0x31545844u; // "DXT1"
+
+        IDirectDrawSurface7* badSurf = nullptr;
+        EXPECT(dd7->CreateSurface(&badDesc, &badSurf, nullptr) == kDDERR_INVALIDPIXELFORMAT);
+        EXPECT(badSurf == nullptr);
+
+        bw::Logger::Shutdown();
+        const std::string logText = ReadTextFile(logPath);
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
+
+        EXPECT(logText.find("DDERR_INVALIDPIXELFORMAT") != std::string::npos);
+        EXPECT(logText.find("ddpf.dwSize=32") != std::string::npos);
+        EXPECT(logText.find("dwFourCC=0x31545844") != std::string::npos);
+        EXPECT(logText.find("dwCaps=0x00000840") != std::string::npos);
+        EXPECT(!ContainsEmDash(logText));
+    }
+
+    dd7->Release();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -9343,6 +9872,8 @@ int main() {
     TestRetailSoaAbiBitChecksRenderThreadAndStateBlockRaii();
     TestS211AuditLightingCsmCastersAndNyquistDetail();
     TestS212ConcurrentLoadThreadRttSelfTest();
+    TestS215ParticleDoubleUnlockAndCrossThreadVbContention();
+    TestS215Rgb24AndGenericBitmaskSurfaces();
     TestWindowsSdkDx7AbiCrossCheck();
 
     if (g_failures != 0) {

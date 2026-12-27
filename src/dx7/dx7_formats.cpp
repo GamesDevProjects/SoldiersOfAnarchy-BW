@@ -44,6 +44,122 @@ inline bool IsZ24HighShifted(const DDPIXELFORMAT& pf) noexcept {
     return pf.dwZBitMask == 0xFFFFFF00u;
 }
 
+inline bool IsGenericRgbFormat(PixelFormat fmt) noexcept {
+    return fmt == PixelFormat::GenericRgb16 ||
+           fmt == PixelFormat::GenericRgb24 ||
+           fmt == PixelFormat::GenericRgb32;
+}
+
+struct MaskInfo {
+    uint32_t mask = 0u;
+    uint32_t shift = 0u;
+    uint32_t bits = 0u;
+    uint32_t maxVal = 0u;
+};
+
+inline bool IsContiguousMask(uint32_t mask, uint32_t validBits) noexcept {
+    if (mask == 0u || (mask & ~validBits) != 0u) {
+        return false;
+    }
+    uint32_t m = mask;
+    while ((m & 1u) == 0u) {
+        m >>= 1u;
+    }
+    const uint64_t m64 = static_cast<uint64_t>(m);
+    return (m64 & (m64 + 1ull)) == 0ull;
+}
+
+inline bool AreValidGenericRgbMasks(const DDPIXELFORMAT& pf, uint32_t validBits) noexcept {
+    const uint32_t r = pf.dwRBitMask;
+    const uint32_t g = pf.dwGBitMask;
+    const uint32_t b = pf.dwBBitMask;
+    if (!IsContiguousMask(r, validBits) ||
+        !IsContiguousMask(g, validBits) ||
+        !IsContiguousMask(b, validBits)) {
+        return false;
+    }
+    if ((r & g) != 0u || (r & b) != 0u || (g & b) != 0u) {
+        return false;
+    }
+    const bool hasAlpha = (pf.dwFlags & kDDPF_ALPHAPIXELS) != 0u;
+    if (hasAlpha && pf.dwRGBAlphaBitMask != 0u) {
+        const uint32_t a = pf.dwRGBAlphaBitMask;
+        if (!IsContiguousMask(a, validBits) || (a & (r | g | b)) != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline MaskInfo AnalyzeMask(uint32_t mask) noexcept {
+    MaskInfo info{};
+    if (mask == 0u) {
+        return info;
+    }
+    info.mask = mask;
+    uint32_t m = mask;
+    while ((m & 1u) == 0u) {
+        ++info.shift;
+        m >>= 1u;
+    }
+    while ((m & 1u) != 0u) {
+        ++info.bits;
+        m >>= 1u;
+    }
+    info.maxVal = (info.bits >= 32u) ? 0xFFFFFFFFu : ((1u << info.bits) - 1u);
+    return info;
+}
+
+inline uint8_t ExtractChannel8(uint32_t rawPixel, const MaskInfo& info) noexcept {
+    if (info.bits == 0u || info.maxVal == 0u) {
+        return 0u;
+    }
+    const uint32_t v = (rawPixel & info.mask) >> info.shift;
+    if (info.bits == 8u) {
+        return static_cast<uint8_t>(v);
+    }
+    return static_cast<uint8_t>(
+        (static_cast<uint64_t>(v) * 255ull + (static_cast<uint64_t>(info.maxVal) / 2ull)) /
+        static_cast<uint64_t>(info.maxVal)
+    );
+}
+
+inline uint32_t PackChannel8(uint8_t value, const MaskInfo& info) noexcept {
+    if (info.bits == 0u || info.maxVal == 0u) {
+        return 0u;
+    }
+    if (info.bits == 8u) {
+        return static_cast<uint32_t>(value) << info.shift;
+    }
+    const uint64_t quantized =
+        (static_cast<uint64_t>(value) * static_cast<uint64_t>(info.maxVal) + 127ull) / 255ull;
+    return (static_cast<uint32_t>(quantized) << info.shift) & info.mask;
+}
+
+inline bool AreFormatsIdentical(
+    PixelFormat dstFmt,
+    const DDPIXELFORMAT& dstPf,
+    PixelFormat srcFmt,
+    const DDPIXELFORMAT& srcPf
+) noexcept {
+    if (dstFmt != srcFmt) {
+        return false;
+    }
+    if (IsDepthFormat(dstFmt)) {
+        return dstPf.dwZBitMask == srcPf.dwZBitMask;
+    }
+    if (IsGenericRgbFormat(dstFmt)) {
+        const uint32_t dstAlphaMask = ((dstPf.dwFlags & kDDPF_ALPHAPIXELS) != 0u) ? dstPf.dwRGBAlphaBitMask : 0u;
+        const uint32_t srcAlphaMask = ((srcPf.dwFlags & kDDPF_ALPHAPIXELS) != 0u) ? srcPf.dwRGBAlphaBitMask : 0u;
+        return dstPf.dwRGBBitCount == srcPf.dwRGBBitCount &&
+               dstPf.dwRBitMask == srcPf.dwRBitMask &&
+               dstPf.dwGBitMask == srcPf.dwGBitMask &&
+               dstPf.dwBBitMask == srcPf.dwBBitMask &&
+               dstAlphaMask == srcAlphaMask;
+    }
+    return true;
+}
+
 bool ValidateRect(const RECT& rc, uint32_t width, uint32_t height) noexcept {
     return rc.left >= 0 && rc.top >= 0 &&
            rc.left < rc.right && rc.top < rc.bottom &&
@@ -82,25 +198,46 @@ PixelFormat IdentifyPixelFormat(const DDPIXELFORMAT& pf) noexcept {
         return PixelFormat::Unknown;
     }
 
-    if ((pf.dwFlags & kDDPF_RGB) == 0) {
+    if ((pf.dwFlags & kDDPF_RGB) == 0 || (pf.dwFlags & (kDDPF_FOURCC | kDDPF_PALETTEINDEXED8)) != 0) {
         return PixelFormat::Unknown;
     }
 
     const bool hasAlphaFlag = (pf.dwFlags & kDDPF_ALPHAPIXELS) != 0;
 
     if (pf.dwRGBBitCount == 16u) {
-        if (pf.dwRBitMask == 0x0000F800u && pf.dwGBitMask == 0x000007E0u && pf.dwBBitMask == 0x0000001Fu) {
+        if (pf.dwRBitMask == 0x0000F800u && pf.dwGBitMask == 0x000007E0u && pf.dwBBitMask == 0x0000001Fu &&
+            (!hasAlphaFlag || pf.dwRGBAlphaBitMask == 0u)) {
             return PixelFormat::R5G6B5;
         }
         if (pf.dwRBitMask == 0x00007C00u && pf.dwGBitMask == 0x000003E0u && pf.dwBBitMask == 0x0000001Fu) {
             if (hasAlphaFlag && pf.dwRGBAlphaBitMask == 0x00008000u) {
                 return PixelFormat::A1R5G5B5;
             }
-            return PixelFormat::X1R5G5B5;
+            if (!hasAlphaFlag || pf.dwRGBAlphaBitMask == 0u) {
+                return PixelFormat::X1R5G5B5;
+            }
         }
         if (pf.dwRBitMask == 0x00000F00u && pf.dwGBitMask == 0x000000F0u && pf.dwBBitMask == 0x0000000Fu &&
             hasAlphaFlag && pf.dwRGBAlphaBitMask == 0x0000F000u) {
             return PixelFormat::A4R4G4B4;
+        }
+        if (AreValidGenericRgbMasks(pf, 0x0000FFFFu)) {
+            return PixelFormat::GenericRgb16;
+        }
+        return PixelFormat::Unknown;
+    }
+
+    if (pf.dwRGBBitCount == 24u) {
+        if (!hasAlphaFlag || pf.dwRGBAlphaBitMask == 0u) {
+            if (pf.dwRBitMask == 0x00FF0000u && pf.dwGBitMask == 0x0000FF00u && pf.dwBBitMask == 0x000000FFu) {
+                return PixelFormat::R8G8B8;
+            }
+            if (pf.dwRBitMask == 0x000000FFu && pf.dwGBitMask == 0x0000FF00u && pf.dwBBitMask == 0x00FF0000u) {
+                return PixelFormat::B8G8R8;
+            }
+        }
+        if (AreValidGenericRgbMasks(pf, 0x00FFFFFFu)) {
+            return PixelFormat::GenericRgb24;
         }
         return PixelFormat::Unknown;
     }
@@ -110,7 +247,12 @@ PixelFormat IdentifyPixelFormat(const DDPIXELFORMAT& pf) noexcept {
             if (hasAlphaFlag && pf.dwRGBAlphaBitMask == 0xFF000000u) {
                 return PixelFormat::A8R8G8B8;
             }
-            return PixelFormat::X8R8G8B8;
+            if (!hasAlphaFlag || pf.dwRGBAlphaBitMask == 0u) {
+                return PixelFormat::X8R8G8B8;
+            }
+        }
+        if (AreValidGenericRgbMasks(pf, 0xFFFFFFFFu)) {
+            return PixelFormat::GenericRgb32;
         }
         return PixelFormat::Unknown;
     }
@@ -155,6 +297,22 @@ DDPIXELFORMAT MakePixelFormat(PixelFormat fmt) noexcept {
             pf.dwBBitMask = 0x0000000Fu;
             pf.dwRGBAlphaBitMask = 0x0000F000u;
             break;
+        case PixelFormat::R8G8B8:
+            pf.dwFlags = kDDPF_RGB;
+            pf.dwRGBBitCount = 24u;
+            pf.dwRBitMask = 0x00FF0000u;
+            pf.dwGBitMask = 0x0000FF00u;
+            pf.dwBBitMask = 0x000000FFu;
+            pf.dwRGBAlphaBitMask = 0x00000000u;
+            break;
+        case PixelFormat::B8G8R8:
+            pf.dwFlags = kDDPF_RGB;
+            pf.dwRGBBitCount = 24u;
+            pf.dwRBitMask = 0x000000FFu;
+            pf.dwGBitMask = 0x0000FF00u;
+            pf.dwBBitMask = 0x00FF0000u;
+            pf.dwRGBAlphaBitMask = 0x00000000u;
+            break;
         case PixelFormat::X8R8G8B8:
             pf.dwFlags = kDDPF_RGB;
             pf.dwRGBBitCount = 32u;
@@ -170,6 +328,18 @@ DDPIXELFORMAT MakePixelFormat(PixelFormat fmt) noexcept {
             pf.dwGBitMask = 0x0000FF00u;
             pf.dwBBitMask = 0x000000FFu;
             pf.dwRGBAlphaBitMask = 0xFF000000u;
+            break;
+        case PixelFormat::GenericRgb16:
+            pf.dwFlags = kDDPF_RGB;
+            pf.dwRGBBitCount = 16u;
+            break;
+        case PixelFormat::GenericRgb24:
+            pf.dwFlags = kDDPF_RGB;
+            pf.dwRGBBitCount = 24u;
+            break;
+        case PixelFormat::GenericRgb32:
+            pf.dwFlags = kDDPF_RGB;
+            pf.dwRGBBitCount = 32u;
             break;
         case PixelFormat::Z16:
             pf.dwFlags = kDDPF_ZBUFFER;
@@ -204,12 +374,17 @@ uint32_t PixelFormatBytesPerPixel(PixelFormat fmt) noexcept {
         case PixelFormat::X1R5G5B5:
         case PixelFormat::A1R5G5B5:
         case PixelFormat::A4R4G4B4:
+        case PixelFormat::GenericRgb16:
         case PixelFormat::Z16:
             return 2u;
+        case PixelFormat::R8G8B8:
+        case PixelFormat::B8G8R8:
+        case PixelFormat::GenericRgb24:
         case PixelFormat::Z24:
             return 3u;
         case PixelFormat::X8R8G8B8:
         case PixelFormat::A8R8G8B8:
+        case PixelFormat::GenericRgb32:
         case PixelFormat::Z24X8:
         case PixelFormat::Z32:
             return 4u;
@@ -241,14 +416,28 @@ bool HasAlphaChannel(PixelFormat fmt) noexcept {
            fmt == PixelFormat::A8R8G8B8;
 }
 
+bool HasAlphaChannel(PixelFormat fmt, const DDPIXELFORMAT& pf) noexcept {
+    if (IsGenericRgbFormat(fmt)) {
+        return (pf.dwFlags & kDDPF_ALPHAPIXELS) != 0u && pf.dwRGBAlphaBitMask != 0u;
+    }
+    return HasAlphaChannel(fmt);
+}
+
 DXGI_FORMAT PixelFormatToDxgi(PixelFormat fmt) noexcept {
     switch (fmt) {
         case PixelFormat::R5G6B5:
         case PixelFormat::X1R5G5B5:
         case PixelFormat::A1R5G5B5:
         case PixelFormat::A4R4G4B4:
+        case PixelFormat::R8G8B8:
+        case PixelFormat::B8G8R8:
         case PixelFormat::X8R8G8B8:
         case PixelFormat::A8R8G8B8:
+        case PixelFormat::GenericRgb16:
+        case PixelFormat::GenericRgb24:
+        case PixelFormat::GenericRgb32:
+            // All color formats upload via ConvertToRgba8 into DXGI_FORMAT_R8G8B8A8_UNORM
+            // (matching D3D11Backend::SyncSurfaceTexture).
             return DXGI_FORMAT_R8G8B8A8_UNORM;
         case PixelFormat::Z16:
             return DXGI_FORMAT_D16_UNORM;
@@ -272,9 +461,17 @@ uint32_t PixelFormatColorKeyMask(PixelFormat fmt, const DDPIXELFORMAT& pf) noexc
             return 0x00007FFFu;
         case PixelFormat::A4R4G4B4:
             return 0x00000FFFu;
+        case PixelFormat::R8G8B8:
+        case PixelFormat::B8G8R8:
         case PixelFormat::X8R8G8B8:
         case PixelFormat::A8R8G8B8:
             return 0x00FFFFFFu;
+        case PixelFormat::GenericRgb16:
+            return (pf.dwRBitMask | pf.dwGBitMask | pf.dwBBitMask) & 0x0000FFFFu;
+        case PixelFormat::GenericRgb24:
+            return (pf.dwRBitMask | pf.dwGBitMask | pf.dwBBitMask) & 0x00FFFFFFu;
+        case PixelFormat::GenericRgb32:
+            return pf.dwRBitMask | pf.dwGBitMask | pf.dwBBitMask;
         case PixelFormat::Z16:
             return 0x0000FFFFu;
         case PixelFormat::Z24:
@@ -295,12 +492,17 @@ uint32_t ReadRawPixel(const uint8_t* row, uint32_t x, PixelFormat fmt) noexcept 
         case PixelFormat::X1R5G5B5:
         case PixelFormat::A1R5G5B5:
         case PixelFormat::A4R4G4B4:
+        case PixelFormat::GenericRgb16:
         case PixelFormat::Z16: {
             uint16_t v = 0;
             std::memcpy(&v, row + static_cast<size_t>(x) * 2u, sizeof(v));
             return v;
         }
+        case PixelFormat::R8G8B8:
+        case PixelFormat::B8G8R8:
+        case PixelFormat::GenericRgb24:
         case PixelFormat::Z24: {
+            // Exact 3-byte little-endian load (never reads a 4th byte past end of row/buffer).
             const uint8_t* p = row + static_cast<size_t>(x) * 3u;
             return static_cast<uint32_t>(p[0]) |
                    (static_cast<uint32_t>(p[1]) << 8) |
@@ -308,6 +510,7 @@ uint32_t ReadRawPixel(const uint8_t* row, uint32_t x, PixelFormat fmt) noexcept 
         }
         case PixelFormat::X8R8G8B8:
         case PixelFormat::A8R8G8B8:
+        case PixelFormat::GenericRgb32:
         case PixelFormat::Z24X8:
         case PixelFormat::Z32: {
             uint32_t v = 0;
@@ -326,12 +529,17 @@ void WriteRawPixel(uint8_t* row, uint32_t x, PixelFormat fmt, uint32_t raw) noex
         case PixelFormat::X1R5G5B5:
         case PixelFormat::A1R5G5B5:
         case PixelFormat::A4R4G4B4:
+        case PixelFormat::GenericRgb16:
         case PixelFormat::Z16: {
             const uint16_t v = static_cast<uint16_t>(raw & 0xFFFFu);
             std::memcpy(row + static_cast<size_t>(x) * 2u, &v, sizeof(v));
             break;
         }
+        case PixelFormat::R8G8B8:
+        case PixelFormat::B8G8R8:
+        case PixelFormat::GenericRgb24:
         case PixelFormat::Z24: {
+            // Exact 3-byte little-endian store (never writes a 4th byte past end of row/buffer).
             uint8_t* p = row + static_cast<size_t>(x) * 3u;
             p[0] = static_cast<uint8_t>(raw & 0xFFu);
             p[1] = static_cast<uint8_t>((raw >> 8) & 0xFFu);
@@ -340,6 +548,7 @@ void WriteRawPixel(uint8_t* row, uint32_t x, PixelFormat fmt, uint32_t raw) noex
         }
         case PixelFormat::X8R8G8B8:
         case PixelFormat::A8R8G8B8:
+        case PixelFormat::GenericRgb32:
         case PixelFormat::Z24X8:
         case PixelFormat::Z32: {
             std::memcpy(row + static_cast<size_t>(x) * 4u, &raw, sizeof(raw));
@@ -464,6 +673,18 @@ Rgba8 RawPixelToRgba8(uint32_t rawPixel, PixelFormat fmt, const DDPIXELFORMAT& p
             out.g = Expand4To8((rawPixel >> 4) & 0xFu);
             out.b = Expand4To8(rawPixel & 0xFu);
             break;
+        case PixelFormat::R8G8B8:
+            out.r = static_cast<uint8_t>((rawPixel >> 16) & 0xFFu);
+            out.g = static_cast<uint8_t>((rawPixel >> 8) & 0xFFu);
+            out.b = static_cast<uint8_t>(rawPixel & 0xFFu);
+            out.a = 255u;
+            break;
+        case PixelFormat::B8G8R8:
+            out.r = static_cast<uint8_t>(rawPixel & 0xFFu);
+            out.g = static_cast<uint8_t>((rawPixel >> 8) & 0xFFu);
+            out.b = static_cast<uint8_t>((rawPixel >> 16) & 0xFFu);
+            out.a = 255u;
+            break;
         case PixelFormat::X8R8G8B8:
             out.r = static_cast<uint8_t>((rawPixel >> 16) & 0xFFu);
             out.g = static_cast<uint8_t>((rawPixel >> 8) & 0xFFu);
@@ -475,6 +696,18 @@ Rgba8 RawPixelToRgba8(uint32_t rawPixel, PixelFormat fmt, const DDPIXELFORMAT& p
             out.r = static_cast<uint8_t>((rawPixel >> 16) & 0xFFu);
             out.g = static_cast<uint8_t>((rawPixel >> 8) & 0xFFu);
             out.b = static_cast<uint8_t>(rawPixel & 0xFFu);
+            break;
+        case PixelFormat::GenericRgb16:
+        case PixelFormat::GenericRgb24:
+        case PixelFormat::GenericRgb32:
+            out.r = ExtractChannel8(rawPixel, AnalyzeMask(pf.dwRBitMask));
+            out.g = ExtractChannel8(rawPixel, AnalyzeMask(pf.dwGBitMask));
+            out.b = ExtractChannel8(rawPixel, AnalyzeMask(pf.dwBBitMask));
+            if ((pf.dwFlags & kDDPF_ALPHAPIXELS) != 0u && pf.dwRGBAlphaBitMask != 0u) {
+                out.a = ExtractChannel8(rawPixel, AnalyzeMask(pf.dwRGBAlphaBitMask));
+            } else {
+                out.a = 255u;
+            }
             break;
         case PixelFormat::Z16: {
             const uint32_t z16 = rawPixel & 0xFFFFu;
@@ -531,6 +764,14 @@ uint32_t Rgba8ToRawPixel(Rgba8 px, PixelFormat fmt, const DDPIXELFORMAT& pf) noe
                    (Quantize8To4(px.r) << 8) |
                    (Quantize8To4(px.g) << 4) |
                    Quantize8To4(px.b);
+        case PixelFormat::R8G8B8:
+            return (static_cast<uint32_t>(px.r) << 16) |
+                   (static_cast<uint32_t>(px.g) << 8) |
+                   static_cast<uint32_t>(px.b);
+        case PixelFormat::B8G8R8:
+            return (static_cast<uint32_t>(px.b) << 16) |
+                   (static_cast<uint32_t>(px.g) << 8) |
+                   static_cast<uint32_t>(px.r);
         case PixelFormat::X8R8G8B8:
             return (static_cast<uint32_t>(px.r) << 16) |
                    (static_cast<uint32_t>(px.g) << 8) |
@@ -540,6 +781,17 @@ uint32_t Rgba8ToRawPixel(Rgba8 px, PixelFormat fmt, const DDPIXELFORMAT& pf) noe
                    (static_cast<uint32_t>(px.r) << 16) |
                    (static_cast<uint32_t>(px.g) << 8) |
                    static_cast<uint32_t>(px.b);
+        case PixelFormat::GenericRgb16:
+        case PixelFormat::GenericRgb24:
+        case PixelFormat::GenericRgb32: {
+            uint32_t raw = PackChannel8(px.r, AnalyzeMask(pf.dwRBitMask)) |
+                           PackChannel8(px.g, AnalyzeMask(pf.dwGBitMask)) |
+                           PackChannel8(px.b, AnalyzeMask(pf.dwBBitMask));
+            if ((pf.dwFlags & kDDPF_ALPHAPIXELS) != 0u && pf.dwRGBAlphaBitMask != 0u) {
+                raw |= PackChannel8(px.a, AnalyzeMask(pf.dwRGBAlphaBitMask));
+            }
+            return raw;
+        }
         case PixelFormat::Z16: {
             const uint32_t v = px.r;
             return (v << 8) | v;
@@ -675,8 +927,7 @@ bool SoftwareBlt(const SurfaceBufferView& dst, const ConstSurfaceBufferView& src
     auto* dstBase = static_cast<uint8_t*>(dst.data);
     const auto* srcBase = static_cast<const uint8_t*>(src.data);
 
-    const bool sameFormat = (dst.format == src.format) &&
-        (!IsDepthFormat(dst.format) || dst.ddpf.dwZBitMask == src.ddpf.dwZBitMask);
+    const bool sameFormat = AreFormatsIdentical(dst.format, dst.ddpf, src.format, src.ddpf);
     const bool sameSize = (dstW == srcW) && (dstH == srcH);
     const bool bothDepth = IsDepthFormat(dst.format) && IsDepthFormat(src.format);
 

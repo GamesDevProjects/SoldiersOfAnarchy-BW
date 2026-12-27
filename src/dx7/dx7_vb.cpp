@@ -316,16 +316,24 @@ HRESULT STDMETHODCALLTYPE Dx7VertexBuffer::Lock(DWORD dwFlags, LPVOID* lplpData,
     Dx7VertexBuffer* oldPvSrc = nullptr;
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (locked_) {
-            if (!waitFlag || lockOwnerThreadId_ == tid) {
+        if (locked_ && lockOwnerThreadId_ != tid) {
+            if (!waitFlag) {
                 return kD3DERR_VERTEXBUFFERLOCKED;
             }
-            lockCv_.wait(lock, [this]() { return !locked_; });
+            lockCv_.wait(lock, [this, tid]() { return !locked_ || lockOwnerThreadId_ == tid; });
         }
 
-        locked_ = true;
-        lockReadOnly_ = readOnly;
-        lockOwnerThreadId_ = tid;
+        if (locked_ && lockOwnerThreadId_ == tid) {
+            // Same-thread re-entrant Lock (matches retail D3D7 CPU-backed VB behavior,
+            // e.g. CDXFXParticleSystem::Render leaving dst locked READONLY across frames).
+            if (!readOnly) {
+                lockReadOnly_ = false;
+            }
+        } else {
+            locked_ = true;
+            lockReadOnly_ = readOnly;
+            lockOwnerThreadId_ = tid;
+        }
 
         // Direct CPU mutation invalidates any previously recorded ProcessVertices source link.
         if (!readOnly && hasPvLink_) {
@@ -350,7 +358,9 @@ HRESULT STDMETHODCALLTYPE Dx7VertexBuffer::Unlock() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!locked_) {
-            return kD3DERR_VERTEXBUFFERUNLOCKFAILED;
+            // Idempotent no-op when already unlocked (retail CDXFXParticleSystem::Render
+            // at 0x650AF0 mistakenly unlocks src twice instead of unlocking dst).
+            return kD3D_OK;
         }
         const bool wasWritable = !lockReadOnly_;
         locked_ = false;
@@ -532,14 +542,19 @@ HRESULT STDMETHODCALLTYPE Dx7VertexBuffer::ProcessVertices(
     }
 
     // Step 2: Snapshot source vertices under src->mutex_ only (never nest two VB mutexes).
+    // Allow reading when locked by the SAME thread (matching CopyVerticesSnapshot()),
+    // while still rejecting cross-thread lock contention with D3DERR_VERTEXBUFFERLOCKED.
+    const DWORD tid = GetCurrentThreadId();
     const uint32_t srcStride = src->layout_.stride;
     std::vector<uint8_t> srcSlice(static_cast<size_t>(dwCount) * srcStride);
     uint64_t srcGen = 0u;
+    bool srcLockedWritable = false;
     {
         std::lock_guard<std::mutex> srcLock(src->mutex_);
-        if (src->locked_) {
+        if (src->locked_ && src->lockOwnerThreadId_ != tid) {
             return kD3DERR_VERTEXBUFFERLOCKED;
         }
+        srcLockedWritable = src->locked_ && !src->lockReadOnly_;
         const size_t srcByteOffset = static_cast<size_t>(dwSrcIndex) * srcStride;
         std::memcpy(srcSlice.data(), src->data_.data() + srcByteOffset, srcSlice.size());
         srcGen = src->dirtyGen_.load(std::memory_order_acquire);
@@ -706,13 +721,13 @@ HRESULT STDMETHODCALLTYPE Dx7VertexBuffer::ProcessVertices(
         }
     }
 
-    // Step 4: Commit transformed vertices and record ProcessVerticesLink under this->mutex_.
-    src->AddRef();
+    // Step 4: Commit transformed vertices and update/invalidate ProcessVerticesLink under this->mutex_.
+    // Allow writing when locked by the SAME thread (e.g. CDXFXParticleSystem::Render leaked
+    // READONLY dst lock), while still rejecting cross-thread locks with D3DERR_VERTEXBUFFERLOCKED.
     Dx7VertexBuffer* oldSrc = nullptr;
     {
         std::lock_guard<std::mutex> dstLock(mutex_);
-        if (locked_) {
-            src->Release();
+        if (locked_ && lockOwnerThreadId_ != tid) {
             return kD3DERR_VERTEXBUFFERLOCKED;
         }
 
@@ -720,44 +735,51 @@ HRESULT STDMETHODCALLTYPE Dx7VertexBuffer::ProcessVertices(
         std::memcpy(data_.data() + dstByteOffset, dstSlice.data(), dstSlice.size());
 
         oldSrc = pvLink_.srcVb;
-        pvLink_.srcVb = src;
-        pvLink_.srcStartIndex = dwSrcIndex;
-        pvLink_.destStartIndex = dwDestIndex;
-        pvLink_.vertexCount = dwCount;
-        pvLink_.srcGen = srcGen;
-        pvLink_.world = world;
-        pvLink_.view = view;
-        pvLink_.proj = proj;
-        pvLink_.vertexOp = dwVertexOp;
-        pvLink_.hasLightingSnapshot = doLightOp;
-        if (doLightOp) {
-            pvLink_.lightingEnable = rsLighting;
-            pvLink_.normalizeNormals = rsNormalizeNormals;
-            pvLink_.colorVertex = rsColorVertex;
-            pvLink_.diffuseMaterialSource = rsDiffuseSrc;
-            pvLink_.ambientMaterialSource = rsAmbientSrc;
-            pvLink_.emissiveMaterialSource = rsEmissiveSrc;
-            pvLink_.specularMaterialSource = rsSpecularSrc;
-            pvLink_.ambient = rsAmbient;
-            pvLink_.material = mat;
-            pvLink_.lightSetMask = snapLightSetMask;
-            pvLink_.lightEnabledMask = snapLightEnabledMask;
-            std::memcpy(pvLink_.lights, snapLights, sizeof(snapLights));
+        const bool dstLockedWritable = locked_ && !lockReadOnly_;
+        if (!dstLockedWritable && !srcLockedWritable) {
+            src->AddRef();
+            pvLink_.srcVb = src;
+            pvLink_.srcStartIndex = dwSrcIndex;
+            pvLink_.destStartIndex = dwDestIndex;
+            pvLink_.vertexCount = dwCount;
+            pvLink_.srcGen = srcGen;
+            pvLink_.world = world;
+            pvLink_.view = view;
+            pvLink_.proj = proj;
+            pvLink_.vertexOp = dwVertexOp;
+            pvLink_.hasLightingSnapshot = doLightOp;
+            if (doLightOp) {
+                pvLink_.lightingEnable = rsLighting;
+                pvLink_.normalizeNormals = rsNormalizeNormals;
+                pvLink_.colorVertex = rsColorVertex;
+                pvLink_.diffuseMaterialSource = rsDiffuseSrc;
+                pvLink_.ambientMaterialSource = rsAmbientSrc;
+                pvLink_.emissiveMaterialSource = rsEmissiveSrc;
+                pvLink_.specularMaterialSource = rsSpecularSrc;
+                pvLink_.ambient = rsAmbient;
+                pvLink_.material = mat;
+                pvLink_.lightSetMask = snapLightSetMask;
+                pvLink_.lightEnabledMask = snapLightEnabledMask;
+                std::memcpy(pvLink_.lights, snapLights, sizeof(snapLights));
+            } else {
+                pvLink_.lightingEnable = FALSE;
+                pvLink_.normalizeNormals = FALSE;
+                pvLink_.colorVertex = TRUE;
+                pvLink_.diffuseMaterialSource = kD3DMCS_COLOR1;
+                pvLink_.ambientMaterialSource = kD3DMCS_MATERIAL;
+                pvLink_.emissiveMaterialSource = kD3DMCS_MATERIAL;
+                pvLink_.specularMaterialSource = kD3DMCS_COLOR2;
+                pvLink_.ambient = 0x00000000u;
+                pvLink_.material = D3DMATERIAL7{};
+                pvLink_.lightSetMask = 0u;
+                pvLink_.lightEnabledMask = 0u;
+                std::memset(pvLink_.lights, 0, sizeof(pvLink_.lights));
+            }
+            hasPvLink_ = true;
         } else {
-            pvLink_.lightingEnable = FALSE;
-            pvLink_.normalizeNormals = FALSE;
-            pvLink_.colorVertex = TRUE;
-            pvLink_.diffuseMaterialSource = kD3DMCS_COLOR1;
-            pvLink_.ambientMaterialSource = kD3DMCS_MATERIAL;
-            pvLink_.emissiveMaterialSource = kD3DMCS_MATERIAL;
-            pvLink_.specularMaterialSource = kD3DMCS_COLOR2;
-            pvLink_.ambient = 0x00000000u;
-            pvLink_.material = D3DMATERIAL7{};
-            pvLink_.lightSetMask = 0u;
-            pvLink_.lightEnabledMask = 0u;
-            std::memset(pvLink_.lights, 0, sizeof(pvLink_.lights));
+            pvLink_ = ProcessVerticesLink{};
+            hasPvLink_ = false;
         }
-        hasPvLink_ = true;
 
         dirtyGen_.fetch_add(1, std::memory_order_release);
     }
