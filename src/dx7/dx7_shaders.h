@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dx7/dx7_abi.h"
+#include "dx7/dx7_csm.h"
 #include "dx7/dx7_state.h"
 #include "dx7/dx7_vb.h"
 
@@ -100,6 +101,39 @@ struct alignas(16) FfpPsConstants {
 };
 static_assert(sizeof(FfpPsConstants) == 144, "FfpPsConstants exact size check");
 static_assert(sizeof(FfpPsConstants) % 16 == 0, "FfpPsConstants must be 16-byte aligned");
+
+// ---------------------------------------------------------------------------
+// CSM & Terrain Constant Buffer (register b2) + Shadow Pass CB (register b3)
+// ---------------------------------------------------------------------------
+
+inline constexpr uint32_t kCsmFlagActive            = 1u << 0;
+inline constexpr uint32_t kCsmFlagIsTerrainDraw     = 1u << 1;
+inline constexpr uint32_t kCsmFlagIsTransformed2D   = 1u << 2;
+inline constexpr uint32_t kCsmFlagMicroDetailEnable = 1u << 3; // Reserved for s2-9 [Terrain] micro-detail
+
+struct alignas(16) CsmTerrainConstants {
+    D3DMATRIX lightViewProj[kCsmCascadeCount]; // 128 bytes: Cascade 0 & Cascade 1 world -> light clip
+    float cascadeSplits[4];                    //  16 bytes: x = c0Far, y = c1Far, z = invRes, w = softness
+    float shadowParams[4];                     //  16 bytes: x = strength, y = normalBiasC0, z = normalBiasC1, w = depthBias
+    float sunDirWorld[4];                      //  16 bytes: xyz = normalized light travel direction, w = 0
+    float cameraWorldPos[4];                   //  16 bytes: xyz = camera world pos (s2-9 terrain micro-detail), w = 0
+    float terrainParams[4];                    //  16 bytes: x = detailStr, y = normalStr, z = scale, w = 0
+    float terrainFadeParams[4];                //  16 bytes: x = fadeStart, y = fadeEnd, z = 0, w = 0
+    uint32_t csmFlags[4];                      //  16 bytes: x = kCsmFlag* mask, y = hasNormal, z/w = reserved
+};
+static_assert(sizeof(CsmTerrainConstants) == 240, "CsmTerrainConstants exact size check");
+static_assert(sizeof(CsmTerrainConstants) % 16 == 0, "CsmTerrainConstants must be 16-byte aligned");
+static_assert(offsetof(CsmTerrainConstants, cascadeSplits) == 128, "CsmTerrainConstants::cascadeSplits offset");
+static_assert(offsetof(CsmTerrainConstants, csmFlags) == 224, "CsmTerrainConstants::csmFlags offset");
+
+struct alignas(16) ShadowPassConstants {
+    D3DMATRIX worldLightViewProj; // 64 bytes: world * cascade.lightViewProj
+    float alphaParams[4];         // 16 bytes: x = alphaTestEnable, y = alphaFunc, z = alphaRef (0..255), w = hasTex0
+    uint32_t stage0Alpha[4];      // 16 bytes: x = alphaOp, y = alphaArg1, z = alphaArg2, w = texCoordIndex
+    float textureFactor[4];       // 16 bytes: unpacked D3DRENDERSTATE_TEXTUREFACTOR RGBA
+};
+static_assert(sizeof(ShadowPassConstants) == 112, "ShadowPassConstants exact size check");
+static_assert(sizeof(ShadowPassConstants) % 16 == 0, "ShadowPassConstants must be 16-byte aligned");
 
 // ---------------------------------------------------------------------------
 // D3DCOLOR Unpacking, Normal-Matrix & FVF Normalization Helpers
@@ -448,6 +482,82 @@ inline void PopulateFfpConstants(
     outPs.psExtra[3] = 0u;
 }
 
+// Populates CsmTerrainConstants (b2) from a computed CsmFrameData and per-draw flags.
+inline void PopulateCsmTerrainConstants(
+    const CsmFrameData* csm,
+    bool csmActiveForDraw,
+    bool isTerrainDraw,
+    bool isTransformed2D,
+    bool hasNormal,
+    CsmTerrainConstants& outCb
+) noexcept {
+    std::memset(&outCb, 0, sizeof(outCb));
+    uint32_t flags = 0u;
+    if (isTerrainDraw)   flags |= kCsmFlagIsTerrainDraw;
+    if (isTransformed2D) flags |= kCsmFlagIsTransformed2D;
+
+    if (csm != nullptr && csm->valid) {
+        outCb.lightViewProj[0] = csm->cascades[0].lightViewProj;
+        outCb.lightViewProj[1] = csm->cascades[1].lightViewProj;
+
+        outCb.cascadeSplits[0] = csm->splitDistances[0];
+        outCb.cascadeSplits[1] = csm->splitDistances[1];
+        outCb.cascadeSplits[2] = (csm->resolution > 0u)
+            ? (1.0f / static_cast<float>(csm->resolution))
+            : (1.0f / 2048.0f);
+        outCb.cascadeSplits[3] = csm->softness;
+
+        outCb.shadowParams[0] = csm->strength;
+        outCb.shadowParams[1] = 1.5f * csm->cascades[0].worldUnitsPerTexel;
+        outCb.shadowParams[2] = 1.5f * csm->cascades[1].worldUnitsPerTexel;
+        outCb.shadowParams[3] = 0.0005f;
+
+        outCb.sunDirWorld[0] = csm->sunDirection[0];
+        outCb.sunDirWorld[1] = csm->sunDirection[1];
+        outCb.sunDirWorld[2] = csm->sunDirection[2];
+        outCb.sunDirWorld[3] = 0.0f;
+
+        outCb.cameraWorldPos[0] = csm->cameraWorldPos[0];
+        outCb.cameraWorldPos[1] = csm->cameraWorldPos[1];
+        outCb.cameraWorldPos[2] = csm->cameraWorldPos[2];
+        outCb.cameraWorldPos[3] = 0.0f;
+
+        if (csmActiveForDraw && !isTransformed2D) {
+            flags |= kCsmFlagActive;
+        }
+    }
+
+    outCb.csmFlags[0] = flags;
+    outCb.csmFlags[1] = hasNormal ? 1u : 0u;
+}
+
+// Populates ShadowPassConstants (b3) for a single caster draw in one CSM cascade.
+inline void PopulateShadowPassConstants(
+    const FfpState& state,
+    const D3DMATRIX& lightViewProj,
+    bool hasBoundTex0,
+    ShadowPassConstants& outCb
+) noexcept {
+    std::memset(&outCb, 0, sizeof(outCb));
+    outCb.worldLightViewProj = MultiplyD3DMatrix(state.world, lightViewProj);
+
+    const bool alphaTest = (state.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u);
+    outCb.alphaParams[0] = alphaTest ? 1.0f : 0.0f;
+    outCb.alphaParams[1] = static_cast<float>(state.renderStates[kD3DRENDERSTATE_ALPHAFUNC]);
+    outCb.alphaParams[2] = static_cast<float>(state.renderStates[kD3DRENDERSTATE_ALPHAREF] & 0xFFu);
+    outCb.alphaParams[3] = hasBoundTex0 ? 1.0f : 0.0f;
+
+    const TextureStageState& s0 = state.stages[0];
+    // Per Direct3D 7 semantics, Stage 0 COLOROP == DISABLE disables Stage 0 completely
+    // (both color and alpha), preventing stale Stage-0 texture sampling during alpha test.
+    outCb.stage0Alpha[0] = (s0.colorOp == kD3DTOP_DISABLE) ? kD3DTOP_DISABLE : s0.alphaOp;
+    outCb.stage0Alpha[1] = s0.alphaArg1;
+    outCb.stage0Alpha[2] = s0.alphaArg2;
+    outCb.stage0Alpha[3] = s0.texCoordIndex & 0x7u;
+
+    UnpackD3DColorRgba(state.renderStates[kD3DRENDERSTATE_TEXTUREFACTOR], outCb.textureFactor);
+}
+
 // ---------------------------------------------------------------------------
 // Clean-Room Embedded HLSL Fixed-Function Shaders (SM 4.0: vs_4_0 / ps_4_0)
 // ---------------------------------------------------------------------------
@@ -493,6 +603,26 @@ cbuffer FfpPsCB : register(b1)
     uint4  gPsExtra;     // x = specularEnable, y = fogVertexActive
 };
 
+cbuffer CsmTerrainCB : register(b2)
+{
+    row_major float4x4 gLightViewProj[2];
+    float4 gCascadeSplits;     // x = c0Far, y = c1Far, z = invRes, w = softness
+    float4 gShadowParams;      // x = strength, y = normalBiasC0, z = normalBiasC1, w = constDepthBias
+    float4 gSunDirWorld;       // xyz = normalized light travel direction
+    float4 gCameraWorldPos;    // xyz = camera world position
+    float4 gTerrainParams;     // x = microDetailStrength, y = microNormalStrength, z = scale
+    float4 gTerrainFadeParams; // x = fadeStart, y = fadeEnd
+    uint4  gCsmFlags;          // x = CSM_FLAG_* mask, y = hasNormal
+};
+
+cbuffer ShadowPassCB : register(b3)
+{
+    row_major float4x4 gShadowWorldLightViewProj;
+    float4 gShadowAlphaParams; // x = alphaTestEnable, y = alphaFunc, z = alphaRef, w = hasTex0
+    uint4  gShadowStage0Alpha; // x = alphaOp, y = alphaArg1, z = alphaArg2, w = texCoordIndex
+    float4 gShadowTexFactor;
+};
+
 struct VSIn
 {
     float4 pos         : POSITION;
@@ -513,8 +643,21 @@ struct VSOut
     float4 specular    : COLOR1;
     float2 uv0         : TEXCOORD2;
     float2 uv1         : TEXCOORD3;
-    float2 fogData     : TEXCOORD4; // x = vertex fog factor [0..1], y = fog distance for table fog
+    float3 fogData     : TEXCOORD4; // x = vertex fog factor [0..1], y = fog distance, z = abs(viewZ)
 };
+
+struct ShadowVSOut
+{
+    float4 pos     : SV_Position;
+    float4 diffuse : COLOR0;
+    float2 uv0     : TEXCOORD0;
+    float2 uv1     : TEXCOORD1;
+};
+
+static const uint CSM_FLAG_ACTIVE              = 1u << 0;
+static const uint CSM_FLAG_IS_TERRAIN_DRAW     = 1u << 1;
+static const uint CSM_FLAG_IS_TRANSFORMED_2D   = 1u << 2;
+static const uint CSM_FLAG_MICRO_DETAIL_ENABLE = 1u << 3;
 
 static const uint VS_FLAG_TRANSFORMED       = 1u << 0;
 static const uint VS_FLAG_LIGHTING          = 1u << 1;
@@ -580,7 +723,7 @@ VSOut FfpVSMain(VSIn input)
 
         float vtxFog = (fogEnable && hasSpecular) ? saturate(input.specular.a) : 1.0f;
         float tableDist = abs(input.pos.w);
-        o.fogData = float2(vtxFog, tableDist);
+        o.fogData = float3(vtxFog, tableDist, 0.0f);
         return o;
     }
 
@@ -672,14 +815,26 @@ VSOut FfpVSMain(VSIn input)
             vtxFog = saturate(input.specular.a);
         }
     }
-    o.fogData = float2(vtxFog, fogDist);
+    o.fogData = float3(vtxFog, fogDist, abs(viewPos4.z));
     return o;
 }
 
-Texture2D    gTex0  : register(t0);
-Texture2D    gTex1  : register(t1);
-SamplerState gSamp0 : register(s0);
-SamplerState gSamp1 : register(s1);
+ShadowVSOut ShadowVSMain(VSIn input)
+{
+    ShadowVSOut o;
+    o.pos = mul(float4(input.pos.xyz, 1.0f), gShadowWorldLightViewProj);
+    o.diffuse = input.diffuse;
+    o.uv0 = input.uv0;
+    o.uv1 = input.uv1;
+    return o;
+}
+
+Texture2D              gTex0          : register(t0);
+Texture2D              gTex1          : register(t1);
+Texture2DArray         gShadowMap     : register(t2);
+SamplerState           gSamp0         : register(s0);
+SamplerState           gSamp1         : register(s1);
+SamplerComparisonState gShadowSampler : register(s2);
 
 float4 ResolveTexArg(uint arg, float4 current, float4 diffuse, float4 specular, float4 texSample, float4 tfactor)
 {
@@ -741,9 +896,122 @@ bool EvaluateAlphaTest(float alpha, float refByte, uint func)
     return true;                        // ALWAYS (8)
 }
 
+void ShadowPSMain(ShadowVSOut i)
+{
+    if (gShadowAlphaParams.x < 0.5f)
+    {
+        return;
+    }
+
+    float4 current = i.diffuse;
+    uint alphaOp = gShadowStage0Alpha.x;
+    if (alphaOp != 1u) // != D3DTOP_DISABLE
+    {
+        float2 uvS0 = ((gShadowStage0Alpha.w & 1u) != 0u) ? i.uv1 : i.uv0;
+        bool hasTex0 = (gShadowAlphaParams.w > 0.5f);
+        float4 tex0 = hasTex0 ? gTex0.Sample(gSamp0, uvS0) : float4(1.0f, 1.0f, 1.0f, 1.0f);
+        bool alphaSkip = (!hasTex0) && StageOpUsesTexture(alphaOp, gShadowStage0Alpha.y, gShadowStage0Alpha.z);
+        if (!alphaSkip)
+        {
+            float4 aa1 = ResolveTexArg(gShadowStage0Alpha.y, current, i.diffuse, float4(0.0f, 0.0f, 0.0f, 1.0f), tex0, gShadowTexFactor);
+            float4 aa2 = ResolveTexArg(gShadowStage0Alpha.z, current, i.diffuse, float4(0.0f, 0.0f, 0.0f, 1.0f), tex0, gShadowTexFactor);
+            current.a = ApplyTexOp(alphaOp, aa1, aa2, current, i.diffuse, tex0, gShadowTexFactor).a;
+        }
+    }
+
+    if (!EvaluateAlphaTest(current.a, gShadowAlphaParams.z, (uint)(gShadowAlphaParams.y + 0.5f)))
+    {
+        discard;
+    }
+}
+
+float SampleCascadePcf9(uint cascadeIdx, float3 worldPos, float3 unitNormal, float sinTheta)
+{
+    float normalBias = (cascadeIdx == 0u) ? gShadowParams.y : gShadowParams.z;
+    float3 biasedPos = worldPos + unitNormal * (normalBias * (0.35f + 0.65f * sinTheta));
+    float4 lightClip = mul(float4(biasedPos, 1.0f), gLightViewProj[cascadeIdx]);
+    float invW = 1.0f / max(abs(lightClip.w), 1.0e-6f);
+    float3 ndc = lightClip.xyz * invW;
+
+    float2 uv = float2(ndc.x * 0.5f + 0.5f, -ndc.y * 0.5f + 0.5f);
+    float compareZ = ndc.z - gShadowParams.w;
+
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f || compareZ <= 0.0f || compareZ >= 1.0f)
+    {
+        return 1.0f;
+    }
+
+    float texelStep = gCascadeSplits.z * gCascadeSplits.w;
+    float sum = 0.0f;
+#ifdef BW_NO_TEX2DARRAY_CMP
+    return 1.0f;
+#else
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            float2 sampleUv = uv + float2((float)dx, (float)dy) * texelStep;
+            sum += gShadowMap.SampleCmpLevelZero(gShadowSampler, float3(sampleUv, (float)cascadeIdx), compareZ);
+        }
+    }
+    return sum * (1.0f / 9.0f);
+#endif
+}
+
+float ComputeCsmVisibility(float3 worldPos, float3 worldNormal, float viewDepth)
+{
+    float c0 = gCascadeSplits.x;
+    float c1 = gCascadeSplits.y;
+    if (viewDepth >= c1)
+    {
+        return 1.0f;
+    }
+
+    float nLenSq = dot(worldNormal, worldNormal);
+    float3 N = (nLenSq > 1.0e-6f) ? (worldNormal * rsqrt(nLenSq)) : float3(0.0f, 0.0f, 0.0f);
+    float3 L = -gSunDirWorld.xyz;
+    float sinTheta = saturate(1.0f - saturate(dot(N, L)));
+
+    float blendStart = max(0.0f, c0 * 0.85f);
+    float vis = 1.0f;
+
+    if (viewDepth < blendStart)
+    {
+        vis = SampleCascadePcf9(0u, worldPos, N, sinTheta);
+    }
+    else if (viewDepth < c0)
+    {
+        float v0 = SampleCascadePcf9(0u, worldPos, N, sinTheta);
+        float v1 = SampleCascadePcf9(1u, worldPos, N, sinTheta);
+        float t = saturate((viewDepth - blendStart) / max(1.0e-4f, c0 - blendStart));
+        vis = lerp(v0, v1, t);
+    }
+    else
+    {
+        vis = SampleCascadePcf9(1u, worldPos, N, sinTheta);
+    }
+
+    // Smooth fade-out over the last 10% of Cascade 1 so shadows never pop at c1.
+    float fadeStart = c1 * 0.90f;
+    if (viewDepth > fadeStart)
+    {
+        float fadeT = saturate((viewDepth - fadeStart) / max(1.0e-4f, c1 - fadeStart));
+        vis = lerp(vis, 1.0f, fadeT);
+    }
+
+    return vis;
+}
+
 float4 FfpPSMain(VSOut i) : SV_Target
 {
     float4 current = i.diffuse;
+    bool csmActive         = (gCsmFlags.x & CSM_FLAG_ACTIVE) != 0u;
+    bool isTerrainDraw     = (gCsmFlags.x & CSM_FLAG_IS_TERRAIN_DRAW) != 0u;
+    bool isTransformed2D   = (gCsmFlags.x & CSM_FLAG_IS_TRANSFORMED_2D) != 0u;
+    bool stage1IsModulate2X = (gStage1.x == 5u);
+    bool bypassStage1Blob  = csmActive && isTerrainDraw && stage1IsModulate2X;
 
     // Stage 0
     if (gStage0.x != 1u) // != D3DTOP_DISABLE
@@ -772,8 +1040,9 @@ float4 FfpPSMain(VSOut i) : SV_Target
         }
         current = float4(nextRgb, nextA);
 
-        // Stage 1 (only runs when Stage 0 COLOROP is active and not disabled by missing texture)
-        if (!colorSkip && gStage1.x != 1u)
+        // Stage 1 (only runs when Stage 0 COLOROP is active, not disabled by missing texture,
+        // and not bypassed by Mission CSM replacing stock 128x128 MODULATE2X blob shadows)
+        if (!colorSkip && gStage1.x != 1u && !bypassStage1Blob)
         {
             float2 uvS1 = ((gStage1.w & 1u) != 0u) ? i.uv1 : i.uv0;
             bool hasTex1 = (gStage1Alpha.w != 0u);
@@ -801,19 +1070,27 @@ float4 FfpPSMain(VSOut i) : SV_Target
         }
     }
 
-    // Optional specular color add
-    if (gPsExtra.x != 0u)
-    {
-        current.rgb = saturate(current.rgb + i.specular.rgb);
-    }
-
-    // Alpha test discard
+    // Alpha test discard (before CSM sampling so discarded foliage pixels skip PCF taps)
     if (gPsFlags.x != 0u)
     {
         if (!EvaluateAlphaTest(current.a, gPsFogParams.w, gPsFlags.y))
         {
             discard;
         }
+    }
+
+    // 2-cascade PCF shadow darkening (ambient-preserving) on Mission terrain and 3D objects
+    if (csmActive && !isTransformed2D)
+    {
+        float vis = ComputeCsmVisibility(i.worldPos, i.worldNormal, i.fogData.z);
+        float shadowFactor = lerp(1.0f - saturate(gShadowParams.x), 1.0f, vis);
+        current.rgb *= shadowFactor;
+    }
+
+    // Optional specular color add
+    if (gPsExtra.x != 0u)
+    {
+        current.rgb = saturate(current.rgb + i.specular.rgb);
     }
 
     // Fog blend (table fog takes precedence over vertex fog when active)

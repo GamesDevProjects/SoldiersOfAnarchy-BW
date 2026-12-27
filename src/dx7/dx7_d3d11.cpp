@@ -1,6 +1,7 @@
 #include "dx7/dx7_d3d11.h"
 
 #include "common/bw_logger.h"
+#include "dx7/dx7_bridge.h"
 #include "dx7/dx7_config.h"
 #include "dx7/dx7_formats.h"
 #include "dx7/dx7_surface.h"
@@ -132,7 +133,8 @@ bool CompileShaderBlob(
     const char* sourceName,
     const char* entryPoint,
     const char* profile,
-    ID3DBlob** outBlob
+    ID3DBlob** outBlob,
+    const D3D_SHADER_MACRO* defines = nullptr
 ) {
     if (!outBlob || !hlslSource) return false;
     *outBlob = nullptr;
@@ -145,7 +147,7 @@ bool CompileShaderBlob(
         hlslSource,
         std::strlen(hlslSource),
         sourceName,
-        nullptr,
+        defines,
         nullptr,
         entryPoint,
         profile,
@@ -385,6 +387,7 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
 }
 
 void D3D11Backend::Shutdown() {
+    SetBridgeCsmReady(false);
     ReleaseSwapChain();
     ReleaseFfpPipeline();
     ReleasePresentPipeline();
@@ -428,10 +431,16 @@ bool D3D11Backend::IsDeviceLost() const noexcept {
         const HRESULT reason = device_->GetDeviceRemovedReason();
         if (FAILED(reason)) {
             deviceLost_.store(true, std::memory_order_release);
+            SetBridgeCsmReady(false);
             return true;
         }
     }
     return false;
+}
+
+void D3D11Backend::SimulateDeviceLostForTest() noexcept {
+    deviceLost_.store(true, std::memory_order_release);
+    SetBridgeCsmReady(false);
 }
 
 void D3D11Backend::SetVSyncOverride(bool enabled, bool vsyncValue) noexcept {
@@ -446,9 +455,22 @@ bool D3D11Backend::GetEffectiveVSync() const noexcept {
     return GetDx7Config().renderer.vsync;
 }
 
+void D3D11Backend::SetShadowsConfigOverride(bool enabled, const ShadowsConfig& cfg) noexcept {
+    overrideShadowsConfig_ = enabled;
+    shadowsConfigOverride_ = cfg;
+}
+
+ShadowsConfig D3D11Backend::GetEffectiveShadowsConfig() const noexcept {
+    if (overrideShadowsConfig_) {
+        return shadowsConfigOverride_;
+    }
+    return GetDx7Config().shadows;
+}
+
 void D3D11Backend::CheckDeviceRemoved(HRESULT hr) noexcept {
     if (IsDeviceRemovedHr(hr)) {
         deviceLost_.store(true, std::memory_order_release);
+        SetBridgeCsmReady(false);
         BW_LOG_ERROR("D3D11 device lost/removed (hr=0x%08X)", static_cast<unsigned>(hr));
     }
 }
@@ -755,7 +777,18 @@ bool D3D11Backend::CreateFfpPipeline() {
     if (!CompileShaderBlob(kFfpHlslSource, "bw_dx7_ffp.hlsl", "FfpVSMain", "vs_4_0", &vsBlob)) {
         return false;
     }
-    if (!CompileShaderBlob(kFfpHlslSource, "bw_dx7_ffp.hlsl", "FfpPSMain", "ps_4_0", &psBlob)) {
+    const bool supportsPs41 = (featureLevel_ >= D3D_FEATURE_LEVEL_10_1);
+    static constexpr D3D_SHADER_MACRO kFallback100Defines[] = {
+        {"BW_NO_TEX2DARRAY_CMP", "1"},
+        {nullptr, nullptr},
+    };
+    if (!CompileShaderBlob(
+            kFfpHlslSource,
+            "bw_dx7_ffp.hlsl",
+            "FfpPSMain",
+            supportsPs41 ? "ps_4_1" : "ps_4_0",
+            &psBlob,
+            supportsPs41 ? nullptr : kFallback100Defines)) {
         SafeRelease(vsBlob);
         return false;
     }
@@ -824,10 +857,123 @@ bool D3D11Backend::CreateFfpPipeline() {
         return false;
     }
 
+    // Shadow pass shaders (opaque + alpha-tested foliage casters) and CSM pipeline objects.
+    ID3DBlob* shadowVsBlob = nullptr;
+    ID3DBlob* shadowPsBlob = nullptr;
+    if (!CompileShaderBlob(kFfpHlslSource, "bw_dx7_ffp.hlsl", "ShadowVSMain", "vs_4_0", &shadowVsBlob)) {
+        return false;
+    }
+    if (!CompileShaderBlob(kFfpHlslSource, "bw_dx7_ffp.hlsl", "ShadowPSMain", "ps_4_0", &shadowPsBlob)) {
+        SafeRelease(shadowVsBlob);
+        return false;
+    }
+
+    hr = device_->CreateVertexShader(
+        shadowVsBlob->GetBufferPointer(),
+        shadowVsBlob->GetBufferSize(),
+        nullptr,
+        &shadowVs_
+    );
+    SafeRelease(shadowVsBlob);
+    if (FAILED(hr) || !shadowVs_) {
+        SafeRelease(shadowPsBlob);
+        BW_LOG_ERROR("CreateVertexShader(Shadow) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(
+        shadowPsBlob->GetBufferPointer(),
+        shadowPsBlob->GetBufferSize(),
+        nullptr,
+        &shadowPs_
+    );
+    SafeRelease(shadowPsBlob);
+    if (FAILED(hr) || !shadowPs_) {
+        BW_LOG_ERROR("CreatePixelShader(Shadow) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    cbDesc.ByteWidth = sizeof(ShadowPassConstants);
+    hr = device_->CreateBuffer(&cbDesc, nullptr, &shadowPassCb_);
+    if (FAILED(hr) || !shadowPassCb_) {
+        BW_LOG_ERROR("CreateBuffer(ShadowPassCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    cbDesc.ByteWidth = sizeof(CsmTerrainConstants);
+    hr = device_->CreateBuffer(&cbDesc, nullptr, &csmTerrainCb_);
+    if (FAILED(hr) || !csmTerrainCb_) {
+        BW_LOG_ERROR("CreateBuffer(CsmTerrainCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_SAMPLER_DESC csmSampDesc{};
+    csmSampDesc.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+    csmSampDesc.AddressU = D3D11_TEXTURE_ADDRESS_BORDER;
+    csmSampDesc.AddressV = D3D11_TEXTURE_ADDRESS_BORDER;
+    csmSampDesc.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
+    csmSampDesc.MaxAnisotropy = 1u;
+    csmSampDesc.BorderColor[0] = 1.0f;
+    csmSampDesc.BorderColor[1] = 1.0f;
+    csmSampDesc.BorderColor[2] = 1.0f;
+    csmSampDesc.BorderColor[3] = 1.0f;
+    csmSampDesc.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+    csmSampDesc.MinLOD = 0.0f;
+    csmSampDesc.MaxLOD = 0.0f;
+    hr = device_->CreateSamplerState(&csmSampDesc, &csmCmpSampler_);
+    if (FAILED(hr) || !csmCmpSampler_) {
+        BW_LOG_ERROR("CreateSamplerState(CSM) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_RASTERIZER_DESC shadowRsDesc{};
+    shadowRsDesc.FillMode = D3D11_FILL_SOLID;
+    shadowRsDesc.CullMode = D3D11_CULL_NONE;
+    shadowRsDesc.FrontCounterClockwise = FALSE;
+    shadowRsDesc.DepthBias = 1000;
+    shadowRsDesc.DepthBiasClamp = 0.01f;
+    shadowRsDesc.SlopeScaledDepthBias = 2.0f;
+    shadowRsDesc.DepthClipEnable = FALSE;
+    shadowRsDesc.ScissorEnable = FALSE;
+    hr = device_->CreateRasterizerState(&shadowRsDesc, &shadowRs_);
+    if (FAILED(hr) || !shadowRs_) {
+        BW_LOG_ERROR("CreateRasterizerState(Shadow) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_DEPTH_STENCIL_DESC shadowDssDesc{};
+    shadowDssDesc.DepthEnable = TRUE;
+    shadowDssDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    shadowDssDesc.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+    shadowDssDesc.StencilEnable = FALSE;
+    hr = device_->CreateDepthStencilState(&shadowDssDesc, &shadowDss_);
+    if (FAILED(hr) || !shadowDss_) {
+        BW_LOG_ERROR("CreateDepthStencilState(Shadow) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
     return true;
 }
 
+void D3D11Backend::ReleaseCsmResources() noexcept {
+    SafeRelease(csmSrv_);
+    for (uint32_t i = 0u; i < kCsmCascadeCount; ++i) {
+        SafeRelease(csmDsv_[i]);
+    }
+    SafeRelease(csmTextureArray_);
+    csmResolution_ = 0u;
+}
+
 void D3D11Backend::ReleaseFfpPipeline() {
+    ReleaseCsmResources();
+    SafeRelease(shadowDss_);
+    SafeRelease(shadowRs_);
+    SafeRelease(csmCmpSampler_);
+    SafeRelease(csmTerrainCb_);
+    SafeRelease(shadowPassCb_);
+    SafeRelease(shadowPs_);
+    SafeRelease(shadowVs_);
+
     stateCache_.Reset();
     indexRing_.Release();
     vertexRing_.Release();
@@ -894,6 +1040,223 @@ bool D3D11Backend::UpdateFfpConstants(const FfpVsConstants& vsCb, const FfpPsCon
     return true;
 }
 
+bool D3D11Backend::UpdateCsmTerrainConstants(const CsmTerrainConstants& csmCb) {
+    if (!IsInitialized() || IsDeviceLost() || !csmTerrainCb_) {
+        return false;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT hr = context_->Map(csmTerrainCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        CheckDeviceRemoved(hr);
+        return false;
+    }
+    std::memcpy(mapped.pData, &csmCb, sizeof(CsmTerrainConstants));
+    context_->Unmap(csmTerrainCb_, 0u);
+    return true;
+}
+
+bool D3D11Backend::EnsureCsmResources(uint32_t resolution) {
+    if (!IsInitialized() || IsDeviceLost() || !AreShadowShadersReady()) {
+        return false;
+    }
+
+    const uint32_t targetRes = SanitizeCsmResolution(resolution);
+    if (csmTextureArray_ != nullptr && csmSrv_ != nullptr &&
+        csmDsv_[0] != nullptr && csmDsv_[1] != nullptr &&
+        csmResolution_ == targetRes) {
+        return true;
+    }
+
+    UnbindPipelineViews();
+    ReleaseCsmResources();
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = targetRes;
+    texDesc.Height = targetRes;
+    texDesc.MipLevels = 1u;
+    texDesc.ArraySize = kCsmCascadeCount;
+    texDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+    texDesc.SampleDesc.Count = 1u;
+    texDesc.SampleDesc.Quality = 0u;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+
+    HRESULT hr = device_->CreateTexture2D(&texDesc, nullptr, &csmTextureArray_);
+    if (FAILED(hr) || !csmTextureArray_) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR(
+            "CreateTexture2D(CSM %ux%u x%u) failed (hr=0x%08X)",
+            static_cast<unsigned>(targetRes),
+            static_cast<unsigned>(targetRes),
+            static_cast<unsigned>(kCsmCascadeCount),
+            static_cast<unsigned>(hr)
+        );
+        ReleaseCsmResources();
+        return false;
+    }
+
+    for (uint32_t c = 0u; c < kCsmCascadeCount; ++c) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+        dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+        dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+        dsvDesc.Texture2DArray.MipSlice = 0u;
+        dsvDesc.Texture2DArray.FirstArraySlice = c;
+        dsvDesc.Texture2DArray.ArraySize = 1u;
+
+        hr = device_->CreateDepthStencilView(csmTextureArray_, &dsvDesc, &csmDsv_[c]);
+        if (FAILED(hr) || !csmDsv_[c]) {
+            CheckDeviceRemoved(hr);
+            BW_LOG_ERROR("CreateDepthStencilView(CSM slice %u) failed (hr=0x%08X)", static_cast<unsigned>(c), static_cast<unsigned>(hr));
+            ReleaseCsmResources();
+            return false;
+        }
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    srvDesc.Texture2DArray.MostDetailedMip = 0u;
+    srvDesc.Texture2DArray.MipLevels = 1u;
+    srvDesc.Texture2DArray.FirstArraySlice = 0u;
+    srvDesc.Texture2DArray.ArraySize = kCsmCascadeCount;
+
+    hr = device_->CreateShaderResourceView(csmTextureArray_, &srvDesc, &csmSrv_);
+    if (FAILED(hr) || !csmSrv_) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR("CreateShaderResourceView(CSM) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        ReleaseCsmResources();
+        return false;
+    }
+
+    csmResolution_ = targetRes;
+    BW_LOG_INFO(
+        "CSM shadow map array allocated: %ux%u x %u (D32_FLOAT)",
+        static_cast<unsigned>(csmResolution_),
+        static_cast<unsigned>(csmResolution_),
+        static_cast<unsigned>(kCsmCascadeCount)
+    );
+    return true;
+}
+
+bool D3D11Backend::BeginCsmCascadePass(uint32_t cascadeIndex, uint32_t resolution) {
+    if (cascadeIndex >= kCsmCascadeCount || !IsInitialized() || IsDeviceLost() || !AreShadowShadersReady()) {
+        return false;
+    }
+    if (!EnsureCsmResources(resolution)) {
+        return false;
+    }
+
+    UnbindPipelineViews();
+
+    ID3D11DepthStencilView* dsv = csmDsv_[cascadeIndex];
+    context_->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
+    context_->OMSetRenderTargets(0u, nullptr, dsv);
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = 0.0f;
+    vp.TopLeftY = 0.0f;
+    vp.Width = static_cast<float>(csmResolution_);
+    vp.Height = static_cast<float>(csmResolution_);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    context_->RSSetViewports(1u, &vp);
+
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    context_->RSSetState(shadowRs_);
+    context_->OMSetDepthStencilState(shadowDss_, 0u);
+    context_->OMSetBlendState(nullptr, blendFactor, 0xFFFFFFFFu);
+
+    context_->IASetInputLayout(ffpInputLayout_);
+    context_->VSSetShader(shadowVs_, nullptr, 0u);
+    context_->VSSetConstantBuffers(3u, 1u, &shadowPassCb_);
+    context_->PSSetConstantBuffers(3u, 1u, &shadowPassCb_);
+    ++stats_.csmPassesRendered;
+    return true;
+}
+
+bool D3D11Backend::DrawCsmCaster(
+    const FfpState& state,
+    const D3DMATRIX& lightViewProj,
+    D3D11_PRIMITIVE_TOPOLOGY topology,
+    const NormalizedFfpVertex* vertices,
+    uint32_t vertexCount,
+    const uint16_t* indices,
+    uint32_t indexCount,
+    ID3D11ShaderResourceView* tex0
+) {
+    if (!IsInitialized() || IsDeviceLost() || !AreShadowShadersReady() || !vertices || vertexCount == 0u) {
+        return false;
+    }
+    if (indices != nullptr && indexCount == 0u) {
+        return false;
+    }
+
+    ID3D11Buffer* vb = nullptr;
+    uint32_t vbOffset = 0u;
+    const uint32_t vbBytes = vertexCount * static_cast<uint32_t>(sizeof(NormalizedFfpVertex));
+    if (!UploadDynamicVertices(vertices, vbBytes, static_cast<uint32_t>(sizeof(NormalizedFfpVertex)), vb, vbOffset)) {
+        return false;
+    }
+
+    ID3D11Buffer* ib = nullptr;
+    uint32_t ibOffset = 0u;
+    if (indices != nullptr) {
+        const uint32_t ibBytes = indexCount * static_cast<uint32_t>(sizeof(uint16_t));
+        if (!UploadDynamicIndices(indices, ibBytes, static_cast<uint32_t>(sizeof(uint16_t)), ib, ibOffset)) {
+            return false;
+        }
+    }
+
+    ShadowPassConstants shadowCb{};
+    PopulateShadowPassConstants(state, lightViewProj, tex0 != nullptr, shadowCb);
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT hr = context_->Map(shadowPassCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        CheckDeviceRemoved(hr);
+        return false;
+    }
+    std::memcpy(mapped.pData, &shadowCb, sizeof(ShadowPassConstants));
+    context_->Unmap(shadowPassCb_, 0u);
+
+    const bool alphaTest = (state.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u);
+    if (alphaTest) {
+        ID3D11SamplerState* samp0 = stateCache_.GetSamplerState(
+            device_,
+            BuildSamplerStateKey(state.stages[0], 1u)
+        );
+        if (!samp0) {
+            return false;
+        }
+        context_->PSSetShader(shadowPs_, nullptr, 0u);
+        context_->PSSetSamplers(0u, 1u, &samp0);
+        context_->PSSetShaderResources(0u, 1u, &tex0);
+    } else {
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        context_->PSSetShader(nullptr, nullptr, 0u);
+        context_->PSSetShaderResources(0u, 1u, &nullSrv);
+    }
+
+    const UINT stride = static_cast<UINT>(sizeof(NormalizedFfpVertex));
+    const UINT offset = static_cast<UINT>(vbOffset);
+    context_->IASetPrimitiveTopology(topology);
+    context_->IASetVertexBuffers(0u, 1u, &vb, &stride, &offset);
+
+    if (indices != nullptr) {
+        context_->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, ibOffset);
+        context_->DrawIndexed(indexCount, 0u, 0);
+    } else {
+        context_->Draw(vertexCount, 0u);
+    }
+
+    ++stats_.csmCasterDraws;
+    return true;
+}
+
+void D3D11Backend::EndCsmCascadePass() noexcept {
+    UnbindPipelineViews();
+}
+
 bool D3D11Backend::BindFfpPipeline(
     const FfpState& state,
     DWORD fvf,
@@ -901,7 +1264,8 @@ bool D3D11Backend::BindFfpPipeline(
     ID3D11DepthStencilView* targetDsv,
     ID3D11ShaderResourceView* tex0,
     ID3D11ShaderResourceView* tex1,
-    uint32_t anisotropyOverride
+    uint32_t anisotropyOverride,
+    const CsmTerrainConstants* csmCb
 ) {
     if (!IsInitialized() || IsDeviceLost() || !AreFfpShadersReady() || !targetRtv) {
         return false;
@@ -916,6 +1280,14 @@ bool D3D11Backend::BindFfpPipeline(
     FfpPsConstants psCb{};
     PopulateFfpConstants(state, fvf, tex0 != nullptr, tex1 != nullptr, vsCb, psCb);
     if (!UpdateFfpConstants(vsCb, psCb)) {
+        return false;
+    }
+
+    CsmTerrainConstants effectiveCsm{};
+    if (csmCb != nullptr) {
+        effectiveCsm = *csmCb;
+    }
+    if (!UpdateCsmTerrainConstants(effectiveCsm)) {
         return false;
     }
 
@@ -952,9 +1324,11 @@ bool D3D11Backend::BindFfpPipeline(
     vp.MinDepth = state.viewport.dvMinZ;
     vp.MaxDepth = state.viewport.dvMaxZ;
 
+    const bool bindCsmSrv = ((effectiveCsm.csmFlags[0] & kCsmFlagActive) != 0u) && (csmSrv_ != nullptr);
     const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    ID3D11SamplerState* samplers[2] = {samp0, samp1};
-    ID3D11ShaderResourceView* srvs[2] = {tex0, tex1};
+    ID3D11SamplerState* samplers[3] = {samp0, samp1, csmCmpSampler_};
+    ID3D11ShaderResourceView* srvs[3] = {tex0, tex1, bindCsmSrv ? csmSrv_ : nullptr};
+    ID3D11Buffer* psCbs[2] = {ffpPsCb_, csmTerrainCb_};
 
     context_->OMSetRenderTargets(1u, &targetRtv, targetDsv);
     context_->RSSetViewports(1u, &vp);
@@ -966,9 +1340,9 @@ bool D3D11Backend::BindFfpPipeline(
     context_->VSSetShader(ffpVs_, nullptr, 0u);
     context_->VSSetConstantBuffers(0u, 1u, &ffpVsCb_);
     context_->PSSetShader(ffpPs_, nullptr, 0u);
-    context_->PSSetConstantBuffers(1u, 1u, &ffpPsCb_);
-    context_->PSSetSamplers(0u, 2u, samplers);
-    context_->PSSetShaderResources(0u, 2u, srvs);
+    context_->PSSetConstantBuffers(1u, 2u, psCbs);
+    context_->PSSetSamplers(0u, 3u, samplers);
+    context_->PSSetShaderResources(0u, 3u, srvs);
     return true;
 }
 
@@ -984,7 +1358,8 @@ bool D3D11Backend::DrawFfpPrimitives(
     ID3D11DepthStencilView* targetDsv,
     ID3D11ShaderResourceView* tex0,
     ID3D11ShaderResourceView* tex1,
-    uint32_t anisotropyOverride
+    uint32_t anisotropyOverride,
+    const CsmTerrainConstants* csmCb
 ) {
     if (!vertices || vertexCount == 0u) {
         return false;
@@ -1009,7 +1384,7 @@ bool D3D11Backend::DrawFfpPrimitives(
         }
     }
 
-    if (!BindFfpPipeline(state, fvf, targetRtv, targetDsv, tex0, tex1, anisotropyOverride)) {
+    if (!BindFfpPipeline(state, fvf, targetRtv, targetDsv, tex0, tex1, anisotropyOverride, csmCb)) {
         return false;
     }
 
@@ -1025,7 +1400,7 @@ bool D3D11Backend::DrawFfpPrimitives(
         context_->Draw(vertexCount, 0u);
     }
 
-    // Unbind SRVs and RTVs immediately so surfaces can safely transition between SRV and RTV.
+    // Unbind SRVs and RTVs immediately so surfaces can safely transition between SRV and RTV/DSV.
     UnbindPipelineViews();
     return true;
 }
@@ -1034,8 +1409,8 @@ void D3D11Backend::UnbindPipelineViews() noexcept {
     if (!context_) {
         return;
     }
-    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
-    context_->PSSetShaderResources(0u, 2u, nullSrvs);
+    ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
+    context_->PSSetShaderResources(0u, 3u, nullSrvs);
     context_->OMSetRenderTargets(0u, nullptr, nullptr);
     context_->VSSetShader(nullptr, nullptr, 0u);
     context_->PSSetShader(nullptr, nullptr, 0u);

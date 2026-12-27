@@ -10,6 +10,7 @@
 
 namespace bw::dx7 {
 
+class D3D11Backend;
 class Dx7DirectDraw;
 class Dx7Surface;
 
@@ -30,8 +31,13 @@ public:
 
     const FfpState& GetLiveState() const noexcept { return liveState_; }
     Dx7Surface* GetCurrentRenderTargetInternal() const noexcept { return renderTarget_; }
+    Dx7Surface* GetMainBackbufferInternal() const noexcept { return mainBackbuffer_; }
     bool IsInScene() const noexcept { return inScene_; }
     uint64_t GetProcessVerticesDrawCount() const noexcept { return processVerticesDraws_; }
+    uint64_t GetRecordedFrameCount() const noexcept { return recordedFrames_; }
+    uint64_t GetRecordedDrawCount() const noexcept { return recordedDrawCount_; }
+    uint64_t GetMidSceneFlushCount() const noexcept { return midSceneFlushes_; }
+    size_t GetRecordedArenaCapacity() const noexcept { return recordedArena_.capacity(); }
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -87,6 +93,41 @@ public:
     HRESULT STDMETHODCALLTYPE GetInfo(DWORD dwDevInfoID, LPVOID pDevInfoStruct, DWORD dwSize) override;
 
 private:
+    enum class RecordedCmdKind : uint8_t {
+        Clear = 0,
+        Draw = 1,
+    };
+
+    struct RecordedClearData {
+        uint32_t rectOffset = 0u;
+        uint32_t rectCount = 0u;
+        bool clearColor = false;
+        bool clearDepth = false;
+        bool clearStencil = false;
+        uint8_t stencilValue = 0u;
+        float colorRgba[4]{};
+        float depthValue = 1.0f;
+    };
+
+    struct RecordedDrawData {
+        FfpState state{};
+        IDirectDrawSurface7* snapTextures[kMaxTextureStages]{nullptr, nullptr}; // AddRef'd
+        DWORD fvf = 0u;
+        D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        uint32_t vertexOffset = 0u;
+        uint32_t vertexCount = 0u;
+        uint32_t indexOffset = 0u;
+        uint32_t indexCount = 0u;
+        bool isTerrainDraw = false;
+        bool isCasterCandidate = false;
+        bool isTransformed2D = false;
+    };
+
+    struct RecordedCommand {
+        RecordedCmdKind kind = RecordedCmdKind::Draw;
+        uint32_t payloadIndex = 0u;
+    };
+
     Dx7Direct3DDevice(
         Dx7DirectDraw* ddraw,
         REFCLSID rclsid,
@@ -95,14 +136,38 @@ private:
     );
     ~Dx7Direct3DDevice();
 
+    bool ShouldRecordCurrentPass(D3D11Backend* backend) const noexcept;
+    void RefreshCapturedSunFromLiveState(bool clearIfDisabled) noexcept;
+    void CaptureMainSceneCamera(const FfpState& drawState, bool isTerrainDraw, bool isCasterCandidate) noexcept;
+    uint32_t AppendToRecordedArena(const void* data, uint32_t byteSize, uint32_t alignment);
+    void ClearRecordedFrame() noexcept;
+    HRESULT FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene);
+
+    HRESULT SubmitNormalizedDrawToBackend(
+        D3D11Backend* backend,
+        ID3D11RenderTargetView* rtv,
+        ID3D11DepthStencilView* dsv,
+        const FfpState& drawState,
+        IDirectDrawSurface7* const drawTextures[kMaxTextureStages],
+        DWORD fvf,
+        D3D11_PRIMITIVE_TOPOLOGY topology,
+        const NormalizedFfpVertex* vertices,
+        uint32_t vertexCount,
+        const uint16_t* indices,
+        uint32_t indexCount,
+        const CsmTerrainConstants* csmCb
+    );
+
     HRESULT SubmitRawDraw(
         const FfpState& drawState,
+        IDirectDrawSurface7* const drawTextures[kMaxTextureStages],
         DWORD dptPrimitiveType,
         DWORD fvf,
         const void* rawVertices,
         DWORD vertexCount,
         const uint16_t* indices,
-        DWORD indexCount
+        DWORD indexCount,
+        bool fromProcessVerticesLink = false
     );
 
     HRESULT SubmitVertexBufferDraw(
@@ -116,16 +181,32 @@ private:
 
     std::atomic<LONG> refCount_{1};
 
-    Dx7DirectDraw* ddraw_ = nullptr;      // AddRef'd
-    Dx7Surface* renderTarget_ = nullptr;  // AddRef'd
+    Dx7DirectDraw* ddraw_ = nullptr;         // AddRef'd
+    Dx7Surface* renderTarget_ = nullptr;     // AddRef'd
+    Dx7Surface* mainBackbuffer_ = nullptr;   // AddRef'd stable main-backbuffer identity
     GUID deviceGuid_{};
 
     bool inScene_ = false;
+    bool csmRenderedThisScene_ = false;
+    bool missionPassLatched_ = false;
     FfpState liveState_{};
     StateBlockManager stateBlocks_;
 
     D3DCLIPSTATUS clipStatus_{};
     float clipPlanes_[6][4]{};
+
+    // Captured main-scene camera & directional sun light (updated only on mainBackbuffer_).
+    uint32_t capturedCameraPriority_ = 0u;
+    D3DMATRIX capturedCameraView_{};
+    D3DMATRIX capturedCameraProj_{};
+    bool hasCapturedSun_ = false;
+    D3DVECTOR capturedSunDir_{0.0f, -1.0f, 0.0f};
+
+    // Reusable per-frame linear byte arena and command queues (zero heap churn after warmup).
+    std::vector<uint8_t> recordedArena_;
+    std::vector<RecordedCommand> recordedCommands_;
+    std::vector<RecordedClearData> recordedClears_;
+    std::vector<RecordedDrawData> recordedDraws_;
 
     // Reusable per-draw scratch buffers (render thread only).
     std::vector<NormalizedFfpVertex> normVertScratch_;
@@ -135,6 +216,9 @@ private:
     std::vector<RECT> clearRectScratch_;
 
     uint64_t processVerticesDraws_ = 0;
+    uint64_t recordedFrames_ = 0;
+    uint64_t recordedDrawCount_ = 0;
+    uint64_t midSceneFlushes_ = 0;
 };
 
 } // namespace bw::dx7

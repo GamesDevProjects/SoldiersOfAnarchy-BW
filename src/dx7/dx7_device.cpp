@@ -1,6 +1,8 @@
 #include "dx7/dx7_device.h"
 
 #include "common/bw_logger.h"
+#include "dx7/dx7_bridge.h"
+#include "dx7/dx7_csm.h"
 #include "dx7/dx7_d3d.h"
 #include "dx7/dx7_d3d11.h"
 #include "dx7/dx7_ddraw.h"
@@ -10,6 +12,7 @@
 #include "dx7/dx7_vb.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace bw::dx7 {
@@ -187,20 +190,32 @@ Dx7Direct3DDevice::Dx7Direct3DDevice(
 )
     : ddraw_(ddraw),
       renderTarget_(renderTarget),
+      mainBackbuffer_(renderTarget),
       deviceGuid_(rclsid),
-      liveState_(MakeDefaultFfpState(renderTarget->GetWidth(), renderTarget->GetHeight(), hasZBuffer)) {
+      liveState_(MakeDefaultFfpState(renderTarget->GetWidth(), renderTarget->GetHeight(), hasZBuffer)),
+      capturedCameraView_(MakeIdentityD3DMatrix()),
+      capturedCameraProj_(MakeIdentityD3DMatrix()) {
     ddraw_->AddRef();
     renderTarget_->AddRef();
+    mainBackbuffer_->AddRef();
     g_liveDeviceCount.fetch_add(1, std::memory_order_relaxed);
 }
 
 Dx7Direct3DDevice::~Dx7Direct3DDevice() {
+    ClearRecordedFrame();
+    missionPassLatched_ = false;
+    csmRenderedThisScene_ = false;
+    SetBridgeCsmReady(false);
     stateBlocks_.Reset();
     ReleaseLiveTextures(liveState_);
 
     if (renderTarget_) {
         renderTarget_->Release();
         renderTarget_ = nullptr;
+    }
+    if (mainBackbuffer_) {
+        mainBackbuffer_->Release();
+        mainBackbuffer_ = nullptr;
     }
     if (ddraw_) {
         ddraw_->Release();
@@ -281,7 +296,31 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
     if (inScene_) {
         return kD3DERR_INBEGIN;
     }
+    ClearRecordedFrame();
+    csmRenderedThisScene_ = false;
+    missionPassLatched_ = false;
+    capturedCameraPriority_ = 0u;
     inScene_ = true;
+
+    if (renderTarget_ == mainBackbuffer_) {
+        RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
+        D3D11Backend* backend = ddraw_ ? ddraw_->GetD3D11Backend() : nullptr;
+        const bool shadowsUnavailable =
+            (backend == nullptr) ||
+            backend->IsDeviceLost() ||
+            !backend->AreShadowShadersReady() ||
+            !backend->GetEffectiveShadowsConfig().enabled;
+        const dx7_bridge::SceneMode mode = GetBridgeSceneMode();
+        const bool explicitNonMission =
+            (mode != dx7_bridge::SceneMode::Mission && mode != dx7_bridge::SceneMode::Unknown);
+        // Note: in live soa.exe RenderFrame (0x624B80), BeginScene() runs BEFORE
+        // HookedMissionRender pushes SceneMode::Mission, so SceneMode::Unknown here must NOT
+        // clear csmReady (preserving StockShadowRttGen skip on frames 2..N). Non-Mission frames
+        // clear csmReady deterministically in EndScene() when !csmRenderedThisScene_.
+        if (shadowsUnavailable || explicitNonMission) {
+            SetBridgeCsmReady(false);
+        }
+    }
     return kD3D_OK;
 }
 
@@ -289,8 +328,38 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
     if (!inScene_) {
         return kD3DERR_NOTINBEGIN;
     }
+
+    HRESULT result = kD3D_OK;
+    D3D11Backend* backend = ddraw_ ? ddraw_->EnsureD3D11Backend() : nullptr;
+
+    if (!recordedCommands_.empty()) {
+        if (!backend) {
+            ClearRecordedFrame();
+            SetBridgeCsmReady(false);
+            inScene_ = false;
+            csmRenderedThisScene_ = false;
+            missionPassLatched_ = false;
+            return kDDERR_GENERIC;
+        }
+        if (backend->IsDeviceLost()) {
+            ClearRecordedFrame();
+            SetBridgeCsmReady(false);
+            inScene_ = false;
+            csmRenderedThisScene_ = false;
+            missionPassLatched_ = false;
+            return kDDERR_SURFACELOST;
+        }
+        result = FlushRecordedFrame(backend, /*isEndOfScene=*/true);
+    } else if (renderTarget_ == mainBackbuffer_) {
+        if (!csmRenderedThisScene_) {
+            SetBridgeCsmReady(false);
+        }
+    }
+
     inScene_ = false;
-    return kD3D_OK;
+    csmRenderedThisScene_ = false;
+    missionPassLatched_ = false;
+    return result;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetDirect3D(IDirect3D7** lplpD3D) {
@@ -343,6 +412,16 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
     }
     if (backend->IsDeviceLost()) {
         return kDDERR_SURFACELOST;
+    }
+
+    // If switching away from the main backbuffer mid-scene while commands are queued,
+    // flush the recorded batch immediately onto mainBackbuffer_ before binding the new RTT.
+    if (newRt != renderTarget_ && inScene_ && !recordedCommands_.empty()) {
+        ++midSceneFlushes_;
+        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+        if (FAILED(flushHr)) {
+            return flushHr;
+        }
     }
 
     // Ensure GPU views exist and unbind active PS SRVs / OM RTVs to prevent D3D11 hazards.
@@ -485,6 +564,41 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Clear(
     float colorRgba[4]{};
     UnpackD3DColorRgba(dwColor, colorRgba);
 
+    if (ShouldRecordCurrentPass(backend)) {
+        if (GetBridgeSceneMode() == dx7_bridge::SceneMode::Mission) {
+            missionPassLatched_ = true;
+        }
+        const uint32_t rectCount = static_cast<uint32_t>(clearRectScratch_.size());
+        const uint32_t rectBytes = rectCount * static_cast<uint32_t>(sizeof(RECT));
+        const uint32_t rectOffset = AppendToRecordedArena(
+            clearRectScratch_.data(),
+            rectBytes,
+            static_cast<uint32_t>(alignof(RECT))
+        );
+
+        RecordedClearData rec{};
+        rec.rectOffset = rectOffset;
+        rec.rectCount = rectCount;
+        rec.clearColor = wantTarget;
+        rec.clearDepth = wantZ && (dsv != nullptr);
+        rec.clearStencil = wantStencil && (dsv != nullptr);
+        rec.stencilValue = static_cast<uint8_t>(dwStencil & 0xFFu);
+        std::memcpy(rec.colorRgba, colorRgba, sizeof(colorRgba));
+        rec.depthValue = dvZ;
+
+        const uint32_t payloadIdx = static_cast<uint32_t>(recordedClears_.size());
+        recordedClears_.push_back(rec);
+        recordedCommands_.push_back(RecordedCommand{RecordedCmdKind::Clear, payloadIdx});
+        return kD3D_OK;
+    }
+
+    if (renderTarget_ == mainBackbuffer_ && !recordedCommands_.empty()) {
+        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+        if (FAILED(flushHr)) {
+            return flushHr;
+        }
+    }
+
     const bool ok = backend->ClearSurfaceRects(
         rtv,
         dsv,
@@ -557,7 +671,11 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetLight(DWORD dwLightIndex, D3DLIG
     if (!lpLight) {
         return kDDERR_INVALIDPARAMS;
     }
-    return DispatchSetLight(liveState_, stateBlocks_, dwLightIndex, *lpLight);
+    const HRESULT hr = DispatchSetLight(liveState_, stateBlocks_, dwLightIndex, *lpLight);
+    if (SUCCEEDED(hr) && dwLightIndex == 0u && !stateBlocks_.IsRecording()) {
+        RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetLight(DWORD dwLightIndex, D3DLIGHT7* lpLight) {
@@ -565,7 +683,11 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetLight(DWORD dwLightIndex, D3DLIG
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::LightEnable(DWORD dwLightIndex, BOOL bEnable) {
-    return DispatchSetLightEnable(liveState_, stateBlocks_, dwLightIndex, bEnable);
+    const HRESULT hr = DispatchSetLightEnable(liveState_, stateBlocks_, dwLightIndex, bEnable);
+    if (SUCCEEDED(hr) && dwLightIndex == 0u && !stateBlocks_.IsRecording()) {
+        RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/!inScene_);
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetLightEnable(DWORD dwLightIndex, BOOL* pbEnable) {
@@ -609,7 +731,11 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndStateBlock(LPDWORD lpdwBlockHand
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::ApplyStateBlock(DWORD dwBlockHandle) {
-    return stateBlocks_.ApplyStateBlock(dwBlockHandle, liveState_);
+    const HRESULT hr = stateBlocks_.ApplyStateBlock(dwBlockHandle, liveState_);
+    if (SUCCEEDED(hr)) {
+        RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::CaptureStateBlock(DWORD dwBlockHandle) {
@@ -640,17 +766,357 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::PreLoad(IDirectDrawSurface7* lpddsT
 }
 
 // ---------------------------------------------------------------------------
-// Draw Execution (All 11 FVFs, TRIANGLEFAN Expansion, ProcessVerticesLink)
+// Per-Frame Draw Recorder, CSM Replay & Draw Execution
 // ---------------------------------------------------------------------------
+
+bool Dx7Direct3DDevice::ShouldRecordCurrentPass(D3D11Backend* backend) const noexcept {
+    if (!inScene_ || !renderTarget_ || renderTarget_ != mainBackbuffer_) {
+        return false;
+    }
+    const dx7_bridge::SceneMode mode = GetBridgeSceneMode();
+    const bool isMissionOrPostMission =
+        (mode == dx7_bridge::SceneMode::Mission) ||
+        (missionPassLatched_ && mode == dx7_bridge::SceneMode::Unknown);
+    if (!isMissionOrPostMission) {
+        return false;
+    }
+    if (!backend || backend->IsDeviceLost() || !backend->AreShadowShadersReady()) {
+        return false;
+    }
+    return backend->GetEffectiveShadowsConfig().enabled;
+}
+
+void Dx7Direct3DDevice::RefreshCapturedSunFromLiveState(bool clearIfDisabled) noexcept {
+    if (renderTarget_ != mainBackbuffer_) {
+        return;
+    }
+    const bool light0Set = (liveState_.lightSetMask & 1u) != 0u;
+    const bool light0Enabled = (liveState_.lightEnabledMask & 1u) != 0u;
+    if (light0Set && light0Enabled && liveState_.lights[0].dltType == kD3DLIGHT_DIRECTIONAL) {
+        const D3DVECTOR& d = liveState_.lights[0].dvDirection;
+        const float lenSq = d.x * d.x + d.y * d.y + d.z * d.z;
+        if (std::isfinite(lenSq) && lenSq > 1.0e-8f) {
+            capturedSunDir_ = d;
+            hasCapturedSun_ = true;
+            return;
+        }
+    }
+    if (clearIfDisabled && (!light0Enabled || !light0Set)) {
+        hasCapturedSun_ = false;
+    }
+}
+
+void Dx7Direct3DDevice::CaptureMainSceneCamera(
+    const FfpState& drawState,
+    bool isTerrainDraw,
+    bool isCasterCandidate
+) noexcept {
+    if (renderTarget_ != mainBackbuffer_) {
+        return;
+    }
+    const uint32_t priority = isTerrainDraw ? 3u : (isCasterCandidate ? 2u : 1u);
+    if (priority > capturedCameraPriority_ || (priority == 3u && capturedCameraPriority_ == 3u)) {
+        capturedCameraPriority_ = priority;
+        capturedCameraView_ = drawState.view;
+        capturedCameraProj_ = drawState.projection;
+    }
+}
+
+uint32_t Dx7Direct3DDevice::AppendToRecordedArena(
+    const void* data,
+    uint32_t byteSize,
+    uint32_t alignment
+) {
+    const size_t align = std::max<size_t>(alignment, 1u);
+    const size_t aligned = (recordedArena_.size() + (align - 1u)) & ~(align - 1u);
+    recordedArena_.resize(aligned + byteSize);
+    if (byteSize > 0u && data != nullptr) {
+        std::memcpy(recordedArena_.data() + aligned, data, byteSize);
+    }
+    return static_cast<uint32_t>(aligned);
+}
+
+void Dx7Direct3DDevice::ClearRecordedFrame() noexcept {
+    for (RecordedDrawData& draw : recordedDraws_) {
+        for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
+            if (draw.snapTextures[s]) {
+                draw.snapTextures[s]->Release();
+                draw.snapTextures[s] = nullptr;
+            }
+        }
+    }
+    recordedDraws_.clear();
+    recordedClears_.clear();
+    recordedCommands_.clear();
+    recordedArena_.clear();
+}
+
+HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
+    D3D11Backend* backend,
+    ID3D11RenderTargetView* rtv,
+    ID3D11DepthStencilView* dsv,
+    const FfpState& drawState,
+    IDirectDrawSurface7* const drawTextures[kMaxTextureStages],
+    DWORD fvf,
+    D3D11_PRIMITIVE_TOPOLOGY topology,
+    const NormalizedFfpVertex* vertices,
+    uint32_t vertexCount,
+    const uint16_t* indices,
+    uint32_t indexCount,
+    const CsmTerrainConstants* csmCb
+) {
+    // Resolve Stage 0 / Stage 1 SRVs strictly from snapshotted drawTextures (f6),
+    // while guarding against SRV/RTV feedback hazards.
+    ID3D11ShaderResourceView* srvs[kMaxTextureStages] = {nullptr, nullptr};
+    for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
+        IDirectDrawSurface7* bound = drawTextures[s];
+        if (!bound) {
+            continue;
+        }
+        Dx7Surface* texSurf = Dx7Surface::FromInterface(bound);
+        if (!texSurf || texSurf == renderTarget_ || IsDepthFormat(texSurf->GetPixelFormatEnum())) {
+            continue;
+        }
+        srvs[s] = backend->SyncSurfaceTexture(texSurf, false);
+    }
+
+    const bool ok = backend->DrawFfpPrimitives(
+        drawState,
+        fvf,
+        topology,
+        vertices,
+        vertexCount,
+        indices,
+        indexCount,
+        rtv,
+        dsv,
+        srvs[0],
+        srvs[1],
+        0u,
+        csmCb
+    );
+    if (!ok) {
+        return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+    }
+
+    renderTarget_->MarkGpuAuthoritative();
+    return kD3D_OK;
+}
+
+HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene) {
+    if (!backend || !renderTarget_) {
+        ClearRecordedFrame();
+        SetBridgeCsmReady(false);
+        return kDDERR_GENERIC;
+    }
+    if (backend->IsDeviceLost()) {
+        ClearRecordedFrame();
+        SetBridgeCsmReady(false);
+        return kDDERR_SURFACELOST;
+    }
+
+    ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(renderTarget_);
+    if (!rtv) {
+        ClearRecordedFrame();
+        SetBridgeCsmReady(false);
+        return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+    }
+
+    Dx7Surface* zbufRaw = nullptr;
+    ID3D11DepthStencilView* dsv = nullptr;
+    if (ValidateAttachedZBuffer(renderTarget_, zbufRaw) && zbufRaw != nullptr) {
+        dsv = backend->EnsureSurfaceDsv(zbufRaw);
+    }
+    SurfaceReleaseGuard zGuard(zbufRaw);
+
+    const uint32_t rtW = renderTarget_->GetWidth();
+    const uint32_t rtH = renderTarget_->GetHeight();
+
+    bool hasCasterOrTerrain = false;
+    for (const RecordedDrawData& draw : recordedDraws_) {
+        if (draw.isCasterCandidate || draw.isTerrainDraw) {
+            hasCasterOrTerrain = true;
+            break;
+        }
+    }
+
+    // Pass 1: Compute 2-cascade light-space bounds and render shadow maps for recorded casters.
+    CsmFrameData csmFrame{};
+    bool csmActiveForReplay = false;
+    const ShadowsConfig shadowsCfg = backend->GetEffectiveShadowsConfig();
+    const dx7_bridge::SceneMode curMode = GetBridgeSceneMode();
+    const bool isMissionFlush =
+        (curMode == dx7_bridge::SceneMode::Mission) ||
+        (missionPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
+    const bool canRunCsm =
+        shadowsCfg.enabled &&
+        isMissionFlush &&
+        (renderTarget_ == mainBackbuffer_) &&
+        hasCapturedSun_ &&
+        (capturedCameraPriority_ > 0u) &&
+        hasCasterOrTerrain;
+
+    if (canRunCsm) {
+        csmFrame = ComputeCsmCascades(
+            capturedCameraView_,
+            capturedCameraProj_,
+            capturedSunDir_,
+            shadowsCfg
+        );
+
+        if (csmFrame.valid) {
+            bool shadowPassOk = true;
+            for (uint32_t c = 0u; c < kCsmCascadeCount && shadowPassOk; ++c) {
+                if (!backend->BeginCsmCascadePass(c, csmFrame.resolution)) {
+                    shadowPassOk = false;
+                    break;
+                }
+
+                for (const RecordedDrawData& draw : recordedDraws_) {
+                    if (!draw.isCasterCandidate) {
+                        continue;
+                    }
+                    const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
+                        recordedArena_.data() + draw.vertexOffset
+                    );
+                    const uint16_t* idxs = (draw.indexCount > 0u)
+                        ? reinterpret_cast<const uint16_t*>(recordedArena_.data() + draw.indexOffset)
+                        : nullptr;
+
+                    ID3D11ShaderResourceView* casterTex0 = nullptr;
+                    if (draw.state.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u &&
+                        draw.snapTextures[0] != nullptr) {
+                        Dx7Surface* texSurf = Dx7Surface::FromInterface(draw.snapTextures[0]);
+                        if (texSurf && texSurf != renderTarget_ && !IsDepthFormat(texSurf->GetPixelFormatEnum())) {
+                            casterTex0 = backend->SyncSurfaceTexture(texSurf, false);
+                        }
+                    }
+
+                    if (!backend->DrawCsmCaster(
+                            draw.state,
+                            csmFrame.cascades[c].lightViewProj,
+                            draw.topology,
+                            verts,
+                            draw.vertexCount,
+                            idxs,
+                            draw.indexCount,
+                            casterTex0)) {
+                        shadowPassOk = false;
+                        break;
+                    }
+                }
+
+                backend->EndCsmCascadePass();
+            }
+
+            if (shadowPassOk) {
+                csmActiveForReplay = true;
+                csmRenderedThisScene_ = true;
+                SetBridgeCsmReady(true);
+            } else {
+                csmFrame.valid = false;
+                SetBridgeCsmReady(false);
+            }
+        }
+    }
+
+    // Pass 2: Replay every recorded Clear and Draw command in exact submission order.
+    HRESULT replayHr = kD3D_OK;
+    for (const RecordedCommand& cmd : recordedCommands_) {
+        if (cmd.kind == RecordedCmdKind::Clear) {
+            const RecordedClearData& clr = recordedClears_[cmd.payloadIndex];
+            const RECT* rects = (clr.rectCount > 0u)
+                ? reinterpret_cast<const RECT*>(recordedArena_.data() + clr.rectOffset)
+                : nullptr;
+            const bool ok = backend->ClearSurfaceRects(
+                rtv,
+                dsv,
+                rtW,
+                rtH,
+                rects,
+                clr.rectCount,
+                clr.clearColor,
+                clr.colorRgba,
+                clr.clearDepth && (dsv != nullptr),
+                clr.depthValue,
+                clr.clearStencil && (dsv != nullptr),
+                clr.stencilValue
+            );
+            if (!ok) {
+                replayHr = backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+                break;
+            }
+            if (clr.clearColor) {
+                renderTarget_->MarkGpuAuthoritative();
+            }
+        } else {
+            const RecordedDrawData& draw = recordedDraws_[cmd.payloadIndex];
+            const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
+                recordedArena_.data() + draw.vertexOffset
+            );
+            const uint16_t* idxs = (draw.indexCount > 0u)
+                ? reinterpret_cast<const uint16_t*>(recordedArena_.data() + draw.indexOffset)
+                : nullptr;
+
+            const FvfLayout layout = DescribeFvf(draw.fvf);
+            const bool receiverEligible =
+                csmActiveForReplay &&
+                !draw.isTransformed2D &&
+                (draw.isTerrainDraw ||
+                 (draw.state.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE &&
+                  draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u &&
+                  draw.state.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] == 0u));
+
+            CsmTerrainConstants csmCb{};
+            PopulateCsmTerrainConstants(
+                csmActiveForReplay ? &csmFrame : nullptr,
+                receiverEligible,
+                draw.isTerrainDraw,
+                draw.isTransformed2D,
+                layout.hasNormal,
+                csmCb
+            );
+
+            replayHr = SubmitNormalizedDrawToBackend(
+                backend,
+                rtv,
+                dsv,
+                draw.state,
+                draw.snapTextures,
+                draw.fvf,
+                draw.topology,
+                verts,
+                draw.vertexCount,
+                idxs,
+                draw.indexCount,
+                &csmCb
+            );
+            if (FAILED(replayHr)) {
+                break;
+            }
+        }
+    }
+
+    ++recordedFrames_;
+    ClearRecordedFrame();
+    capturedCameraPriority_ = 0u;
+
+    if (isEndOfScene && renderTarget_ == mainBackbuffer_ && !csmRenderedThisScene_) {
+        SetBridgeCsmReady(false);
+    }
+    return replayHr;
+}
 
 HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     const FfpState& drawState,
+    IDirectDrawSurface7* const drawTextures[kMaxTextureStages],
     DWORD dptPrimitiveType,
     DWORD fvf,
     const void* rawVertices,
     DWORD vertexCount,
     const uint16_t* indices,
-    DWORD indexCount
+    DWORD indexCount,
+    bool fromProcessVerticesLink
 ) {
     D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     uint32_t minCount = 0u;
@@ -690,32 +1156,6 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
 
     if (!NormalizeFfpVertices(fvf, rawVertices, vertexCount, drawState.viewport, normVertScratch_, 0.5f)) {
         return kD3DERR_INVALIDVERTEXTYPE;
-    }
-
-    ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(renderTarget_);
-    if (!rtv) {
-        return kDDERR_GENERIC;
-    }
-
-    Dx7Surface* zbufRaw = nullptr;
-    ID3D11DepthStencilView* dsv = nullptr;
-    if (ValidateAttachedZBuffer(renderTarget_, zbufRaw) && zbufRaw != nullptr) {
-        dsv = backend->EnsureSurfaceDsv(zbufRaw);
-    }
-    SurfaceReleaseGuard zGuard(zbufRaw);
-
-    // Sync bound Stage 0 / Stage 1 textures while guarding against SRV/RTV feedback hazard.
-    ID3D11ShaderResourceView* srvs[kMaxTextureStages] = {nullptr, nullptr};
-    for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
-        IDirectDrawSurface7* bound = liveState_.textures[s];
-        if (!bound) {
-            continue;
-        }
-        Dx7Surface* texSurf = Dx7Surface::FromInterface(bound);
-        if (!texSurf || texSurf == renderTarget_ || IsDepthFormat(texSurf->GetPixelFormatEnum())) {
-            continue;
-        }
-        srvs[s] = backend->SyncSurfaceTexture(texSurf, false);
     }
 
     const NormalizedFfpVertex* submitVerts = normVertScratch_.data();
@@ -770,25 +1210,121 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         }
     }
 
-    const bool ok = backend->DrawFfpPrimitives(
+    // Record Mission main-backbuffer draws into the reusable per-frame arena so EndScene()
+    // can render 2-cascade shadow maps before replaying the main color pass in exact order.
+    if (ShouldRecordCurrentPass(backend)) {
+        if (GetBridgeSceneMode() == dx7_bridge::SceneMode::Mission) {
+            missionPassLatched_ = true;
+        }
+        const bool isTerrainDraw =
+            !layout.isTransformed &&
+            ((fromProcessVerticesLink && fvf == 0x252u) ||
+             GetBridgePassTag() == dx7_bridge::PassTag::LandscapeTerrain ||
+             (fvf == 0x252u && drawState.stages[1].colorOp == kD3DTOP_MODULATE2X));
+
+        const bool isTriangleTopology =
+            (topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+             topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+
+        const bool isCasterCandidate =
+            !layout.isTransformed &&
+            !isTerrainDraw &&
+            isTriangleTopology &&
+            (drawState.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE) &&
+            (drawState.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u) &&
+            (drawState.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] == 0u);
+
+        if (!layout.isTransformed) {
+            CaptureMainSceneCamera(drawState, isTerrainDraw, isCasterCandidate);
+            if ((drawState.lightSetMask & 1u) != 0u &&
+                (drawState.lightEnabledMask & 1u) != 0u &&
+                drawState.lights[0].dltType == kD3DLIGHT_DIRECTIONAL) {
+                const D3DVECTOR& d = drawState.lights[0].dvDirection;
+                const float lenSq = d.x * d.x + d.y * d.y + d.z * d.z;
+                if (std::isfinite(lenSq) && lenSq > 1.0e-8f) {
+                    capturedSunDir_ = d;
+                    hasCapturedSun_ = true;
+                }
+            }
+        }
+
+        const uint32_t vertBytes = submitVertCount * static_cast<uint32_t>(sizeof(NormalizedFfpVertex));
+        const uint32_t vertOffset = AppendToRecordedArena(
+            submitVerts,
+            vertBytes,
+            static_cast<uint32_t>(alignof(NormalizedFfpVertex))
+        );
+
+        uint32_t idxOffset = 0u;
+        if (submitIndices != nullptr && submitIndexCount > 0u) {
+            const uint32_t idxBytes = submitIndexCount * static_cast<uint32_t>(sizeof(uint16_t));
+            idxOffset = AppendToRecordedArena(
+                submitIndices,
+                idxBytes,
+                static_cast<uint32_t>(alignof(uint16_t))
+            );
+        }
+
+        RecordedDrawData rec{};
+        rec.state = drawState;
+        for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
+            rec.state.textures[s] = nullptr;
+            rec.snapTextures[s] = drawTextures[s];
+            if (rec.snapTextures[s]) {
+                rec.snapTextures[s]->AddRef();
+            }
+        }
+        rec.fvf = fvf;
+        rec.topology = topology;
+        rec.vertexOffset = vertOffset;
+        rec.vertexCount = submitVertCount;
+        rec.indexOffset = idxOffset;
+        rec.indexCount = (submitIndices != nullptr) ? submitIndexCount : 0u;
+        rec.isTerrainDraw = isTerrainDraw;
+        rec.isCasterCandidate = isCasterCandidate;
+        rec.isTransformed2D = layout.isTransformed;
+
+        const uint32_t payloadIdx = static_cast<uint32_t>(recordedDraws_.size());
+        recordedDraws_.push_back(rec);
+        recordedCommands_.push_back(RecordedCommand{RecordedCmdKind::Draw, payloadIdx});
+        ++recordedDrawCount_;
+        return kD3D_OK;
+    }
+
+    // Immediate path: non-Mission scenes (Bunker, Start, Editor), Shadows=0, or RTT targets.
+    if (renderTarget_ == mainBackbuffer_ && !recordedCommands_.empty()) {
+        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+        if (FAILED(flushHr)) {
+            return flushHr;
+        }
+    }
+
+    ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(renderTarget_);
+    if (!rtv) {
+        return kDDERR_GENERIC;
+    }
+
+    Dx7Surface* zbufRaw = nullptr;
+    ID3D11DepthStencilView* dsv = nullptr;
+    if (ValidateAttachedZBuffer(renderTarget_, zbufRaw) && zbufRaw != nullptr) {
+        dsv = backend->EnsureSurfaceDsv(zbufRaw);
+    }
+    SurfaceReleaseGuard zGuard(zbufRaw);
+
+    return SubmitNormalizedDrawToBackend(
+        backend,
+        rtv,
+        dsv,
         drawState,
+        drawTextures,
         fvf,
         topology,
         submitVerts,
         submitVertCount,
         submitIndices,
         submitIndexCount,
-        rtv,
-        dsv,
-        srvs[0],
-        srvs[1]
+        nullptr
     );
-    if (!ok) {
-        return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
-    }
-
-    renderTarget_->MarkGpuAuthoritative();
-    return kD3D_OK;
 }
 
 HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(
@@ -855,14 +1391,20 @@ HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(
                         }
 
                         ++processVerticesDraws_;
+                        IDirectDrawSurface7* const drawTextures[kMaxTextureStages] = {
+                            liveState_.textures[0],
+                            liveState_.textures[1],
+                        };
                         return SubmitRawDraw(
                             drawState,
+                            drawTextures,
                             dptPrimitiveType,
                             pvLink.srcVb->GetFvf(),
                             vbSnapScratch_.data() + byteOffset,
                             numVertices,
                             indices,
-                            indexCount
+                            indexCount,
+                            /*fromProcessVerticesLink=*/true
                         );
                     }
                 }
@@ -883,14 +1425,20 @@ HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(
         return kDDERR_INVALIDPARAMS;
     }
 
+    IDirectDrawSurface7* const drawTextures[kMaxTextureStages] = {
+        liveState_.textures[0],
+        liveState_.textures[1],
+    };
     return SubmitRawDraw(
         liveState_,
+        drawTextures,
         dptPrimitiveType,
         vb->GetFvf(),
         vbSnapScratch_.data() + byteOffset,
         numVertices,
         indices,
-        indexCount
+        indexCount,
+        /*fromProcessVerticesLink=*/false
     );
 }
 
@@ -904,14 +1452,20 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawPrimitive(
     if (dwVertexCount > 0u && !lpvVertices) {
         return kDDERR_INVALIDPARAMS;
     }
+    IDirectDrawSurface7* const drawTextures[kMaxTextureStages] = {
+        liveState_.textures[0],
+        liveState_.textures[1],
+    };
     return SubmitRawDraw(
         liveState_,
+        drawTextures,
         dptPrimitiveType,
         dwVertexTypeDesc,
         lpvVertices,
         dwVertexCount,
         nullptr,
-        0u
+        0u,
+        /*fromProcessVerticesLink=*/false
     );
 }
 
@@ -939,14 +1493,20 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawIndexedPrimitive(
     if (!lpvVertices || !lpwIndices) {
         return kDDERR_INVALIDPARAMS;
     }
+    IDirectDrawSurface7* const drawTextures[kMaxTextureStages] = {
+        liveState_.textures[0],
+        liveState_.textures[1],
+    };
     return SubmitRawDraw(
         liveState_,
+        drawTextures,
         d3dptPrimitiveType,
         dwVertexTypeDesc,
         lpvVertices,
         dwVertexCount,
         lpwIndices,
-        dwIndexCount
+        dwIndexCount,
+        /*fromProcessVerticesLink=*/false
     );
 }
 

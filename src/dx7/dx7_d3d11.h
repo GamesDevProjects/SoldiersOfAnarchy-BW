@@ -31,6 +31,8 @@ struct D3D11SurfaceSyncStats {
     uint64_t presentCalls = 0;
     uint64_t resizeCalls = 0;
     uint64_t gpuReadbacks = 0;
+    uint64_t csmPassesRendered = 0;
+    uint64_t csmCasterDraws = 0;
 };
 
 struct DynamicRingStats {
@@ -108,7 +110,7 @@ public:
 
     bool IsInitialized() const noexcept { return device_ != nullptr && context_ != nullptr; }
     bool IsDeviceLost() const noexcept;
-    void SimulateDeviceLostForTest() noexcept { deviceLost_.store(true, std::memory_order_release); }
+    void SimulateDeviceLostForTest() noexcept;
 
     ID3D11Device* GetDevice() const noexcept { return device_; }
     ID3D11DeviceContext* GetContext() const noexcept { return context_; }
@@ -123,6 +125,14 @@ public:
         return ffpVs_ != nullptr && ffpPs_ != nullptr && ffpInputLayout_ != nullptr &&
                ffpVsCb_ != nullptr && ffpPsCb_ != nullptr;
     }
+    bool AreShadowShadersReady() const noexcept {
+        return featureLevel_ >= D3D_FEATURE_LEVEL_10_1 &&
+               shadowVs_ != nullptr && shadowPs_ != nullptr && shadowPassCb_ != nullptr &&
+               csmTerrainCb_ != nullptr && csmCmpSampler_ != nullptr &&
+               shadowRs_ != nullptr && shadowDss_ != nullptr;
+    }
+    uint32_t GetCsmResolution() const noexcept { return csmResolution_; }
+    ID3D11ShaderResourceView* GetCsmSrv() const noexcept { return csmSrv_; }
     const std::string& GetAdapterName() const noexcept { return adapterName_; }
 
     ID3D11VertexShader* GetFfpVertexShader() const noexcept { return ffpVs_; }
@@ -155,8 +165,29 @@ public:
     // Updates FFP VS/PS constant buffers via Map(WRITE_DISCARD).
     bool UpdateFfpConstants(const FfpVsConstants& vsCb, const FfpPsConstants& psCb);
 
-    // Binds the full FFP pipeline state (shaders, input layout, constant buffers, viewport,
-    // hashed Blend/DepthStencil/Rasterizer/Sampler states, SRVs, and RTV/DSV).
+    // Updates CsmTerrainCB (b2) via Map(WRITE_DISCARD).
+    bool UpdateCsmTerrainConstants(const CsmTerrainConstants& csmCb);
+
+    // Lazily allocates (or reallocates on resolution change) the 2-slice D32_FLOAT CSM
+    // Texture2DArray, per-cascade DSVs, and R32_FLOAT Texture2DArray SRV.
+    bool EnsureCsmResources(uint32_t resolution);
+
+    // Shadow pass execution helpers (2 cascades rendered during EndScene before main color replay).
+    bool BeginCsmCascadePass(uint32_t cascadeIndex, uint32_t resolution);
+    bool DrawCsmCaster(
+        const FfpState& state,
+        const D3DMATRIX& lightViewProj,
+        D3D11_PRIMITIVE_TOPOLOGY topology,
+        const NormalizedFfpVertex* vertices,
+        uint32_t vertexCount,
+        const uint16_t* indices,
+        uint32_t indexCount,
+        ID3D11ShaderResourceView* tex0 = nullptr
+    );
+    void EndCsmCascadePass() noexcept;
+
+    // Binds the full FFP pipeline state (shaders, input layout, constant buffers b0..b2, viewport,
+    // hashed Blend/DepthStencil/Rasterizer/Sampler states, SRVs t0..t2, and RTV/DSV).
     bool BindFfpPipeline(
         const FfpState& state,
         DWORD fvf,
@@ -164,7 +195,8 @@ public:
         ID3D11DepthStencilView* targetDsv,
         ID3D11ShaderResourceView* tex0,
         ID3D11ShaderResourceView* tex1,
-        uint32_t anisotropyOverride = 0u
+        uint32_t anisotropyOverride = 0u,
+        const CsmTerrainConstants* csmCb = nullptr
     );
 
     // Uploads normalized FFP vertices (and optional 16-bit indices) through the dynamic ring
@@ -181,7 +213,8 @@ public:
         ID3D11DepthStencilView* targetDsv,
         ID3D11ShaderResourceView* tex0 = nullptr,
         ID3D11ShaderResourceView* tex1 = nullptr,
-        uint32_t anisotropyOverride = 0u
+        uint32_t anisotropyOverride = 0u,
+        const CsmTerrainConstants* csmCb = nullptr
     );
 
     HWND GetSwapChainHwnd() const noexcept { return swapChainHwnd_; }
@@ -195,6 +228,9 @@ public:
 
     void SetVSyncOverride(bool enabled, bool vsyncValue) noexcept;
     bool GetEffectiveVSync() const noexcept;
+
+    void SetShadowsConfigOverride(bool enabled, const ShadowsConfig& cfg) noexcept;
+    ShadowsConfig GetEffectiveShadowsConfig() const noexcept;
 
     // Creates or resizes the DXGI swapchain for the given HWND and target dimensions.
     bool EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, bool exclusiveFullscreen);
@@ -213,8 +249,8 @@ public:
     // Render-thread DSV allocation for depth-stencil (DDSCAPS_ZBUFFER) surfaces.
     ID3D11DepthStencilView* EnsureSurfaceDsv(Dx7Surface* surface);
 
-    // Unbinds PS shader resources (0..1), shaders, and OM render targets to avoid
-    // SRV/RTV hazards and prevent stale bindings between 2D present, Clear, and 3D FFP draws.
+    // Unbinds PS shader resources (0..2), shaders, and OM render targets to avoid
+    // SRV/RTV/DSV hazards and prevent stale bindings between 2D present, Clear, CSM, and 3D FFP draws.
     void UnbindPipelineViews() noexcept;
 
     // Clears color and/or depth/stencil on the target RTV/DSV over one or more clipped rects.
@@ -290,6 +326,7 @@ private:
     void ReleaseSwapChain();
     void ReleasePresentPipeline();
     void ReleaseFfpPipeline();
+    void ReleaseCsmResources() noexcept;
     bool CreateBackBufferRtv();
     void CheckDeviceRemoved(HRESULT hr) noexcept;
 
@@ -337,6 +374,23 @@ private:
     DynamicUploadRing vertexRing_;
     DynamicUploadRing indexRing_;
     D3D11StateCache stateCache_;
+
+    // 2-Cascade CSM shadow pipeline & lazy Texture2DArray (internal; never touch g_liveGpuResourceCount).
+    ID3D11VertexShader* shadowVs_ = nullptr;
+    ID3D11PixelShader* shadowPs_ = nullptr;
+    ID3D11Buffer* shadowPassCb_ = nullptr;
+    ID3D11Buffer* csmTerrainCb_ = nullptr;
+    ID3D11SamplerState* csmCmpSampler_ = nullptr;
+    ID3D11RasterizerState* shadowRs_ = nullptr;
+    ID3D11DepthStencilState* shadowDss_ = nullptr;
+
+    uint32_t csmResolution_ = 0u;
+    ID3D11Texture2D* csmTextureArray_ = nullptr;
+    ID3D11DepthStencilView* csmDsv_[kCsmCascadeCount]{nullptr, nullptr};
+    ID3D11ShaderResourceView* csmSrv_ = nullptr;
+
+    bool overrideShadowsConfig_ = false;
+    ShadowsConfig shadowsConfigOverride_{};
 
     std::vector<uint8_t> uploadScratch_;
     std::vector<uint8_t> readbackScratch_;
