@@ -34,6 +34,8 @@ struct D3D11SurfaceSyncStats {
     uint64_t backgroundThreadReadbacks = 0;
     uint64_t csmPassesRendered = 0;
     uint64_t csmCasterDraws = 0;
+    uint64_t ssaoPassesRendered = 0;
+    uint64_t fxaaPassesRendered = 0;
 };
 
 struct DynamicRingStats {
@@ -169,6 +171,15 @@ public:
                csmTerrainCb_ != nullptr && csmCmpSampler_ != nullptr &&
                shadowRs_ != nullptr && shadowDss_ != nullptr;
     }
+    bool ArePostProcessShadersReady() const noexcept {
+        return postVs_ != nullptr && ssaoPs_ != nullptr && ssaoBlurPs_ != nullptr &&
+               ssaoCompositePs_ != nullptr && fxaaPs_ != nullptr &&
+               ssaoCb_ != nullptr && fxaaCb_ != nullptr && ssaoMultiplyBs_ != nullptr;
+    }
+    uint32_t GetSsaoTargetWidth() const noexcept { return ssaoWidth_; }
+    uint32_t GetSsaoTargetHeight() const noexcept { return ssaoHeight_; }
+    uint32_t GetFxaaScratchWidth() const noexcept { return fxaaWidth_; }
+    uint32_t GetFxaaScratchHeight() const noexcept { return fxaaHeight_; }
     uint32_t GetCsmResolution() const noexcept { return csmResolution_; }
     ID3D11ShaderResourceView* GetCsmSrv() const noexcept { return csmSrv_; }
     const std::string& GetAdapterName() const noexcept { return adapterName_; }
@@ -308,7 +319,29 @@ public:
     ID3D11RenderTargetView* EnsureSurfaceRtv(Dx7Surface* surface);
 
     // Render-thread DSV allocation for depth-stencil (DDSCAPS_ZBUFFER) surfaces.
-    ID3D11DepthStencilView* EnsureSurfaceDsv(Dx7Surface* surface);
+    // When shaderReadable is true (primary main backbuffer depth), allocates R32_TYPELESS
+    // with D32_FLOAT DSV + R32_FLOAT SRV so post-processing (SSAO) can sample scene depth.
+    ID3D11DepthStencilView* EnsureSurfaceDsv(Dx7Surface* surface, bool shaderReadable = false);
+
+    // Ensures shader-readable R32_TYPELESS backing for a depth surface and returns its R32_FLOAT SRV.
+    ID3D11ShaderResourceView* EnsureSurfaceDepthSrv(Dx7Surface* surface);
+
+    // Executes half-res rotated-hemisphere SSAO + depth-aware separable bilateral blur +
+    // multiplicative composite onto targetSurface at WorldGeometryEnd. Unbinds depth SRV before return.
+    bool ExecuteSsaoPass(
+        Dx7Surface* targetSurface,
+        Dx7Surface* depthSurface,
+        const D3DMATRIX& proj,
+        const D3DVIEWPORT7& viewport,
+        float ssaoStrength
+    );
+
+    // Copies targetSurface mip 0 to a lazy scratch texture and runs single-pass FXAA back
+    // into targetSurface strictly over the 3D world viewport at WorldEnd (before 2D GUI/HUD).
+    bool ExecuteFxaaPass(
+        Dx7Surface* targetSurface,
+        const D3DVIEWPORT7& viewport
+    );
 
     // Unbinds PS shader resources (0..2), shaders, and OM render targets to avoid
     // SRV/RTV/DSV hazards and prevent stale bindings between 2D present, Clear, CSM, and 3D FFP draws.
@@ -385,10 +418,15 @@ private:
     bool CreateDeviceAndContext(const D3D11BackendOptions& options);
     bool CreatePresentPipeline();
     bool CreateFfpPipeline();
+    bool CreatePostProcessPipeline();
     void ReleaseSwapChain();
     void ReleasePresentPipeline();
     void ReleaseFfpPipeline();
+    void ReleasePostProcessTargets() noexcept;
+    void ReleasePostProcessPipeline();
     void ReleaseCsmResources() noexcept;
+    bool EnsureSsaoTargets(uint32_t vpWidth, uint32_t vpHeight);
+    bool EnsureFxaaScratch(uint32_t width, uint32_t height);
     bool CreateBackBufferRtv();
     void CheckDeviceRemoved(HRESULT hr) noexcept;
     void PacePresentFrame(int maxFps) noexcept;
@@ -452,6 +490,30 @@ private:
     ID3D11Texture2D* csmTextureArray_ = nullptr;
     ID3D11DepthStencilView* csmDsv_[kCsmCascadeCount]{};
     ID3D11ShaderResourceView* csmSrv_ = nullptr;
+
+    // Stage 4 SSAO & 3D-only FXAA pipeline and lazy targets (internal; never touch g_liveGpuResourceCount).
+    ID3D11VertexShader* postVs_ = nullptr;
+    ID3D11PixelShader* ssaoPs_ = nullptr;
+    ID3D11PixelShader* ssaoBlurPs_ = nullptr;
+    ID3D11PixelShader* ssaoCompositePs_ = nullptr;
+    ID3D11PixelShader* fxaaPs_ = nullptr;
+    ID3D11Buffer* ssaoCb_ = nullptr;
+    ID3D11Buffer* fxaaCb_ = nullptr;
+    ID3D11BlendState* ssaoMultiplyBs_ = nullptr;
+
+    uint32_t ssaoWidth_ = 0u;
+    uint32_t ssaoHeight_ = 0u;
+    ID3D11Texture2D* ssaoRawTex_ = nullptr;
+    ID3D11RenderTargetView* ssaoRawRtv_ = nullptr;
+    ID3D11ShaderResourceView* ssaoRawSrv_ = nullptr;
+    ID3D11Texture2D* ssaoBlurTex_ = nullptr;
+    ID3D11RenderTargetView* ssaoBlurRtv_ = nullptr;
+    ID3D11ShaderResourceView* ssaoBlurSrv_ = nullptr;
+
+    uint32_t fxaaWidth_ = 0u;
+    uint32_t fxaaHeight_ = 0u;
+    ID3D11Texture2D* fxaaScratchTex_ = nullptr;
+    ID3D11ShaderResourceView* fxaaScratchSrv_ = nullptr;
 
     bool overrideShadowsConfig_ = false;
     ShadowsConfig shadowsConfigOverride_{};

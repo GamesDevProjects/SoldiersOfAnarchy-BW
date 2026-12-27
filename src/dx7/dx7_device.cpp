@@ -340,7 +340,7 @@ HRESULT Dx7Direct3DDevice::Create(
         BW_LOG_ERROR("IDirect3D7::CreateDevice failed: could not allocate render target RTV");
         return kD3DERR_INITFAILED;
     }
-    if (zGuard.ptr != nullptr && !backend->EnsureSurfaceDsv(zGuard.ptr)) {
+    if (zGuard.ptr != nullptr && !backend->EnsureSurfaceDsv(zGuard.ptr, /*shaderReadable=*/true)) {
         BW_LOG_ERROR("IDirect3D7::CreateDevice failed: could not allocate Z-buffer DSV");
         return kD3DERR_INITFAILED;
     }
@@ -366,9 +366,12 @@ Dx7Direct3DDevice::Dx7Direct3DDevice(
       renderTarget_(renderTarget),
       mainBackbuffer_(renderTarget),
       deviceGuid_(rclsid),
+      sceneGeometryProj_(MakeIdentityD3DMatrix()),
       liveState_(MakeDefaultFfpState(renderTarget->GetWidth(), renderTarget->GetHeight(), hasZBuffer)),
       capturedCameraView_(MakeIdentityD3DMatrix()),
       capturedCameraProj_(MakeIdentityD3DMatrix()) {
+    sceneGeometryViewport_ = liveState_.viewport;
+    capturedCameraViewport_ = liveState_.viewport;
     ddraw_->AddRef();
     renderTarget_->AddRef();
     mainBackbuffer_->AddRef();
@@ -379,6 +382,7 @@ Dx7Direct3DDevice::Dx7Direct3DDevice(
 Dx7Direct3DDevice::~Dx7Direct3DDevice() {
     ClearBridgeBoundaryCallback(this);
     ClearRecordedFrame();
+    ResetScenePostProcessState();
     missionPassLatched_ = false;
     worldPassLatched_ = false;
     worldEndFlushedInScene_ = false;
@@ -513,6 +517,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
         return kD3DERR_INBEGIN;
     }
     ClearRecordedFrame();
+    ResetScenePostProcessState();
     csmRenderedThisScene_ = false;
     missionPassLatched_ = false;
     worldPassLatched_ = false;
@@ -564,6 +569,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
     if (!recordedCommands_.empty()) {
         if (!backend) {
             ClearRecordedFrame();
+            ResetScenePostProcessState();
             SetBridgeCsmReady(false);
             inScene_ = false;
             sceneOwnerThreadId_ = 0u;
@@ -578,6 +584,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
         }
         if (backend->IsDeviceLost()) {
             ClearRecordedFrame();
+            ResetScenePostProcessState();
             SetBridgeCsmReady(false);
             inScene_ = false;
             sceneOwnerThreadId_ = 0u;
@@ -590,7 +597,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
             deviceTurnCv_.notify_all();
             return kDDERR_SURFACELOST;
         }
-        result = FlushRecordedFrame(backend, /*isEndOfScene=*/true);
+        result = FlushRecordedFrame(backend, /*isEndOfScene=*/true, /*isWorldEndFlush=*/false);
     } else if (renderTarget_ == mainBackbuffer_) {
         if (!csmRenderedThisScene_) {
             SetBridgeCsmReady(false);
@@ -599,6 +606,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
 
     inScene_ = false;
     sceneOwnerThreadId_ = 0u;
+    ResetScenePostProcessState();
     csmRenderedThisScene_ = false;
     missionPassLatched_ = false;
     worldPassLatched_ = false;
@@ -686,7 +694,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
     if (!backend->EnsureSurfaceRtv(newRt)) {
         return kDDERR_GENERIC;
     }
-    if (zGuard.ptr != nullptr && !backend->EnsureSurfaceDsv(zGuard.ptr)) {
+    if (zGuard.ptr != nullptr && !backend->EnsureSurfaceDsv(zGuard.ptr, /*shaderReadable=*/(newRt == mainBackbuffer_))) {
         return kDDERR_GENERIC;
     }
     backend->UnbindPipelineViews();
@@ -791,7 +799,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Clear(
 
     ID3D11DepthStencilView* dsv = nullptr;
     if (zGuard.ptr != nullptr) {
-        dsv = backend->EnsureSurfaceDsv(zGuard.ptr);
+        dsv = backend->EnsureSurfaceDsv(zGuard.ptr, /*shaderReadable=*/(renderTarget_ == mainBackbuffer_));
         if (!dsv && (wantZ || wantStencil)) {
             return kDDERR_GENERIC;
         }
@@ -1206,6 +1214,7 @@ void Dx7Direct3DDevice::CaptureMainSceneCamera(
         capturedCameraPriority_ = priority;
         capturedCameraView_ = drawState.view;
         capturedCameraProj_ = drawState.projection;
+        capturedCameraViewport_ = drawState.viewport;
     }
 }
 
@@ -1251,15 +1260,42 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
         self->worldEndSeenInScene_ = true;
         if (self->renderTarget_ == self->mainBackbuffer_) {
             self->worldEndCmdIndex_ = static_cast<uint32_t>(self->recordedCommands_.size());
-            if (!self->recordedCommands_.empty()) {
-                D3D11Backend* backend = self->ddraw_ ? self->ddraw_->EnsureD3D11Backend() : nullptr;
-                if (backend && !backend->IsDeviceLost()) {
-                    (void)self->FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+            D3D11Backend* backend = self->ddraw_ ? self->ddraw_->EnsureD3D11Backend() : nullptr;
+            if (backend && !backend->IsDeviceLost()) {
+                if (!self->recordedCommands_.empty()) {
+                    (void)self->FlushRecordedFrame(backend, /*isEndOfScene=*/false, /*isWorldEndFlush=*/true);
+                } else if (self->worldPassHas3DDrawsInScene_ &&
+                           !self->fxaaExecutedThisScene_ &&
+                           backend->ArePostProcessShadersReady() &&
+                           backend->GetEffectiveGraphicsConfig().fxaa) {
+                    const dx7_bridge::SceneMode curMode = GetBridgeSceneMode();
+                    const bool isWorldMode =
+                        (curMode == dx7_bridge::SceneMode::Mission) ||
+                        (curMode == dx7_bridge::SceneMode::Bunker) ||
+                        (self->worldPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
+                    if (isWorldMode) {
+                        const D3DVIEWPORT7& vp = self->hasSceneGeometryProj_
+                            ? self->sceneGeometryViewport_
+                            : self->liveState_.viewport;
+                        if (backend->ExecuteFxaaPass(self->renderTarget_, vp)) {
+                            self->fxaaExecutedThisScene_ = true;
+                        }
+                    }
                 }
             }
         }
         self->worldEndFlushedInScene_ = true;
     }
+}
+
+void Dx7Direct3DDevice::ResetScenePostProcessState() noexcept {
+    ssaoExecutedThisScene_ = false;
+    fxaaExecutedThisScene_ = false;
+    worldPassHas3DDrawsInScene_ = false;
+    hasSceneGeometryProj_ = false;
+    sceneGeometryProjPriority_ = 0u;
+    sceneGeometryProj_ = MakeIdentityD3DMatrix();
+    sceneGeometryViewport_ = liveState_.viewport;
 }
 
 void Dx7Direct3DDevice::ClearRecordedFrame() noexcept {
@@ -1331,7 +1367,7 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
     return kD3D_OK;
 }
 
-HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene) {
+HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene, bool isWorldEndFlush) {
     if (!backend || !renderTarget_) {
         ClearRecordedFrame();
         SetBridgeCsmReady(false);
@@ -1353,7 +1389,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     Dx7Surface* zbufRaw = nullptr;
     ID3D11DepthStencilView* dsv = nullptr;
     if (ValidateAttachedZBuffer(renderTarget_, zbufRaw) && zbufRaw != nullptr) {
-        dsv = backend->EnsureSurfaceDsv(zbufRaw);
+        dsv = backend->EnsureSurfaceDsv(zbufRaw, /*shaderReadable=*/(renderTarget_ == mainBackbuffer_));
     }
     SurfaceReleaseGuard zGuard(zbufRaw);
 
@@ -1497,9 +1533,29 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     (void)backend->UpdateDynamicLightsConstants(dynLightsCb);
 
     HRESULT replayHr = kD3D_OK;
+    bool hasAny3DDrawInBatch = false;
     for (const RecordedCommand& cmd : recordedCommands_) {
         if (cmd.kind == RecordedCmdKind::WorldGeometryEnd) {
-            // Explicit world-geometry boundary marker (S4-03 SSAO trigger point).
+            // Explicit world-geometry boundary marker: run depth-based contact-shadow SSAO
+            // once per scene right after opaque terrain/buildings/units and BEFORE particles/HUD.
+            if (graphicsCfg.ssao &&
+                graphicsCfg.ssaoStrength > 0.0f &&
+                !ssaoExecutedThisScene_ &&
+                isWorldFlush &&
+                renderTarget_ == mainBackbuffer_ &&
+                zGuard.ptr != nullptr &&
+                dsv != nullptr &&
+                hasSceneGeometryProj_ &&
+                backend->ArePostProcessShadersReady()) {
+                if (backend->ExecuteSsaoPass(
+                        renderTarget_,
+                        zGuard.ptr,
+                        sceneGeometryProj_,
+                        sceneGeometryViewport_,
+                        graphicsCfg.ssaoStrength)) {
+                    ssaoExecutedThisScene_ = true;
+                }
+            }
             continue;
         }
         if (cmd.kind == RecordedCmdKind::Clear) {
@@ -1619,6 +1675,38 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
             if (FAILED(replayHr)) {
                 break;
             }
+            if (!draw.isTransformed2D) {
+                hasAny3DDrawInBatch = true;
+                worldPassHas3DDrawsInScene_ = true;
+                if (draw.state.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE &&
+                    draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u) {
+                    const uint32_t pri = draw.isTerrainDraw ? 3u : (draw.isCasterCandidate ? 2u : 1u);
+                    if (!hasSceneGeometryProj_ || pri >= sceneGeometryProjPriority_) {
+                        hasSceneGeometryProj_ = true;
+                        sceneGeometryProjPriority_ = pri;
+                        sceneGeometryProj_ = draw.state.projection;
+                        sceneGeometryViewport_ = draw.state.viewport;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3D-only FXAA strictly at WorldEnd (right after all 3D world & FX draws finish,
+    // strictly BEFORE future loot markers, minimap RTT, and 2D GUI/HUD draws).
+    if (SUCCEEDED(replayHr) &&
+        isWorldEndFlush &&
+        graphicsCfg.fxaa &&
+        !fxaaExecutedThisScene_ &&
+        isWorldFlush &&
+        renderTarget_ == mainBackbuffer_ &&
+        (hasAny3DDrawInBatch || worldPassHas3DDrawsInScene_) &&
+        backend->ArePostProcessShadersReady()) {
+        const D3DVIEWPORT7& fxaaVp = hasSceneGeometryProj_
+            ? sceneGeometryViewport_
+            : ((capturedCameraPriority_ > 0u) ? capturedCameraViewport_ : liveState_.viewport);
+        if (backend->ExecuteFxaaPass(renderTarget_, fxaaVp)) {
+            fxaaExecutedThisScene_ = true;
         }
     }
 
@@ -1861,7 +1949,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     Dx7Surface* zbufRaw = nullptr;
     ID3D11DepthStencilView* dsv = nullptr;
     if (ValidateAttachedZBuffer(renderTarget_, zbufRaw) && zbufRaw != nullptr) {
-        dsv = backend->EnsureSurfaceDsv(zbufRaw);
+        dsv = backend->EnsureSurfaceDsv(zbufRaw, /*shaderReadable=*/(renderTarget_ == mainBackbuffer_));
     }
     SurfaceReleaseGuard zGuard(zbufRaw);
 

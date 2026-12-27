@@ -1633,4 +1633,440 @@ float4 FfpPSMain(VSOut i) : SV_Target
 }
 )HLSL";
 
+// ---------------------------------------------------------------------------
+// Stage 4 Post-Processing Constant Buffers & Shaders (SSAO + Bilateral Blur + FXAA)
+// ---------------------------------------------------------------------------
+
+struct alignas(16) SsaoConstants {
+    D3DMATRIX proj;      //  64 bytes: captured 3D world projection matrix (row-vector)
+    D3DMATRIX invProj;   //  64 bytes: inverse of proj
+    float vpUvRect[4];   //  16 bytes: xy = vpOffset / rtSize, zw = vpSize / rtSize
+    float texelSize[4];  //  16 bytes: xy = 1 / depthSize, zw = 1 / aoSize
+    float params[4];     //  16 bytes: x = radius (world units), y = bias, z = strength, w = forwardZSign (+1/-1)
+    float blurParams[4]; //  16 bytes: xy = blurDir ((1,0) or (0,1)), z = isOrtho (1/0), w = minAo
+};
+static_assert(sizeof(SsaoConstants) == 192, "SsaoConstants exact size check");
+static_assert(sizeof(SsaoConstants) % 16 == 0, "SsaoConstants must be 16-byte aligned");
+
+struct alignas(16) FxaaConstants {
+    float texelSize[4];  // 16 bytes: xy = 1 / rtSize, zw = rtSize
+    float vpUvRect[4];   // 16 bytes: xy = vpOffset / rtSize, zw = vpSize / rtSize
+    float vpUvBounds[4]; // 16 bytes: xy = min clamped UV inside viewport, zw = max clamped UV inside viewport
+    float params[4];     // 16 bytes: x = contrastThreshold (0.0625), y = relativeThreshold (0.125), z = subpixelBlend (0.75), w = unused
+};
+static_assert(sizeof(FxaaConstants) == 64, "FxaaConstants exact size check");
+static_assert(sizeof(FxaaConstants) % 16 == 0, "FxaaConstants must be 16-byte aligned");
+
+inline constexpr const char kPostProcessHlslSource[] = R"HLSL(
+// Soldiers of Anarchy: Basov Works - Clean-Room Stage 4 SSAO & 3D-Only FXAA Shaders (SM 4.0)
+
+cbuffer SsaoCB : register(b0)
+{
+    row_major float4x4 gSsaoProj;
+    row_major float4x4 gSsaoInvProj;
+    float4 gSsaoVpUvRect;    // xy = offset, zw = scale
+    float4 gSsaoTexelSize;   // xy = invDepthSize, zw = invAoSize
+    float4 gSsaoParams;      // x = radius, y = bias, z = strength, w = forwardZSign (+1/-1)
+    float4 gSsaoBlurParams;  // xy = blurDir, z = isOrtho (1/0), w = minAo
+};
+
+cbuffer FxaaCB : register(b1)
+{
+    float4 gFxaaTexelSize;   // xy = invRtSize, zw = rtSize
+    float4 gFxaaVpUvRect;    // xy = offset, zw = scale
+    float4 gFxaaVpUvBounds;  // xy = minUv, zw = maxUv
+    float4 gFxaaParams;      // x = contrastThreshold, y = relativeThreshold, z = subpixelBlend
+};
+
+Texture2D    gPostTex0       : register(t0); // Depth (R32_FLOAT) for SSAO passes; Color scratch for FXAA
+Texture2D    gPostTex1       : register(t1); // AO input for Blur / Composite passes
+SamplerState gPostPointSamp  : register(s0);
+SamplerState gPostLinearSamp : register(s1);
+
+struct PostVSOut
+{
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+PostVSOut PostProcessVSMain(uint vid : SV_VertexID)
+{
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    PostVSOut o;
+    o.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+    o.uv = uv;
+    return o;
+}
+
+float3 ReconstructViewPos(float2 vpUv, float depth)
+{
+    float4 ndc = float4(vpUv.x * 2.0f - 1.0f, 1.0f - vpUv.y * 2.0f, depth, 1.0f);
+    float4 viewH = mul(ndc, gSsaoInvProj);
+    float invW = (abs(viewH.w) > 1.0e-7f) ? (1.0f / viewH.w) : 1.0f;
+    return viewH.xyz * invW;
+}
+
+float2 ClampDepthUvToViewport(float2 uv)
+{
+    float2 halfTex = gSsaoTexelSize.xy * 0.5f;
+    float2 lo = gSsaoVpUvRect.xy + halfTex;
+    float2 hi = gSsaoVpUvRect.xy + gSsaoVpUvRect.zw - halfTex;
+    return clamp(uv, lo, max(lo, hi));
+}
+
+// 16-tap stratified Poisson hemisphere kernel (z strictly above tangent plane to prevent flat-plane self-occlusion).
+static const float3 kSsaoKernel[16] =
+{
+    float3( 0.145f,  0.048f,  0.140f),
+    float3(-0.122f,  0.172f,  0.150f),
+    float3( 0.036f, -0.232f,  0.165f),
+    float3( 0.264f,  0.102f,  0.175f),
+    float3(-0.282f, -0.148f,  0.195f),
+    float3( 0.092f,  0.348f,  0.210f),
+    float3( 0.362f, -0.198f,  0.230f),
+    float3(-0.405f,  0.188f,  0.250f),
+    float3(-0.148f, -0.458f,  0.270f),
+    float3( 0.490f,  0.228f,  0.295f),
+    float3(-0.252f,  0.520f,  0.320f),
+    float3(-0.570f, -0.242f,  0.350f),
+    float3( 0.318f, -0.585f,  0.380f),
+    float3( 0.665f, -0.188f,  0.415f),
+    float3(-0.502f,  0.555f,  0.455f),
+    float3(-0.128f, -0.790f,  0.495f)
+};
+
+float4 SsaoPSMain(PostVSOut i) : SV_Target
+{
+    float2 vpUv = i.uv;
+    float2 depthUv = ClampDepthUvToViewport(gSsaoVpUvRect.xy + vpUv * gSsaoVpUvRect.zw);
+    float centerDepth = gPostTex0.SampleLevel(gPostPointSamp, depthUv, 0.0f).r;
+
+    // Skip sky / far plane and invalid depth.
+    if (centerDepth >= 0.9999f || centerDepth <= 0.0f)
+    {
+        return float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+
+    float3 P = ReconstructViewPos(vpUv, centerDepth);
+
+    // 4-tap depth-neighbor face normal reconstruction (avoids 2x2 quad derivative artifacts).
+    float2 safeVpScale = max(gSsaoVpUvRect.zw, float2(1.0e-5f, 1.0e-5f));
+    float2 vpStep = gSsaoTexelSize.xy / safeVpScale;
+
+    float2 vpUvR = float2(min(vpUv.x + vpStep.x, 1.0f), vpUv.y);
+    float2 vpUvL = float2(max(vpUv.x - vpStep.x, 0.0f), vpUv.y);
+    float2 vpUvD = float2(vpUv.x, min(vpUv.y + vpStep.y, 1.0f));
+    float2 vpUvU = float2(vpUv.x, max(vpUv.y - vpStep.y, 0.0f));
+
+    float dR = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + vpUvR * gSsaoVpUvRect.zw), 0.0f).r;
+    float dL = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + vpUvL * gSsaoVpUvRect.zw), 0.0f).r;
+    float dD = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + vpUvD * gSsaoVpUvRect.zw), 0.0f).r;
+    float dU = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + vpUvU * gSsaoVpUvRect.zw), 0.0f).r;
+
+    if ((dR >= 0.9999f && dL >= 0.9999f) || (dD >= 0.9999f && dU >= 0.9999f))
+    {
+        return float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+
+    float3 pR = ReconstructViewPos(vpUvR, dR);
+    float3 pL = ReconstructViewPos(vpUvL, dL);
+    float3 pD = ReconstructViewPos(vpUvD, dD);
+    float3 pU = ReconstructViewPos(vpUvU, dU);
+
+    float3 dxR = pR - P;
+    float3 dxL = P - pL;
+    float3 dPdx = (dR < 0.9999f && (dL >= 0.9999f || abs(dxR.z) < abs(dxL.z))) ? dxR : dxL;
+
+    float3 dyD = pD - P;
+    float3 dyU = P - pU;
+    float3 dPdy = (dD < 0.9999f && (dU >= 0.9999f || abs(dyD.z) < abs(dyU.z))) ? dyD : dyU;
+
+    float3 rawN = cross(dPdx, dPdy);
+    float nLenSq = dot(rawN, rawN);
+    if (nLenSq <= 1.0e-12f)
+    {
+        return float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+    float3 N = rawN * rsqrt(nLenSq);
+
+    float forwardZSign = gSsaoParams.w;
+    float3 toCam = (gSsaoBlurParams.z > 0.5f) ? float3(0.0f, 0.0f, -forwardZSign) : (-P);
+    if (dot(N, toCam) < 0.0f)
+    {
+        N = -N;
+    }
+
+    // Per-pixel Interleaved Gradient Noise rotation for smooth high-frequency hemisphere distribution.
+    float ign = frac(52.9829189f * frac(dot(floor(i.pos.xy), float2(0.06711056f, 0.00583715f))));
+    float angle = ign * 6.2831853f;
+    float ca = cos(angle);
+    float sa = sin(angle);
+
+    float3 upRef = (abs(N.z) < 0.99f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+    float3 baseT = normalize(cross(upRef, N));
+    float3 baseB = cross(N, baseT);
+    float3 T = baseT * ca + baseB * sa;
+    float3 B = -baseT * sa + baseB * ca;
+
+    float radius = max(gSsaoParams.x, 0.05f);
+    float viewDist = max(abs(P.z), 1.0f);
+    float bias = max(gSsaoParams.y, viewDist * 0.0025f);
+    float occlusion = 0.0f;
+
+    [unroll]
+    for (uint k = 0u; k < 16u; ++k)
+    {
+        float3 off = kSsaoKernel[k];
+        float3 sampleView = P + (T * off.x + B * off.y + N * off.z) * radius;
+        float4 sampleClip = mul(float4(sampleView, 1.0f), gSsaoProj);
+        if (abs(sampleClip.w) <= 1.0e-5f)
+        {
+            continue;
+        }
+        float3 sampleNdc = sampleClip.xyz / sampleClip.w;
+        float2 sampleVpUv = float2(sampleNdc.x * 0.5f + 0.5f, 0.5f - sampleNdc.y * 0.5f);
+        if (sampleVpUv.x < 0.0f || sampleVpUv.x > 1.0f || sampleVpUv.y < 0.0f || sampleVpUv.y > 1.0f)
+        {
+            continue;
+        }
+
+        float2 sampleDepthUv = ClampDepthUvToViewport(gSsaoVpUvRect.xy + sampleVpUv * gSsaoVpUvRect.zw);
+        float occDepth = gPostTex0.SampleLevel(gPostPointSamp, sampleDepthUv, 0.0f).r;
+        if (occDepth >= 0.9999f || occDepth <= 0.0f)
+        {
+            continue;
+        }
+
+        float3 occView = ReconstructViewPos(sampleVpUv, occDepth);
+        float dz = (sampleView.z - occView.z) * forwardZSign;
+        if (dz > bias)
+        {
+            float depthDiff = abs(P.z - occView.z);
+            float rangeCheck = 1.0f - smoothstep(radius * 0.75f, radius * 2.2f, depthDiff);
+            occlusion += rangeCheck;
+        }
+    }
+
+    float rawAo = saturate(1.0f - (occlusion * (1.0f / 16.0f)));
+    return float4(rawAo, rawAo, rawAo, 1.0f);
+}
+
+static const float kBilateralWeights[4] = { 0.24f, 0.20f, 0.12f, 0.06f };
+
+float4 SsaoBlurPSMain(PostVSOut i) : SV_Target
+{
+    float2 depthUv = ClampDepthUvToViewport(gSsaoVpUvRect.xy + i.uv * gSsaoVpUvRect.zw);
+    float centerDepth = gPostTex0.SampleLevel(gPostPointSamp, depthUv, 0.0f).r;
+    if (centerDepth >= 0.9999f || centerDepth <= 0.0f)
+    {
+        return float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+
+    float centerZ = ReconstructViewPos(i.uv, centerDepth).z;
+    float centerAo = gPostTex1.SampleLevel(gPostPointSamp, i.uv, 0.0f).r;
+
+    float radius = max(gSsaoParams.x, 0.05f);
+    float depthSigma = max(radius * 0.45f, abs(centerZ) * 0.015f);
+    float invTwoSigmaSq = 1.0f / max(2.0f * depthSigma * depthSigma, 1.0e-5f);
+
+    float2 stepUv = gSsaoBlurParams.xy * gSsaoTexelSize.zw;
+    float aoSum = centerAo * kBilateralWeights[0];
+    float weightSum = kBilateralWeights[0];
+
+    [unroll]
+    for (int k = 1; k <= 3; ++k)
+    {
+        float spatialW = kBilateralWeights[k];
+        float2 delta = stepUv * (float)k;
+
+        float2 uvPos = saturate(i.uv + delta);
+        float dPos = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + uvPos * gSsaoVpUvRect.zw), 0.0f).r;
+        if (dPos < 0.9999f && dPos > 0.0f)
+        {
+            float zPos = ReconstructViewPos(uvPos, dPos).z;
+            float dz = zPos - centerZ;
+            float w = spatialW * exp(-(dz * dz) * invTwoSigmaSq);
+            aoSum += gPostTex1.SampleLevel(gPostPointSamp, uvPos, 0.0f).r * w;
+            weightSum += w;
+        }
+
+        float2 uvNeg = saturate(i.uv - delta);
+        float dNeg = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + uvNeg * gSsaoVpUvRect.zw), 0.0f).r;
+        if (dNeg < 0.9999f && dNeg > 0.0f)
+        {
+            float zNeg = ReconstructViewPos(uvNeg, dNeg).z;
+            float dz = zNeg - centerZ;
+            float w = spatialW * exp(-(dz * dz) * invTwoSigmaSq);
+            aoSum += gPostTex1.SampleLevel(gPostPointSamp, uvNeg, 0.0f).r * w;
+            weightSum += w;
+        }
+    }
+
+    float blurredAo = saturate(aoSum / max(weightSum, 1.0e-5f));
+    return float4(blurredAo, blurredAo, blurredAo, 1.0f);
+}
+
+float4 SsaoCompositePSMain(PostVSOut i) : SV_Target
+{
+    float2 depthUv = ClampDepthUvToViewport(gSsaoVpUvRect.xy + i.uv * gSsaoVpUvRect.zw);
+    float centerDepth = gPostTex0.SampleLevel(gPostPointSamp, depthUv, 0.0f).r;
+    if (centerDepth >= 0.9999f || centerDepth <= 0.0f)
+    {
+        return float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+
+    float ao = gPostTex1.SampleLevel(gPostLinearSamp, i.uv, 0.0f).r;
+    float strength = clamp(gSsaoParams.z, 0.0f, 1.5f);
+    float minAo = clamp(gSsaoBlurParams.w, 0.1f, 1.0f);
+    float occ = saturate(1.0f - ao);
+    float factor = max(minAo, saturate(1.0f - occ * strength));
+    return float4(factor, factor, factor, 1.0f);
+}
+
+float FxaaLuma(float3 rgb)
+{
+    return dot(rgb, float3(0.299f, 0.587f, 0.114f));
+}
+
+float2 ClampFxaaUv(float2 uv)
+{
+    return clamp(uv, gFxaaVpUvBounds.xy, gFxaaVpUvBounds.zw);
+}
+
+static const float kFxaaStepScale[8] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.5f, 2.0f, 2.0f, 4.0f };
+
+float4 FxaaPSMain(PostVSOut i) : SV_Target
+{
+    float2 texel = gFxaaTexelSize.xy;
+    float2 uv = ClampFxaaUv(gFxaaVpUvRect.xy + i.uv * gFxaaVpUvRect.zw);
+
+    float4 rgbaM = gPostTex0.SampleLevel(gPostLinearSamp, uv, 0.0f);
+    float lumaM = FxaaLuma(rgbaM.rgb);
+    float lumaN = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uv + float2(0.0f, -texel.y)), 0.0f).rgb);
+    float lumaS = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uv + float2(0.0f,  texel.y)), 0.0f).rgb);
+    float lumaW = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uv + float2(-texel.x, 0.0f)), 0.0f).rgb);
+    float lumaE = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uv + float2( texel.x, 0.0f)), 0.0f).rgb);
+
+    float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+    float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+    float lumaRange = lumaMax - lumaMin;
+
+    float threshold = max(gFxaaParams.x, lumaMax * gFxaaParams.y);
+    if (lumaRange < threshold)
+    {
+        return rgbaM;
+    }
+
+    float lumaNW = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uv + float2(-texel.x, -texel.y)), 0.0f).rgb);
+    float lumaNE = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uv + float2( texel.x, -texel.y)), 0.0f).rgb);
+    float lumaSW = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uv + float2(-texel.x,  texel.y)), 0.0f).rgb);
+    float lumaSE = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uv + float2( texel.x,  texel.y)), 0.0f).rgb);
+
+    float lumaNS = lumaN + lumaS;
+    float lumaWE = lumaW + lumaE;
+    float lumaCorners = lumaNW + lumaNE + lumaSW + lumaSE;
+
+    // Subpixel aliasing blend factor.
+    float lumaAvg = (2.0f * (lumaNS + lumaWE) + lumaCorners) * (1.0f / 12.0f);
+    float subpix = saturate(abs(lumaAvg - lumaM) / max(lumaRange, 1.0e-5f));
+    float subpixSmooth = smoothstep(0.0f, 1.0f, subpix);
+    float subpixBlend = subpixSmooth * subpixSmooth * gFxaaParams.z;
+
+    // Dominant edge orientation (horizontal vs vertical).
+    float edgeH = abs(-2.0f * lumaW + (lumaNW + lumaSW))
+                + abs(-2.0f * lumaM + lumaNS) * 2.0f
+                + abs(-2.0f * lumaE + (lumaNE + lumaSE));
+    float edgeV = abs(-2.0f * lumaN + (lumaNW + lumaNE))
+                + abs(-2.0f * lumaM + lumaWE) * 2.0f
+                + abs(-2.0f * lumaS + (lumaSW + lumaSE));
+    bool isHorizontal = (edgeH >= edgeV);
+
+    float luma1 = isHorizontal ? lumaN : lumaW;
+    float luma2 = isHorizontal ? lumaS : lumaE;
+    float grad1 = abs(luma1 - lumaM);
+    float grad2 = abs(luma2 - lumaM);
+    bool is1Steeper = (grad1 >= grad2);
+
+    float stepLength = isHorizontal ? texel.y : texel.x;
+    float gradScaled = 0.25f * max(grad1, grad2);
+    float lumaLocalAvg = 0.0f;
+    if (is1Steeper)
+    {
+        stepLength = -stepLength;
+        lumaLocalAvg = 0.5f * (luma1 + lumaM);
+    }
+    else
+    {
+        lumaLocalAvg = 0.5f * (luma2 + lumaM);
+    }
+
+    float2 edgeUv = uv;
+    if (isHorizontal)
+    {
+        edgeUv.y += stepLength * 0.5f;
+    }
+    else
+    {
+        edgeUv.x += stepLength * 0.5f;
+    }
+
+    float2 tangentStep = isHorizontal ? float2(texel.x, 0.0f) : float2(0.0f, texel.y);
+    float2 uvNeg = edgeUv - tangentStep;
+    float2 uvPos = edgeUv + tangentStep;
+
+    float lumaEndNeg = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uvNeg), 0.0f).rgb) - lumaLocalAvg;
+    float lumaEndPos = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uvPos), 0.0f).rgb) - lumaLocalAvg;
+    bool reachedNeg = (abs(lumaEndNeg) >= gradScaled);
+    bool reachedPos = (abs(lumaEndPos) >= gradScaled);
+
+    [unroll]
+    for (int s = 1; s < 8; ++s)
+    {
+        if (reachedNeg && reachedPos)
+        {
+            break;
+        }
+        float2 stride = tangentStep * kFxaaStepScale[s];
+        if (!reachedNeg)
+        {
+            uvNeg -= stride;
+            lumaEndNeg = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uvNeg), 0.0f).rgb) - lumaLocalAvg;
+            reachedNeg = (abs(lumaEndNeg) >= gradScaled);
+        }
+        if (!reachedPos)
+        {
+            uvPos += stride;
+            lumaEndPos = FxaaLuma(gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(uvPos), 0.0f).rgb) - lumaLocalAvg;
+            reachedPos = (abs(lumaEndPos) >= gradScaled);
+        }
+    }
+
+    float distNeg = isHorizontal ? (uv.x - uvNeg.x) : (uv.y - uvNeg.y);
+    float distPos = isHorizontal ? (uvPos.x - uv.x) : (uvPos.y - uv.y);
+    bool negCloser = (distNeg < distPos);
+    float distMin = min(distNeg, distPos);
+    float spanLength = max(distNeg + distPos, 1.0e-5f);
+
+    bool centerBelowAvg = (lumaM < lumaLocalAvg);
+    float chosenEndDelta = negCloser ? lumaEndNeg : lumaEndPos;
+    bool correctVariation = ((chosenEndDelta < 0.0f) != centerBelowAvg);
+
+    float edgeBlend = correctVariation ? max(0.0f, 0.5f - (distMin / spanLength)) : 0.0f;
+    float finalBlend = max(edgeBlend, subpixBlend);
+
+    float2 finalUv = uv;
+    if (isHorizontal)
+    {
+        finalUv.y += finalBlend * stepLength;
+    }
+    else
+    {
+        finalUv.x += finalBlend * stepLength;
+    }
+
+    float3 filteredRgb = gPostTex0.SampleLevel(gPostLinearSamp, ClampFxaaUv(finalUv), 0.0f).rgb;
+    return float4(filteredRgb, rgbaM.a);
+}
+)HLSL";
+
 } // namespace bw::dx7

@@ -165,7 +165,8 @@ private:
     void CaptureMainSceneCamera(const FfpState& drawState, bool isTerrainDraw, bool isCasterCandidate) noexcept;
     uint32_t AppendToRecordedArena(const void* data, uint32_t byteSize, uint32_t alignment);
     void ClearRecordedFrame() noexcept;
-    HRESULT FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene);
+    void ResetScenePostProcessState() noexcept;
+    HRESULT FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene, bool isWorldEndFlush = false);
 
     HRESULT SubmitNormalizedDrawToBackend(
         D3D11Backend* backend,
@@ -226,6 +227,13 @@ private:
     bool worldPassLatched_ = false;
     bool worldEndFlushedInScene_ = false;
     bool hasFlushedThisScene_ = false;
+    bool ssaoExecutedThisScene_ = false;
+    bool fxaaExecutedThisScene_ = false;
+    bool worldPassHas3DDrawsInScene_ = false;
+    bool hasSceneGeometryProj_ = false;
+    uint32_t sceneGeometryProjPriority_ = 0u;
+    D3DMATRIX sceneGeometryProj_{};
+    D3DVIEWPORT7 sceneGeometryViewport_{};
     FfpState liveState_{};
     StateBlockManager stateBlocks_;
 
@@ -236,6 +244,7 @@ private:
     uint32_t capturedCameraPriority_ = 0u;
     D3DMATRIX capturedCameraView_{};
     D3DMATRIX capturedCameraProj_{};
+    D3DVIEWPORT7 capturedCameraViewport_{};
     bool hasCapturedSun_ = false;
     D3DVECTOR capturedSunDir_{0.0f, -1.0f, 0.0f};
 

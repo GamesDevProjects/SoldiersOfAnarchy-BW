@@ -441,6 +441,11 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
         return false;
     }
 
+    if (!CreatePostProcessPipeline()) {
+        Shutdown();
+        return false;
+    }
+
     BW_LOG_INFO(
         "D3D11 backend ready: adapter='%s', driver=%s, featureLevel=%s, debugLayer=%d, multithread=%d",
         adapterName_.c_str(),
@@ -456,6 +461,7 @@ void D3D11Backend::Shutdown() {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     SetBridgeCsmReady(false);
     ReleaseSwapChain();
+    ReleasePostProcessPipeline();
     ReleaseFfpPipeline();
     ReleasePresentPipeline();
 
@@ -1179,6 +1185,256 @@ void D3D11Backend::ReleaseFfpPipeline() {
     SafeRelease(ffpInputLayout_);
     SafeRelease(ffpPs_);
     SafeRelease(ffpVs_);
+}
+
+bool D3D11Backend::CreatePostProcessPipeline() {
+    ID3DBlob* vsBlob = nullptr;
+    ID3DBlob* ssaoBlob = nullptr;
+    ID3DBlob* blurBlob = nullptr;
+    ID3DBlob* compBlob = nullptr;
+    ID3DBlob* fxaaBlob = nullptr;
+
+    auto releaseBlobs = [&]() noexcept {
+        SafeRelease(fxaaBlob);
+        SafeRelease(compBlob);
+        SafeRelease(blurBlob);
+        SafeRelease(ssaoBlob);
+        SafeRelease(vsBlob);
+    };
+
+    if (!CompileShaderBlob(kPostProcessHlslSource, "bw_dx7_post.hlsl", "PostProcessVSMain", "vs_4_0", &vsBlob) ||
+        !CompileShaderBlob(kPostProcessHlslSource, "bw_dx7_post.hlsl", "SsaoPSMain", "ps_4_0", &ssaoBlob) ||
+        !CompileShaderBlob(kPostProcessHlslSource, "bw_dx7_post.hlsl", "SsaoBlurPSMain", "ps_4_0", &blurBlob) ||
+        !CompileShaderBlob(kPostProcessHlslSource, "bw_dx7_post.hlsl", "SsaoCompositePSMain", "ps_4_0", &compBlob) ||
+        !CompileShaderBlob(kPostProcessHlslSource, "bw_dx7_post.hlsl", "FxaaPSMain", "ps_4_0", &fxaaBlob)) {
+        releaseBlobs();
+        return false;
+    }
+
+    HRESULT hr = device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &postVs_);
+    if (FAILED(hr) || !postVs_) {
+        releaseBlobs();
+        BW_LOG_ERROR("CreateVertexShader(PostProcess) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(ssaoBlob->GetBufferPointer(), ssaoBlob->GetBufferSize(), nullptr, &ssaoPs_);
+    if (FAILED(hr) || !ssaoPs_) {
+        releaseBlobs();
+        BW_LOG_ERROR("CreatePixelShader(SSAO) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(blurBlob->GetBufferPointer(), blurBlob->GetBufferSize(), nullptr, &ssaoBlurPs_);
+    if (FAILED(hr) || !ssaoBlurPs_) {
+        releaseBlobs();
+        BW_LOG_ERROR("CreatePixelShader(SsaoBlur) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(compBlob->GetBufferPointer(), compBlob->GetBufferSize(), nullptr, &ssaoCompositePs_);
+    if (FAILED(hr) || !ssaoCompositePs_) {
+        releaseBlobs();
+        BW_LOG_ERROR("CreatePixelShader(SsaoComposite) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(fxaaBlob->GetBufferPointer(), fxaaBlob->GetBufferSize(), nullptr, &fxaaPs_);
+    releaseBlobs();
+    if (FAILED(hr) || !fxaaPs_) {
+        BW_LOG_ERROR("CreatePixelShader(FXAA) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cbDesc{};
+    cbDesc.ByteWidth = sizeof(SsaoConstants);
+    cbDesc.Usage = D3D11_USAGE_DYNAMIC;
+    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    hr = device_->CreateBuffer(&cbDesc, nullptr, &ssaoCb_);
+    if (FAILED(hr) || !ssaoCb_) {
+        BW_LOG_ERROR("CreateBuffer(SsaoCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    cbDesc.ByteWidth = sizeof(FxaaConstants);
+    hr = device_->CreateBuffer(&cbDesc, nullptr, &fxaaCb_);
+    if (FAILED(hr) || !fxaaCb_) {
+        BW_LOG_ERROR("CreateBuffer(FxaaCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    // Multiplicative RGB blend (out.rgb = aoFactor * dst.rgb, alpha preserved) directly onto world RT.
+    D3D11_BLEND_DESC mulBsDesc{};
+    mulBsDesc.RenderTarget[0].BlendEnable = TRUE;
+    mulBsDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_DEST_COLOR;
+    mulBsDesc.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
+    mulBsDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    mulBsDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    mulBsDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    mulBsDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    mulBsDesc.RenderTarget[0].RenderTargetWriteMask =
+        D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+    hr = device_->CreateBlendState(&mulBsDesc, &ssaoMultiplyBs_);
+    if (FAILED(hr) || !ssaoMultiplyBs_) {
+        BW_LOG_ERROR("CreateBlendState(ssaoMultiply) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    return true;
+}
+
+void D3D11Backend::ReleasePostProcessTargets() noexcept {
+    SafeRelease(ssaoBlurSrv_);
+    SafeRelease(ssaoBlurRtv_);
+    SafeRelease(ssaoBlurTex_);
+    SafeRelease(ssaoRawSrv_);
+    SafeRelease(ssaoRawRtv_);
+    SafeRelease(ssaoRawTex_);
+    ssaoWidth_ = 0u;
+    ssaoHeight_ = 0u;
+
+    SafeRelease(fxaaScratchSrv_);
+    SafeRelease(fxaaScratchTex_);
+    fxaaWidth_ = 0u;
+    fxaaHeight_ = 0u;
+}
+
+void D3D11Backend::ReleasePostProcessPipeline() {
+    ReleasePostProcessTargets();
+    SafeRelease(ssaoMultiplyBs_);
+    SafeRelease(fxaaCb_);
+    SafeRelease(ssaoCb_);
+    SafeRelease(fxaaPs_);
+    SafeRelease(ssaoCompositePs_);
+    SafeRelease(ssaoBlurPs_);
+    SafeRelease(ssaoPs_);
+    SafeRelease(postVs_);
+}
+
+bool D3D11Backend::EnsureSsaoTargets(uint32_t vpWidth, uint32_t vpHeight) {
+    if (!IsInitialized() || IsDeviceLost() || vpWidth == 0u || vpHeight == 0u) {
+        return false;
+    }
+
+    const uint32_t targetW = std::max<uint32_t>(1u, (vpWidth + 1u) / 2u);
+    const uint32_t targetH = std::max<uint32_t>(1u, (vpHeight + 1u) / 2u);
+    if (ssaoRawTex_ != nullptr && ssaoRawRtv_ != nullptr && ssaoRawSrv_ != nullptr &&
+        ssaoBlurTex_ != nullptr && ssaoBlurRtv_ != nullptr && ssaoBlurSrv_ != nullptr &&
+        ssaoWidth_ == targetW && ssaoHeight_ == targetH) {
+        return true;
+    }
+
+    UnbindPipelineViews();
+    SafeRelease(ssaoBlurSrv_);
+    SafeRelease(ssaoBlurRtv_);
+    SafeRelease(ssaoBlurTex_);
+    SafeRelease(ssaoRawSrv_);
+    SafeRelease(ssaoRawRtv_);
+    SafeRelease(ssaoRawTex_);
+    ssaoWidth_ = 0u;
+    ssaoHeight_ = 0u;
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = targetW;
+    texDesc.Height = targetH;
+    texDesc.MipLevels = 1u;
+    texDesc.ArraySize = 1u;
+    texDesc.Format = DXGI_FORMAT_R8_UNORM;
+    texDesc.SampleDesc.Count = 1u;
+    texDesc.SampleDesc.Quality = 0u;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    auto createTarget = [&](ID3D11Texture2D*& outTex, ID3D11RenderTargetView*& outRtv, ID3D11ShaderResourceView*& outSrv) -> bool {
+        HRESULT hr = device_->CreateTexture2D(&texDesc, nullptr, &outTex);
+        if (FAILED(hr) || !outTex) {
+            CheckDeviceRemoved(hr);
+            return false;
+        }
+        hr = device_->CreateRenderTargetView(outTex, nullptr, &outRtv);
+        if (FAILED(hr) || !outRtv) {
+            CheckDeviceRemoved(hr);
+            return false;
+        }
+        hr = device_->CreateShaderResourceView(outTex, nullptr, &outSrv);
+        if (FAILED(hr) || !outSrv) {
+            CheckDeviceRemoved(hr);
+            return false;
+        }
+        return true;
+    };
+
+    if (!createTarget(ssaoRawTex_, ssaoRawRtv_, ssaoRawSrv_) ||
+        !createTarget(ssaoBlurTex_, ssaoBlurRtv_, ssaoBlurSrv_)) {
+        SafeRelease(ssaoBlurSrv_);
+        SafeRelease(ssaoBlurRtv_);
+        SafeRelease(ssaoBlurTex_);
+        SafeRelease(ssaoRawSrv_);
+        SafeRelease(ssaoRawRtv_);
+        SafeRelease(ssaoRawTex_);
+        BW_LOG_ERROR("EnsureSsaoTargets(%ux%u) failed", static_cast<unsigned>(targetW), static_cast<unsigned>(targetH));
+        return false;
+    }
+
+    ssaoWidth_ = targetW;
+    ssaoHeight_ = targetH;
+    BW_LOG_INFO("SSAO half-res ping-pong targets allocated: %ux%u (R8_UNORM)",
+                static_cast<unsigned>(ssaoWidth_),
+                static_cast<unsigned>(ssaoHeight_));
+    return true;
+}
+
+bool D3D11Backend::EnsureFxaaScratch(uint32_t width, uint32_t height) {
+    if (!IsInitialized() || IsDeviceLost() || width == 0u || height == 0u) {
+        return false;
+    }
+    if (fxaaScratchTex_ != nullptr && fxaaScratchSrv_ != nullptr &&
+        fxaaWidth_ == width && fxaaHeight_ == height) {
+        return true;
+    }
+
+    UnbindPipelineViews();
+    SafeRelease(fxaaScratchSrv_);
+    SafeRelease(fxaaScratchTex_);
+    fxaaWidth_ = 0u;
+    fxaaHeight_ = 0u;
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = width;
+    texDesc.Height = height;
+    texDesc.MipLevels = 1u;
+    texDesc.ArraySize = 1u;
+    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texDesc.SampleDesc.Count = 1u;
+    texDesc.SampleDesc.Quality = 0u;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    HRESULT hr = device_->CreateTexture2D(&texDesc, nullptr, &fxaaScratchTex_);
+    if (FAILED(hr) || !fxaaScratchTex_) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR("EnsureFxaaScratch CreateTexture2D(%ux%u) failed (hr=0x%08X)",
+                     static_cast<unsigned>(width),
+                     static_cast<unsigned>(height),
+                     static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreateShaderResourceView(fxaaScratchTex_, nullptr, &fxaaScratchSrv_);
+    if (FAILED(hr) || !fxaaScratchSrv_) {
+        CheckDeviceRemoved(hr);
+        SafeRelease(fxaaScratchTex_);
+        BW_LOG_ERROR("EnsureFxaaScratch CreateShaderResourceView failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    fxaaWidth_ = width;
+    fxaaHeight_ = height;
+    BW_LOG_INFO("FXAA scratch texture allocated: %ux%u (R8G8B8A8_UNORM)",
+                static_cast<unsigned>(fxaaWidth_),
+                static_cast<unsigned>(fxaaHeight_));
+    return true;
 }
 
 bool D3D11Backend::UploadDynamicVertices(
@@ -2135,7 +2391,7 @@ ID3D11RenderTargetView* D3D11Backend::EnsureSurfaceRtv(Dx7Surface* surface) {
     return surface->GpuCacheRef().rtv;
 }
 
-ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface) {
+ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool shaderReadable) {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !surface) {
         return nullptr;
@@ -2145,30 +2401,101 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface) {
         return nullptr;
     }
 
-    const DXGI_FORMAT dxgiFmt = PixelFormatToDxgi(fmt);
-    if (dxgiFmt == DXGI_FORMAT_UNKNOWN) {
+    const DXGI_FORMAT fallbackDxgiFmt = PixelFormatToDxgi(fmt);
+    if (fallbackDxgiFmt == DXGI_FORMAT_UNKNOWN) {
         return nullptr;
     }
 
     const uint32_t w = surface->GetWidth();
     const uint32_t h = surface->GetHeight();
+    if (w == 0u || h == 0u) {
+        return nullptr;
+    }
 
     Dx7Surface::GpuCache& gpu = surface->GpuCacheRef();
     std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
 
-    if (gpu.deviceTag == device_ && gpu.depthTexture != nullptr && gpu.dsv != nullptr &&
-        gpu.width == w && gpu.height == h) {
+    const bool hasValidDsv =
+        (gpu.deviceTag == device_) &&
+        (gpu.depthTexture != nullptr) &&
+        (gpu.dsv != nullptr) &&
+        (gpu.width == w) &&
+        (gpu.height == h) &&
+        (!shaderReadable || gpu.srv != nullptr);
+    if (hasValidDsv) {
         return gpu.dsv;
     }
 
+    UnbindPipelineViews();
     gpu.ReleaseAll();
+
+    if (shaderReadable) {
+        D3D11_TEXTURE2D_DESC depthDesc{};
+        depthDesc.Width = w;
+        depthDesc.Height = h;
+        depthDesc.MipLevels = 1u;
+        depthDesc.ArraySize = 1u;
+        depthDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+        depthDesc.SampleDesc.Count = 1u;
+        depthDesc.SampleDesc.Quality = 0u;
+        depthDesc.Usage = D3D11_USAGE_DEFAULT;
+        depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+
+        HRESULT hr = device_->CreateTexture2D(&depthDesc, nullptr, &gpu.depthTexture);
+        if (SUCCEEDED(hr) && gpu.depthTexture != nullptr) {
+            TrackGpuResourceCreated(1);
+
+            D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+            dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+            dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+            dsvDesc.Texture2D.MipSlice = 0u;
+
+            hr = device_->CreateDepthStencilView(gpu.depthTexture, &dsvDesc, &gpu.dsv);
+            if (SUCCEEDED(hr) && gpu.dsv != nullptr) {
+                TrackGpuResourceCreated(1);
+
+                D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+                srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+                srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                srvDesc.Texture2D.MostDetailedMip = 0u;
+                srvDesc.Texture2D.MipLevels = 1u;
+
+                hr = device_->CreateShaderResourceView(gpu.depthTexture, &srvDesc, &gpu.srv);
+                if (SUCCEEDED(hr) && gpu.srv != nullptr) {
+                    TrackGpuResourceCreated(1);
+                    gpu.deviceTag = device_;
+                    gpu.width = w;
+                    gpu.height = h;
+                    gpu.mipCount = 1u;
+                    return gpu.dsv;
+                }
+            }
+
+            CheckDeviceRemoved(hr);
+            BW_LOG_WARN(
+                "Shader-readable R32_TYPELESS depth allocation (%ux%u) failed (hr=0x%08X); falling back to DSV-only",
+                static_cast<unsigned>(w),
+                static_cast<unsigned>(h),
+                static_cast<unsigned>(hr)
+            );
+            gpu.ReleaseAll();
+        } else {
+            CheckDeviceRemoved(hr);
+            BW_LOG_WARN(
+                "CreateTexture2D(R32_TYPELESS depth %ux%u) failed (hr=0x%08X); falling back to DSV-only",
+                static_cast<unsigned>(w),
+                static_cast<unsigned>(h),
+                static_cast<unsigned>(hr)
+            );
+        }
+    }
 
     D3D11_TEXTURE2D_DESC depthDesc{};
     depthDesc.Width = w;
     depthDesc.Height = h;
     depthDesc.MipLevels = 1u;
     depthDesc.ArraySize = 1u;
-    depthDesc.Format = dxgiFmt;
+    depthDesc.Format = fallbackDxgiFmt;
     depthDesc.SampleDesc.Count = 1u;
     depthDesc.SampleDesc.Quality = 0u;
     depthDesc.Usage = D3D11_USAGE_DEFAULT;
@@ -2181,7 +2508,7 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface) {
             "CreateTexture2D(depth %ux%u, fmt=%u) failed (hr=0x%08X)",
             static_cast<unsigned>(w),
             static_cast<unsigned>(h),
-            static_cast<unsigned>(dxgiFmt),
+            static_cast<unsigned>(fallbackDxgiFmt),
             static_cast<unsigned>(hr)
         );
         return nullptr;
@@ -2189,7 +2516,7 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface) {
     TrackGpuResourceCreated(1);
 
     D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
-    dsvDesc.Format = dxgiFmt;
+    dsvDesc.Format = fallbackDxgiFmt;
     dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
     dsvDesc.Texture2D.MipSlice = 0u;
 
@@ -2207,6 +2534,354 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface) {
     gpu.height = h;
     gpu.mipCount = 1u;
     return gpu.dsv;
+}
+
+ID3D11ShaderResourceView* D3D11Backend::EnsureSurfaceDepthSrv(Dx7Surface* surface) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!EnsureSurfaceDsv(surface, /*shaderReadable=*/true)) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
+    return surface->GpuCacheRef().srv;
+}
+
+bool D3D11Backend::ExecuteSsaoPass(
+    Dx7Surface* targetSurface,
+    Dx7Surface* depthSurface,
+    const D3DMATRIX& proj,
+    const D3DVIEWPORT7& viewport,
+    float ssaoStrength
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !ArePostProcessShadersReady() ||
+        !presentRs_ || !presentDss_ || !presentBs_ || !pointSampler_ || !linearSampler_) {
+        return false;
+    }
+    if (!targetSurface || !depthSurface || !std::isfinite(ssaoStrength) || ssaoStrength <= 0.0f) {
+        return false;
+    }
+
+    const uint32_t rtW = targetSurface->GetWidth();
+    const uint32_t rtH = targetSurface->GetHeight();
+    const uint32_t depthW = depthSurface->GetWidth();
+    const uint32_t depthH = depthSurface->GetHeight();
+    if (rtW == 0u || rtH == 0u || depthW != rtW || depthH != rtH) {
+        return false;
+    }
+
+    // Clamp 3D viewport to render-target bounds (fallback to full target if unset).
+    uint32_t vpX = 0u;
+    uint32_t vpY = 0u;
+    uint32_t vpW = rtW;
+    uint32_t vpH = rtH;
+    if (viewport.dwWidth > 0u && viewport.dwHeight > 0u) {
+        const uint32_t l = std::min<uint32_t>(viewport.dwX, rtW);
+        const uint32_t t = std::min<uint32_t>(viewport.dwY, rtH);
+        const uint32_t r = std::min<uint32_t>(l + viewport.dwWidth, rtW);
+        const uint32_t b = std::min<uint32_t>(t + viewport.dwHeight, rtH);
+        if (l < r && t < b) {
+            vpX = l;
+            vpY = t;
+            vpW = r - l;
+            vpH = b - t;
+        }
+    }
+
+    D3DMATRIX invProj{};
+    if (!InvertD3DMatrix(proj, invProj)) {
+        return false;
+    }
+
+    auto reconstructCenterZ = [&](float ndcZ) noexcept -> float {
+        const float z = ndcZ * invProj.m[2][2] + invProj.m[3][2];
+        const float w = ndcZ * invProj.m[2][3] + invProj.m[3][3];
+        return (std::fabs(w) > 1.0e-7f) ? (z / w) : z;
+    };
+    const float zNear = reconstructCenterZ(0.0f);
+    const float zFar = reconstructCenterZ(0.99f);
+    if (!std::isfinite(zNear) || !std::isfinite(zFar) || std::fabs(zFar - zNear) < 1.0e-5f) {
+        return false;
+    }
+    const float forwardZSign = (zFar >= zNear) ? 1.0f : -1.0f;
+    const bool isOrtho =
+        (std::fabs(proj.m[2][3]) < 1.0e-5f) &&
+        (std::fabs(proj.m[3][3] - 1.0f) < 1.0e-4f);
+
+    ID3D11RenderTargetView* targetRtv = EnsureSurfaceRtv(targetSurface);
+    ID3D11ShaderResourceView* depthSrv = EnsureSurfaceDepthSrv(depthSurface);
+    if (!targetRtv || !depthSrv) {
+        return false;
+    }
+    if (!EnsureSsaoTargets(vpW, vpH)) {
+        return false;
+    }
+
+    auto uploadSsaoCb = [&](const SsaoConstants& cb) -> bool {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT hr = context_->Map(ssaoCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+        if (FAILED(hr) || !mapped.pData) {
+            CheckDeviceRemoved(hr);
+            return false;
+        }
+        std::memcpy(mapped.pData, &cb, sizeof(SsaoConstants));
+        context_->Unmap(ssaoCb_, 0u);
+        return true;
+    };
+
+    SsaoConstants cb{};
+    cb.proj = proj;
+    cb.invProj = invProj;
+    cb.vpUvRect[0] = static_cast<float>(vpX) / static_cast<float>(rtW);
+    cb.vpUvRect[1] = static_cast<float>(vpY) / static_cast<float>(rtH);
+    cb.vpUvRect[2] = static_cast<float>(vpW) / static_cast<float>(rtW);
+    cb.vpUvRect[3] = static_cast<float>(vpH) / static_cast<float>(rtH);
+    cb.texelSize[0] = 1.0f / static_cast<float>(depthW);
+    cb.texelSize[1] = 1.0f / static_cast<float>(depthH);
+    cb.texelSize[2] = 1.0f / static_cast<float>(ssaoWidth_);
+    cb.texelSize[3] = 1.0f / static_cast<float>(ssaoHeight_);
+    cb.params[0] = 1.2f;                                        // world-scaled contact shadow radius
+    cb.params[1] = 0.035f;                                      // base self-occlusion depth bias
+    cb.params[2] = std::clamp(ssaoStrength, 0.0f, 1.5f);        // SsaoStrength
+    cb.params[3] = forwardZSign;                                // +1 LH, -1 RH/neg-Z ortho
+    cb.blurParams[0] = 1.0f;
+    cb.blurParams[1] = 0.0f;
+    cb.blurParams[2] = isOrtho ? 1.0f : 0.0f;
+    cb.blurParams[3] = 0.35f;                                   // minAo floor (never crushes to black)
+
+    D3D11_VIEWPORT halfVp{};
+    halfVp.TopLeftX = 0.0f;
+    halfVp.TopLeftY = 0.0f;
+    halfVp.Width = static_cast<float>(ssaoWidth_);
+    halfVp.Height = static_cast<float>(ssaoHeight_);
+    halfVp.MinDepth = 0.0f;
+    halfVp.MaxDepth = 1.0f;
+
+    D3D11_VIEWPORT fullVp{};
+    fullVp.TopLeftX = static_cast<float>(vpX);
+    fullVp.TopLeftY = static_cast<float>(vpY);
+    fullVp.Width = static_cast<float>(vpW);
+    fullVp.Height = static_cast<float>(vpH);
+    fullVp.MinDepth = 0.0f;
+    fullVp.MaxDepth = 1.0f;
+
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ID3D11SamplerState* samplers[2] = {pointSampler_, linearSampler_};
+
+    // Unbind DSV before reading depth SRV to prevent D3D11 SRV/DSV hazards.
+    UnbindPipelineViews();
+
+    // Pass 1: Half-res rotated Poisson hemisphere SSAO into ssaoRawRtv_.
+    if (!uploadSsaoCb(cb)) {
+        UnbindPipelineViews();
+        return false;
+    }
+    context_->OMSetRenderTargets(1u, &ssaoRawRtv_, nullptr);
+    context_->RSSetViewports(1u, &halfVp);
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(presentDss_, 0u);
+    context_->OMSetBlendState(presentBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(postVs_, nullptr, 0u);
+    context_->PSSetShader(ssaoPs_, nullptr, 0u);
+    context_->PSSetConstantBuffers(0u, 1u, &ssaoCb_);
+    context_->PSSetSamplers(0u, 2u, samplers);
+    {
+        ID3D11ShaderResourceView* srvs[2] = {depthSrv, nullptr};
+        context_->PSSetShaderResources(0u, 2u, srvs);
+    }
+    context_->Draw(3u, 0u);
+    UnbindPipelineViews();
+
+    // Pass 2: Horizontal depth-aware bilateral blur (ssaoRawSrv_ -> ssaoBlurRtv_).
+    cb.blurParams[0] = 1.0f;
+    cb.blurParams[1] = 0.0f;
+    if (!uploadSsaoCb(cb)) {
+        UnbindPipelineViews();
+        return false;
+    }
+    context_->OMSetRenderTargets(1u, &ssaoBlurRtv_, nullptr);
+    context_->RSSetViewports(1u, &halfVp);
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(presentDss_, 0u);
+    context_->OMSetBlendState(presentBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(postVs_, nullptr, 0u);
+    context_->PSSetShader(ssaoBlurPs_, nullptr, 0u);
+    context_->PSSetConstantBuffers(0u, 1u, &ssaoCb_);
+    context_->PSSetSamplers(0u, 2u, samplers);
+    {
+        ID3D11ShaderResourceView* srvs[2] = {depthSrv, ssaoRawSrv_};
+        context_->PSSetShaderResources(0u, 2u, srvs);
+    }
+    context_->Draw(3u, 0u);
+    UnbindPipelineViews();
+
+    // Pass 3: Vertical depth-aware bilateral blur (ssaoBlurSrv_ -> ssaoRawRtv_).
+    cb.blurParams[0] = 0.0f;
+    cb.blurParams[1] = 1.0f;
+    if (!uploadSsaoCb(cb)) {
+        UnbindPipelineViews();
+        return false;
+    }
+    context_->OMSetRenderTargets(1u, &ssaoRawRtv_, nullptr);
+    context_->RSSetViewports(1u, &halfVp);
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(presentDss_, 0u);
+    context_->OMSetBlendState(presentBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(postVs_, nullptr, 0u);
+    context_->PSSetShader(ssaoBlurPs_, nullptr, 0u);
+    context_->PSSetConstantBuffers(0u, 1u, &ssaoCb_);
+    context_->PSSetSamplers(0u, 2u, samplers);
+    {
+        ID3D11ShaderResourceView* srvs[2] = {depthSrv, ssaoBlurSrv_};
+        context_->PSSetShaderResources(0u, 2u, srvs);
+    }
+    context_->Draw(3u, 0u);
+    UnbindPipelineViews();
+
+    // Pass 4: Multiplicative composite directly onto 3D world color buffer (no extra color copy).
+    context_->OMSetRenderTargets(1u, &targetRtv, nullptr);
+    context_->RSSetViewports(1u, &fullVp);
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(presentDss_, 0u);
+    context_->OMSetBlendState(ssaoMultiplyBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(postVs_, nullptr, 0u);
+    context_->PSSetShader(ssaoCompositePs_, nullptr, 0u);
+    context_->PSSetConstantBuffers(0u, 1u, &ssaoCb_);
+    context_->PSSetSamplers(0u, 2u, samplers);
+    {
+        ID3D11ShaderResourceView* srvs[2] = {depthSrv, ssaoRawSrv_};
+        context_->PSSetShaderResources(0u, 2u, srvs);
+    }
+    context_->Draw(3u, 0u);
+
+    // Immediately unbind depth SRV and RTV so subsequent weather/particles/GUI can rebind DSV cleanly.
+    UnbindPipelineViews();
+    targetSurface->MarkGpuAuthoritative();
+    ++stats_.ssaoPassesRendered;
+    return true;
+}
+
+bool D3D11Backend::ExecuteFxaaPass(
+    Dx7Surface* targetSurface,
+    const D3DVIEWPORT7& viewport
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !ArePostProcessShadersReady() ||
+        !presentRs_ || !presentDss_ || !presentBs_ || !pointSampler_ || !linearSampler_) {
+        return false;
+    }
+    if (!targetSurface) {
+        return false;
+    }
+
+    const uint32_t rtW = targetSurface->GetWidth();
+    const uint32_t rtH = targetSurface->GetHeight();
+    if (rtW == 0u || rtH == 0u) {
+        return false;
+    }
+
+    ID3D11RenderTargetView* targetRtv = EnsureSurfaceRtv(targetSurface);
+    ID3D11Texture2D* targetTex = targetSurface->GetGpuTexture();
+    if (!targetRtv || !targetTex) {
+        return false;
+    }
+    if (!EnsureFxaaScratch(rtW, rtH)) {
+        return false;
+    }
+
+    uint32_t vpX = 0u;
+    uint32_t vpY = 0u;
+    uint32_t vpW = rtW;
+    uint32_t vpH = rtH;
+    if (viewport.dwWidth > 0u && viewport.dwHeight > 0u) {
+        const uint32_t l = std::min<uint32_t>(viewport.dwX, rtW);
+        const uint32_t t = std::min<uint32_t>(viewport.dwY, rtH);
+        const uint32_t r = std::min<uint32_t>(l + viewport.dwWidth, rtW);
+        const uint32_t b = std::min<uint32_t>(t + viewport.dwHeight, rtH);
+        if (l < r && t < b) {
+            vpX = l;
+            vpY = t;
+            vpW = r - l;
+            vpH = b - t;
+        }
+    }
+
+    UnbindPipelineViews();
+
+    // GPU-local copy of mip 0 into scratch SRV texture before filtering back into targetRtv.
+    context_->CopySubresourceRegion(fxaaScratchTex_, 0u, 0u, 0u, 0u, targetTex, 0u, nullptr);
+
+    const float invW = 1.0f / static_cast<float>(rtW);
+    const float invH = 1.0f / static_cast<float>(rtH);
+    const float minU = (static_cast<float>(vpX) + 0.5f) * invW;
+    const float minV = (static_cast<float>(vpY) + 0.5f) * invH;
+    const float maxU = std::max(minU, (static_cast<float>(vpX + vpW) - 0.5f) * invW);
+    const float maxV = std::max(minV, (static_cast<float>(vpY + vpH) - 0.5f) * invH);
+
+    FxaaConstants cb{};
+    cb.texelSize[0] = invW;
+    cb.texelSize[1] = invH;
+    cb.texelSize[2] = static_cast<float>(rtW);
+    cb.texelSize[3] = static_cast<float>(rtH);
+    cb.vpUvRect[0] = static_cast<float>(vpX) * invW;
+    cb.vpUvRect[1] = static_cast<float>(vpY) * invH;
+    cb.vpUvRect[2] = static_cast<float>(vpW) * invW;
+    cb.vpUvRect[3] = static_cast<float>(vpH) * invH;
+    cb.vpUvBounds[0] = minU;
+    cb.vpUvBounds[1] = minV;
+    cb.vpUvBounds[2] = maxU;
+    cb.vpUvBounds[3] = maxV;
+    cb.params[0] = 0.0625f; // luma contrast threshold
+    cb.params[1] = 0.125f;  // relative luma threshold
+    cb.params[2] = 0.75f;   // subpixel blending quality
+    cb.params[3] = 0.0f;
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT hr = context_->Map(fxaaCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        CheckDeviceRemoved(hr);
+        UnbindPipelineViews();
+        return false;
+    }
+    std::memcpy(mapped.pData, &cb, sizeof(FxaaConstants));
+    context_->Unmap(fxaaCb_, 0u);
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = static_cast<float>(vpX);
+    vp.TopLeftY = static_cast<float>(vpY);
+    vp.Width = static_cast<float>(vpW);
+    vp.Height = static_cast<float>(vpH);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ID3D11SamplerState* samplers[2] = {pointSampler_, linearSampler_};
+
+    context_->OMSetRenderTargets(1u, &targetRtv, nullptr);
+    context_->RSSetViewports(1u, &vp);
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(presentDss_, 0u);
+    context_->OMSetBlendState(presentBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(postVs_, nullptr, 0u);
+    context_->PSSetShader(fxaaPs_, nullptr, 0u);
+    context_->PSSetConstantBuffers(1u, 1u, &fxaaCb_);
+    context_->PSSetSamplers(0u, 2u, samplers);
+    context_->PSSetShaderResources(0u, 1u, &fxaaScratchSrv_);
+    context_->Draw(3u, 0u);
+
+    UnbindPipelineViews();
+    targetSurface->MarkGpuAuthoritative();
+    ++stats_.fxaaPassesRendered;
+    return true;
 }
 
 // ---------------------------------------------------------------------------

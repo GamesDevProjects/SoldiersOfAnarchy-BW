@@ -10418,6 +10418,625 @@ void TestStage4WorldRecorderAndDynamicLightsWarp() {
     }
 }
 
+void TestStage4SsaoFxaaAndDepthSrvWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    IDirectDraw7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd) return;
+    Dx7DirectDraw* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    EXPECT(backend != nullptr && backend->ArePostProcessShadersReady());
+
+    auto createSurf = [&](uint32_t w, uint32_t h, DWORD caps, PixelFormat fmt) -> IDirectDrawSurface7* {
+        DDSURFACEDESC2 d{};
+        d.dwSize = sizeof(d);
+        d.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        d.dwWidth = w;
+        d.dwHeight = h;
+        d.ddsCaps.dwCaps = caps;
+        d.ddpfPixelFormat = MakePixelFormat(fmt);
+        IDirectDrawSurface7* s = nullptr;
+        EXPECT(dd->CreateSurface(&d, &s, nullptr) == kDD_OK);
+        return s;
+    };
+
+    auto readbackSurf = [&](IDirectDrawSurface7* surf, std::vector<uint8_t>& outRgba, uint32_t& outW, uint32_t& outH) -> bool {
+        Dx7Surface* impl = Dx7Surface::FromInterface(surf);
+        if (!impl || !impl->GetGpuTexture()) return false;
+        return backend->ReadbackTexture2D(impl->GetGpuTexture(), 0u, outRgba, outW, outH);
+    };
+
+    // 1. Verify R32_TYPELESS (D32_FLOAT DSV + R32_FLOAT SRV) across Z16/Z24X8/Z32 + Z-buffer Lock/Clear
+    //    and non-SRV RTT depth compatibility.
+    {
+        const PixelFormat fmts[3] = {PixelFormat::Z16, PixelFormat::Z24X8, PixelFormat::Z32};
+        for (PixelFormat zf : fmts) {
+            IDirectDrawSurface7* zSurf = createSurf(64u, 64u, kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY, zf);
+            EXPECT(zSurf != nullptr);
+            if (!zSurf) continue;
+            Dx7Surface* zImpl = Dx7Surface::FromInterface(zSurf);
+
+            ID3D11DepthStencilView* dsv = backend->EnsureSurfaceDsv(zImpl, /*shaderReadable=*/true);
+            ID3D11ShaderResourceView* depthSrv = backend->EnsureSurfaceDepthSrv(zImpl);
+            EXPECT(dsv != nullptr);
+            EXPECT(depthSrv != nullptr);
+            EXPECT(zImpl->GetGpuSrv() == depthSrv);
+
+            if (dsv && depthSrv) {
+                D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+                dsv->GetDesc(&dsvDesc);
+                EXPECT(dsvDesc.Format == DXGI_FORMAT_D32_FLOAT);
+
+                D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+                depthSrv->GetDesc(&srvDesc);
+                EXPECT(srvDesc.Format == DXGI_FORMAT_R32_FLOAT);
+
+                ID3D11Resource* res = nullptr;
+                dsv->GetResource(&res);
+                EXPECT(res != nullptr);
+                if (res) {
+                    ID3D11Texture2D* tex2d = nullptr;
+                    EXPECT(SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex2d))));
+                    if (tex2d) {
+                        D3D11_TEXTURE2D_DESC td{};
+                        tex2d->GetDesc(&td);
+                        EXPECT(td.Format == DXGI_FORMAT_R32_TYPELESS);
+                        EXPECT((td.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0u);
+                        EXPECT((td.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0u);
+                        tex2d->Release();
+                    }
+                    res->Release();
+                }
+
+                // Clear depth+stencil on upgraded D32_FLOAT DSV must succeed cleanly without D3D11 error.
+                const RECT fullRc{0, 0, 64, 64};
+                const float zeroCol[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                EXPECT(backend->ClearSurfaceRects(nullptr, dsv, 64u, 64u, &fullRc, 1u, false, zeroCol, true, 1.0f, true, 0u));
+            }
+
+            // CPU Lock/Unlock on Z-buffer must stay intact.
+            DDSURFACEDESC2 lockDesc{};
+            lockDesc.dwSize = sizeof(lockDesc);
+            EXPECT(zSurf->Lock(nullptr, &lockDesc, kDDLOCK_WAIT, nullptr) == kDD_OK);
+            EXPECT(lockDesc.lpSurface != nullptr);
+            EXPECT(zSurf->Unlock(nullptr) == kDD_OK);
+
+            zSurf->Release();
+        }
+    }
+
+    // 2. Main SSAO + FXAA + Bunker + Minimap RTT + Post-WorldEnd HUD + Resize Lifecycle Tests
+    constexpr uint32_t kW = 192u;
+    constexpr uint32_t kH = 192u;
+    IDirectDrawSurface7* mainRt = createSurf(kW, kH, kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE, PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* mainZ = createSurf(kW, kH, kDDSCAPS_ZBUFFER, PixelFormat::Z24X8);
+    IDirectDrawSurface7* minimapRtt = createSurf(32u, 32u, kDDSCAPS_TEXTURE | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY, PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* minimapZ = createSurf(32u, 32u, kDDSCAPS_ZBUFFER, PixelFormat::Z24X8);
+    EXPECT(mainRt && mainZ && minimapRtt && minimapZ);
+    EXPECT(mainRt->AddAttachedSurface(mainZ) == kDD_OK);
+    EXPECT(minimapRtt->AddAttachedSurface(minimapZ) == kDD_OK);
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+    IDirect3DDevice7* devIface = nullptr;
+    EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &devIface) == kD3D_OK);
+
+    if (devIface && backend && mainRt && mainZ && minimapRtt) {
+        // Main Z-buffer allocated by CreateDevice must already have R32_FLOAT SRV.
+        Dx7Surface* mainZImpl = Dx7Surface::FromInterface(mainZ);
+        EXPECT(mainZImpl != nullptr && mainZImpl->GetGpuSrv() != nullptr);
+
+        ShadowsConfig sc{};
+        sc.enabled = false;
+        backend->SetShadowsConfigOverride(true, sc);
+
+        struct PosDiffVert {
+            float x, y, z;
+            DWORD diffuse;
+        };
+        struct GuiVert {
+            float sx, sy, sz, rhw;
+            DWORD diffuse;
+        };
+        constexpr DWORD kPosDiffFvf = kD3DFVF_XYZ | kD3DFVF_DIFFUSE;
+        constexpr DWORD kGuiFvf = kD3DFVF_XYZRHW | kD3DFVF_DIFFUSE;
+
+        // Build LH perspective LookAt camera at (0, -4, 3) looking at (0, 0, 0), up (0, 0, 1).
+        D3DMATRIX idMat = MakeIdentityD3DMatrix();
+        D3DMATRIX lCornerView = MakeIdentityD3DMatrix();
+        // R = (1, 0, 0), U = (0, 0.6, 0.8), F = (0, 0.8, -0.6), E = (0, -4, 3)
+        lCornerView.m[0][0] = 1.0f; lCornerView.m[0][1] = 0.0f;  lCornerView.m[0][2] =  0.0f; lCornerView.m[0][3] = 0.0f;
+        lCornerView.m[1][0] = 0.0f; lCornerView.m[1][1] = 0.6f;  lCornerView.m[1][2] =  0.8f; lCornerView.m[1][3] = 0.0f;
+        lCornerView.m[2][0] = 0.0f; lCornerView.m[2][1] = 0.8f;  lCornerView.m[2][2] = -0.6f; lCornerView.m[2][3] = 0.0f;
+        lCornerView.m[3][0] = 0.0f; lCornerView.m[3][1] = 0.0f;  lCornerView.m[3][2] =  5.0f; lCornerView.m[3][3] = 1.0f;
+
+        // LH Perspective FOV 60 deg, aspect 1.0, near 0.5, far 50.0.
+        D3DMATRIX perspProj{};
+        const float cotHalfFov = 1.7320508f; // 1 / tan(30 deg)
+        const float zNear = 0.5f;
+        const float zFar = 50.0f;
+        perspProj.m[0][0] = cotHalfFov;
+        perspProj.m[1][1] = cotHalfFov;
+        perspProj.m[2][2] = zFar / (zFar - zNear);
+        perspProj.m[2][3] = 1.0f;
+        perspProj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+
+        // 3D right-angle L-corner: light gray (200,200,200) floor (z=0, y in [-3.5, +1.0]) + vertical wall (y=+1.0, z in [0, 2.0]).
+        const DWORD kCornerColor = 0xFFC8C8C8u; // (200, 200, 200)
+        const PosDiffVert lCornerGeom[12] = {
+            // Horizontal floor at z = 0
+            {-6.0f, -3.5f, 0.0f, kCornerColor},
+            {-6.0f,  1.0f, 0.0f, kCornerColor},
+            { 6.0f,  1.0f, 0.0f, kCornerColor},
+            {-6.0f, -3.5f, 0.0f, kCornerColor},
+            { 6.0f,  1.0f, 0.0f, kCornerColor},
+            { 6.0f, -3.5f, 0.0f, kCornerColor},
+            // Vertical wall at y = +1.0, z in [0, 2.0]
+            {-6.0f,  1.0f, 0.0f, kCornerColor},
+            {-6.0f,  1.0f, 2.0f, kCornerColor},
+            { 6.0f,  1.0f, 2.0f, kCornerColor},
+            {-6.0f,  1.0f, 0.0f, kCornerColor},
+            { 6.0f,  1.0f, 2.0f, kCornerColor},
+            { 6.0f,  1.0f, 0.0f, kCornerColor},
+        };
+
+        // Post-WorldGeometryEnd 3D particle quad in front of the wall (y = 0.0, z in [0.6, 1.4], pure yellow)
+        // and a behind-wall red quad (y = 2.0, z in [0.6, 1.4]) that must stay Z-occluded after SSAO!
+        const PosDiffVert postGeomParticles[12] = {
+            // In front of wall (y = 0.0): must render exact bright yellow (not darkened by SSAO)
+            { 1.0f, 0.0f, 0.6f, 0xFFFFFF00u},
+            { 1.0f, 0.0f, 1.4f, 0xFFFFFF00u},
+            { 2.0f, 0.0f, 1.4f, 0xFFFFFF00u},
+            { 1.0f, 0.0f, 0.6f, 0xFFFFFF00u},
+            { 2.0f, 0.0f, 1.4f, 0xFFFFFF00u},
+            { 2.0f, 0.0f, 0.6f, 0xFFFFFF00u},
+            // Behind wall (y = 2.0): must be occluded by wall depth written before WorldGeometryEnd
+            {-2.0f, 2.0f, 0.6f, 0xFFFF0000u},
+            {-2.0f, 2.0f, 1.4f, 0xFFFF0000u},
+            {-1.0f, 2.0f, 1.4f, 0xFFFF0000u},
+            {-2.0f, 2.0f, 0.6f, 0xFFFF0000u},
+            {-1.0f, 2.0f, 1.4f, 0xFFFF0000u},
+            {-1.0f, 2.0f, 0.6f, 0xFFFF0000u},
+        };
+
+        // Post-WorldEnd pure white 2D HUD quad [4..36, 68..100] overlapping the corner depth band.
+        const GuiVert hudWhiteQuad[6] = {
+            { 4.0f,  68.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+            {36.0f,  68.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+            {36.0f, 100.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+            { 4.0f,  68.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+            {36.0f, 100.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+            { 4.0f, 100.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+        };
+
+        auto renderSsaoScene = [&](SceneMode mode, bool ssaoOn, float strength, bool consecutiveBunker, bool runMinimap, std::vector<uint8_t>& outRgba) {
+            GraphicsConfig gc{};
+            gc.ssao = ssaoOn;
+            gc.ssaoStrength = strength;
+            gc.fxaa = false;
+            gc.dynamicLights = false;
+            gc.adaptiveFog = false;
+            backend->SetGraphicsConfigOverride(true, gc);
+
+            SetBridgeSceneMode(static_cast<uint32_t>(mode));
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &lCornerView);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &perspProj);
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            // Sky blue (100, 150, 220), depth = 1.0
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF6496DCu, 1.0f, 0u) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kPosDiffFvf, const_cast<PosDiffVert*>(lCornerGeom), 12u, 0u) == kD3D_OK);
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldGeometryEnd(); // duplicate ignored
+
+            if (!consecutiveBunker) {
+                // Draw particles between WorldGeometryEnd and WorldEnd (tests DSV rebinding after SSAO!).
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kPosDiffFvf, const_cast<PosDiffVert*>(postGeomParticles), 12u, 0u) == kD3D_OK);
+            }
+
+            MarkBridgeWorldEnd();
+            MarkBridgeWorldEnd(); // duplicate ignored
+
+            if (runMinimap) {
+                EXPECT(devIface->SetRenderTarget(minimapRtt, 0u) == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF102030u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kPosDiffFvf, const_cast<PosDiffVert*>(lCornerGeom), 6u, 0u) == kD3D_OK);
+                EXPECT(devIface->SetRenderTarget(mainRt, 0u) == kD3D_OK);
+            }
+
+            // Post-WorldEnd pure white 2D HUD quad (must NEVER be darkened by SSAO!).
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_FALSE);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(hudWhiteQuad), 6u, 0u) == kD3D_OK);
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(readbackSurf(mainRt, outRgba, rw, rh));
+            EXPECT(rw == kW && rh == kH);
+        };
+
+        std::vector<uint8_t> imgOff, imgOn, imgStrong, imgBunker;
+        const uint64_t ssaoCount0 = backend->GetStats().ssaoPassesRendered;
+
+        // (a) SSAO off baseline
+        renderSsaoScene(SceneMode::Mission, false, 0.55f, false, true, imgOff);
+        EXPECT(backend->GetStats().ssaoPassesRendered == ssaoCount0);
+
+        // (b) SSAO on (default strength 0.55) with post-WorldGeometryEnd particle + Minimap RTT + HUD
+        renderSsaoScene(SceneMode::Mission, true, 0.55f, false, true, imgOn);
+        EXPECT(backend->GetStats().ssaoPassesRendered == ssaoCount0 + 1u);
+
+        // (c) SSAO stronger (1.15) to verify configurable SsaoStrength
+        renderSsaoScene(SceneMode::Mission, true, 1.15f, false, false, imgStrong);
+        EXPECT(backend->GetStats().ssaoPassesRendered == ssaoCount0 + 2u);
+
+        auto pxAt = [&](const std::vector<uint8_t>& img, uint32_t x, uint32_t y) -> const uint8_t* {
+            return &img[(y * kW + x) * 4u];
+        };
+
+        // Corner crease lies around py ~ 79..84 (0.41..0.44 * 192); find minimum luminance along x = kW/2 near crease [72..92].
+        uint8_t minCreaseOff = 255u;
+        uint8_t minCreaseOn = 255u;
+        uint8_t minCreaseStrong = 255u;
+        for (uint32_t y = 72u; y <= 92u; ++y) {
+            minCreaseOff = std::min(minCreaseOff, pxAt(imgOff, kW / 2u, y)[0]);
+            minCreaseOn = std::min(minCreaseOn, pxAt(imgOn, kW / 2u, y)[0]);
+            minCreaseStrong = std::min(minCreaseStrong, pxAt(imgStrong, kW / 2u, y)[0]);
+        }
+
+        const uint8_t* openFloorOff = pxAt(imgOff, kW / 2u, 160u);
+        const uint8_t* openFloorOn = pxAt(imgOn, kW / 2u, 160u);
+        const uint8_t* skyOn = pxAt(imgOn, kW / 2u, 4u);
+        const uint8_t* hudOn = pxAt(imgOn, 20u, 84u);
+
+        // Baseline: uniform 200 across both floor and crease.
+        EXPECT(minCreaseOff >= 198u && minCreaseOff <= 202u);
+        EXPECT(PixelNear(openFloorOff, 200u, 200u, 200u, 255u, 2u));
+
+        // SSAO on: open flat floor stays bright (~200), interior L-corner darkens measurably,
+        // stronger SsaoStrength darkens further (without crushing below minAo floor ~70),
+        // sky stays exact (100, 150, 220), and post-WorldEnd white HUD stays exact (255, 255, 255)!
+        EXPECT(openFloorOn[0] >= 194u);
+        EXPECT(minCreaseOn + 15u < openFloorOn[0]);
+        EXPECT(minCreaseStrong + 10u < minCreaseOn);
+        EXPECT(minCreaseStrong >= 65u); // gentle clamp prevents crushing to pure black
+        EXPECT(PixelNear(skyOn, 100u, 150u, 220u, 255u, 1u));
+        EXPECT(hudOn[0] == 255u && hudOn[1] == 255u && hudOn[2] == 255u);
+
+        // Post-WorldGeometryEnd front particle at (152, 66) stays pure bright yellow (not darkened by SSAO),
+        // and behind-wall red particle around (40..75, 50..70) is 100% depth-occluded by the wall!
+        const uint8_t* frontParticlePx = pxAt(imgOn, 152u, 66u);
+        EXPECT(frontParticlePx[0] == 255u && frontParticlePx[1] == 255u && frontParticlePx[2] == 0u);
+        bool anyRedLeakBehindWall = false;
+        for (uint32_t y = 45u; y <= 75u; ++y) {
+            for (uint32_t x = 40u; x <= 75u; ++x) {
+                const uint8_t* p = pxAt(imgOn, x, y);
+                if (p[0] > 230u && p[1] < 40u && p[2] < 40u) {
+                    anyRedLeakBehindWall = true;
+                }
+            }
+        }
+        EXPECT(!anyRedLeakBehindWall);
+
+        // (c2) Combined Mission frame: CSM (Shadows=1) + DynamicLights=1 + SSAO=1 + FXAA=1 all active together!
+        {
+            const uint64_t csmPre = backend->GetStats().csmPassesRendered;
+            const uint64_t ssaoPre = backend->GetStats().ssaoPassesRendered;
+            const uint64_t fxaaPre = backend->GetStats().fxaaPassesRendered;
+
+            ShadowsConfig csmOn{};
+            csmOn.enabled = true;
+            csmOn.resolution = 1024u;
+            backend->SetShadowsConfigOverride(true, csmOn);
+
+            GraphicsConfig allOn{};
+            allOn.ssao = true;
+            allOn.ssaoStrength = 0.55f;
+            allOn.fxaa = true;
+            allOn.dynamicLights = true;
+            allOn.dynamicLightIntensity = 1.0f;
+            allOn.adaptiveFog = false;
+            backend->SetGraphicsConfigOverride(true, allOn);
+
+            D3DLIGHT7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            sun.dcvAmbient = {0.3f, 0.3f, 0.3f, 1.0f};
+            sun.dvDirection = {0.2f, 0.5f, -0.8f};
+            EXPECT(devIface->SetLight(0u, &sun) == kD3D_OK);
+            EXPECT(devIface->LightEnable(0u, TRUE) == kD3D_OK);
+
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &lCornerView);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &perspProj);
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF6496DCu, 1.0f, 0u) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kPosDiffFvf, const_cast<PosDiffVert*>(lCornerGeom), 12u, 0u) == kD3D_OK);
+            BwDx7DynamicLight warmPt{};
+            warmPt.type = kDynamicLightTypePoint;
+            warmPt.sourceId = 901u;
+            warmPt.pos[0] = 0.0f; warmPt.pos[1] = -1.0f; warmPt.pos[2] = 1.0f;
+            warmPt.radius = 6.0f;
+            warmPt.color[0] = 1.0f; warmPt.color[1] = 0.7f; warmPt.color[2] = 0.3f;
+            warmPt.intensity = 1.0f;
+            SubmitBridgeLight(&warmPt);
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_FALSE);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(hudWhiteQuad), 6u, 0u) == kD3D_OK);
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            Dx7Direct3DDevice* devImpl = Dx7Direct3DDevice::FromInterface(devIface);
+            EXPECT(devImpl != nullptr && devImpl->GetLastFlushedDynamicLightCount() == 1u);
+            EXPECT(backend->GetStats().csmPassesRendered == csmPre + kCsmCascadeCount);
+            EXPECT(backend->GetStats().ssaoPassesRendered == ssaoPre + 1u);
+            EXPECT(backend->GetStats().fxaaPassesRendered == fxaaPre + 1u);
+
+            std::vector<uint8_t> combinedImg;
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(readbackSurf(mainRt, combinedImg, rw, rh));
+            const uint8_t* combinedHud = pxAt(combinedImg, 20u, 84u);
+            EXPECT(combinedHud[0] == 255u && combinedHud[1] == 255u && combinedHud[2] == 255u);
+
+            EXPECT(devIface->LightEnable(0u, FALSE) == kD3D_OK);
+            backend->SetShadowsConfigOverride(true, sc);
+        }
+
+        // (d) Bunker consecutive WorldGeometryEnd + WorldEnd executes SSAO & FXAA exactly once each!
+        const uint64_t ssaoPreBunker = backend->GetStats().ssaoPassesRendered;
+        const uint64_t fxaaPreBunker = backend->GetStats().fxaaPassesRendered;
+        {
+            GraphicsConfig gc{};
+            gc.ssao = true;
+            gc.ssaoStrength = 0.55f;
+            gc.fxaa = true;
+            gc.dynamicLights = false;
+            gc.adaptiveFog = false;
+            backend->SetGraphicsConfigOverride(true, gc);
+
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF6496DCu, 1.0f, 0u) == kD3D_OK);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kPosDiffFvf, const_cast<PosDiffVert*>(lCornerGeom), 12u, 0u) == kD3D_OK);
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            // Post-WorldEnd HUD
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_FALSE);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(hudWhiteQuad), 6u, 0u) == kD3D_OK);
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            EXPECT(backend->GetStats().ssaoPassesRendered == ssaoPreBunker + 1u);
+            EXPECT(backend->GetStats().fxaaPassesRendered == fxaaPreBunker + 1u);
+        }
+
+        // (e) Bunker UI-only screen (zero 3D draws, jumps directly to WorldEnd) runs NEITHER SSAO NOR FXAA!
+        {
+            const uint64_t ssaoPreUi = backend->GetStats().ssaoPassesRendered;
+            const uint64_t fxaaPreUi = backend->GetStats().fxaaPassesRendered;
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(hudWhiteQuad), 6u, 0u) == kD3D_OK);
+            EXPECT(devIface->EndScene() == kD3D_OK);
+            EXPECT(backend->GetStats().ssaoPassesRendered == ssaoPreUi);
+            EXPECT(backend->GetStats().fxaaPassesRendered == fxaaPreUi);
+        }
+
+        // 3. FXAA WARP Test: high-contrast 3D diagonal white-on-black triangle before WorldEnd +
+        //    crisp 1px vertical 2D HUD line after WorldEnd.
+        {
+            D3DMATRIX orthoProj = MakeIdentityD3DMatrix();
+            // 3D white triangle spanning diagonal from (-0.5, -0.7) to (+0.7, +0.7) on black background.
+            const PosDiffVert diagTri[3] = {
+                {-0.5f, -0.7f, 0.5f, 0xFFFFFFFFu},
+                { 0.7f,  0.7f, 0.5f, 0xFFFFFFFFu},
+                { 0.7f, -0.7f, 0.5f, 0xFFFFFFFFu},
+            };
+            // Crisp 1px-wide vertical white 2D HUD line at x = 20 (pixels [20..21), y in [20..160]).
+            // Note: NormalizeFfpVertices applies +0.5f D3D7 pixel-center offset, so sx in [19.5..20.5]
+            // covers exact pixel column x = 20 with pixel center 20.5!
+            const GuiVert hudLine1px[6] = {
+                {19.5f,  20.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+                {20.5f,  20.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+                {20.5f, 160.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+                {19.5f,  20.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+                {20.5f, 160.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+                {19.5f, 160.0f, 0.1f, 1.0f, 0xFFFFFFFFu},
+            };
+
+            auto renderFxaaScene = [&](bool fxaaOn, std::vector<uint8_t>& outRgba) {
+                GraphicsConfig gc{};
+                gc.ssao = false;
+                gc.fxaa = fxaaOn;
+                gc.dynamicLights = false;
+                gc.adaptiveFog = false;
+                backend->SetGraphicsConfigOverride(true, gc);
+
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &idMat);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &orthoProj);
+                devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+                devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kPosDiffFvf, const_cast<PosDiffVert*>(diagTri), 3u, 0u) == kD3D_OK);
+                MarkBridgeWorldGeometryEnd();
+                MarkBridgeWorldEnd();
+
+                // Post-WorldEnd 1px vertical 2D HUD line (must stay 100% crisp!).
+                devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_FALSE);
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(hudLine1px), 6u, 0u) == kD3D_OK);
+                EXPECT(devIface->EndScene() == kD3D_OK);
+
+                uint32_t rw = 0u, rh = 0u;
+                EXPECT(readbackSurf(mainRt, outRgba, rw, rh));
+                EXPECT(rw == kW && rh == kH);
+            };
+
+            std::vector<uint8_t> fxaaOffImg, fxaaOnImg;
+            const uint64_t fxaaCount0 = backend->GetStats().fxaaPassesRendered;
+            renderFxaaScene(false, fxaaOffImg);
+            EXPECT(backend->GetStats().fxaaPassesRendered == fxaaCount0);
+
+            renderFxaaScene(true, fxaaOnImg);
+            EXPECT(backend->GetStats().fxaaPassesRendered == fxaaCount0 + 1u);
+
+            // Count intermediate gray pixels in the 3D diagonal triangle region x in [45..165], y in [25..165].
+            auto countGrayPixels = [&](const std::vector<uint8_t>& img) -> uint32_t {
+                uint32_t count = 0u;
+                for (uint32_t y = 25u; y <= 165u; ++y) {
+                    for (uint32_t x = 45u; x <= 165u; ++x) {
+                        const uint8_t r = pxAt(img, x, y)[0];
+                        if (r >= 12u && r <= 243u) {
+                            ++count;
+                        }
+                    }
+                }
+                return count;
+            };
+
+            const uint32_t grayOff = countGrayPixels(fxaaOffImg);
+            const uint32_t grayOn = countGrayPixels(fxaaOnImg);
+            EXPECT(grayOff == 0u);
+            EXPECT(grayOn >= 40u);
+
+            // Verify solid interior of white triangle and solid black background stay exact.
+            const uint8_t* triInterior = pxAt(fxaaOnImg, 145u, 145u);
+            const uint8_t* bgEmpty = pxAt(fxaaOnImg, 60u, 35u);
+            EXPECT(triInterior[0] == 255u && triInterior[1] == 255u && triInterior[2] == 255u);
+            EXPECT(bgEmpty[0] == 0u && bgEmpty[1] == 0u && bgEmpty[2] == 0u);
+
+            // Verify post-WorldEnd 1px vertical 2D HUD line at x=20 is 100% crisp & unblurred!
+            for (uint32_t y = 30u; y <= 150u; y += 20u) {
+                const uint8_t* pL = pxAt(fxaaOnImg, 19u, y);
+                const uint8_t* pC = pxAt(fxaaOnImg, 20u, y);
+                const uint8_t* pR = pxAt(fxaaOnImg, 21u, y);
+                EXPECT(pL[0] == 0u && pL[1] == 0u && pL[2] == 0u);
+                EXPECT(pC[0] == 255u && pC[1] == 255u && pC[2] == 255u);
+                EXPECT(pR[0] == 0u && pR[1] == 0u && pR[2] == 0u);
+            }
+        }
+
+        EXPECT(backend->GetSsaoTargetWidth() == (kW + 1u) / 2u);
+        EXPECT(backend->GetSsaoTargetHeight() == (kH + 1u) / 2u);
+        EXPECT(backend->GetFxaaScratchWidth() == kW);
+        EXPECT(backend->GetFxaaScratchHeight() == kH);
+
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (minimapZ) minimapZ->Release();
+    if (minimapRtt) minimapRtt->Release();
+    if (mainZ) mainZ->Release();
+    if (mainRt) mainRt->Release();
+
+    // 4. Resize / Recreate Lifecycle Test: allocate larger main backbuffer + Z (256x160),
+    //    run SSAO + FXAA, verify internal targets resize cleanly, then tear down with zero ref leaks!
+    {
+        constexpr uint32_t kW2 = 256u;
+        constexpr uint32_t kH2 = 160u;
+        IDirectDrawSurface7* rt2 = createSurf(kW2, kH2, kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE, PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* z2 = createSurf(kW2, kH2, kDDSCAPS_ZBUFFER, PixelFormat::Z24X8);
+        EXPECT(rt2 && z2);
+        EXPECT(rt2->AddAttachedSurface(z2) == kDD_OK);
+
+        IDirect3DDevice7* dev2 = nullptr;
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, rt2, &dev2) == kD3D_OK);
+        if (dev2 && backend) {
+            GraphicsConfig gc{};
+            gc.ssao = true;
+            gc.ssaoStrength = 0.55f;
+            gc.fxaa = true;
+            gc.dynamicLights = false;
+            gc.adaptiveFog = false;
+            backend->SetGraphicsConfigOverride(true, gc);
+
+            D3DMATRIX idMat = MakeIdentityD3DMatrix();
+            struct SimpleVert {
+                float x, y, z;
+                DWORD diffuse;
+            };
+            const SimpleVert tri[3] = {
+                {-0.6f, -0.6f, 0.5f, 0xFFC0C0C0u},
+                { 0.0f,  0.6f, 0.5f, 0xFFC0C0C0u},
+                { 0.6f, -0.6f, 0.5f, 0xFFC0C0C0u},
+            };
+
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            dev2->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+            dev2->SetTransform(kD3DTRANSFORMSTATE_VIEW, &idMat);
+            dev2->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &idMat);
+            dev2->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+            dev2->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            dev2->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            dev2->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            EXPECT(dev2->BeginScene() == kD3D_OK);
+            EXPECT(dev2->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF101010u, 1.0f, 0u) == kD3D_OK);
+            EXPECT(dev2->DrawPrimitive(kD3DPT_TRIANGLELIST, kD3DFVF_XYZ | kD3DFVF_DIFFUSE, const_cast<SimpleVert*>(tri), 3u, 0u) == kD3D_OK);
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(dev2->EndScene() == kD3D_OK);
+
+            EXPECT(backend->GetSsaoTargetWidth() == (kW2 + 1u) / 2u);
+            EXPECT(backend->GetSsaoTargetHeight() == (kH2 + 1u) / 2u);
+            EXPECT(backend->GetFxaaScratchWidth() == kW2);
+            EXPECT(backend->GetFxaaScratchHeight() == kH2);
+
+            backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+            dev2->Release();
+        }
+        if (z2) z2->Release();
+        if (rt2) rt2->Release();
+    }
+
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    ResetBridgeState();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -10632,6 +11251,7 @@ int main() {
     TestWindowsSdkDx7AbiCrossCheck();
     TestStage4AdaptiveFogMaxFpsAndBridge();
     TestStage4WorldRecorderAndDynamicLightsWarp();
+    TestStage4SsaoFxaaAndDepthSrvWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
