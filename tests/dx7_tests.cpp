@@ -1,5 +1,7 @@
+#include "common/bw_dx7_bridge_abi.h"
 #include "common/bw_logger.h"
 #include "dx7/dx7_abi.h"
+#include "dx7/dx7_bridge.h"
 #include "dx7/dx7_config.h"
 #include "dx7/dx7_d3d.h"
 #include "dx7/dx7_d3d11.h"
@@ -86,6 +88,12 @@ static_assert(offsetof(bw::dx7::DDSURFACEDESC2, dwHeight) == 0x08, "DDSURFACEDES
 static_assert(offsetof(bw::dx7::DDSURFACEDESC2, dwWidth) == 0x0C, "DDSURFACEDESC2::dwWidth");
 static_assert(offsetof(bw::dx7::DDSURFACEDESC2, ddpfPixelFormat) == 0x48, "DDSURFACEDESC2::ddpfPixelFormat");
 static_assert(offsetof(bw::dx7::D3DDEVICEDESC7, deviceGUID) == 0xC4, "D3DDEVICEDESC7::deviceGUID");
+
+// Slice 2 follow-up f3: StateBlockRecord holds COM-AddRef'd textures and must be move-only.
+static_assert(!std::is_copy_constructible_v<bw::dx7::StateBlockRecord>, "StateBlockRecord must not be copy-constructible");
+static_assert(!std::is_copy_assignable_v<bw::dx7::StateBlockRecord>, "StateBlockRecord must not be copy-assignable");
+static_assert(std::is_nothrow_move_constructible_v<bw::dx7::StateBlockRecord>, "StateBlockRecord must be nothrow move-constructible");
+static_assert(std::is_nothrow_move_assignable_v<bw::dx7::StateBlockRecord>, "StateBlockRecord must be nothrow move-assignable");
 
 // ---------------------------------------------------------------------------
 // Runtime COM Vtable Slot Offset Verification
@@ -806,6 +814,9 @@ void TestDdrawDllExports() {
     bool foundCreate = false;
     bool foundCreateEx = false;
     bool foundEnumExA = false;
+    bool foundSetSceneMode = false;
+    bool foundSetPassTag = false;
+    bool foundShouldSkipShadowRtt = false;
     if (expDir.VirtualAddress != 0) {
         const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + expDir.VirtualAddress);
         const auto* nameRvas = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
@@ -814,11 +825,17 @@ void TestDdrawDllExports() {
             if (std::strcmp(name, "DirectDrawCreate") == 0) foundCreate = true;
             if (std::strcmp(name, "DirectDrawCreateEx") == 0) foundCreateEx = true;
             if (std::strcmp(name, "DirectDrawEnumerateExA") == 0) foundEnumExA = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSetSceneMode) == 0) foundSetSceneMode = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSetPassTag) == 0) foundSetPassTag = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportShouldSkipStockShadowRtt) == 0) foundShouldSkipShadowRtt = true;
         }
     }
     EXPECT(foundCreate);
     EXPECT(foundCreateEx);
     EXPECT(foundEnumExA);
+    EXPECT(foundSetSceneMode);
+    EXPECT(foundSetPassTag);
+    EXPECT(foundShouldSkipShadowRtt);
 
     using DirectDrawCreateFn = HRESULT(WINAPI*)(GUID*, bw::dx7::IDirectDraw**, IUnknown*);
     using DirectDrawCreateExFn = HRESULT(WINAPI*)(GUID*, LPVOID*, REFIID, IUnknown*);
@@ -827,9 +844,27 @@ void TestDdrawDllExports() {
     const auto pCreate = reinterpret_cast<DirectDrawCreateFn>(GetProcAddress(mod, "DirectDrawCreate"));
     const auto pCreateEx = reinterpret_cast<DirectDrawCreateExFn>(GetProcAddress(mod, "DirectDrawCreateEx"));
     const auto pEnumExA = reinterpret_cast<DirectDrawEnumExAFn>(GetProcAddress(mod, "DirectDrawEnumerateExA"));
+    const auto pSetSceneMode = reinterpret_cast<bw::dx7_bridge::SetSceneModeFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSetSceneMode));
+    const auto pSetPassTag = reinterpret_cast<bw::dx7_bridge::SetPassTagFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSetPassTag));
+    const auto pShouldSkipShadowRtt = reinterpret_cast<bw::dx7_bridge::ShouldSkipStockShadowRttFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportShouldSkipStockShadowRtt));
     EXPECT(pCreate != nullptr);
     EXPECT(pCreateEx != nullptr);
     EXPECT(pEnumExA != nullptr);
+    EXPECT(pSetSceneMode != nullptr);
+    EXPECT(pSetPassTag != nullptr);
+    EXPECT(pShouldSkipShadowRtt != nullptr);
+
+    // Bridge exports must operate lock-free before DirectDraw initialization and report 0 when CSM is not ready.
+    if (pSetSceneMode && pSetPassTag && pShouldSkipShadowRtt) {
+        pSetSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
+        pSetPassTag(static_cast<uint32_t>(bw::dx7_bridge::PassTag::LandscapeTerrain));
+        EXPECT(pShouldSkipShadowRtt() == 0u);
+        pSetPassTag(static_cast<uint32_t>(bw::dx7_bridge::PassTag::Default));
+        pSetSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Unknown));
+    }
 
     if (pEnumExA && pCreate && pCreateEx) {
         EnumDeviceCapture cap{};
@@ -5514,6 +5549,243 @@ void TestD3D7DeviceWarpEndToEndRendering() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// Slice 3 Task 1 (S2-07): Pass-Tag Bridge State, Gating & Slice 2 Follow-ups (f1/f3/f7)
+// ---------------------------------------------------------------------------
+
+void TestBridgeStateAndSlice2Followups() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // --- Part A: Bridge SceneMode, PassTag & all 4 ShouldSkipStockShadowRtt gating conditions ---
+    {
+        ResetBridgeState();
+        EXPECT(GetBridgeSceneMode() == SceneMode::Unknown);
+        EXPECT(GetBridgePassTag() == PassTag::Default);
+        EXPECT(!IsBridgeCsmReady());
+        EXPECT(!ShouldSkipStockShadowRtt());
+
+        // Valid + invalid SceneMode transitions.
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Start));
+        EXPECT(GetBridgeSceneMode() == SceneMode::Start);
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+        EXPECT(GetBridgeSceneMode() == SceneMode::Bunker);
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+        EXPECT(GetBridgeSceneMode() == SceneMode::Mission);
+        SetBridgeSceneMode(999u);
+        EXPECT(GetBridgeSceneMode() == SceneMode::Unknown);
+
+        // Valid + invalid PassTag transitions.
+        SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+        EXPECT(GetBridgePassTag() == PassTag::LandscapeTerrain);
+        SetBridgePassTag(42u);
+        EXPECT(GetBridgePassTag() == PassTag::Default);
+
+        // Gate 1..4 matrix: Mission && csmReady && shadows.enabled && shadows.skipStockShadowRtt.
+        SetBridgeShadowConfigOverrideForTest(true, true);
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+        SetBridgeCsmReady(true);
+        EXPECT(ShouldSkipStockShadowRtt());
+
+        // Gate 1: non-Mission scenes must NEVER skip stock shadow RTT.
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+        EXPECT(!ShouldSkipStockShadowRtt());
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Start));
+        EXPECT(!ShouldSkipStockShadowRtt());
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+        EXPECT(!ShouldSkipStockShadowRtt());
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+        EXPECT(ShouldSkipStockShadowRtt());
+
+        // Gate 2: csmReady == false disables skip.
+        SetBridgeCsmReady(false);
+        EXPECT(!ShouldSkipStockShadowRtt());
+        SetBridgeCsmReady(true);
+        EXPECT(ShouldSkipStockShadowRtt());
+
+        // Gate 3: shadows.enabled == false disables skip.
+        SetBridgeShadowConfigOverrideForTest(false, true);
+        EXPECT(!ShouldSkipStockShadowRtt());
+
+        // Gate 4: shadows.skipStockShadowRtt == false disables skip.
+        SetBridgeShadowConfigOverrideForTest(true, false);
+        EXPECT(!ShouldSkipStockShadowRtt());
+
+        // Both config flags false disables skip.
+        SetBridgeShadowConfigOverrideForTest(false, false);
+        EXPECT(!ShouldSkipStockShadowRtt());
+
+        // Clearing override falls back to default GetDx7Config() (enabled=true, skipStockShadowRtt=true).
+        ClearBridgeShadowConfigOverrideForTest();
+        EXPECT(ShouldSkipStockShadowRtt());
+
+        ResetBridgeState();
+        EXPECT(GetBridgeSceneMode() == SceneMode::Unknown);
+        EXPECT(GetBridgePassTag() == PassTag::Default);
+        EXPECT(!IsBridgeCsmReady());
+        EXPECT(!ShouldSkipStockShadowRtt());
+    }
+
+    // --- Part B: Slice 2 follow-up f1 (colorkeyed primary Blt with kDDBLT_KEYSRC) ---
+    {
+        const int64_t baselineSurfs = Dx7Surface::GetLiveSurfaceCount();
+        const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+        HiddenTestWindow win;
+        EXPECT(win.Create(64, 64));
+        if (win.hwnd) {
+            IDirectDraw7* dd7 = nullptr;
+            EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+            if (dd7) {
+                auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+                D3D11BackendOptions opts{};
+                opts.forceWarp = true;
+                opts.overrideVSync = true;
+                opts.vsyncValue = false;
+                ddImpl->ConfigureD3D11Backend(opts);
+                EXPECT(dd7->SetCooperativeLevel(win.hwnd, 0x0008u) == kDD_OK); // DDSCL_NORMAL
+                EXPECT(dd7->SetDisplayMode(320, 200, 32, 60, 0) == kDD_OK);
+
+                DDSURFACEDESC2 priDesc{};
+                priDesc.dwSize = sizeof(priDesc);
+                priDesc.dwFlags = kDDSD_CAPS;
+                priDesc.ddsCaps.dwCaps = kDDSCAPS_PRIMARYSURFACE;
+                IDirectDrawSurface7* primary = nullptr;
+                EXPECT(dd7->CreateSurface(&priDesc, &primary, nullptr) == kDD_OK);
+
+                DDSURFACEDESC2 srcDesc{};
+                srcDesc.dwSize = sizeof(srcDesc);
+                srcDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                srcDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+                srcDesc.dwWidth = 64u;
+                srcDesc.dwHeight = 64u;
+                srcDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+                IDirectDrawSurface7* staging = nullptr;
+                IDirectDrawSurface7* src = nullptr;
+                EXPECT(dd7->CreateSurface(&srcDesc, &staging, nullptr) == kDD_OK);
+                EXPECT(dd7->CreateSurface(&srcDesc, &src, nullptr) == kDD_OK);
+
+                if (primary && staging && src) {
+                    // Fill primary with solid BLUE (0xFF0000FF).
+                    DDBLTFX fillBlue{};
+                    fillBlue.dwSize = sizeof(fillBlue);
+                    fillBlue.dwFillColor = 0xFF0000FFu;
+                    EXPECT(primary->Blt(nullptr, nullptr, nullptr, kDDBLT_COLORFILL, &fillBlue) == kDD_OK);
+
+                    // Populate staging: left half RED (0xFFFF0000), right half MAGENTA (0xFFFF00FF).
+                    DDSURFACEDESC2 ld{};
+                    ld.dwSize = sizeof(ld);
+                    EXPECT(staging->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+                    for (DWORD y = 0; y < ld.dwHeight; ++y) {
+                        auto* row = reinterpret_cast<uint32_t*>(
+                            static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+                        for (DWORD x = 0; x < ld.dwWidth; ++x) {
+                            row[x] = (x < 32u) ? 0xFFFF0000u : 0xFFFF00FFu;
+                        }
+                    }
+                    EXPECT(staging->Unlock(nullptr) == kDD_OK);
+
+                    // Render staging -> src on GPU so src is GPU-authoritative (exercises skipCpuPrimaryBlt guard too).
+                    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+                    EXPECT(backend != nullptr);
+                    if (backend) {
+                        EXPECT(backend->RenderSurfaceToSurface(
+                            Dx7Surface::FromInterface(staging),
+                            Dx7Surface::FromInterface(src),
+                            nullptr,
+                            nullptr
+                        ));
+                        EXPECT(Dx7Surface::FromInterface(src)->IsGpuAuthoritative());
+
+                        // Set MAGENTA as DDCKEY_SRCBLT colorkey on src.
+                        DDCOLORKEY ck{0xFFFF00FFu, 0xFFFF00FFu};
+                        EXPECT(src->SetColorKey(kDDCKEY_SRCBLT, &ck) == kDD_OK);
+
+                        RECT srcRc{0, 0, 64, 64};
+                        EXPECT(primary->Blt(nullptr, src, &srcRc, kDDBLT_WAIT | kDDBLT_KEYSRC, nullptr) == kDD_OK);
+
+                        std::vector<uint8_t> rb;
+                        uint32_t rw = 0u, rh = 0u;
+                        EXPECT(backend->ReadbackSwapChainBackBuffer(rb, rw, rh));
+                        EXPECT(rw == 64u && rh == 64u);
+                        // Left half must be RED; right half must keep primary's BLUE (magenta keyed out!).
+                        EXPECT(PixelNear(&rb[(32u * rw + 16u) * 4u], 255u, 0u, 0u, 255u, 3u));
+                        EXPECT(PixelNear(&rb[(32u * rw + 48u) * 4u], 0u, 0u, 255u, 255u, 3u));
+                    }
+                }
+
+                if (src) src->Release();
+                if (staging) staging->Release();
+                if (primary) primary->Release();
+                dd7->Release();
+            }
+        }
+
+        EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurfs);
+        EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+    }
+
+    // --- Part C: Slice 2 follow-up f7 (Dx7Direct3DDevice::GetCaps preserves deviceGuid_) ---
+    {
+        const int64_t baselineDevs = Dx7Direct3DDevice::GetLiveDeviceCount();
+        const int64_t baselineSurfs = Dx7Surface::GetLiveSurfaceCount();
+        const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+        IDirectDraw7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (dd7) {
+            auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+            D3D11BackendOptions opts{};
+            opts.forceWarp = true;
+            opts.overrideVSync = true;
+            opts.vsyncValue = false;
+            ddImpl->ConfigureD3D11Backend(opts);
+
+            IDirect3D7* d3d = nullptr;
+            EXPECT(dd7->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+            DDSURFACEDESC2 rtDesc{};
+            rtDesc.dwSize = sizeof(rtDesc);
+            rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+            rtDesc.dwWidth = 32u;
+            rtDesc.dwHeight = 32u;
+            rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+            IDirectDrawSurface7* rt = nullptr;
+            EXPECT(dd7->CreateSurface(&rtDesc, &rt, nullptr) == kDD_OK);
+
+            if (d3d && rt) {
+                IDirect3DDevice7* halDev = nullptr;
+                EXPECT(d3d->CreateDevice(kIID_IDirect3DHALDevice, rt, &halDev) == kD3D_OK && halDev != nullptr);
+                if (halDev) {
+                    D3DDEVICEDESC7 caps{};
+                    EXPECT(halDev->GetCaps(&caps) == kD3D_OK);
+                    EXPECT(GuidEquals(caps.deviceGUID, kIID_IDirect3DHALDevice));
+                    EXPECT(!GuidEquals(caps.deviceGUID, kIID_IDirect3DTnLHalDevice));
+                    EXPECT(halDev->Release() == 0u);
+                }
+
+                IDirect3DDevice7* rgbDev = nullptr;
+                EXPECT(d3d->CreateDevice(kIID_IDirect3DRGBDevice, rt, &rgbDev) == kD3D_OK && rgbDev != nullptr);
+                if (rgbDev) {
+                    D3DDEVICEDESC7 caps{};
+                    EXPECT(rgbDev->GetCaps(&caps) == kD3D_OK);
+                    EXPECT(GuidEquals(caps.deviceGUID, kIID_IDirect3DRGBDevice));
+                    EXPECT(rgbDev->Release() == 0u);
+                }
+            }
+
+            if (rt) rt->Release();
+            if (d3d) d3d->Release();
+            dd7->Release();
+        }
+
+        EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDevs);
+        EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurfs);
+        EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -5544,6 +5816,7 @@ int main() {
     TestD3D11WarpFfpShadersRingsAndRendering();
     TestD3D7DeviceCoreClearAndEnumTextureFormats();
     TestD3D7DeviceWarpEndToEndRendering();
+    TestBridgeStateAndSlice2Followups();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

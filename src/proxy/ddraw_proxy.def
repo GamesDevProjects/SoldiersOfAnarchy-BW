@@ -3,3 +3,6 @@ EXPORTS
     DirectDrawCreate
     DirectDrawCreateEx
     DirectDrawEnumerateExA
+    bw_dx7_set_scene_mode
+    bw_dx7_set_pass_tag
+    bw_dx7_should_skip_stock_shadow_rtt

@@ -163,6 +163,12 @@ struct StateBlockRecord {
     bool hasViewport = false;
     D3DVIEWPORT7 viewport{};
 
+    StateBlockRecord() = default;
+    StateBlockRecord(const StateBlockRecord&) = delete;
+    StateBlockRecord& operator=(const StateBlockRecord&) = delete;
+    StateBlockRecord(StateBlockRecord&&) noexcept = default;
+    StateBlockRecord& operator=(StateBlockRecord&&) noexcept = default;
+
     void ReleaseTextures() noexcept;
     void Clear() noexcept;
 };

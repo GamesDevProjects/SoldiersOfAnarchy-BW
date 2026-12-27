@@ -8,6 +8,7 @@
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
+#include "hook/patch_render_pass.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_widescreen_core.h"
 #include "hook/patch_widescreen_layout.h"
@@ -294,6 +295,7 @@ void Runtime::Initialize() {
     InstallMissingSoundsPatch(g_config);
     InstallCameraPatch(g_config);
     InstallActivePausePatch(g_config);
+    InstallRenderPassPatch(g_config);
     const bool widescreenCoreInstalled = InstallWidescreenCorePatch(g_config);
     if (ShouldInstallWidescreenDependents(g_config, widescreenCoreInstalled)) {
         InstallWidescreenUiPatch(g_config);
@@ -318,6 +320,7 @@ void Runtime::Shutdown() {
     UninstallWidescreenLayoutPatch();
     UninstallWidescreenUiPatch();
     UninstallWidescreenCorePatch();
+    UninstallRenderPassPatch();
     UninstallActivePausePatch();
     UninstallCameraPatch();
     UninstallMissingSoundsPatch();

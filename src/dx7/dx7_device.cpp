@@ -247,6 +247,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetCaps(D3DDEVICEDESC7* lpD3DDevDes
         return kDDERR_INVALIDPARAMS;
     }
     FillTnLHalDeviceDesc(*lpD3DDevDesc);
+    lpD3DDevDesc->deviceGUID = deviceGuid_;
     return kD3D_OK;
 }
 

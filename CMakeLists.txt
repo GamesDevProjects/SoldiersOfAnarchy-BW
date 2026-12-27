@@ -86,6 +86,7 @@ add_library(bw_common STATIC
     src/common/bw_memory.h
     src/common/bw_memory.cpp
     src/common/bw_signatures.h
+    src/common/bw_dx7_bridge_abi.h
 )
 target_include_directories(bw_common PUBLIC src)
 target_link_libraries(bw_common PUBLIC minhook)
@@ -114,6 +115,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_camera.cpp
     src/hook/patch_active_pause.h
     src/hook/patch_active_pause.cpp
+    src/hook/patch_render_pass.h
+    src/hook/patch_render_pass.cpp
     src/hook/bw_design_space.h
     src/hook/bw_design_space.cpp
     src/hook/patch_widescreen_core.h
@@ -152,6 +155,8 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_guids.h
     src/dx7/dx7_config.h
     src/dx7/dx7_config.cpp
+    src/dx7/dx7_bridge.h
+    src/dx7/dx7_bridge.cpp
     src/dx7/dx7_formats.h
     src/dx7/dx7_formats.cpp
     src/dx7/dx7_state.h

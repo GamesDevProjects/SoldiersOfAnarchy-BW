@@ -465,7 +465,39 @@ inline constexpr SignatureSpec kMissionLayoutLoadCall{
 inline constexpr uintptr_t kMissionLayoutLoadCallOffset = 0x07u;
 inline constexpr uintptr_t kMissionLayoutLoadReturnOffset = 0x0Cu;
 
-inline constexpr std::array<SignatureSpec, 65> kAllSignatures{{
+// Stage 2 Slice 3 (REQ-8 / REQ-10 Render-Pass Bridge & Stock Shadow RTT)
+
+inline constexpr SignatureSpec kMissionRender{
+    "MISSION_RENDER",
+    ".text",
+    "51 56 57 8B F9 8B 87 50 02 00 00 8A 48 10 84 C9"
+};
+
+inline constexpr SignatureSpec kBunkerRender{
+    "BUNKER_RENDER",
+    ".text",
+    "56 57 8B F9 8B 47 24 83 F8 04 74 77 83 F8 02 74 72"
+};
+
+inline constexpr SignatureSpec kStartRender{
+    "START_RENDER",
+    ".text",
+    "56 57 8B F9 8B 4F 2C E8 ?? ?? ?? ?? 8B F0 85 F6"
+};
+
+inline constexpr SignatureSpec kLandscapeRender{
+    "LANDSCAPE_RENDER",
+    ".text",
+    "83 EC 44 A1 ?? ?? ?? ?? 56 57 8D 54 24 0C 8B F9"
+};
+
+inline constexpr SignatureSpec kStockShadowRttGen{
+    "STOCK_SHADOW_RTT_GEN",
+    ".text",
+    "83 EC 60 57 8B F9 8B 47 0C 85 C0 75 07 33 C0 5F 83 C4 60 C3"
+};
+
+inline constexpr std::array<SignatureSpec, 70> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -531,6 +563,11 @@ inline constexpr std::array<SignatureSpec, 65> kAllSignatures{{
     kDragInitSetPos,
     kDragMoveSetPos,
     kMissionLayoutLoadCall,
+    kMissionRender,
+    kBunkerRender,
+    kStartRender,
+    kLandscapeRender,
+    kStockShadowRttGen,
 }};
 
 } // namespace bw::sig

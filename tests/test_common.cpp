@@ -1,5 +1,6 @@
 #include "common/bw_aob.h"
 #include "common/bw_config.h"
+#include "common/bw_dx7_bridge_abi.h"
 #include "common/bw_memory.h"
 #include "common/bw_signatures.h"
 #include "hook/bw_build_info.h"
@@ -10,6 +11,7 @@
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
+#include "hook/patch_render_pass.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_widescreen_core.h"
 #include "hook/patch_widescreen_layout.h"
@@ -3497,6 +3499,22 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         }
     }
 
+    // Verify Stage 2 Slice 3 (REQ-8 / REQ-10): all 5 render-pass bridge & stock shadow RTT
+    // signatures resolve 1:1 uniquely at identical VAs on both RU and EN v1.1.2.178 binaries.
+    {
+        const auto missionRenderVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionRender.pattern);
+        const auto bunkerRenderVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kBunkerRender.pattern);
+        const auto startRenderVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kStartRender.pattern);
+        const auto landscapeRenderVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kLandscapeRender.pattern);
+        const auto stockShadowRttGenVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kStockShadowRttGen.pattern);
+
+        EXPECT(missionRenderVa.has_value() && *missionRenderVa == 0x005E9490u);
+        EXPECT(bunkerRenderVa.has_value() && *bunkerRenderVa == 0x00517770u);
+        EXPECT(startRenderVa.has_value() && *startRenderVa == 0x00609910u);
+        EXPECT(landscapeRenderVa.has_value() && *landscapeRenderVa == 0x00685FB0u);
+        EXPECT(stockShadowRttGenVa.has_value() && *stockShadowRttGenVa == 0x0066DD40u);
+    }
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -3507,6 +3525,157 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
     const auto logoStrCount = bw::CountPeFileSectionMatches(
         *dataSec, "73 5F 73 5F 6C 6F 67 6F 2E 62 69 6B 00");
     EXPECT(logoStrCount.has_value() && *logoStrCount == (expectSimonSchusterLogo ? 1u : 0u));
+}
+
+void TestRenderPassPatchLogic() {
+    using namespace bw::dx7_bridge;
+
+    // 1. ABI enum sanitization.
+    EXPECT(SanitizeSceneMode(0u) == SceneMode::Unknown);
+    EXPECT(SanitizeSceneMode(1u) == SceneMode::Start);
+    EXPECT(SanitizeSceneMode(2u) == SceneMode::Bunker);
+    EXPECT(SanitizeSceneMode(3u) == SceneMode::Mission);
+    EXPECT(SanitizeSceneMode(99u) == SceneMode::Unknown);
+    EXPECT(SanitizeSceneMode(0xFFFFFFFFu) == SceneMode::Unknown);
+
+    EXPECT(SanitizePassTag(0u) == PassTag::Default);
+    EXPECT(SanitizePassTag(1u) == PassTag::LandscapeTerrain);
+    EXPECT(SanitizePassTag(2u) == PassTag::Default);
+    EXPECT(SanitizePassTag(0xFFFFFFFFu) == PassTag::Default);
+
+    // 2. ResolveDx7BridgeExports on null and non-bridge module (models dgVoodoo2).
+    EXPECT(!bw::ResolveDx7BridgeExports(nullptr).HasAnyExport());
+    EXPECT(!bw::ResolveDx7BridgeExports(GetModuleHandleW(nullptr)).HasAnyExport());
+
+    // 3. RenderPassBridgeClient dynamic module caching, dgVoodoo2 no-op, late-load,
+    //    nested RAII scopes, and StockShadowRttGen skip vs PassTag::Default scoping.
+    struct MockBridgeState {
+        HMODULE currentMod = nullptr;
+        uint32_t lastSceneMode = 0u;
+        uint32_t lastPassTag = 0u;
+        uint32_t sceneCalls = 0u;
+        uint32_t passCalls = 0u;
+        uint32_t shouldSkipValue = 0u;
+        uint32_t origRttCalls = 0u;
+        uint32_t passTagObservedInOrigRtt = 999u;
+        void* selfObservedInOrigRtt = nullptr;
+    };
+    static MockBridgeState s_mock;
+    s_mock = MockBridgeState{};
+
+    const auto fakeDgVoodooMod = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x1000u));
+    const auto fakeBwDdrawMod = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x2000u));
+
+    struct MockBridgeFns {
+        static void WINAPI SetScene(uint32_t mode) {
+            s_mock.lastSceneMode = mode;
+            ++s_mock.sceneCalls;
+        }
+        static void WINAPI SetPass(uint32_t tag) {
+            s_mock.lastPassTag = tag;
+            ++s_mock.passCalls;
+        }
+        static uint32_t WINAPI ShouldSkip() {
+            return s_mock.shouldSkipValue;
+        }
+        static HMODULE QueryMod() noexcept {
+            return s_mock.currentMod;
+        }
+        static bw::Dx7BridgeDispatch ResolveExports(HMODULE mod) noexcept {
+            bw::Dx7BridgeDispatch d{};
+            if (mod == reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x2000u))) {
+                d.setSceneMode = &SetScene;
+                d.setPassTag = &SetPass;
+                d.shouldSkipStockShadowRtt = &ShouldSkip;
+            }
+            return d;
+        }
+    };
+
+    bw::RenderPassBridgeClient client(&MockBridgeFns::QueryMod, &MockBridgeFns::ResolveExports);
+
+    // 3a. ddraw.dll not loaded yet -> safe no-op, zero resolutions.
+    {
+        bw::ScopedSceneMode sceneScope(client, SceneMode::Mission);
+        EXPECT(client.CurrentSceneMode() == SceneMode::Mission);
+        EXPECT(!client.ShouldSkipStockShadowRtt());
+    }
+    EXPECT(client.CurrentSceneMode() == SceneMode::Unknown);
+    EXPECT(client.ResolveCountForTest() == 0u);
+    EXPECT(s_mock.sceneCalls == 0u);
+
+    // 3b. dgVoodoo2 loaded (non-null HMODULE, no bw_dx7_* exports) -> resolves ONCE, zero per-frame overhead.
+    s_mock.currentMod = fakeDgVoodooMod;
+    for (int i = 0; i < 5; ++i) {
+        bw::ScopedSceneMode sceneScope(client, SceneMode::Bunker);
+        bw::ScopedPassTag passScope(client, PassTag::LandscapeTerrain);
+        EXPECT(!client.ShouldSkipStockShadowRtt());
+    }
+    EXPECT(client.ResolveCountForTest() == 1u);
+    EXPECT(s_mock.sceneCalls == 0u && s_mock.passCalls == 0u);
+
+    // 3c. Late-loaded Basov Works ddraw.dll -> resolves once on HMODULE change and dispatches.
+    s_mock.currentMod = fakeBwDdrawMod;
+    struct FakeTile {
+        int tag = 123;
+        HRESULT __thiscall OrigRttGen() {
+            ++s_mock.origRttCalls;
+            s_mock.passTagObservedInOrigRtt = s_mock.lastPassTag;
+            s_mock.selfObservedInOrigRtt = this;
+            return S_FALSE;
+        }
+    } tile{};
+
+    // Use a plain __thiscall thunk pointer compatible with InvokeStockShadowRttGenWithBridge.
+    struct ThiscallAdapter {
+        static HRESULT __fastcall Tr(void* self, void* /*edx*/) {
+            return static_cast<FakeTile*>(self)->OrigRttGen();
+        }
+    };
+    // On Win32 x86, __thiscall with 0 stack args passes `this` in ECX and cleans 0 bytes,
+    // matching __fastcall(void* self, void* edx) which also takes arg0 in ECX and cleans 0 bytes.
+    const auto origFn = reinterpret_cast<HRESULT(__thiscall*)(void*)>(&ThiscallAdapter::Tr);
+
+    {
+        bw::ScopedSceneMode missionScope(client, SceneMode::Mission);
+        EXPECT(client.ResolveCountForTest() == 2u);
+        EXPECT(s_mock.lastSceneMode == static_cast<uint32_t>(SceneMode::Mission));
+
+        {
+            bw::ScopedPassTag terrainScope(client, PassTag::LandscapeTerrain);
+            EXPECT(s_mock.lastPassTag == static_cast<uint32_t>(PassTag::LandscapeTerrain));
+
+            // When skip == 0, orig runs with PassTag temporarily scoped to Default, then restored to LandscapeTerrain.
+            s_mock.shouldSkipValue = 0u;
+            EXPECT(bw::InvokeStockShadowRttGenWithBridge(client, &tile, origFn) == S_FALSE);
+            EXPECT(s_mock.origRttCalls == 1u);
+            EXPECT(s_mock.selfObservedInOrigRtt == &tile);
+            EXPECT(s_mock.passTagObservedInOrigRtt == static_cast<uint32_t>(PassTag::Default));
+            EXPECT(s_mock.lastPassTag == static_cast<uint32_t>(PassTag::LandscapeTerrain));
+            EXPECT(client.CurrentPassTag() == PassTag::LandscapeTerrain);
+
+            // When skip == 1, early-returns S_OK without calling orig, keeping PassTag == LandscapeTerrain.
+            s_mock.shouldSkipValue = 1u;
+            EXPECT(bw::InvokeStockShadowRttGenWithBridge(client, &tile, origFn) == S_OK);
+            EXPECT(s_mock.origRttCalls == 1u);
+            EXPECT(s_mock.lastPassTag == static_cast<uint32_t>(PassTag::LandscapeTerrain));
+            EXPECT(client.CurrentPassTag() == PassTag::LandscapeTerrain);
+        }
+
+        EXPECT(s_mock.lastPassTag == static_cast<uint32_t>(PassTag::Default));
+        EXPECT(client.CurrentPassTag() == PassTag::Default);
+    }
+
+    EXPECT(s_mock.lastSceneMode == static_cast<uint32_t>(SceneMode::Unknown));
+    EXPECT(client.CurrentSceneMode() == SceneMode::Unknown);
+    EXPECT(client.ResolveCountForTest() == 2u); // Still only 2 resolutions total!
+
+    // 3d. Unloading ddraw.dll clears cached pointers cleanly.
+    s_mock.currentMod = nullptr;
+    EXPECT(!client.ShouldSkipStockShadowRtt());
+    s_mock.currentMod = fakeBwDdrawMod;
+    EXPECT(client.ShouldSkipStockShadowRtt());
+    EXPECT(client.ResolveCountForTest() == 3u);
 }
 
 void TestOfflinePeAoBVerification() {
@@ -3525,6 +3694,7 @@ int main() {
     TestMissingSoundsLogic();
     TestCameraLogic();
     TestActivePauseLogic();
+    TestRenderPassPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();
     TestWidescreenLayoutLogic();

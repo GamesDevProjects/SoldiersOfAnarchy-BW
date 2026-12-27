@@ -1265,6 +1265,7 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Blt(
     const bool directSrcPresent =
         isPrimary &&
         !bltParams.useSrcColorKey &&
+        !(keySrc && src->HasSrcBltColorKey()) &&
         !bltParams.mirrorLeftRight &&
         !bltParams.mirrorUpDown;
     const bool skipCpuPrimaryBlt = directSrcPresent && src->IsGpuAuthoritative();

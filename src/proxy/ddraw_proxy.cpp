@@ -1,7 +1,10 @@
+#include "dx7/dx7_bridge.h"
 #include "dx7/dx7_config.h"
 #include "dx7/dx7_ddraw.h"
 
 #include <windows.h>
+
+#include <cstdint>
 
 namespace {
 
@@ -47,12 +50,25 @@ extern "C" HRESULT WINAPI DirectDrawEnumerateExA(
     return bw::dx7::EnumerateDirectDrawExA(lpCallback, lpContext, dwFlags);
 }
 
+extern "C" void WINAPI bw_dx7_set_scene_mode(uint32_t mode) {
+    bw::dx7::SetBridgeSceneMode(mode);
+}
+
+extern "C" void WINAPI bw_dx7_set_pass_tag(uint32_t tag) {
+    bw::dx7::SetBridgePassTag(tag);
+}
+
+extern "C" uint32_t WINAPI bw_dx7_should_skip_stock_shadow_rtt(void) {
+    return bw::dx7::ShouldSkipStockShadowRtt() ? 1u : 0u;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
         g_ddrawModule = hinstDLL;
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         if (!lpvReserved) {
+            bw::dx7::ResetBridgeState();
             bw::dx7::ShutdownDx7Runtime();
         }
     }
