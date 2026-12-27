@@ -28,6 +28,7 @@ struct D3D11SurfaceSyncStats {
     uint64_t syncCalls = 0;
     uint64_t presentCalls = 0;
     uint64_t resizeCalls = 0;
+    uint64_t gpuReadbacks = 0;
 };
 
 // Manages the D3D11 device, immediate context, DXGI swapchain, fullscreen present quad
@@ -108,6 +109,18 @@ public:
         const RECT* dstRect
     );
 
+    // Renders srcSurface into dstSurface's RTV and marks dstSurface mip 0 GPU-authoritative.
+    bool RenderSurfaceToSurface(
+        Dx7Surface* srcSurface,
+        Dx7Surface* dstSurface,
+        const RECT* srcRect,
+        const RECT* dstRect
+    );
+
+    // Render-thread GPU -> CPU mip 0 readback for GPU-authoritative surfaces before readable CPU
+    // access (Lock / GetDC / software Blt). Enforces strict lock ordering (gpuMutex_ before mutex_).
+    bool ReadbackSurfaceMip0ToCpu(Dx7Surface* surface);
+
     // Syncs srcSurface, renders srcRect -> dstRect on the swapchain backbuffer, and calls Present().
     HRESULT PresentSurface(
         Dx7Surface* srcSurface,
@@ -170,6 +183,7 @@ private:
     ID3D11BlendState* presentBs_ = nullptr;
 
     std::vector<uint8_t> uploadScratch_;
+    std::vector<uint8_t> readbackScratch_;
 
     mutable std::atomic<bool> deviceLost_{false};
     uint32_t lastPresentSyncInterval_ = 0;
@@ -178,3 +192,4 @@ private:
 };
 
 } // namespace bw::dx7
+

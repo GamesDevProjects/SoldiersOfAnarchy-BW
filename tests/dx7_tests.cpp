@@ -1,11 +1,13 @@
 #include "common/bw_logger.h"
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_config.h"
+#include "dx7/dx7_d3d.h"
 #include "dx7/dx7_d3d11.h"
 #include "dx7/dx7_ddraw.h"
 #include "dx7/dx7_formats.h"
 #include "dx7/dx7_guids.h"
 #include "dx7/dx7_surface.h"
+#include "dx7/dx7_vb.h"
 
 #include <windows.h>
 
@@ -2115,6 +2117,10 @@ struct HiddenTestWindow {
             DestroyWindow(hwnd);
             hwnd = nullptr;
         }
+        if (atom != 0) {
+            UnregisterClassW(reinterpret_cast<LPCWSTR>(static_cast<uintptr_t>(atom)), GetModuleHandleW(nullptr));
+            atom = 0;
+        }
     }
 };
 
@@ -2756,6 +2762,1012 @@ void TestD3D11WarpConcurrentLoadThreadSafeSync() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// D3D7 ABI Constants & Slice 1 Follow-up Verification (f2/f3/f7/f8)
+// ---------------------------------------------------------------------------
+
+void TestD3D7ConstantsAndFollowups() {
+    using namespace bw::dx7;
+
+    // Spot-check exact DirectX 7 ABI constant values used by soa.exe.
+    EXPECT(kDDBLT_ASYNC == 0x00000200u);
+    EXPECT(kD3DRENDERSTATE_TEXTUREPERSPECTIVE == 4u);
+    EXPECT(kD3DRENDERSTATE_ZENABLE == 7u);
+    EXPECT(kD3DRENDERSTATE_FILLMODE == 8u);
+    EXPECT(kD3DRENDERSTATE_SHADEMODE == 9u);
+    EXPECT(kD3DRENDERSTATE_ZWRITEENABLE == 14u);
+    EXPECT(kD3DRENDERSTATE_ALPHATESTENABLE == 15u);
+    EXPECT(kD3DRENDERSTATE_SRCBLEND == 19u);
+    EXPECT(kD3DRENDERSTATE_DESTBLEND == 20u);
+    EXPECT(kD3DRENDERSTATE_CULLMODE == 22u);
+    EXPECT(kD3DRENDERSTATE_ZFUNC == 23u);
+    EXPECT(kD3DRENDERSTATE_ALPHAREF == 24u);
+    EXPECT(kD3DRENDERSTATE_ALPHAFUNC == 25u);
+    EXPECT(kD3DRENDERSTATE_DITHERENABLE == 26u);
+    EXPECT(kD3DRENDERSTATE_ALPHABLENDENABLE == 27u);
+    EXPECT(kD3DRENDERSTATE_FOGENABLE == 28u);
+    EXPECT(kD3DRENDERSTATE_SPECULARENABLE == 29u);
+    EXPECT(kD3DRENDERSTATE_FOGCOLOR == 34u);
+    EXPECT(kD3DRENDERSTATE_FOGTABLEMODE == 35u);
+    EXPECT(kD3DRENDERSTATE_FOGSTART == 36u);
+    EXPECT(kD3DRENDERSTATE_FOGEND == 37u);
+    EXPECT(kD3DRENDERSTATE_FOGDENSITY == 38u);
+    EXPECT(kD3DRENDERSTATE_CLIPPING == 136u);
+    EXPECT(kD3DRENDERSTATE_LIGHTING == 137u);
+    EXPECT(kD3DRENDERSTATE_AMBIENT == 139u);
+    EXPECT(kD3DRENDERSTATE_FOGVERTEXMODE == 140u);
+    EXPECT(kD3DRENDERSTATE_NORMALIZENORMALS == 143u);
+
+    EXPECT(kD3DTSS_COLOROP == 1u && kD3DTSS_COLORARG1 == 2u && kD3DTSS_COLORARG2 == 3u);
+    EXPECT(kD3DTSS_ALPHAOP == 4u && kD3DTSS_ALPHAARG1 == 5u && kD3DTSS_ALPHAARG2 == 6u);
+    EXPECT(kD3DTSS_TEXCOORDINDEX == 11u && kD3DTSS_ADDRESS == 12u);
+    EXPECT(kD3DTSS_ADDRESSU == 13u && kD3DTSS_ADDRESSV == 14u);
+    EXPECT(kD3DTSS_MAGFILTER == 16u && kD3DTSS_MINFILTER == 17u && kD3DTSS_MIPFILTER == 18u);
+
+    EXPECT(kD3DTRANSFORMSTATE_WORLD == 1u && kD3DTRANSFORMSTATE_VIEW == 2u && kD3DTRANSFORMSTATE_PROJECTION == 3u);
+    EXPECT((kD3DFVF_XYZ | kD3DFVF_NORMAL | kD3DFVF_DIFFUSE | kD3DFVF_TEX2) == 0x252u);
+    EXPECT((kD3DFVF_XYZRHW | kD3DFVF_DIFFUSE | kD3DFVF_SPECULAR | kD3DFVF_TEX2) == 0x2C4u);
+    EXPECT((kD3DVOP_TRANSFORM | kD3DVOP_LIGHT) == 0x401u);
+    EXPECT((kD3DVOP_TRANSFORM | kD3DVOP_LIGHT | kD3DVOP_CLIP) == 0x405u);
+    EXPECT(kD3DPT_TRIANGLELIST == 4u && kD3DTOP_MODULATE2X == 5u && kD3DTA_TEXTURE == 2u);
+    EXPECT(kD3DBLEND_SRCALPHA == 5u && kD3DCMP_LESSEQUAL == 4u && kD3DTEXF_LINEAR == 2u);
+    EXPECT(kD3DTADDRESS_WRAP == 1u && kD3DLIGHT_DIRECTIONAL == 3u && kD3DSBT_ALL == 1u);
+    EXPECT(kD3DVBCAPS_WRITEONLY == 0x00010000u && kD3DVBCAPS_SYSTEMMEMORY == 0x00000800u);
+
+    // Follow-up f8: Restore() and RestoreAllSurfaces() clear surfaceLost_ across implicit children
+    // (implicit backbuffers and mipmap sublevels), not just the root surface.
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+    EXPECT(dd7->SetDisplayMode(640, 480, 32, 60, 0) == kDD_OK);
+
+    DDSURFACEDESC2 pd{};
+    pd.dwSize = sizeof(pd);
+    pd.dwFlags = kDDSD_CAPS | kDDSD_BACKBUFFERCOUNT;
+    pd.ddsCaps.dwCaps = kDDSCAPS_PRIMARYSURFACE | kDDSCAPS_FLIP | kDDSCAPS_COMPLEX | kDDSCAPS_3DDEVICE;
+    pd.dwBackBufferCount = 1;
+    IDirectDrawSurface7* primary = nullptr;
+    EXPECT(dd7->CreateSurface(&pd, &primary, nullptr) == kDD_OK);
+
+    IDirectDrawSurface7* back = nullptr;
+    if (primary) {
+        DDSCAPS2 bbCaps{};
+        bbCaps.dwCaps = kDDSCAPS_BACKBUFFER;
+        EXPECT(primary->GetAttachedSurface(&bbCaps, &back) == kDD_OK);
+    }
+
+    DDSURFACEDESC2 md{};
+    md.dwSize = sizeof(md);
+    md.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    md.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_MIPMAP | kDDSCAPS_COMPLEX;
+    md.dwWidth = 16;
+    md.dwHeight = 16;
+    md.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* mip0 = nullptr;
+    EXPECT(dd7->CreateSurface(&md, &mip0, nullptr) == kDD_OK);
+
+    if (primary && back && mip0) {
+        Dx7Surface* priImpl = Dx7Surface::FromInterface(primary);
+        Dx7Surface* backImpl = Dx7Surface::FromInterface(back);
+        Dx7Surface* mip0Impl = Dx7Surface::FromInterface(mip0);
+        Dx7Surface* mip1Impl = mip0Impl ? mip0Impl->GetNextMipLevel() : nullptr;
+        EXPECT(mip1Impl != nullptr);
+
+        priImpl->SetLost(true);
+        backImpl->SetLost(true);
+        mip0Impl->SetLost(true);
+        if (mip1Impl) mip1Impl->SetLost(true);
+
+        EXPECT(primary->IsLost() == kDDERR_SURFACELOST);
+        EXPECT(back->IsLost() == kDDERR_SURFACELOST);
+        EXPECT(mip0->IsLost() == kDDERR_SURFACELOST);
+        if (mip1Impl) EXPECT(mip1Impl->IsLost() == kDDERR_SURFACELOST);
+
+        EXPECT(dd7->RestoreAllSurfaces() == kDD_OK);
+
+        EXPECT(primary->IsLost() == kDD_OK);
+        EXPECT(back->IsLost() == kDD_OK);
+        EXPECT(mip0->IsLost() == kDD_OK);
+        if (mip1Impl) EXPECT(mip1Impl->IsLost() == kDD_OK);
+    }
+
+    if (mip0) mip0->Release();
+    if (back) back->Release();
+    if (primary) primary->Release();
+    dd7->Release();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+}
+
+// ---------------------------------------------------------------------------
+// IDirect3D7: QI Identity, EnumDevices, EnumZBufferFormats, EvictManagedTextures
+// ---------------------------------------------------------------------------
+
+void TestDirect3D7Core() {
+    using namespace bw::dx7;
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    // 1. Shared COM identity and refcount across IDirectDraw7, IDirectDraw, IDirectDraw2, and IDirect3D7.
+    IDirect3D7* d3d = nullptr;
+    IDirectDraw* dd1 = nullptr;
+    IDirectDraw2* dd2 = nullptr;
+    EXPECT(dd7->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+    EXPECT(d3d != nullptr);
+    EXPECT(dd7->QueryInterface(kIID_IDirectDraw, reinterpret_cast<void**>(&dd1)) == kDD_OK);
+    EXPECT(dd7->QueryInterface(kIID_IDirectDraw2, reinterpret_cast<void**>(&dd2)) == kDD_OK);
+
+    if (d3d && dd1 && dd2) {
+        // Legacy interfaces also QI to the exact same IDirect3D7.
+        IDirect3D7* d3dFrom1 = nullptr;
+        IDirect3D7* d3dFrom2 = nullptr;
+        EXPECT(dd1->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3dFrom1)) == kDD_OK);
+        EXPECT(dd2->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3dFrom2)) == kDD_OK);
+        EXPECT(d3dFrom1 == d3d && d3dFrom2 == d3d);
+        if (d3dFrom1) d3dFrom1->Release();
+        if (d3dFrom2) d3dFrom2->Release();
+
+        // Canonical IUnknown identity matches across all 4 interfaces.
+        IUnknown* uDd7 = nullptr;
+        IUnknown* uDd1 = nullptr;
+        IUnknown* uDd2 = nullptr;
+        IUnknown* uD3d = nullptr;
+        EXPECT(dd7->QueryInterface(kIID_IUnknown, reinterpret_cast<void**>(&uDd7)) == S_OK);
+        EXPECT(dd1->QueryInterface(kIID_IUnknown, reinterpret_cast<void**>(&uDd1)) == S_OK);
+        EXPECT(dd2->QueryInterface(kIID_IUnknown, reinterpret_cast<void**>(&uDd2)) == S_OK);
+        EXPECT(d3d->QueryInterface(kIID_IUnknown, reinterpret_cast<void**>(&uD3d)) == S_OK);
+        EXPECT(uDd7 != nullptr && uDd7 == uDd1 && uDd1 == uDd2 && uDd2 == uD3d);
+        if (uD3d) uD3d->Release();
+        if (uDd2) uDd2->Release();
+        if (uDd1) uDd1->Release();
+        if (uDd7) uDd7->Release();
+
+        // Symmetric QI back from IDirect3D7 to IDirectDraw7 / IDirectDraw2 / IDirectDraw.
+        IDirectDraw7* backDd7 = nullptr;
+        IDirectDraw2* backDd2 = nullptr;
+        IDirectDraw* backDd1 = nullptr;
+        EXPECT(d3d->QueryInterface(kIID_IDirectDraw7, reinterpret_cast<void**>(&backDd7)) == kDD_OK && backDd7 == dd7);
+        EXPECT(d3d->QueryInterface(kIID_IDirectDraw2, reinterpret_cast<void**>(&backDd2)) == kDD_OK && backDd2 == dd2);
+        EXPECT(d3d->QueryInterface(kIID_IDirectDraw, reinterpret_cast<void**>(&backDd1)) == kDD_OK && backDd1 == dd1);
+        if (backDd1) backDd1->Release();
+        if (backDd2) backDd2->Release();
+        if (backDd7) backDd7->Release();
+
+        // 2. EnumDevices returns stable IID_IDirect3DTnLHalDevice with full HW T&L caps.
+        EXPECT(d3d->EnumDevices(nullptr, nullptr) == kDDERR_INVALIDPARAMS);
+
+        struct DevCapture {
+            int count = 0;
+            std::string desc;
+            std::string name;
+            D3DDEVICEDESC7 caps{};
+        } devCap{};
+
+        auto enumDevCb = [](LPSTR descStr, LPSTR nameStr, D3DDEVICEDESC7* caps, LPVOID ctx) -> HRESULT {
+            auto* c = static_cast<DevCapture*>(ctx);
+            ++c->count;
+            if (descStr) c->desc = descStr;
+            if (nameStr) c->name = nameStr;
+            if (caps) c->caps = *caps;
+            return kD3DENUMRET_OK;
+        };
+
+        EXPECT(d3d->EnumDevices(enumDevCb, &devCap) == kD3D_OK);
+        EXPECT(devCap.count == 1);
+        EXPECT(!devCap.desc.empty() && !ContainsEmDash(devCap.desc));
+        EXPECT(!devCap.name.empty() && !ContainsEmDash(devCap.name));
+        EXPECT(GuidEquals(devCap.caps.deviceGUID, kIID_IDirect3DTnLHalDevice));
+        EXPECT((devCap.caps.dwDevCaps & kD3DDEVCAPS_HWRASTERIZATION) != 0u);
+        EXPECT((devCap.caps.dwDevCaps & kD3DDEVCAPS_HWTRANSFORMANDLIGHT) != 0u);
+        EXPECT(devCap.caps.dwMaxTextureWidth >= 4096u && devCap.caps.dwMaxTextureHeight >= 4096u);
+        EXPECT(devCap.caps.dwMaxActiveLights == 8u);
+        EXPECT(devCap.caps.wMaxTextureBlendStages == 2u);
+        EXPECT(devCap.caps.wMaxSimultaneousTextures == 2u);
+        EXPECT((devCap.caps.dwDeviceZBufferBitDepth & (kDDBD_16 | kDDBD_24 | kDDBD_32)) ==
+               (kDDBD_16 | kDDBD_24 | kDDBD_32));
+        EXPECT((devCap.caps.dwTextureOpCaps & (kD3DTEXOPCAPS_SELECTARG1 | kD3DTEXOPCAPS_MODULATE | kD3DTEXOPCAPS_MODULATE2X)) ==
+               (kD3DTEXOPCAPS_SELECTARG1 | kD3DTEXOPCAPS_MODULATE | kD3DTEXOPCAPS_MODULATE2X));
+        EXPECT(devCap.caps.dpcTriCaps.dwSize == sizeof(D3DPRIMCAPS));
+        EXPECT((devCap.caps.dpcTriCaps.dwZCmpCaps & kD3DPCMPCAPS_LESSEQUAL) != 0u);
+        EXPECT((devCap.caps.dpcTriCaps.dwSrcBlendCaps & kD3DPBLENDCAPS_SRCALPHA) != 0u);
+        EXPECT((devCap.caps.dpcTriCaps.dwDestBlendCaps & kD3DPBLENDCAPS_INVSRCALPHA) != 0u);
+
+        // 3. EnumZBufferFormats (Z16, Z24, Z32, DDPF_ZBUFFER = 0x400 + early cancel).
+        EXPECT(d3d->EnumZBufferFormats(kIID_IDirect3DTnLHalDevice, nullptr, nullptr) == kDDERR_INVALIDPARAMS);
+        auto dummyZCb = [](DDPIXELFORMAT*, LPVOID) -> HRESULT { return kD3DENUMRET_OK; };
+        EXPECT(d3d->EnumZBufferFormats(kIID_IUnknown, dummyZCb, nullptr) == kD3DERR_INVALID_DEVICE);
+
+        struct ZCapture {
+            std::vector<DDPIXELFORMAT> formats;
+            int cancelAfter = 0;
+        } zCap{};
+
+        auto enumZCb = [](DDPIXELFORMAT* pf, LPVOID ctx) -> HRESULT {
+            auto* c = static_cast<ZCapture*>(ctx);
+            if (pf) c->formats.push_back(*pf);
+            if (c->cancelAfter > 0 && static_cast<int>(c->formats.size()) >= c->cancelAfter) {
+                return kD3DENUMRET_CANCEL;
+            }
+            return kD3DENUMRET_OK;
+        };
+
+        EXPECT(d3d->EnumZBufferFormats(kIID_IDirect3DTnLHalDevice, enumZCb, &zCap) == kD3D_OK);
+        EXPECT(zCap.formats.size() == 3u);
+        if (zCap.formats.size() == 3u) {
+            EXPECT(zCap.formats[0].dwSize == sizeof(DDPIXELFORMAT) && zCap.formats[0].dwFlags == kDDPF_ZBUFFER && zCap.formats[0].dwZBufferBitDepth == 16u);
+            EXPECT(zCap.formats[1].dwSize == sizeof(DDPIXELFORMAT) && zCap.formats[1].dwFlags == kDDPF_ZBUFFER && zCap.formats[1].dwZBufferBitDepth == 24u);
+            EXPECT(zCap.formats[2].dwSize == sizeof(DDPIXELFORMAT) && zCap.formats[2].dwFlags == kDDPF_ZBUFFER && zCap.formats[2].dwZBufferBitDepth == 32u);
+        }
+
+        ZCapture cancelZ{};
+        cancelZ.cancelAfter = 1;
+        EXPECT(d3d->EnumZBufferFormats(kIID_IDirect3DTnLHalDevice, enumZCb, &cancelZ) == kD3D_OK);
+        EXPECT(cancelZ.formats.size() == 1u);
+
+        // 4. EvictManagedTextures & CreateDevice validation/stub seam.
+        EXPECT(d3d->EvictManagedTextures() == kD3D_OK);
+
+        IDirect3DDevice7* devOut = nullptr;
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, nullptr, &devOut) == kDDERR_INVALIDPARAMS);
+
+        DDSURFACEDESC2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+        rtDesc.dwWidth = 64;
+        rtDesc.dwHeight = 64;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+        IDirectDrawSurface7* rtSurf = nullptr;
+        EXPECT(dd7->CreateSurface(&rtDesc, &rtSurf, nullptr) == kDD_OK);
+        if (rtSurf) {
+            EXPECT(d3d->CreateDevice(kIID_IUnknown, rtSurf, &devOut) == kD3DERR_INVALID_DEVICE);
+            EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, rtSurf, &devOut) == kDDERR_UNSUPPORTED);
+            EXPECT(devOut == nullptr);
+            rtSurf->Release();
+        }
+    }
+
+    if (dd2) dd2->Release();
+    if (dd1) dd1->Release();
+    if (d3d) d3d->Release();
+    EXPECT(dd7->Release() == 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Minimal IDirect3DDevice7 Stub for ProcessVertices Unit Tests
+// ---------------------------------------------------------------------------
+
+struct ProcessVerticesTestDevice final : public bw::dx7::IDirect3DDevice7 {
+    bw::dx7::D3DMATRIX world{};
+    bw::dx7::D3DMATRIX view{};
+    bw::dx7::D3DMATRIX proj{};
+    bw::dx7::D3DVIEWPORT7 viewport{0, 0, 800, 600, 0.0f, 1.0f};
+    bw::dx7::D3DMATERIAL7 material{};
+    bw::dx7::D3DLIGHT7 lights[8]{};
+    BOOL lightEnabled[8]{};
+    DWORD renderStates[256]{};
+    bool renderStateSet[256]{};
+
+    ProcessVerticesTestDevice() {
+        auto setIdentity = [](bw::dx7::D3DMATRIX& m) {
+            std::memset(&m, 0, sizeof(m));
+            m.m[0][0] = 1.0f;
+            m.m[1][1] = 1.0f;
+            m.m[2][2] = 1.0f;
+            m.m[3][3] = 1.0f;
+        };
+        setIdentity(world);
+        setIdentity(view);
+        setIdentity(proj);
+        material.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+        material.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+    }
+
+    void SetRs(DWORD state, DWORD val) {
+        if (state < 256u) {
+            renderStates[state] = val;
+            renderStateSet[state] = true;
+        }
+    }
+
+    void SetRsFloat(DWORD state, float fval) {
+        DWORD bits = 0u;
+        std::memcpy(&bits, &fval, sizeof(bits));
+        SetRs(state, bits);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE GetCaps(bw::dx7::D3DDEVICEDESC7*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumTextureFormats(bw::dx7::LPD3DENUMPIXELFORMATSCALLBACK, LPVOID) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE BeginScene() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE EndScene() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetDirect3D(bw::dx7::IDirect3D7**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetRenderTarget(bw::dx7::IDirectDrawSurface7*, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetRenderTarget(bw::dx7::IDirectDrawSurface7**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Clear(DWORD, bw::dx7::D3DRECT*, DWORD, DWORD, float, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetTransform(DWORD t, bw::dx7::D3DMATRIX* m) override {
+        if (!m) return E_INVALIDARG;
+        if (t == bw::dx7::kD3DTRANSFORMSTATE_WORLD) world = *m;
+        else if (t == bw::dx7::kD3DTRANSFORMSTATE_VIEW) view = *m;
+        else if (t == bw::dx7::kD3DTRANSFORMSTATE_PROJECTION) proj = *m;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetTransform(DWORD t, bw::dx7::D3DMATRIX* m) override {
+        if (!m) return E_INVALIDARG;
+        if (t == bw::dx7::kD3DTRANSFORMSTATE_WORLD) { *m = world; return S_OK; }
+        if (t == bw::dx7::kD3DTRANSFORMSTATE_VIEW) { *m = view; return S_OK; }
+        if (t == bw::dx7::kD3DTRANSFORMSTATE_PROJECTION) { *m = proj; return S_OK; }
+        return E_INVALIDARG;
+    }
+    HRESULT STDMETHODCALLTYPE SetViewport(bw::dx7::D3DVIEWPORT7* vp) override {
+        if (!vp) return E_INVALIDARG;
+        viewport = *vp;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE MultiplyTransform(DWORD, bw::dx7::D3DMATRIX*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetViewport(bw::dx7::D3DVIEWPORT7* vp) override {
+        if (!vp) return E_INVALIDARG;
+        *vp = viewport;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetMaterial(bw::dx7::D3DMATERIAL7* m) override {
+        if (!m) return E_INVALIDARG;
+        material = *m;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetMaterial(bw::dx7::D3DMATERIAL7* m) override {
+        if (!m) return E_INVALIDARG;
+        *m = material;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetLight(DWORD idx, bw::dx7::D3DLIGHT7* l) override {
+        if (!l || idx >= 8u) return E_INVALIDARG;
+        lights[idx] = *l;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetLight(DWORD idx, bw::dx7::D3DLIGHT7* l) override {
+        if (!l || idx >= 8u) return E_INVALIDARG;
+        *l = lights[idx];
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetRenderState(DWORD s, DWORD v) override {
+        SetRs(s, v);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetRenderState(DWORD s, LPDWORD v) override {
+        if (!v || s >= 256u || !renderStateSet[s]) return E_FAIL;
+        *v = renderStates[s];
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE BeginStateBlock() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EndStateBlock(LPDWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE PreLoad(bw::dx7::IDirectDrawSurface7*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawPrimitive(DWORD, DWORD, LPVOID, DWORD, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(DWORD, DWORD, LPVOID, DWORD, LPWORD, DWORD, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetClipStatus(bw::dx7::D3DCLIPSTATUS*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetClipStatus(bw::dx7::D3DCLIPSTATUS*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DrawPrimitiveStrided(DWORD, DWORD, bw::dx7::D3DDRAWPRIMITIVESTRIDEDDATA*, DWORD, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveStrided(DWORD, DWORD, bw::dx7::D3DDRAWPRIMITIVESTRIDEDDATA*, DWORD, LPWORD, DWORD, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DrawPrimitiveVB(DWORD, bw::dx7::IDirect3DVertexBuffer7*, DWORD, DWORD, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveVB(DWORD, bw::dx7::IDirect3DVertexBuffer7*, DWORD, DWORD, LPWORD, DWORD, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ComputeSphereVisibility(bw::dx7::D3DVECTOR*, float*, DWORD, DWORD, LPDWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetTexture(DWORD, bw::dx7::IDirectDrawSurface7**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetTexture(DWORD, bw::dx7::IDirectDrawSurface7*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetTextureStageState(DWORD, DWORD, LPDWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetTextureStageState(DWORD, DWORD, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ValidateDevice(LPDWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ApplyStateBlock(DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CaptureStateBlock(DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DeleteStateBlock(DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateStateBlock(DWORD, LPDWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Load(bw::dx7::IDirectDrawSurface7*, LPPOINT, bw::dx7::IDirectDrawSurface7*, LPRECT, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE LightEnable(DWORD idx, BOOL en) override {
+        if (idx >= 8u) return E_INVALIDARG;
+        lightEnabled[idx] = en;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetLightEnable(DWORD idx, BOOL* en) override {
+        if (!en || idx >= 8u) return E_INVALIDARG;
+        *en = lightEnabled[idx];
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetClipPlane(DWORD, float*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetClipPlane(DWORD, float*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetInfo(DWORD, LPVOID, DWORD) override { return E_NOTIMPL; }
+};
+
+// ---------------------------------------------------------------------------
+// IDirect3DVertexBuffer7: All 11 FVFs, Lock/Unlock, Terrain & DXFX ProcessVertices
+// ---------------------------------------------------------------------------
+
+void TestVertexBufferAndProcessVertices() {
+    using namespace bw::dx7;
+
+    const int64_t baselineVb = Dx7VertexBuffer::GetLiveVertexBufferCount();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd7->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+    if (!d3d) {
+        dd7->Release();
+        return;
+    }
+
+    // 1. Verify exact FVF stride and CreateVertexBuffer across all 11 observed soa.exe FVFs.
+    struct FvfExpected {
+        DWORD fvf;
+        uint32_t stride;
+    };
+    const FvfExpected kObservedFvfs[] = {
+        {0x002u, 12u},
+        {0x042u, 16u},
+        {0x044u, 20u},
+        {0x052u, 28u},
+        {0x084u, 20u},
+        {0x112u, 32u},
+        {0x142u, 24u},
+        {0x144u, 28u},
+        {0x1C4u, 32u},
+        {0x252u, 44u},
+        {0x2C4u, 40u},
+    };
+
+    for (const FvfExpected& entry : kObservedFvfs) {
+        EXPECT(ComputeFvfStride(entry.fvf) == entry.stride);
+
+        D3DVERTEXBUFFERDESC desc{};
+        desc.dwSize = sizeof(desc);
+        desc.dwCaps = kD3DVBCAPS_WRITEONLY;
+        desc.dwFVF = entry.fvf;
+        desc.dwNumVertices = 16u;
+
+        IDirect3DVertexBuffer7* vb = nullptr;
+        EXPECT(d3d->CreateVertexBuffer(&desc, &vb, 0u) == kD3D_OK && vb != nullptr);
+        if (vb) {
+            D3DVERTEXBUFFERDESC gotDesc{};
+            EXPECT(vb->GetVertexBufferDesc(&gotDesc) == kD3D_OK);
+            EXPECT(gotDesc.dwFVF == entry.fvf && gotDesc.dwNumVertices == 16u);
+
+            void* ptr = nullptr;
+            DWORD byteSize = 0u;
+            EXPECT(vb->Lock(kDDLOCK_WAIT | kDDLOCK_WRITEONLY | kDDLOCK_DISCARDCONTENTS, &ptr, &byteSize) == kD3D_OK);
+            EXPECT(ptr != nullptr && byteSize == 16u * entry.stride);
+            // Double lock must fail cleanly.
+            void* ptr2 = nullptr;
+            EXPECT(vb->Lock(kDDLOCK_WRITEONLY, &ptr2, nullptr) == kD3DERR_VERTEXBUFFERLOCKED);
+            EXPECT(vb->Unlock() == kD3D_OK);
+            EXPECT(vb->Unlock() == kD3DERR_VERTEXBUFFERUNLOCKFAILED);
+            EXPECT(vb->Optimize(nullptr, 0u) == kD3D_OK);
+            vb->Release();
+        }
+    }
+
+    // Invalid FVF rejection (0 and XYZRHW | NORMAL).
+    {
+        D3DVERTEXBUFFERDESC badDesc{};
+        badDesc.dwSize = sizeof(badDesc);
+        badDesc.dwFVF = kD3DFVF_XYZRHW | kD3DFVF_NORMAL;
+        badDesc.dwNumVertices = 4u;
+        IDirect3DVertexBuffer7* badVb = nullptr;
+        EXPECT(d3d->CreateVertexBuffer(&badDesc, &badVb, 0u) == kD3DERR_INVALIDVERTEXTYPE);
+        EXPECT(badVb == nullptr);
+    }
+
+    // Standard LH perspective projection helper (fovy=90deg, aspect=1, zn=1, zf=101).
+    D3DMATRIX persp{};
+    persp.m[0][0] = 1.0f;
+    persp.m[1][1] = 1.0f;
+    persp.m[2][2] = 101.0f / 100.0f;
+    persp.m[2][3] = 1.0f;
+    persp.m[3][2] = -101.0f / 100.0f;
+
+    // 2. Terrain Path (0x252 -> 0x2C4, D3DVOP_TRANSFORM | D3DVOP_LIGHT | D3DVOP_CLIP).
+    {
+        struct TerrainSrcVert {
+            float x, y, z;
+            float nx, ny, nz;
+            DWORD diffuse;
+            float u0, v0;
+            float u1, v1;
+        };
+        static_assert(sizeof(TerrainSrcVert) == 44, "0x252 terrain vertex stride");
+
+        struct TerrainDstVert {
+            float sx, sy, sz, rhw;
+            DWORD diffuse;
+            DWORD specular;
+            float u0, v0;
+            float u1, v1;
+        };
+        static_assert(sizeof(TerrainDstVert) == 40, "0x2C4 terrain output stride");
+
+        D3DVERTEXBUFFERDESC srcDesc{sizeof(D3DVERTEXBUFFERDESC), 0u, 0x252u, 4u};
+        D3DVERTEXBUFFERDESC dstDesc{sizeof(D3DVERTEXBUFFERDESC), kD3DVBCAPS_SYSTEMMEMORY, 0x2C4u, 4u};
+        IDirect3DVertexBuffer7* srcVb = nullptr;
+        IDirect3DVertexBuffer7* dstVb = nullptr;
+        EXPECT(d3d->CreateVertexBuffer(&srcDesc, &srcVb, 0u) == kD3D_OK);
+        EXPECT(d3d->CreateVertexBuffer(&dstDesc, &dstVb, 0u) == kD3D_OK);
+
+        if (srcVb && dstVb) {
+            void* rawSrc = nullptr;
+            EXPECT(srcVb->Lock(kDDLOCK_WAIT | kDDLOCK_WRITEONLY, &rawSrc, nullptr) == kD3D_OK);
+            auto* sv = static_cast<TerrainSrcVert*>(rawSrc);
+            // Vertex 0: center (0, 0, 10), normal +Y, white diffuse, UV0=(0.25, 0.5), UV1=(0.75, 0.125)
+            sv[0] = {0.0f, 0.0f, 10.0f, 0.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 0.25f, 0.5f, 0.75f, 0.125f};
+            // Vertex 1: right-top (5, 5, 10), normal -Y (facing away from sun -> ambient only)
+            sv[1] = {5.0f, 5.0f, 10.0f, 0.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f, 0.5f, 0.5f};
+            // Vertex 2: left-bottom (-5, -5, 20), tilted normal (0, 0.6, 0.8)
+            sv[2] = {-5.0f, -5.0f, 20.0f, 0.0f, 0.6f, 0.8f, 0x80FFFFFFu, 0.0f, 1.0f, 0.2f, 0.8f};
+            sv[3] = {0.0f, 0.0f, 50.0f, 0.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 0.5f, 0.5f, 0.1f, 0.9f};
+            EXPECT(srcVb->Unlock() == kD3D_OK);
+
+            ProcessVerticesTestDevice dev;
+            dev.proj = persp;
+            dev.viewport = {0u, 0u, 800u, 600u, 0.0f, 1.0f};
+            dev.SetRs(kD3DRENDERSTATE_LIGHTING, TRUE);
+            dev.SetRs(kD3DRENDERSTATE_AMBIENT, 0xFF333333u); // ~0.2 ambient
+            dev.SetRs(kD3DRENDERSTATE_FOGENABLE, TRUE);
+            dev.SetRs(kD3DRENDERSTATE_FOGVERTEXMODE, kD3DFOG_EXP2);
+            dev.SetRsFloat(kD3DRENDERSTATE_FOGDENSITY, 0.01f);
+
+            D3DLIGHT7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.8f, 0.4f, 0.0f, 1.0f};
+            sun.dvDirection = {0.0f, -1.0f, 0.0f}; // Shining straight down (-Y)
+            dev.SetLight(0u, &sun);
+            dev.LightEnable(0u, TRUE);
+
+            const DWORD terrainOp = kD3DVOP_TRANSFORM | kD3DVOP_LIGHT | kD3DVOP_CLIP;
+            EXPECT(dstVb->ProcessVertices(terrainOp, 0u, 4u, srcVb, 0u, &dev, 0u) == kD3D_OK);
+
+            // Verify CPU buffer contents via Lock(READONLY).
+            void* rawDst = nullptr;
+            EXPECT(dstVb->Lock(kDDLOCK_READONLY | kDDLOCK_WAIT, &rawDst, nullptr) == kD3D_OK);
+            const auto* dv = static_cast<const TerrainDstVert*>(rawDst);
+
+            // Vertex 0: (0,0,10) -> ndc=(0,0) -> sx=400, sy=300, rhw=0.1
+            EXPECT(std::fabs(dv[0].sx - 400.0f) < 0.01f);
+            EXPECT(std::fabs(dv[0].sy - 300.0f) < 0.01f);
+            EXPECT(std::fabs(dv[0].rhw - 0.1f) < 0.0001f);
+            // Vertex 0 lit color: ambient(0.2) + sun(0.8, 0.4, 0.0) * 1.0 -> R~255, G~153, B~51
+            const uint8_t r0 = static_cast<uint8_t>((dv[0].diffuse >> 16) & 0xFFu);
+            const uint8_t g0 = static_cast<uint8_t>((dv[0].diffuse >> 8) & 0xFFu);
+            const uint8_t b0 = static_cast<uint8_t>(dv[0].diffuse & 0xFFu);
+            EXPECT(r0 >= 253u && std::abs(static_cast<int>(g0) - 153) <= 2 && std::abs(static_cast<int>(b0) - 51) <= 2);
+            // Vertex 0 EXP2 fog at z=10, density=0.01 -> exp(-(0.1)^2) = 0.99005 -> byte ~252
+            const uint8_t fog0 = static_cast<uint8_t>((dv[0].specular >> 24) & 0xFFu);
+            EXPECT(std::abs(static_cast<int>(fog0) - 252) <= 2);
+            // Vertex 0 UV0 and UV1 copied verbatim.
+            EXPECT(std::fabs(dv[0].u0 - 0.25f) < 1e-6f && std::fabs(dv[0].v0 - 0.5f) < 1e-6f);
+            EXPECT(std::fabs(dv[0].u1 - 0.75f) < 1e-6f && std::fabs(dv[0].v1 - 0.125f) < 1e-6f);
+
+            // Vertex 1: (5,5,10) -> ndc=(+0.5,+0.5) -> sx=600, sy=150; normal -Y -> ambient only (~51,51,51).
+            EXPECT(std::fabs(dv[1].sx - 600.0f) < 0.01f);
+            EXPECT(std::fabs(dv[1].sy - 150.0f) < 0.01f);
+            EXPECT(std::abs(static_cast<int>((dv[1].diffuse >> 16) & 0xFFu) - 51) <= 2);
+
+            // Vertex 3: z=50, density=0.01 -> exp(-(0.5)^2) = 0.7788 -> byte ~199 (stronger fog than z=10).
+            const uint8_t fog3 = static_cast<uint8_t>((dv[3].specular >> 24) & 0xFFu);
+            EXPECT(std::abs(static_cast<int>(fog3) - 199) <= 2);
+            EXPECT(fog3 < fog0);
+
+            EXPECT(dstVb->Unlock() == kD3D_OK);
+
+            // Verify ProcessVerticesLink recorded for D3D11 world-space terrain rendering.
+            Dx7VertexBuffer* srcImpl = Dx7VertexBuffer::FromInterface(srcVb);
+            Dx7VertexBuffer* dstImpl = Dx7VertexBuffer::FromInterface(dstVb);
+            ProcessVerticesLink link{};
+            EXPECT(dstImpl->AcquireProcessVerticesLink(link));
+            EXPECT(link.srcVb == srcImpl);
+            EXPECT(link.srcStartIndex == 0u && link.destStartIndex == 0u && link.vertexCount == 4u);
+            EXPECT(link.srcGen == srcImpl->GetDirtyGeneration());
+            EXPECT(link.vertexOp == terrainOp);
+            EXPECT(std::fabs(link.proj.m[2][3] - 1.0f) < 1e-6f);
+            if (link.srcVb) link.srcVb->Release();
+
+            // Mutating srcVb invalidates the link via srcGen mismatch.
+            void* mutSrc = nullptr;
+            EXPECT(srcVb->Lock(kDDLOCK_WRITEONLY, &mutSrc, nullptr) == kD3D_OK);
+            EXPECT(srcVb->Unlock() == kD3D_OK);
+            ProcessVerticesLink staleLink{};
+            EXPECT(!dstImpl->AcquireProcessVerticesLink(staleLink));
+
+            // Re-run ProcessVertices, then mutating dstVb directly clears the link.
+            EXPECT(dstVb->ProcessVertices(terrainOp, 0u, 4u, srcVb, 0u, &dev, 0u) == kD3D_OK);
+            EXPECT(dstImpl->AcquireProcessVerticesLink(link));
+            if (link.srcVb) link.srcVb->Release();
+
+            void* mutDst = nullptr;
+            EXPECT(dstVb->Lock(kDDLOCK_WRITEONLY, &mutDst, nullptr) == kD3D_OK);
+            EXPECT(dstVb->Unlock() == kD3D_OK);
+            EXPECT(!dstImpl->AcquireProcessVerticesLink(staleLink));
+        }
+
+        if (dstVb) dstVb->Release();
+        if (srcVb) srcVb->Release();
+    }
+
+    // 3. DXFX Path (0x002 -> 0x084, D3DVOP_TRANSFORM -> immediate Lock(READONLY)).
+    {
+        struct DxfxSrcVert {
+            float x, y, z;
+        };
+        static_assert(sizeof(DxfxSrcVert) == 12, "0x002 DXFX source stride");
+
+        struct DxfxDstVert {
+            float sx, sy, sz, rhw;
+            DWORD specular;
+        };
+        static_assert(sizeof(DxfxDstVert) == 20, "0x084 DXFX output stride");
+
+        D3DVERTEXBUFFERDESC srcDesc{sizeof(D3DVERTEXBUFFERDESC), kD3DVBCAPS_SYSTEMMEMORY, 0x002u, 3u};
+        D3DVERTEXBUFFERDESC dstDesc{sizeof(D3DVERTEXBUFFERDESC), kD3DVBCAPS_SYSTEMMEMORY, 0x084u, 3u};
+        IDirect3DVertexBuffer7* srcVb = nullptr;
+        IDirect3DVertexBuffer7* dstVb = nullptr;
+        EXPECT(d3d->CreateVertexBuffer(&srcDesc, &srcVb, 0u) == kD3D_OK);
+        EXPECT(d3d->CreateVertexBuffer(&dstDesc, &dstVb, 0u) == kD3D_OK);
+
+        if (srcVb && dstVb) {
+            void* rawSrc = nullptr;
+            EXPECT(srcVb->Lock(kDDLOCK_WAIT | kDDLOCK_WRITEONLY, &rawSrc, nullptr) == kD3D_OK);
+            auto* sv = static_cast<DxfxSrcVert*>(rawSrc);
+            sv[0] = {0.0f, 0.0f, 0.0f};   // +world(0,0,10) -> (0,0,10) -> viewport center
+            sv[1] = {-5.0f, 5.0f, 0.0f};  // +world(0,0,10) -> (-5,5,10) -> ndc(-0.5,+0.5)
+            sv[2] = {10.0f, -10.0f, 10.0f}; // +world(0,0,10) -> (10,-10,20) -> ndc(+0.5,-0.5)
+            EXPECT(srcVb->Unlock() == kD3D_OK);
+
+            ProcessVerticesTestDevice dev;
+            dev.world.m[3][2] = 10.0f; // Translate +10 along Z
+            dev.proj = persp;
+            dev.viewport = {100u, 50u, 640u, 480u, 0.0f, 1.0f};
+
+            EXPECT(dstVb->ProcessVertices(kD3DVOP_TRANSFORM, 0u, 3u, srcVb, 0u, &dev, 0u) == kD3D_OK);
+
+            void* rawDst = nullptr;
+            EXPECT(dstVb->Lock(kDDLOCK_READONLY | kDDLOCK_WAIT, &rawDst, nullptr) == kD3D_OK);
+            const auto* dv = static_cast<const DxfxDstVert*>(rawDst);
+
+            // v0: ndc(0, 0) in viewport(100, 50, 640, 480) -> sx=420, sy=290, rhw=0.1
+            EXPECT(std::fabs(dv[0].sx - 420.0f) < 0.01f);
+            EXPECT(std::fabs(dv[0].sy - 290.0f) < 0.01f);
+            EXPECT(std::fabs(dv[0].rhw - 0.1f) < 0.0001f);
+            EXPECT((dv[0].specular >> 24) == 0xFFu);
+
+            // v1: ndc(-0.5, +0.5) -> sx = 100 + 0.25*640 = 260, sy = 50 + 0.25*480 = 170
+            EXPECT(std::fabs(dv[1].sx - 260.0f) < 0.01f);
+            EXPECT(std::fabs(dv[1].sy - 170.0f) < 0.01f);
+
+            // v2: ndc(+0.5, -0.5) -> sx = 100 + 0.75*640 = 580, sy = 50 + 0.75*480 = 410, rhw=0.05
+            EXPECT(std::fabs(dv[2].sx - 580.0f) < 0.01f);
+            EXPECT(std::fabs(dv[2].sy - 410.0f) < 0.01f);
+            EXPECT(std::fabs(dv[2].rhw - 0.05f) < 0.0001f);
+
+            EXPECT(dstVb->Unlock() == kD3D_OK);
+        }
+
+        if (dstVb) dstVb->Release();
+        if (srcVb) srcVb->Release();
+    }
+
+    d3d->Release();
+    dd7->Release();
+    EXPECT(Dx7VertexBuffer::GetLiveVertexBufferCount() == baselineVb);
+}
+
+// ---------------------------------------------------------------------------
+// Headless D3D11 WARP Tests: GPU-Authoritative RTT, Readback, Flip & Zero-Stall Blt
+// ---------------------------------------------------------------------------
+
+void TestD3D11WarpGpuAuthoritativeCoherence() {
+    using namespace bw::dx7;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    HiddenTestWindow win;
+    EXPECT(win.Create(128, 96));
+    if (!win.hwnd) return;
+
+    auto fillSolidArgb32 = [](IDirectDrawSurface7* surf, uint32_t argb) {
+        DDSURFACEDESC2 ld{};
+        ld.dwSize = sizeof(ld);
+        if (surf->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) != kDD_OK) return false;
+        for (DWORD y = 0; y < ld.dwHeight; ++y) {
+            auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+            for (DWORD x = 0; x < ld.dwWidth; ++x) {
+                row[x] = argb;
+            }
+        }
+        return surf->Unlock(nullptr) == kDD_OK;
+    };
+
+    // --- Part A: RTT GPU-authoritative preservation, readable Lock/GetDC/Blt readback & Discard skip ---
+    {
+        IDirectDraw7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (!dd7) return;
+
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.overrideVSync = true;
+        opts.vsyncValue = false;
+        ddImpl->ConfigureD3D11Backend(opts);
+        D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+        EXPECT(backend != nullptr);
+
+        auto createTex32 = [&](DWORD w, DWORD h, DWORD caps) -> IDirectDrawSurface7* {
+            DDSURFACEDESC2 d{};
+            d.dwSize = sizeof(d);
+            d.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            d.ddsCaps.dwCaps = caps;
+            d.dwWidth = w;
+            d.dwHeight = h;
+            d.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+            IDirectDrawSurface7* s = nullptr;
+            EXPECT(dd7->CreateSurface(&d, &s, nullptr) == kDD_OK);
+            return s;
+        };
+
+        IDirectDrawSurface7* srcColor = createTex32(32, 32, kDDSCAPS_OFFSCREENPLAIN);
+        IDirectDrawSurface7* rtt = createTex32(32, 32, kDDSCAPS_TEXTURE | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY);
+        IDirectDrawSurface7* bltDst = createTex32(32, 32, kDDSCAPS_OFFSCREENPLAIN);
+
+        if (backend && srcColor && rtt && bltDst) {
+            Dx7Surface* srcImpl = Dx7Surface::FromInterface(srcColor);
+            Dx7Surface* rttImpl = Dx7Surface::FromInterface(rtt);
+
+            // Seed rtt CPU pixels with RED, then render GREEN onto rtt via GPU.
+            EXPECT(fillSolidArgb32(rtt, 0xFFFF0000u));
+            EXPECT(fillSolidArgb32(srcColor, 0xFF00FF00u));
+            EXPECT(backend->RenderSurfaceToSurface(srcImpl, rttImpl, nullptr, nullptr));
+            EXPECT(rttImpl->IsGpuAuthoritative());
+
+            // Simulate a dirty-gen bump and call SyncSurfaceTexture -> GPU mip 0 must STAY GREEN.
+            EXPECT(rtt->ChangeUniquenessValue() == kDD_OK);
+            EXPECT(backend->SyncSurfaceTexture(rttImpl) != nullptr);
+            std::vector<uint8_t> rb;
+            uint32_t rw = 0, rh = 0;
+            EXPECT(backend->ReadbackTexture2D(rttImpl->GetGpuTexture(), 0u, rb, rw, rh));
+            EXPECT(PixelNear(&rb[(16 * rw + 16) * 4], 0, 255, 0, 255));
+
+            // Readable CPU Lock triggers GPU -> CPU readback and clears gpuAuthoritative.
+            const uint64_t rbCountBefore = backend->GetStats().gpuReadbacks;
+            DDSURFACEDESC2 ld{};
+            ld.dwSize = sizeof(ld);
+            EXPECT(rtt->Lock(nullptr, &ld, kDDLOCK_READONLY | kDDLOCK_WAIT, nullptr) == kDD_OK);
+            EXPECT(*reinterpret_cast<const uint32_t*>(ld.lpSurface) == 0xFF00FF00u);
+            EXPECT(rtt->Unlock(nullptr) == kDD_OK);
+            EXPECT(backend->GetStats().gpuReadbacks == rbCountBefore + 1u);
+            EXPECT(!rttImpl->IsGpuAuthoritative());
+
+            // Subsequent SyncSurfaceTexture must not perform a redundant upload after readonly Lock.
+            const uint64_t uploadsAfterRb = backend->GetStats().mipUploads;
+            EXPECT(backend->SyncSurfaceTexture(rttImpl) != nullptr);
+            EXPECT(backend->GetStats().mipUploads == uploadsAfterRb);
+
+            // Render BLUE onto rtt -> GetDC reads back BLUE first, draws WHITE bar, ReleaseDC updates CPU.
+            EXPECT(fillSolidArgb32(srcColor, 0xFF0000FFu));
+            EXPECT(backend->RenderSurfaceToSurface(srcImpl, rttImpl, nullptr, nullptr));
+            EXPECT(rttImpl->IsGpuAuthoritative());
+
+            HDC hdc = nullptr;
+            EXPECT(rtt->GetDC(&hdc) == kDD_OK && hdc != nullptr);
+            if (hdc) {
+                HBRUSH whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+                RECT bar{0, 0, 8, 8};
+                FillRect(hdc, &bar, whiteBrush);
+                DeleteObject(whiteBrush);
+                EXPECT(rtt->ReleaseDC(hdc) == kDD_OK);
+            }
+            EXPECT(!rttImpl->IsGpuAuthoritative());
+            EXPECT(backend->SyncSurfaceTexture(rttImpl) != nullptr);
+            EXPECT(backend->ReadbackTexture2D(rttImpl->GetGpuTexture(), 0u, rb, rw, rh));
+            EXPECT(PixelNear(&rb[(2 * rw + 2) * 4], 255, 255, 255, 255));
+            EXPECT(PixelNear(&rb[(24 * rw + 24) * 4], 0, 0, 255, 255));
+
+            // Render YELLOW onto rtt -> software Blt from rtt to bltDst reads back YELLOW.
+            EXPECT(fillSolidArgb32(srcColor, 0xFFFFFF00u));
+            EXPECT(backend->RenderSurfaceToSurface(srcImpl, rttImpl, nullptr, nullptr));
+            EXPECT(rttImpl->IsGpuAuthoritative());
+            EXPECT(bltDst->Blt(nullptr, rtt, nullptr, kDDBLT_WAIT, nullptr) == kDD_OK);
+            EXPECT(!rttImpl->IsGpuAuthoritative());
+
+            ld = {};
+            ld.dwSize = sizeof(ld);
+            EXPECT(bltDst->Lock(nullptr, &ld, kDDLOCK_READONLY, nullptr) == kDD_OK);
+            EXPECT(*reinterpret_cast<const uint32_t*>(ld.lpSurface) == 0xFFFFFF00u);
+            EXPECT(bltDst->Unlock(nullptr) == kDD_OK);
+
+            // Full-surface Lock(WRITEONLY | DISCARDCONTENTS) skips GPU -> CPU readback.
+            EXPECT(backend->RenderSurfaceToSurface(srcImpl, rttImpl, nullptr, nullptr));
+            EXPECT(rttImpl->IsGpuAuthoritative());
+            const uint64_t rbBeforeDiscard = backend->GetStats().gpuReadbacks;
+            ld = {};
+            ld.dwSize = sizeof(ld);
+            EXPECT(rtt->Lock(nullptr, &ld, kDDLOCK_WRITEONLY | kDDLOCK_DISCARDCONTENTS, nullptr) == kDD_OK);
+            EXPECT(backend->GetStats().gpuReadbacks == rbBeforeDiscard);
+            EXPECT(!rttImpl->IsGpuAuthoritative());
+            for (DWORD y = 0; y < ld.dwHeight; ++y) {
+                auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+                for (DWORD x = 0; x < ld.dwWidth; ++x) row[x] = 0xFFFF00FFu;
+            }
+            EXPECT(rtt->Unlock(nullptr) == kDD_OK);
+            EXPECT(backend->SyncSurfaceTexture(rttImpl) != nullptr);
+            EXPECT(backend->ReadbackTexture2D(rttImpl->GetGpuTexture(), 0u, rb, rw, rh));
+            EXPECT(PixelNear(&rb[(8 * rw + 8) * 4], 255, 0, 255, 255));
+        }
+
+        if (bltDst) bltDst->Release();
+        if (rtt) rtt->Release();
+        if (srcColor) srcColor->Release();
+        dd7->Release();
+    }
+
+    // --- Part B: GPU-authoritative Flip() swaps GPU handles cleanly without CPU clobber or readback ---
+    {
+        IDirectDraw7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (!dd7) return;
+
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.overrideVSync = true;
+        opts.vsyncValue = false;
+        ddImpl->ConfigureD3D11Backend(opts);
+
+        EXPECT(dd7->SetCooperativeLevel(win.hwnd, 0x0080u) == kDD_OK);
+        EXPECT(dd7->SetCooperativeLevel(win.hwnd, 0x0D53u) == kDD_OK);
+        EXPECT(dd7->SetDisplayMode(320, 240, 32, 60, 0) == kDD_OK);
+
+        DDSURFACEDESC2 priDesc{};
+        priDesc.dwSize = sizeof(priDesc);
+        priDesc.dwFlags = kDDSD_CAPS | kDDSD_BACKBUFFERCOUNT;
+        priDesc.ddsCaps.dwCaps = kDDSCAPS_PRIMARYSURFACE | kDDSCAPS_FLIP | kDDSCAPS_COMPLEX | kDDSCAPS_3DDEVICE;
+        priDesc.dwBackBufferCount = 1;
+        IDirectDrawSurface7* primary = nullptr;
+        EXPECT(dd7->CreateSurface(&priDesc, &primary, nullptr) == kDD_OK);
+
+        IDirectDrawSurface7* backbuf = nullptr;
+        if (primary) {
+            DDSCAPS2 bbCaps{};
+            bbCaps.dwCaps = kDDSCAPS_BACKBUFFER;
+            EXPECT(primary->GetAttachedSurface(&bbCaps, &backbuf) == kDD_OK);
+        }
+
+        DDSURFACEDESC2 srcDesc{};
+        srcDesc.dwSize = sizeof(srcDesc);
+        srcDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        srcDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN;
+        srcDesc.dwWidth = 320;
+        srcDesc.dwHeight = 240;
+        srcDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* cyanSrc = nullptr;
+        EXPECT(dd7->CreateSurface(&srcDesc, &cyanSrc, nullptr) == kDD_OK);
+
+        D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+        if (backend && primary && backbuf && cyanSrc) {
+            EXPECT(fillSolidArgb32(cyanSrc, 0xFF00DCEEu));
+            Dx7Surface* priImpl = Dx7Surface::FromInterface(primary);
+            Dx7Surface* backImpl = Dx7Surface::FromInterface(backbuf);
+            Dx7Surface* srcImpl = Dx7Surface::FromInterface(cyanSrc);
+
+            // Render cyan into backbuf on GPU (backbuf CPU pixels stay stale black!).
+            EXPECT(backend->RenderSurfaceToSurface(srcImpl, backImpl, nullptr, nullptr));
+            EXPECT(backImpl->IsGpuAuthoritative());
+
+            const uint64_t rbBeforeFlip = backend->GetStats().gpuReadbacks;
+            EXPECT(primary->Flip(nullptr, kDDFLIP_WAIT | kDDFLIP_NOVSYNC) == kDD_OK);
+            EXPECT(backend->GetStats().gpuReadbacks == rbBeforeFlip); // Zero readback!
+            EXPECT(priImpl->IsGpuAuthoritative());
+
+            std::vector<uint8_t> rb;
+            uint32_t rw = 0, rh = 0;
+            EXPECT(backend->ReadbackSwapChainBackBuffer(rb, rw, rh));
+            EXPECT(rw == 320u && rh == 240u);
+            EXPECT(PixelNear(&rb[(120 * rw + 160) * 4], 0, 220, 238, 255));
+        }
+
+        if (cyanSrc) cyanSrc->Release();
+        if (backbuf) backbuf->Release();
+        if (primary) primary->Release();
+        dd7->Release();
+    }
+
+    // --- Part C: Zero-stall windowed primary->Blt(..., gpuAuthBackbuf, ...) ---
+    {
+        IDirectDraw7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (!dd7) return;
+
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.overrideVSync = true;
+        opts.vsyncValue = false;
+        ddImpl->ConfigureD3D11Backend(opts);
+
+        EXPECT(dd7->SetCooperativeLevel(win.hwnd, 0x0080u) == kDD_OK);
+        EXPECT(dd7->SetCooperativeLevel(win.hwnd, 0x0808u) == kDD_OK);
+
+        DDSURFACEDESC2 priDesc{};
+        priDesc.dwSize = sizeof(priDesc);
+        priDesc.dwFlags = kDDSD_CAPS;
+        priDesc.ddsCaps.dwCaps = kDDSCAPS_PRIMARYSURFACE;
+        IDirectDrawSurface7* primary = nullptr;
+        EXPECT(dd7->CreateSurface(&priDesc, &primary, nullptr) == kDD_OK);
+
+        IDirectDrawClipper* clipper = nullptr;
+        EXPECT(dd7->CreateClipper(0, &clipper, nullptr) == kDD_OK);
+        if (primary && clipper) {
+            EXPECT(clipper->SetHWnd(0, win.hwnd) == kDD_OK);
+            EXPECT(primary->SetClipper(clipper) == kDD_OK);
+            clipper->Release();
+        }
+
+        DDSURFACEDESC2 bbDesc{};
+        bbDesc.dwSize = sizeof(bbDesc);
+        bbDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        bbDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+        bbDesc.dwWidth = 128;
+        bbDesc.dwHeight = 96;
+        bbDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* backbuf = nullptr;
+        EXPECT(dd7->CreateSurface(&bbDesc, &backbuf, nullptr) == kDD_OK);
+
+        bbDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN;
+        IDirectDrawSurface7* orangeSrc = nullptr;
+        EXPECT(dd7->CreateSurface(&bbDesc, &orangeSrc, nullptr) == kDD_OK);
+
+        D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+        if (backend && primary && backbuf && orangeSrc) {
+            EXPECT(fillSolidArgb32(orangeSrc, 0xFFFF8000u));
+            Dx7Surface* backImpl = Dx7Surface::FromInterface(backbuf);
+            Dx7Surface* srcImpl = Dx7Surface::FromInterface(orangeSrc);
+
+            // Render orange onto backbuf on GPU (CPU pixels stay stale black).
+            EXPECT(backend->RenderSurfaceToSurface(srcImpl, backImpl, nullptr, nullptr));
+            EXPECT(backImpl->IsGpuAuthoritative());
+
+            RECT clientRc{};
+            EXPECT(GetClientRect(win.hwnd, &clientRc) != FALSE);
+            POINT tl{clientRc.left, clientRc.top};
+            POINT br{clientRc.right, clientRc.bottom};
+            ClientToScreen(win.hwnd, &tl);
+            ClientToScreen(win.hwnd, &br);
+            RECT screenDst{tl.x, tl.y, br.x, br.y};
+            RECT srcRc{0, 0, 128, 96};
+
+            const uint64_t rbBeforePresent = backend->GetStats().gpuReadbacks;
+            EXPECT(primary->Blt(&screenDst, backbuf, &srcRc, kDDBLT_WAIT | kDDBLT_DDFX, nullptr) == kDD_OK);
+            EXPECT(backend->GetStats().gpuReadbacks == rbBeforePresent); // Zero staging readback!
+            EXPECT(backImpl->IsGpuAuthoritative());
+
+            std::vector<uint8_t> rb;
+            uint32_t rw = 0, rh = 0;
+            EXPECT(backend->ReadbackSwapChainBackBuffer(rb, rw, rh));
+            EXPECT(rw == 128u && rh == 96u);
+            EXPECT(PixelNear(&rb[(48 * rw + 64) * 4], 255, 128, 0, 255));
+        }
+
+        if (orangeSrc) orangeSrc->Release();
+        if (backbuf) backbuf->Release();
+        if (primary) primary->Release();
+        dd7->Release();
+    }
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -2776,6 +3788,10 @@ int main() {
     TestD3D11WarpLazyMipmapColorKeyRtvDsvUpload();
     TestD3D11WarpSwapChainPresentResizeAndRecovery();
     TestD3D11WarpConcurrentLoadThreadSafeSync();
+    TestD3D7ConstantsAndFollowups();
+    TestDirect3D7Core();
+    TestVertexBufferAndProcessVertices();
+    TestD3D11WarpGpuAuthoritativeCoherence();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

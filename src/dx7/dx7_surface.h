@@ -116,6 +116,7 @@ public:
         std::vector<uint64_t> uploadedMipGens;
         bool uploadedHasRootColorKey = false;
         DDCOLORKEY uploadedRootColorKey{};
+        bool gpuAuthoritative = false;
 
         void ReleaseAll() noexcept;
     };
@@ -242,6 +243,11 @@ public:
     ID3D11RenderTargetView* GetGpuRtv() const;
     ID3D11DepthStencilView* GetGpuDsv() const;
     bool HasGpuResources() const;
+    void MarkGpuAuthoritative() noexcept;
+    bool IsGpuAuthoritative() const noexcept;
+    void ClearGpuAuthoritative() noexcept;
+    // Caller MUST already hold gpuMutex_. Acquires mutex_ strictly after gpuMutex_.
+    bool ApplyGpuReadbackToCpuLocked(const std::vector<uint8_t>& rgba8, uint32_t w, uint32_t h);
     void SetLost(bool lost) noexcept { surfaceLost_.store(lost, std::memory_order_release); }
 
     // IUnknown
@@ -321,6 +327,8 @@ private:
     ~Dx7Surface();
 
     static void DestroyChain(SurfaceChain* chain);
+    static void SwapColorStorageLocked(Dx7Surface& a, Dx7Surface& b) noexcept;
+    bool EnsureCpuCoherentFromGpu();
     void ReleaseExternalResources();
     void FillSurfaceDesc2Locked(DDSURFACEDESC2& desc, void* lockedPtr) const noexcept;
     bool IsImplicitChildLocked(const Dx7Surface* candidate) const noexcept;

@@ -244,6 +244,8 @@ void D3D11Backend::Shutdown() {
     adapterName_.clear();
     uploadScratch_.clear();
     uploadScratch_.shrink_to_fit();
+    readbackScratch_.clear();
+    readbackScratch_.shrink_to_fit();
     deviceLost_.store(false, std::memory_order_release);
 }
 
@@ -825,6 +827,10 @@ ID3D11ShaderResourceView* D3D11Backend::SyncSurfaceTexture(Dx7Surface* surface, 
           gpu.uploadedRootColorKey.dwColorSpaceHighValue != rootCk.dwColorSpaceHighValue));
 
     for (uint32_t i = 0; i < levelCount; ++i) {
+        if (i == 0u && gpu.gpuAuthoritative) {
+            // Preserve GPU-rendered backbuffer / RTT mip 0; never clobber with stale CPU pixels.
+            continue;
+        }
         Dx7Surface* mip = levels[i];
         const uint64_t currentGen = mip->GetDirtyGeneration();
         const bool inheritsRootCk = (i == 0u) || !mip->HasSrcBltColorKey();
@@ -1038,6 +1044,54 @@ bool D3D11Backend::RenderSurfaceToTarget(
     ID3D11ShaderResourceView* nullSrv = nullptr;
     context_->PSSetShaderResources(0u, 1u, &nullSrv);
     context_->OMSetRenderTargets(0u, nullptr, nullptr);
+    return true;
+}
+
+bool D3D11Backend::RenderSurfaceToSurface(
+    Dx7Surface* srcSurface,
+    Dx7Surface* dstSurface,
+    const RECT* srcRect,
+    const RECT* dstRect
+) {
+    if (!srcSurface || !dstSurface) return false;
+    ID3D11RenderTargetView* rtv = EnsureSurfaceRtv(dstSurface);
+    if (!rtv) return false;
+
+    if (!RenderSurfaceToTarget(srcSurface, rtv, dstSurface->GetWidth(), dstSurface->GetHeight(), srcRect, dstRect)) {
+        return false;
+    }
+    dstSurface->MarkGpuAuthoritative();
+    return true;
+}
+
+bool D3D11Backend::ReadbackSurfaceMip0ToCpu(Dx7Surface* surface) {
+    if (!IsInitialized() || IsDeviceLost() || !surface) {
+        return false;
+    }
+    if (IsDepthFormat(surface->GetPixelFormatEnum())) {
+        return false;
+    }
+
+    // Strict lock ordering: acquire surface->GpuMutex() before surface->mutex_.
+    std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
+    Dx7Surface::GpuCache& gpu = surface->GpuCacheRef();
+    if (!gpu.gpuAuthoritative || gpu.texture == nullptr || gpu.deviceTag != device_) {
+        gpu.gpuAuthoritative = false;
+        return true;
+    }
+
+    uint32_t rbW = 0u;
+    uint32_t rbH = 0u;
+    if (!ReadbackTexture2D(gpu.texture, 0u, readbackScratch_, rbW, rbH)) {
+        BW_LOG_WARN("ReadbackSurfaceMip0ToCpu: ReadbackTexture2D failed");
+        return false;
+    }
+
+    if (!surface->ApplyGpuReadbackToCpuLocked(readbackScratch_, rbW, rbH)) {
+        return false;
+    }
+
+    ++stats_.gpuReadbacks;
     return true;
 }
 

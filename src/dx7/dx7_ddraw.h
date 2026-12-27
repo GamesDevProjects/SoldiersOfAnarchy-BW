@@ -14,7 +14,9 @@ namespace bw::dx7 {
 // Helper to populate a standard 16-bit (R5G6B5) or 32-bit (X8R8G8B8) DDPIXELFORMAT.
 void FillRgbPixelFormat(DDPIXELFORMAT& pf, DWORD bpp) noexcept;
 
-// DirectDraw 7 COM object with legacy IDirectDraw and IDirectDraw2 tear-off interfaces.
+class Dx7Direct3D;
+
+// DirectDraw 7 COM object with legacy IDirectDraw, IDirectDraw2, and IDirect3D7 tear-off interfaces.
 class Dx7DirectDraw final : public IDirectDraw7 {
 public:
     Dx7DirectDraw();
@@ -22,6 +24,7 @@ public:
 
     IDirectDraw* GetLegacyDirectDraw1() noexcept { return &legacy1_; }
     IDirectDraw2* GetLegacyDirectDraw2() noexcept { return &legacy2_; }
+    IDirect3D7* GetDirect3D7() noexcept;
     bool TryAddRef() noexcept;
 
     // Diagnostic / unit-test state accessors.
@@ -37,7 +40,7 @@ public:
     // D3D11 backend lifecycle and render-thread presentation hooks.
     void ConfigureD3D11Backend(const D3D11BackendOptions& options);
     D3D11Backend* EnsureD3D11Backend();
-    D3D11Backend* GetD3D11Backend() const noexcept { return d3d11Backend_.get(); }
+    D3D11Backend* GetD3D11Backend() const;
     void ReleaseAllSurfaceGpuResources();
     HWND ResolvePresentHwnd(Dx7Surface* primary) const;
     HRESULT PresentFromFlip(Dx7Surface* primary);
@@ -47,6 +50,7 @@ public:
         const RECT* rawDstScreenRect,
         const RECT* rawSrcRect
     );
+    bool ReadbackSurfaceMip0ToCpu(Dx7Surface* surface);
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -156,8 +160,11 @@ private:
     HRESULT GetDisplayModeLegacyImpl(DDSURFACEDESC* lpDDSurfaceDesc);
     HRESULT GetGDISurfaceLegacyImpl(IDirectDrawSurface** lplpGDIDDSSurface);
     void QueryActiveDisplayModeLocked(DWORD& width, DWORD& height, DWORD& bpp, DWORD& refresh) const;
+    D3D11Backend* EnsureD3D11BackendLocked();
 
     std::atomic<LONG> refCount_{1};
+    // Lock ordering: backendMutex_ -> stateMutex_ (never lock backendMutex_ while holding stateMutex_).
+    mutable std::mutex backendMutex_;
     mutable std::mutex stateMutex_;
 
     HWND focusHwnd_ = nullptr;
@@ -179,6 +186,7 @@ private:
 
     LegacyDirectDraw1 legacy1_;
     LegacyDirectDraw2 legacy2_;
+    std::unique_ptr<Dx7Direct3D> d3d_;
 };
 
 // Entry points implementing the exported ddraw.dll functions (testable directly in bw_dx7_tests).

@@ -2,6 +2,7 @@
 
 #include "common/bw_logger.h"
 #include "dx7/dx7_config.h"
+#include "dx7/dx7_d3d.h"
 #include "dx7/dx7_formats.h"
 #include "dx7/dx7_guids.h"
 
@@ -234,14 +235,18 @@ void FillRgbPixelFormat(DDPIXELFORMAT& pf, DWORD bpp) noexcept {
 Dx7DirectDraw::Dx7DirectDraw()
     : surfaceRegistry_(std::make_shared<SurfaceRegistry>()),
       legacy1_(this),
-      legacy2_(this) {
+      legacy2_(this),
+      d3d_(std::make_unique<Dx7Direct3D>(this)) {
     surfaceRegistry_->owner = this;
 }
 
 Dx7DirectDraw::~Dx7DirectDraw() {
     // Release every live surface's GPU objects deterministically BEFORE destroying ID3D11Device.
     ReleaseAllSurfaceGpuResources();
-    d3d11Backend_.reset();
+    {
+        std::lock_guard<std::mutex> backendLock(backendMutex_);
+        d3d11Backend_.reset();
+    }
 
     if (surfaceRegistry_) {
         std::lock_guard<std::mutex> lock(surfaceRegistry_->mutex);
@@ -249,23 +254,30 @@ Dx7DirectDraw::~Dx7DirectDraw() {
     }
 }
 
+IDirect3D7* Dx7DirectDraw::GetDirect3D7() noexcept {
+    return d3d_.get();
+}
+
 void Dx7DirectDraw::ConfigureD3D11Backend(const D3D11BackendOptions& options) {
-    std::lock_guard<std::mutex> lock(stateMutex_);
-    d3d11Options_ = options;
-    d3d11OptionsConfigured_ = true;
+    std::lock_guard<std::mutex> backendLock(backendMutex_);
+    {
+        std::lock_guard<std::mutex> stateLock(stateMutex_);
+        d3d11Options_ = options;
+        d3d11OptionsConfigured_ = true;
+    }
     if (d3d11Backend_) {
         d3d11Backend_->SetVSyncOverride(options.overrideVSync, options.vsyncValue);
     }
 }
 
-D3D11Backend* Dx7DirectDraw::EnsureD3D11Backend() {
+D3D11Backend* Dx7DirectDraw::EnsureD3D11BackendLocked() {
     if (d3d11Backend_ && d3d11Backend_->IsInitialized()) {
         return d3d11Backend_.get();
     }
 
     D3D11BackendOptions opts{};
     {
-        std::lock_guard<std::mutex> lock(stateMutex_);
+        std::lock_guard<std::mutex> stateLock(stateMutex_);
         if (d3d11OptionsConfigured_) {
             opts = d3d11Options_;
         } else {
@@ -284,6 +296,16 @@ D3D11Backend* Dx7DirectDraw::EnsureD3D11Backend() {
         d3d11Backend_.reset();
         return nullptr;
     }
+    return d3d11Backend_.get();
+}
+
+D3D11Backend* Dx7DirectDraw::EnsureD3D11Backend() {
+    std::lock_guard<std::mutex> backendLock(backendMutex_);
+    return EnsureD3D11BackendLocked();
+}
+
+D3D11Backend* Dx7DirectDraw::GetD3D11Backend() const {
+    std::lock_guard<std::mutex> backendLock(backendMutex_);
     return d3d11Backend_.get();
 }
 
@@ -359,7 +381,8 @@ HRESULT Dx7DirectDraw::PresentFromFlip(Dx7Surface* primary) {
         targetH = static_cast<uint32_t>(ch);
     }
 
-    D3D11Backend* backend = EnsureD3D11Backend();
+    std::lock_guard<std::mutex> backendLock(backendMutex_);
+    D3D11Backend* backend = EnsureD3D11BackendLocked();
     if (!backend) {
         return kDDERR_GENERIC;
     }
@@ -409,7 +432,8 @@ HRESULT Dx7DirectDraw::PresentFromPrimaryBlt(
         }
     }
 
-    D3D11Backend* backend = EnsureD3D11Backend();
+    std::lock_guard<std::mutex> backendLock(backendMutex_);
+    D3D11Backend* backend = EnsureD3D11BackendLocked();
     if (!backend) {
         return kDDERR_GENERIC;
     }
@@ -420,6 +444,16 @@ HRESULT Dx7DirectDraw::PresentFromPrimaryBlt(
         return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
     }
     return backend->PresentSurface(src, rawSrcRect, &dstClient);
+}
+
+bool Dx7DirectDraw::ReadbackSurfaceMip0ToCpu(Dx7Surface* surface) {
+    if (!surface) return false;
+    std::lock_guard<std::mutex> backendLock(backendMutex_);
+    if (!d3d11Backend_ || !d3d11Backend_->IsInitialized() || d3d11Backend_->IsDeviceLost()) {
+        surface->ClearGpuAuthoritative();
+        return false;
+    }
+    return d3d11Backend_->ReadbackSurfaceMip0ToCpu(surface);
 }
 
 bool Dx7DirectDraw::TryAddRef() noexcept {
@@ -508,6 +542,11 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::QueryInterface(REFIID riid, void** ppvO
     }
     if (GuidEquals(riid, kIID_IDirectDraw2)) {
         *ppvObject = static_cast<IDirectDraw2*>(&legacy2_);
+        AddRef();
+        return kDD_OK;
+    }
+    if (GuidEquals(riid, kIID_IDirect3D7)) {
+        *ppvObject = static_cast<IDirect3D7*>(d3d_.get());
         AddRef();
         return kDD_OK;
     }
@@ -701,6 +740,7 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::EnumSurfaces(
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::FlipToGDISurface() {
+    std::lock_guard<std::mutex> backendLock(backendMutex_);
     if (d3d11Backend_) {
         d3d11Backend_->ExitFullscreenIfActive();
     }
@@ -791,8 +831,11 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::Initialize(GUID*) {
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::RestoreDisplayMode() {
-    if (d3d11Backend_) {
-        d3d11Backend_->ExitFullscreenIfActive();
+    {
+        std::lock_guard<std::mutex> backendLock(backendMutex_);
+        if (d3d11Backend_) {
+            d3d11Backend_->ExitFullscreenIfActive();
+        }
     }
     std::lock_guard<std::mutex> lock(stateMutex_);
     displayModeSet_ = false;
@@ -837,8 +880,11 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::SetCooperativeLevel(HWND hWnd, DWORD dw
         }
     }
 
-    if (exitedExclusive && d3d11Backend_) {
-        d3d11Backend_->ExitFullscreenIfActive();
+    if (exitedExclusive) {
+        std::lock_guard<std::mutex> backendLock(backendMutex_);
+        if (d3d11Backend_) {
+            d3d11Backend_->ExitFullscreenIfActive();
+        }
     }
 
     BW_LOG_INFO(
@@ -915,22 +961,22 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::GetSurfaceFromDC(HDC hdc, IDirectDrawSu
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::RestoreAllSurfaces() {
-    // Release GPU caches on all live surfaces (and their mip/flip chains) and clear lost flags
-    // so intact CPU pixels re-upload cleanly on the next render-thread sync.
+    // Release GPU caches and clear surfaceLost_ across all live surfaces and their implicit
+    // chain members (backbuffers and mipmap sublevels) so intact CPU pixels re-upload cleanly.
     if (surfaceRegistry_) {
         std::vector<Dx7Surface*> snapshot = surfaceRegistry_->SnapshotSurfaces();
         for (Dx7Surface* s : snapshot) {
-            s->ReleaseChainGpuResources();
             s->Restore();
             s->Release();
         }
     }
 
+    std::lock_guard<std::mutex> backendLock(backendMutex_);
     if (d3d11Backend_ && d3d11Backend_->IsDeviceLost()) {
         BW_LOG_INFO("IDirectDraw7::RestoreAllSurfaces recovering lost D3D11 device");
         d3d11Backend_->Shutdown();
         d3d11Backend_.reset();
-        if (!EnsureD3D11Backend()) {
+        if (!EnsureD3D11BackendLocked()) {
             return kDDERR_GENERIC;
         }
     }
@@ -939,6 +985,7 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::RestoreAllSurfaces() {
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::TestCooperativeLevel() {
+    std::lock_guard<std::mutex> backendLock(backendMutex_);
     if (d3d11Backend_ && d3d11Backend_->IsDeviceLost()) {
         return kDDERR_SURFACELOST;
     }

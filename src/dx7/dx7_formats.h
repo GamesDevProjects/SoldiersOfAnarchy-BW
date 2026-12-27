@@ -9,7 +9,6 @@
 namespace bw::dx7 {
 
 // Additional DirectDraw 7 Blt / DDFX flags used by soa.exe and Blt helpers.
-constexpr DWORD kDDBLT_ASYNC = 0x00000200u;
 constexpr DWORD kDDBLT_KEYDEST = 0x00002000u;
 constexpr DWORD kDDBLT_KEYDESTOVERRIDE = 0x00004000u;
 constexpr DWORD kDDBLT_DONOTWAIT = 0x08000000u;
