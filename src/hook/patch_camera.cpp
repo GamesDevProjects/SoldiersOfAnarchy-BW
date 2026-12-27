@@ -3,6 +3,7 @@
 #include "common/bw_aob.h"
 #include "common/bw_logger.h"
 #include "common/bw_signatures.h"
+#include "hook/bw_input_guard.h"
 #include "hook/bw_runtime.h"
 
 #include <MinHook.h>
@@ -98,6 +99,11 @@ bool CanBoostCamera(const void* cam) {
         return false;
     }
 
+    const bool anyEditFocused = IsAnyEditFocused();
+    if (anyEditFocused) {
+        return false;
+    }
+
     void* const mission = GetActiveMission();
     if (!mission) {
         return false;
@@ -144,6 +150,7 @@ bool CanBoostCamera(const void* cam) {
     ctx.cameraInputBlocked = inputBlocked;
     ctx.missionInputAllowed = missionInputAllowed;
     ctx.modalUiOpen = modalUiOpen;
+    ctx.anyEditFocused = anyEditFocused;
     return ShouldBoostCamera(ctx);
 }
 
@@ -348,7 +355,7 @@ bool ShouldBoostCamera(const CameraBoostContext& ctx) {
     if (ctx.cameraMode != 0 || ctx.cameraInputBlocked) {
         return false;
     }
-    if (!ctx.missionInputAllowed || ctx.modalUiOpen) {
+    if (!ctx.missionInputAllowed || ctx.modalUiOpen || ctx.anyEditFocused) {
         return false;
     }
     return true;

@@ -3,12 +3,14 @@
 #include "common/bw_aob.h"
 #include "common/bw_logger.h"
 #include "common/bw_signatures.h"
+#include "hook/bw_input_guard.h"
 #include "hook/patch_active_pause.h"
 #include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_dynamic_lights.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
+#include "hook/patch_modern_controls.h"
 #include "hook/patch_pathfinding_movescript.h"
 #include "hook/patch_pathfinding_router.h"
 #include "hook/patch_render_pass.h"
@@ -296,6 +298,8 @@ void Runtime::Initialize() {
     InstallDdrawFramePatch(g_config);
     InstallSkipIntroPatch(g_config);
     InstallMissingSoundsPatch(g_config);
+    InstallInputGuardPatch(g_config);
+    InstallModernControlsPatch(g_config);
     InstallCameraPatch(g_config);
     InstallActivePausePatch(g_config);
     InstallRenderPassPatch(g_config);
@@ -332,6 +336,8 @@ void Runtime::Shutdown() {
     UninstallRenderPassPatch();
     UninstallActivePausePatch();
     UninstallCameraPatch();
+    UninstallModernControlsPatch();
+    UninstallInputGuardPatch();
     UninstallMissingSoundsPatch();
     UninstallSkipIntroPatch();
     UninstallDdrawFramePatch();

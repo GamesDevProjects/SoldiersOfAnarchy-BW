@@ -706,9 +706,49 @@ inline constexpr SignatureSpec kWeaponFlashToggle{
     "56 8B F1 57 8B 86 E8 00 00 00 85 C0 0F 84 C0 00"
 };
 
+// Stage 4 Slice 2 Task 1 (Universal CEdit Text-Focus Guard & Modern Controls)
+
+inline constexpr SignatureSpec kEditFocusGain{
+    "EDIT_FOCUS_GAIN",
+    ".text",
+    "56 8B F1 6A 01 8B 4E 40 8B 56 44 C7 86 80 02 00 00 00 00 00 00"
+};
+
+inline constexpr SignatureSpec kEditFocusLoss{
+    "EDIT_FOCUS_LOSS",
+    ".text",
+    "56 8B F1 6A 02 8B 4E 40 8B 56 44 C7 86 80 02 00 00 01 00 00 00"
+};
+
+inline constexpr SignatureSpec kEditDestructor{
+    "EDIT_DESTRUCTOR",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 51 53 56 8B F1 89 74 24 08 C7 06 ?? ?? ?? ?? 8A 86 8C 02 00 00"
+};
+
+inline constexpr SignatureSpec kKeymapGetDefaults{
+    "KEYMAP_GET_DEFAULTS",
+    ".text",
+    "B8 ?? ?? ?? ?? C3 90 90 90 90 90 90 90 90 90 90 B8 43 00 00 00 C3"
+};
+inline constexpr uintptr_t kKeymapGetDefaultsTableImmOffset = 0x01u;
+
+inline constexpr SignatureSpec kKeymapLoadTable{
+    "KEYMAP_LOAD_TABLE",
+    ".text",
+    "BF ?? ?? ?? ?? 8B 07 8D 4C 24 4C 50 83 CB FF 68"
+};
+inline constexpr uintptr_t kKeymapLoadTableImmOffset = 0x01u;
+
+inline constexpr SignatureSpec kKeymapLoad{
+    "KEYMAP_LOAD",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 5C 53 55 56 57 8B 7C 24 7C 8B F1"
+};
+
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 103> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 109> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -812,6 +852,12 @@ inline constexpr std::array<SignatureSpec, 103> kAllSignatures{{
     kFxFireShape01Render,
     kFxEx01Render,
     kWeaponFlashToggle,
+    kEditFocusGain,
+    kEditFocusLoss,
+    kEditDestructor,
+    kKeymapGetDefaults,
+    kKeymapLoadTable,
+    kKeymapLoad,
 }};
 
 } // namespace bw::sig

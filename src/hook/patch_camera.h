@@ -42,6 +42,7 @@ struct CameraBoostContext {
     bool cameraInputBlocked = false;
     bool missionInputAllowed = false;
     bool modalUiOpen = false;
+    bool anyEditFocused = false;
 };
 
 // Returns true when a ray move of `distance` along `dir` from `pos` is already at or beyond

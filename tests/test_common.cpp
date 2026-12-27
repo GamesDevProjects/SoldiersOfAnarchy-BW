@@ -6,6 +6,7 @@
 #include "hook/bw_build_info.h"
 #include "hook/bw_design_space.h"
 #include "hook/bw_game_state.h"
+#include "hook/bw_input_guard.h"
 #include "hook/bw_movescript_coop.h"
 #include "hook/bw_runtime.h"
 #include "hook/bw_smart_astar.h"
@@ -15,6 +16,7 @@
 #include "hook/patch_dynamic_lights.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
+#include "hook/patch_modern_controls.h"
 #include "hook/patch_pathfinding_movescript.h"
 #include "hook/patch_pathfinding_router.h"
 #include "hook/patch_render_pass.h"
@@ -1323,6 +1325,7 @@ void TestCameraLogic() {
         copy = ok; copy.cameraInputBlocked = true; EXPECT(!bw::ShouldBoostCamera(copy));
         copy = ok; copy.missionInputAllowed = false; EXPECT(!bw::ShouldBoostCamera(copy));
         copy = ok; copy.modalUiOpen = true; EXPECT(!bw::ShouldBoostCamera(copy));
+        copy = ok; copy.anyEditFocused = true; EXPECT(!bw::ShouldBoostCamera(copy));
         // Null-safety guard before calling stock MissionInputAllowed(mission):
         // both *(mission + 0x260) and *(mission + 0x268) must be non-null.
         alignas(16) uint8_t fakeMission[0x280]{};
@@ -4557,6 +4560,124 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                     static_cast<int64_t>(0x0068A05Cu + 8u) + static_cast<int64_t>(psRel32)
                 );
                 EXPECT(psTarget == 0x00650130u);
+            }
+
+            // Stage 4 Slice 2 Task 1 (REQ-4 / REQ-7): CEdit focus guard & modern controls AoBs
+            // resolve 1:1 uniquely on BOTH RU and EN with zero collisions against prior signatures,
+            // cross-check 0x00865820 keymap table VA, and validate real 67-entry table integrity.
+            const ExpectedStage4Sig expectedStage4Controls[6] = {
+                {&bw::sig::kEditFocusGain,     0x0069D930u},
+                {&bw::sig::kEditFocusLoss,     0x0069D9A0u},
+                {&bw::sig::kEditDestructor,    0x0069CFB0u},
+                {&bw::sig::kKeymapGetDefaults, 0x006C65F0u},
+                {&bw::sig::kKeymapLoadTable,   0x006C7170u},
+                {&bw::sig::kKeymapLoad,        0x006C6FD0u},
+            };
+
+            std::set<uint32_t> stage4CtrlVas;
+            for (const ExpectedStage4Sig& item : expectedStage4Controls) {
+                const auto count = bw::CountPeFileSectionMatches(*textSec, item.spec->pattern);
+                const auto va = bw::ScanPeFileSectionUnique(*textSec, item.spec->pattern);
+                if (!count || *count != 1 || !va || *va != item.expectedVa) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL: [%s] Stage 4 Controls signature %s expected unique VA 0x%08X, got count=%s VA=0x%08X\n",
+                        buildLabel,
+                        item.spec->name,
+                        static_cast<unsigned>(item.expectedVa),
+                        count ? std::to_string(*count).c_str() : "invalid",
+                        va ? static_cast<unsigned>(*va) : 0u
+                    );
+                    ++g_failures;
+                    continue;
+                }
+                EXPECT(priorTargets.find(*va) == priorTargets.end());
+                EXPECT(stage4Vas.find(*va) == stage4Vas.end());
+                EXPECT(stage4LightVas.find(*va) == stage4LightVas.end());
+                EXPECT(stage4CtrlVas.insert(*va).second);
+            }
+            EXPECT(stage4CtrlVas.size() == 6u);
+
+            // Decode and cross-check the 67-entry retail table VA (0x00865820) from real .text bytes.
+            const size_t getDefIdx = static_cast<size_t>(0x006C65F0u - textBaseVa);
+            const size_t loadTblIdx = static_cast<size_t>(0x006C7170u - textBaseVa);
+            EXPECT(getDefIdx + 16u <= textSec->bytes.size());
+            EXPECT(loadTblIdx + 16u <= textSec->bytes.size());
+            const auto decodedTableVa = bw::DecodeAndCrossCheckKeymapTableVa(
+                textSec->bytes.data() + getDefIdx,
+                textSec->bytes.size() - getDefIdx,
+                textSec->bytes.data() + loadTblIdx,
+                textSec->bytes.size() - loadTblIdx
+            );
+            EXPECT(decodedTableVa.has_value() && *decodedTableVa == 0x00865820u);
+
+            if (decodedTableVa) {
+                const size_t tblBytes = bw::kRetailActionKeyCount * sizeof(bw::RetailActionKey);
+                EXPECT(*decodedTableVa >= dataBaseVa);
+                const size_t tblOff = static_cast<size_t>(*decodedTableVa - dataBaseVa);
+                EXPECT(tblOff + tblBytes <= dataSec->bytes.size());
+
+                if (tblOff + tblBytes <= dataSec->bytes.size()) {
+                    std::array<bw::RetailActionKey, bw::kRetailActionKeyCount> offlineTable{};
+                    std::array<bw::ActionKeyPair, bw::kRetailActionKeyCount> realClassic{};
+                    std::array<std::string, bw::kRetailActionKeyCount> nameStorage{};
+
+                    for (size_t i = 0; i < bw::kRetailActionKeyCount; ++i) {
+                        uint32_t raw[4]{};
+                        std::memcpy(raw, dataSec->bytes.data() + tblOff + i * 16u, sizeof(raw));
+                        const uint32_t nameVa = raw[1];
+                        EXPECT(nameVa >= dataBaseVa && nameVa < dataBaseVa + dataSec->bytes.size());
+                        if (nameVa >= dataBaseVa && nameVa < dataBaseVa + dataSec->bytes.size()) {
+                            const size_t strOff = static_cast<size_t>(nameVa - dataBaseVa);
+                            const char* p = reinterpret_cast<const char*>(dataSec->bytes.data() + strOff);
+                            const size_t maxLen = dataSec->bytes.size() - strOff;
+                            const size_t len = strnlen(p, maxLen);
+                            nameStorage[i].assign(p, len);
+                        }
+                        offlineTable[i] = bw::RetailActionKey{raw[0], nameStorage[i].c_str(), raw[2], raw[3]};
+                        realClassic[i] = bw::ActionKeyPair{raw[0], raw[2], raw[3]};
+                    }
+
+                    EXPECT(bw::ValidateRetailActionTable(offlineTable.data(), offlineTable.size()));
+
+                    size_t classicBound = 0;
+                    EXPECT(bw::HasZeroKeyConflicts(realClassic, &classicBound));
+                    EXPECT(classicBound == 76u);
+
+                    const auto realModern = bw::BuildModernPresetDefaults(realClassic);
+                    size_t modernBound = 0;
+                    EXPECT(bw::HasZeroKeyConflicts(realModern, &modernBound));
+                    EXPECT(modernBound == 75u);
+
+                    // Verify Tab preserved on AK_THROW, Alt freed on AK_FREELOOK (keeping MMB),
+                    // R on AK_RELOAD, B on AK_SELECT_ALL, and exactly 19 actions modified.
+                    size_t diffActions = 0;
+                    bool altUsedAnywhere = false;
+                    for (size_t i = 0; i < bw::kRetailActionKeyCount; ++i) {
+                        if (realModern[i].primary == bw::kVkAlt || realModern[i].secondary == bw::kVkAlt) {
+                            altUsedAnywhere = true;
+                        }
+                        if (realModern[i].primary != realClassic[i].primary ||
+                            realModern[i].secondary != realClassic[i].secondary) {
+                            ++diffActions;
+                        }
+                        if (realModern[i].actionId == bw::kActionThrow) {
+                            EXPECT(realModern[i].primary == VK_TAB);
+                            EXPECT(realModern[i].secondary == bw::kKeyUnbound);
+                        } else if (realModern[i].actionId == bw::kActionFreelook) {
+                            EXPECT(realModern[i].primary == bw::kMouseButtonMiddle);
+                            EXPECT(realModern[i].secondary == bw::kKeyUnbound);
+                        } else if (realModern[i].actionId == bw::kActionReload) {
+                            EXPECT(realModern[i].primary == 'R');
+                            EXPECT(realModern[i].secondary == bw::kKeyUnbound);
+                        } else if (realModern[i].actionId == bw::kActionSelectAll) {
+                            EXPECT(realModern[i].primary == 'B');
+                            EXPECT(realModern[i].secondary == bw::kKeyUnbound);
+                        }
+                    }
+                    EXPECT(diffActions == bw::kModernRemapActionCount);
+                    EXPECT(!altUsedAnywhere);
+                }
             }
 
             // Verify RU==EN particle FX vtable RVAs in .rdata all dispatch slot +0x14 to 0x689D60.
@@ -8851,9 +8972,471 @@ void TestDynamicLightsHarvestersLogic() {
     }
 }
 
+void TestInputGuardLogic() {
+    // 1. EditFocusTracker lifecycle: idempotent Gain, multiple edits, Loss, Destroy-while-focused, Reset.
+    bw::EditFocusTracker tracker;
+    EXPECT(!tracker.HasFocusedEdit());
+    EXPECT(tracker.FocusedCount() == 0u);
+
+    tracker.OnGain(0u); // null ID ignored
+    EXPECT(!tracker.HasFocusedEdit());
+    EXPECT(tracker.FocusedCount() == 0u);
+
+    const uintptr_t editA = 0x1000A000u;
+    const uintptr_t editB = 0x2000B000u;
+    const uintptr_t editUnknown = 0x3000C000u;
+
+    tracker.OnGain(editA);
+    EXPECT(tracker.HasFocusedEdit());
+    EXPECT(tracker.FocusedCount() == 1u);
+
+    // Repeated Gain on same edit is idempotent.
+    tracker.OnGain(editA);
+    EXPECT(tracker.HasFocusedEdit());
+    EXPECT(tracker.FocusedCount() == 1u);
+
+    // Multiple focused edits tracked independently.
+    tracker.OnGain(editB);
+    EXPECT(tracker.HasFocusedEdit());
+    EXPECT(tracker.FocusedCount() == 2u);
+
+    // Losing unknown ID is a safe no-op.
+    tracker.OnLoss(editUnknown);
+    EXPECT(tracker.FocusedCount() == 2u);
+
+    // Losing editA keeps editB focused.
+    tracker.OnLoss(editA);
+    EXPECT(tracker.HasFocusedEdit());
+    EXPECT(tracker.FocusedCount() == 1u);
+
+    // Destroying editB while focused clears focus cleanly without dereferencing.
+    tracker.OnDestroy(editB);
+    EXPECT(!tracker.HasFocusedEdit());
+    EXPECT(tracker.FocusedCount() == 0u);
+
+    // Reset clears all tracked instances.
+    tracker.OnGain(editA);
+    tracker.OnGain(editB);
+    EXPECT(tracker.FocusedCount() == 2u);
+    tracker.Reset();
+    EXPECT(!tracker.HasFocusedEdit());
+    EXPECT(tracker.FocusedCount() == 0u);
+
+    // 2. Shared Mission/Modal/CEdit hotkey guard predicate.
+    bw::MissionHotkeyGuardContext ok{};
+    ok.hasActiveMission = true;
+    ok.missionInputAllowed = true;
+    ok.modalUiOpen = false;
+    ok.anyEditFocused = false;
+    EXPECT(bw::ShouldAllowMissionHotkey(ok));
+
+    auto blocked = ok; blocked.hasActiveMission = false; EXPECT(!bw::ShouldAllowMissionHotkey(blocked));
+    blocked = ok; blocked.missionInputAllowed = false; EXPECT(!bw::ShouldAllowMissionHotkey(blocked));
+    blocked = ok; blocked.modalUiOpen = true; EXPECT(!bw::ShouldAllowMissionHotkey(blocked));
+    blocked = ok; blocked.anyEditFocused = true; EXPECT(!bw::ShouldAllowMissionHotkey(blocked));
+
+    // Disabled config guard.
+    bw::Config disabledCfg{};
+    disabledCfg.enabled = false;
+    EXPECT(!bw::InstallInputGuardPatch(disabledCfg));
+}
+
+void TestModernControlsLogic() {
+    // 1. Keymap table VA decoder & cross-check.
+    {
+        const uint8_t getDef[6] = {0xB8u, 0x20u, 0x58u, 0x86u, 0x00u, 0xC3u};
+        const uint8_t loadTbl[6] = {0xBFu, 0x20u, 0x58u, 0x86u, 0x00u, 0x8Bu};
+        const auto decoded = bw::DecodeAndCrossCheckKeymapTableVa(getDef, sizeof(getDef), loadTbl, sizeof(loadTbl));
+        EXPECT(decoded.has_value() && *decoded == 0x00865820u);
+
+        // Mismatch must fail.
+        uint8_t badLoadTbl[6] = {0xBFu, 0x30u, 0x58u, 0x86u, 0x00u, 0x8Bu};
+        EXPECT(!bw::DecodeAndCrossCheckKeymapTableVa(getDef, sizeof(getDef), badLoadTbl, sizeof(badLoadTbl)).has_value());
+
+        // Wrong opcode / null / truncated / zero VA must fail.
+        uint8_t badOp[6] = {0xB9u, 0x20u, 0x58u, 0x86u, 0x00u, 0xC3u};
+        EXPECT(!bw::DecodeAndCrossCheckKeymapTableVa(badOp, sizeof(badOp), loadTbl, sizeof(loadTbl)).has_value());
+        EXPECT(!bw::DecodeAndCrossCheckKeymapTableVa(nullptr, 6, loadTbl, 6).has_value());
+        EXPECT(!bw::DecodeAndCrossCheckKeymapTableVa(getDef, 4, loadTbl, 6).has_value());
+        const uint8_t zeroGetDef[5] = {0xB8u, 0x00u, 0x00u, 0x00u, 0x00u};
+        const uint8_t zeroLoadTbl[5] = {0xBFu, 0x00u, 0x00u, 0x00u, 0x00u};
+        EXPECT(!bw::DecodeAndCrossCheckKeymapTableVa(zeroGetDef, 5, zeroLoadTbl, 5).has_value());
+    }
+
+    // 2. Construct exact 67-entry retail classic default table & validate sentinel checker.
+    const std::array<std::pair<const char*, bw::ActionKeyPair>, bw::kRetailActionKeyCount> kSyntheticSpec{{
+        {"AK_PANLEFT",                 {0x00000067u, 0x67u, 0x24u}},
+        {"AK_PANRIGHT",                {0x00000069u, 0x69u, 0x21u}},
+        {"AK_TRUCKLEFT",               {0x00000064u, 0x64u, 0x25u}},
+        {"AK_TRUCKRIGHT",              {0x00000066u, 0x66u, 0x27u}},
+        {"AK_PEDESTALDOWN",            {0x00000061u, 0x61u, 0x23u}},
+        {"AK_PEDESTALUP",              {0x00000063u, 0x63u, 0x22u}},
+        {"AK_DOLLYIN",                 {0x00000068u, 0x68u, 0x26u}},
+        {"AK_DOLLYOUT",                {0x00000062u, 0x62u, 0x28u}},
+        {"AK_TILTDOWN",                {0x0000006Fu, 0x6Fu, bw::kKeyUnbound}},
+        {"AK_TILTUP",                  {0x0000006Au, 0x6Au, bw::kKeyUnbound}},
+        {"AK_POWUP",                   {0x0000006Du, 0x6Du, bw::kKeyUnbound}},
+        {"AK_POWDOWN",                 {0x0000006Bu, 0x6Bu, bw::kKeyUnbound}},
+        {"AK_FREELOOK",                {0x80000002u, 0x80000002u, 0x12u}},
+        {"AK_CAMERA_DOWN",             {0x80000003u, 0x80000003u, bw::kKeyUnbound}},
+        {"AK_CAMERA_UP",               {0x80000004u, 0x80000004u, bw::kKeyUnbound}},
+        {"AK_FOLLOW_MODE",             {0x00000020u, 0x20u, bw::kKeyUnbound}},
+        {"AK_SELECT",                  {0x80000000u, 0x80000000u, bw::kKeyUnbound}},
+        {"AK_SELECTMODIFIER",          {0x00000011u, 0x11u, bw::kKeyUnbound}},
+        {"AK_GROUP1",                  {0x0000040Au, 0x31u, bw::kKeyUnbound}},
+        {"AK_GROUP2",                  {0x0000040Bu, 0x32u, bw::kKeyUnbound}},
+        {"AK_GROUP3",                  {0x0000040Cu, 0x33u, bw::kKeyUnbound}},
+        {"AK_GROUP4",                  {0x0000040Du, 0x34u, bw::kKeyUnbound}},
+        {"AK_GROUP5",                  {0x0000040Eu, 0x35u, bw::kKeyUnbound}},
+        {"AK_GROUP6",                  {0x0000040Fu, 0x36u, bw::kKeyUnbound}},
+        {"AK_GROUP7",                  {0x00000410u, 0x37u, bw::kKeyUnbound}},
+        {"AK_GROUP8",                  {0x00000411u, 0x38u, bw::kKeyUnbound}},
+        {"AK_GROUP9",                  {0x00000412u, 0x39u, bw::kKeyUnbound}},
+        {"AK_GROUP0",                  {0x00000413u, 0x30u, bw::kKeyUnbound}},
+        {"AK_SELECT_CHAR",             {0x00000407u, 0x43u, bw::kKeyUnbound}},
+        {"AK_SELECT_VEHICLE",          {0x00000408u, 0x56u, bw::kKeyUnbound}},
+        {"AK_SELECT_ALL",              {0x00000409u, 0x42u, bw::kKeyUnbound}},
+        {"AK_SELECT_NEXT",             {0x00000405u, 0x58u, bw::kKeyUnbound}},
+        {"AK_SELECT_PREVIOUS",         {0x00000406u, 0x59u, bw::kKeyUnbound}},
+        {"AK_ESCAPE",                  {0x0000001Bu, 0x1Bu, bw::kKeyUnbound}},
+        {"AK_KEY_HELP",                {0x00000070u, 0x70u, bw::kKeyUnbound}},
+        {"AK_MISSION_GOAL",            {0x00000071u, 0x71u, bw::kKeyUnbound}},
+        {"AK_HELP_INTRODUCTION",       {0x00000072u, 0x72u, bw::kKeyUnbound}},
+        {"AK_HELP_SPECIALSKILLS",      {0x00000073u, 0x73u, bw::kKeyUnbound}},
+        {"AK_HELP_CONTEXTBUTTONS",     {0x00000074u, 0x74u, bw::kKeyUnbound}},
+        {"AK_DIALOG_HISTORY",          {0x00000075u, 0x75u, bw::kKeyUnbound}},
+        {"AK_MP_STATISTIC",            {0x00000076u, 0x76u, bw::kKeyUnbound}},
+        {"AK_SAVE",                    {0x00000424u, 0x77u, bw::kKeyUnbound}},
+        {"AK_LOAD",                    {0x00000425u, 0x78u, bw::kKeyUnbound}},
+        {"AK_SCREENSHOT",              {0x0000007Bu, 0x7Bu, bw::kKeyUnbound}},
+        {"AK_PAUSE",                   {0x00000419u, 0x50u, bw::kKeyUnbound}},
+        {"AK_HINTS",                   {0x0000041Bu, 0x48u, bw::kKeyUnbound}},
+        {"AK_TOGGLE_FORMATION",        {0x0000041Au, 0x4Au, bw::kKeyUnbound}},
+        {"AK_CHAT",                    {0x0000000Du, 0x0Du, bw::kKeyUnbound}},
+        {"AK_CONTEXT",                 {0x80000001u, 0x80000001u, bw::kKeyUnbound}},
+        {"AK_COMMANDOSTACK",           {0x00000010u, 0x10u, bw::kKeyUnbound}},
+        {"AK_THROW",                   {0x000003F1u, 0x09u, bw::kKeyUnbound}},
+        {"AK_STOP",                    {0x000003E8u, 0x53u, bw::kKeyUnbound}},
+        {"AK_LIEDOWN",                 {0x000003E9u, 0x44u, bw::kKeyUnbound}},
+        {"AK_KNEEL",                   {0x000003EAu, 0x46u, bw::kKeyUnbound}},
+        {"AK_STANDUP",                 {0x000003EBu, 0x47u, bw::kKeyUnbound}},
+        {"AK_CHANGEKIMODE_PASSIVE",    {0x000003ECu, 0x51u, bw::kKeyUnbound}},
+        {"AK_CHANGEKIMODE_DEFENSIVE",  {0x000003EDu, 0x57u, bw::kKeyUnbound}},
+        {"AK_CHANGEKIMODE_AGGRESSIVE", {0x000003EEu, 0x45u, bw::kKeyUnbound}},
+        {"AK_ALL_GET_OUT",             {0x000003EFu, 0x4Fu, bw::kKeyUnbound}},
+        {"AK_LOOT",                    {0x000003F0u, 0x4Cu, bw::kKeyUnbound}},
+        {"AK_ATTACK",                  {0x000003F2u, 0x41u, bw::kKeyUnbound}},
+        {"AK_RELOAD",                  {0x000003F3u, 0x52u, bw::kKeyUnbound}},
+        {"AK_MINIMAP_ZOOMIN",          {0x00000426u, 0xDBu, bw::kKeyUnbound}},
+        {"AK_MINIMAP_ZOOMOUT",         {0x00000427u, 0xDDu, bw::kKeyUnbound}},
+        {"AK_MINIMAP_ZOOMMAX",         {0x00000428u, 0xBAu, bw::kKeyUnbound}},
+        {"AK_MINIMAP_ZOOMMIN",         {0x00000429u, 0xBBu, bw::kKeyUnbound}},
+        {"AK_MINIMAP_SENDPING",        {0x0000042Au, 0x4Du, bw::kKeyUnbound}},
+    }};
+
+    std::array<bw::RetailActionKey, bw::kRetailActionKeyCount> retailTable{};
+    std::array<bw::ActionKeyPair, bw::kRetailActionKeyCount> classicDefaults{};
+    for (size_t i = 0; i < bw::kRetailActionKeyCount; ++i) {
+        retailTable[i] = bw::RetailActionKey{
+            kSyntheticSpec[i].second.actionId,
+            kSyntheticSpec[i].first,
+            kSyntheticSpec[i].second.primary,
+            kSyntheticSpec[i].second.secondary
+        };
+        classicDefaults[i] = kSyntheticSpec[i].second;
+    }
+
+    EXPECT(bw::ValidateRetailActionTable(retailTable.data(), retailTable.size()));
+    EXPECT(!bw::ValidateRetailActionTable(retailTable.data(), 66u));
+    auto badTable = retailTable;
+    badTable[50].name = "KEY_BAD";
+    EXPECT(!bw::ValidateRetailActionTable(badTable.data(), badTable.size()));
+
+    const auto modernDefaults = bw::BuildModernPresetDefaults(classicDefaults);
+    size_t classicBound = 0;
+    size_t modernBound = 0;
+    EXPECT(bw::HasZeroKeyConflicts(classicDefaults, &classicBound) && classicBound == 76u);
+    EXPECT(bw::HasZeroKeyConflicts(modernDefaults, &modernBound) && modernBound == 75u);
+
+    auto buildBindingsFromPreset = [](const std::array<bw::ActionKeyPair, bw::kRetailActionKeyCount>& preset) {
+        std::vector<bw::RuntimeBinding> out;
+        for (const auto& entry : preset) {
+            if (entry.primary != bw::kKeyUnbound) {
+                out.push_back(bw::RuntimeBinding{entry.primary, entry.actionId, 1u, {}});
+            }
+            if (entry.secondary != bw::kKeyUnbound) {
+                out.push_back(bw::RuntimeBinding{entry.secondary, entry.actionId, 0u, {}});
+            }
+        }
+        return out;
+    };
+
+    // Exact replica of retail FillDefaults keymap loop (0x6C6CC3..0x6C6FBC).
+    auto simulateRetailFillDefaults = [](std::vector<bw::RuntimeBinding>& bindings,
+                                         const std::array<bw::ActionKeyPair, bw::kRetailActionKeyCount>& table) {
+        for (const auto& entry : table) {
+            size_t count = 0;
+            for (const auto& b : bindings) {
+                if (b.actionId == entry.actionId) ++count;
+            }
+            if (count >= 2u) {
+                continue;
+            }
+            if (entry.primary != bw::kKeyUnbound) {
+                const bool keyUsed = std::any_of(bindings.begin(), bindings.end(), [&](const bw::RuntimeBinding& b) {
+                    return b.key == entry.primary;
+                });
+                if (!keyUsed) {
+                    bindings.push_back(bw::RuntimeBinding{entry.primary, entry.actionId, count == 0u ? 1u : 0u, {}});
+                    ++count;
+                }
+            }
+            if (entry.secondary != bw::kKeyUnbound) {
+                const bool keyUsed = std::any_of(bindings.begin(), bindings.end(), [&](const bw::RuntimeBinding& b) {
+                    return b.key == entry.secondary;
+                });
+                if (!keyUsed) {
+                    bindings.push_back(bw::RuntimeBinding{entry.secondary, entry.actionId, count == 0u ? 1u : 0u, {}});
+                    ++count;
+                }
+            }
+        }
+    };
+
+    auto countActionBinds = [](const std::vector<bw::RuntimeBinding>& bindings, uint32_t actionId) {
+        size_t n = 0;
+        for (const auto& b : bindings) {
+            if (b.actionId == actionId) ++n;
+        }
+        return n;
+    };
+
+    auto findActionKey = [](const std::vector<bw::RuntimeBinding>& bindings, uint32_t actionId, bool wantPrimary) -> uint32_t {
+        for (const auto& b : bindings) {
+            if (b.actionId == actionId && ((b.primary != 0u) == wantPrimary)) {
+                return b.key;
+            }
+        }
+        return bw::kKeyUnbound;
+    };
+
+    // 3. Empty registry (NoOpEmpty) -> FillDefaults populates full modern preset cleanly.
+    {
+        std::vector<bw::RuntimeBinding> vec;
+        bw::RuntimeBinding* begin = nullptr;
+        bw::RuntimeBinding* end = nullptr;
+        const auto res = bw::MigrateRuntimeBindingsInPlace(begin, end, bw::ControlPreset::Modern, classicDefaults, modernDefaults);
+        EXPECT(res.status == bw::KeymapMigrationStatus::NoOpEmpty);
+        EXPECT(!res.needsRetailFill);
+
+        simulateRetailFillDefaults(vec, modernDefaults);
+        EXPECT(vec.size() == 75u);
+        EXPECT(findActionKey(vec, bw::kActionDollyIn, true) == 'W');
+        EXPECT(findActionKey(vec, bw::kActionThrow, true) == VK_TAB);
+        EXPECT(findActionKey(vec, bw::kActionFreelook, true) == bw::kMouseButtonMiddle);
+        EXPECT(findActionKey(vec, bw::kActionFreelook, false) == bw::kKeyUnbound);
+    }
+
+    // 4. Classic -> Modern upgrade + Modern -> Classic reversible rollback with custom bind
+    //    on one of the other 48 actions (AK_RELOAD = F10) AND trailing KEY_* garbage entries.
+    {
+        auto vec = buildBindingsFromPreset(classicDefaults);
+        // Customize AK_RELOAD (one of the 48 untouched actions) to VK_F10 (0x79).
+        for (auto& b : vec) {
+            if (b.actionId == bw::kActionReload) {
+                b.key = VK_F10;
+            }
+        }
+        // Append two trailing non-AK_* KEY_* garbage entries (simulating vanilla's 106-iteration loop).
+        vec.push_back(bw::RuntimeBinding{0x00000099u, 0x00010001u, 1u, {}});
+        vec.push_back(bw::RuntimeBinding{0x0000009Au, 0x00010002u, 0u, {}});
+        const size_t initialSize = vec.size(); // 76 + 2 = 78
+
+        // 4a. Upgrade Classic -> Modern in-place (zero allocation).
+        bw::RuntimeBinding* begin = vec.data();
+        bw::RuntimeBinding* end = vec.data() + vec.size();
+        const auto upRes = bw::MigrateRuntimeBindingsInPlace(
+            begin, end, bw::ControlPreset::Modern, classicDefaults, modernDefaults);
+        vec.resize(static_cast<size_t>(end - begin));
+
+        EXPECT(upRes.status == bw::KeymapMigrationStatus::MigratedToModern);
+        EXPECT(!upRes.needsRetailFill);
+        EXPECT(upRes.erasedEntries == 1u);
+        EXPECT(upRes.updatedEntries == 20u);
+        EXPECT(vec.size() == initialSize - 1u);
+
+        // Verify modern keys, Alt freed, Tab preserved, custom AK_RELOAD preserved, trailing KEY_* preserved.
+        EXPECT(findActionKey(vec, bw::kActionDollyIn, true) == 'W');
+        EXPECT(findActionKey(vec, bw::kActionDollyIn, false) == VK_UP);
+        EXPECT(findActionKey(vec, bw::kActionPanLeft, true) == 'Q');
+        EXPECT(findActionKey(vec, bw::kActionPanLeft, false) == VK_NUMPAD7);
+        EXPECT(findActionKey(vec, bw::kActionFreelook, true) == bw::kMouseButtonMiddle);
+        EXPECT(findActionKey(vec, bw::kActionFreelook, false) == bw::kKeyUnbound);
+        EXPECT(countActionBinds(vec, bw::kActionFreelook) == 1u);
+        EXPECT(findActionKey(vec, bw::kActionThrow, true) == VK_TAB);
+        EXPECT(findActionKey(vec, bw::kActionReload, true) == VK_F10);
+        EXPECT(countActionBinds(vec, bw::kActionReload) == 1u);
+        EXPECT(vec[vec.size() - 2u].actionId == 0x00010001u && vec[vec.size() - 2u].key == 0x99u);
+        EXPECT(vec[vec.size() - 1u].actionId == 0x00010002u && vec[vec.size() - 1u].key == 0x9Au);
+
+        // Simulated FillDefaults with masked table must preserve custom AK_RELOAD (no stray 'R').
+        const auto maskedModern = bw::BuildTemporaryFillDefaultsTable(
+            vec.data(), vec.data() + vec.size(), modernDefaults, upRes.needsRetailFill);
+        simulateRetailFillDefaults(vec, maskedModern);
+        EXPECT(countActionBinds(vec, bw::kActionReload) == 1u);
+        EXPECT(findActionKey(vec, bw::kActionReload, true) == VK_F10);
+        EXPECT(countActionBinds(vec, bw::kActionFreelook) == 1u);
+
+        // Idempotent second run on Modern -> AlreadyTarget.
+        begin = vec.data();
+        end = vec.data() + vec.size();
+        const auto idempModern = bw::MigrateRuntimeBindingsInPlace(
+            begin, end, bw::ControlPreset::Modern, classicDefaults, modernDefaults);
+        EXPECT(idempModern.status == bw::KeymapMigrationStatus::AlreadyTarget);
+        EXPECT(!idempModern.needsRetailFill);
+
+        // 4b. Reversible rollback Modern -> Classic in-place + retail FillDefaults restoring Alt.
+        begin = vec.data();
+        end = vec.data() + vec.size();
+        const auto downRes = bw::MigrateRuntimeBindingsInPlace(
+            begin, end, bw::ControlPreset::Classic, classicDefaults, modernDefaults);
+        vec.resize(static_cast<size_t>(end - begin));
+
+        EXPECT(downRes.status == bw::KeymapMigrationStatus::MigratedToClassic);
+        EXPECT(downRes.needsRetailFill);
+        EXPECT(downRes.erasedEntries == 0u);
+        EXPECT(downRes.updatedEntries == 20u);
+        EXPECT(findActionKey(vec, bw::kActionDollyIn, true) == VK_NUMPAD8);
+        EXPECT(findActionKey(vec, bw::kActionDollyIn, false) == VK_UP);
+        EXPECT(findActionKey(vec, bw::kActionPanLeft, true) == VK_NUMPAD7);
+        EXPECT(findActionKey(vec, bw::kActionPanLeft, false) == VK_HOME);
+        EXPECT(findActionKey(vec, bw::kActionAttack, true) == 'A');
+        EXPECT(findActionKey(vec, bw::kActionFreelook, true) == bw::kMouseButtonMiddle);
+        EXPECT(findActionKey(vec, bw::kActionFreelook, false) == bw::kKeyUnbound); // not yet filled
+
+        // Retail FillDefaults with temporary masked table restores AK_FREELOOK secondary Alt (0x12)
+        // while strictly preserving user's custom AK_RELOAD = F10 (no stray 'R')!
+        const auto maskedClassic = bw::BuildTemporaryFillDefaultsTable(
+            vec.data(), vec.data() + vec.size(), classicDefaults, downRes.needsRetailFill);
+        simulateRetailFillDefaults(vec, maskedClassic);
+        EXPECT(countActionBinds(vec, bw::kActionFreelook) == 2u);
+        EXPECT(findActionKey(vec, bw::kActionFreelook, true) == bw::kMouseButtonMiddle);
+        EXPECT(findActionKey(vec, bw::kActionFreelook, false) == bw::kVkAlt);
+        EXPECT(countActionBinds(vec, bw::kActionReload) == 1u);
+        EXPECT(findActionKey(vec, bw::kActionReload, true) == VK_F10);
+
+        // Trailing KEY_* entries stayed intact across the full classic -> modern -> classic round-trip.
+        bool foundGarbage1 = false;
+        bool foundGarbage2 = false;
+        for (const auto& b : vec) {
+            if (b.actionId == 0x00010001u && b.key == 0x99u) foundGarbage1 = true;
+            if (b.actionId == 0x00010002u && b.key == 0x9Au) foundGarbage2 = true;
+        }
+        EXPECT(foundGarbage1 && foundGarbage2);
+
+        // Idempotent second run on Classic -> AlreadyTarget.
+        begin = vec.data();
+        end = vec.data() + vec.size();
+        const auto idempClassic = bw::MigrateRuntimeBindingsInPlace(
+            begin, end, bw::ControlPreset::Classic, classicDefaults, modernDefaults);
+        EXPECT(idempClassic.status == bw::KeymapMigrationStatus::AlreadyTarget);
+        EXPECT(!idempClassic.needsRetailFill);
+    }
+
+    // 5. User customization preservation (remapped action modified -> zero mutations, zero FillDefaults pollution).
+    {
+        auto vec = buildBindingsFromPreset(classicDefaults);
+        for (auto& b : vec) {
+            if (b.actionId == bw::kActionAttack) {
+                b.key = VK_F11;
+            }
+        }
+        const auto snapshot = vec;
+
+        bw::RuntimeBinding* begin = vec.data();
+        bw::RuntimeBinding* end = vec.data() + vec.size();
+        const auto res = bw::MigrateRuntimeBindingsInPlace(
+            begin, end, bw::ControlPreset::Modern, classicDefaults, modernDefaults);
+        EXPECT(res.status == bw::KeymapMigrationStatus::PreservedCustom);
+        EXPECT(!res.needsRetailFill);
+        EXPECT(end == vec.data() + vec.size());
+        EXPECT(std::memcmp(vec.data(), snapshot.data(), vec.size() * sizeof(bw::RuntimeBinding)) == 0);
+
+        // Masked FillDefaults must NOT pollute classic actions with K/,/N/Z/T/U!
+        const auto masked = bw::BuildTemporaryFillDefaultsTable(
+            vec.data(), vec.data() + vec.size(), modernDefaults, res.needsRetailFill);
+        simulateRetailFillDefaults(vec, masked);
+        EXPECT(vec.size() == snapshot.size());
+        EXPECT(countActionBinds(vec, bw::kActionSelectChar) == 1u);
+        EXPECT(findActionKey(vec, bw::kActionSelectChar, true) == 'C');
+    }
+
+    // 6. Key-collision safety guard on the other 48 actions (both directions).
+    {
+        // Classic -> Modern collision: AK_RELOAD bound to 'W' (required by modern AK_DOLLYIN).
+        auto vecClassic = buildBindingsFromPreset(classicDefaults);
+        for (auto& b : vecClassic) {
+            if (b.actionId == bw::kActionReload) {
+                b.key = 'W';
+            }
+        }
+        const auto snapClassic = vecClassic;
+        bw::RuntimeBinding* b1 = vecClassic.data();
+        bw::RuntimeBinding* e1 = vecClassic.data() + vecClassic.size();
+        const auto r1 = bw::MigrateRuntimeBindingsInPlace(
+            b1, e1, bw::ControlPreset::Modern, classicDefaults, modernDefaults);
+        EXPECT(r1.status == bw::KeymapMigrationStatus::PreservedCustom);
+        EXPECT(e1 == vecClassic.data() + vecClassic.size());
+        EXPECT(std::memcmp(vecClassic.data(), snapClassic.data(), vecClassic.size() * sizeof(bw::RuntimeBinding)) == 0);
+
+        // Modern -> Classic collision: AK_RELOAD bound to Alt (0x12, required by classic AK_FREELOOK).
+        auto vecModern = buildBindingsFromPreset(modernDefaults);
+        for (auto& b : vecModern) {
+            if (b.actionId == bw::kActionReload) {
+                b.key = bw::kVkAlt;
+            }
+        }
+        const auto snapModern = vecModern;
+        bw::RuntimeBinding* b2 = vecModern.data();
+        bw::RuntimeBinding* e2 = vecModern.data() + vecModern.size();
+        const auto r2 = bw::MigrateRuntimeBindingsInPlace(
+            b2, e2, bw::ControlPreset::Classic, classicDefaults, modernDefaults);
+        EXPECT(r2.status == bw::KeymapMigrationStatus::PreservedCustom);
+        EXPECT(!r2.needsRetailFill);
+        EXPECT(std::memcmp(vecModern.data(), snapModern.data(), vecModern.size() * sizeof(bw::RuntimeBinding)) == 0);
+    }
+
+    // 7. Disabled config guard.
+    bw::Config disabledCfg{};
+    disabledCfg.enabled = false;
+    EXPECT(!bw::InstallModernControlsPatch(disabledCfg));
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
+
+    // Cross-edition verification: assert the 67-entry retail keymap table at 0x00865820
+    // is byte-identical between RU and EN v1.1.2.178 binaries.
+    const wchar_t* ruPathEnv = _wgetenv(L"BW_SOA_RU_EXE");
+    const wchar_t* enPathEnv = _wgetenv(L"BW_SOA_EN_EXE");
+    if (ruPathEnv && ruPathEnv[0] != L'\0' && enPathEnv && enPathEnv[0] != L'\0') {
+        const auto ruData = bw::LoadPeFileSection(std::filesystem::path(ruPathEnv), ".data");
+        const auto enData = bw::LoadPeFileSection(std::filesystem::path(enPathEnv), ".data");
+        EXPECT(ruData.has_value() && enData.has_value());
+        if (ruData && enData) {
+            const uint64_t ruBase = static_cast<uint64_t>(ruData->imageBase) + static_cast<uint64_t>(ruData->virtualAddress);
+            const uint64_t enBase = static_cast<uint64_t>(enData->imageBase) + static_cast<uint64_t>(enData->virtualAddress);
+            const size_t ruOff = static_cast<size_t>(0x00865820u - ruBase);
+            const size_t enOff = static_cast<size_t>(0x00865820u - enBase);
+            const size_t tblBytes = bw::kRetailActionKeyCount * sizeof(bw::RetailActionKey);
+            EXPECT(ruOff + tblBytes <= ruData->bytes.size());
+            EXPECT(enOff + tblBytes <= enData->bytes.size());
+            if (ruOff + tblBytes <= ruData->bytes.size() && enOff + tblBytes <= enData->bytes.size()) {
+                EXPECT(std::memcmp(ruData->bytes.data() + ruOff, enData->bytes.data() + enOff, tblBytes) == 0);
+            }
+        }
+    }
 }
 
 } // namespace
@@ -8866,6 +9449,8 @@ int main() {
     TestSkipIntroLogic();
     TestMissingSoundsLogic();
     TestCameraLogic();
+    TestInputGuardLogic();
+    TestModernControlsLogic();
     TestActivePauseLogic();
     TestGameStateSinglePlayerGuard();
     TestPathfindingRouterLogic();

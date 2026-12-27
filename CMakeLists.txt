@@ -101,6 +101,8 @@ add_library(bw_hook_core STATIC
     src/hook/bw_build_info.cpp
     src/hook/bw_game_state.h
     src/hook/bw_game_state.cpp
+    src/hook/bw_input_guard.h
+    src/hook/bw_input_guard.cpp
     src/hook/bw_runtime.h
     src/hook/bw_runtime.cpp
     src/hook/patch_live_log.h
@@ -113,6 +115,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_skip_intro.cpp
     src/hook/patch_missing_sounds.h
     src/hook/patch_missing_sounds.cpp
+    src/hook/patch_modern_controls.h
+    src/hook/patch_modern_controls.cpp
     src/hook/patch_camera.h
     src/hook/patch_camera.cpp
     src/hook/patch_active_pause.h
