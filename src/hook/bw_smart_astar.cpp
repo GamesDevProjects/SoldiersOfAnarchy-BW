@@ -256,12 +256,10 @@ bool SmartAStarSolver::Begin(const SmartAStarParams& params, const SmartAStarCal
                 !IsPositiveCost(callbacks_.footprintCost(callbacks_.userData, params_.startX, params_.startY, dir))) {
                 return;
             }
+            // Seed only the primary gear at g=0; ExpandDirectionalNode already evaluates both
+            // forward and reverse first steps with exact gear-change penalties, avoiding redundant
+            // root expansions and keeping chain[i].g == chain[i-1].g + chain[i].edgeCost exact.
             SeedRoot(dir, primaryBackward, initStraight, 0.0f);
-            if (params_.backwardAllowed) {
-                // Seed alternate gear with gear-change awareness so reverse/forward start states
-                // are represented cleanly without making an initial gear switch free.
-                SeedRoot(dir, !primaryBackward, initStraight, effGearChangePenalty_);
-            }
         };
 
         if (seedAllDirs) {

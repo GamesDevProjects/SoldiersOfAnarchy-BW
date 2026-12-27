@@ -3741,6 +3741,82 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                 EXPECT(sliceBindings->nodeSetPushAddr == 0x0067D6D0u);
                 EXPECT(sliceBindings->expandSimpleAddr == 0x00678FC0u);
                 EXPECT(sliceBindings->expandDirectionalAddr == 0x006763F0u);
+
+                // Verify Stage 3 Slice 2 Task 2 (REQ-4): CRouter::BeginSearch (0x6760F0),
+                // AdjustGoal (0x67BD40), SearchInit (0x67A180), RouterFootprintCost (0x678C10),
+                // and MoveCost (0x678D20) decoding & ABI ret-size verification on RU + EN.
+                const auto beginSearchVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kCRouterBeginSearch.pattern);
+                const auto moveCostVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kCRouterMoveCost.pattern);
+                EXPECT(beginSearchVa.has_value() && *beginSearchVa == 0x006760F0u);
+                EXPECT(moveCostVa.has_value() && *moveCostVa == 0x00678D20u);
+
+                if (beginSearchVa && moveCostVa) {
+                    const auto beginBindings = bw::ResolveBeginSearchBindings(
+                        textSec->bytes.data(),
+                        textSec->bytes.size(),
+                        static_cast<uintptr_t>(textBaseVa),
+                        static_cast<uintptr_t>(*beginSearchVa),
+                        static_cast<uintptr_t>(*searchSliceVa),
+                        sliceBindings->expandSimpleAddr,
+                        static_cast<uintptr_t>(*moveCostVa)
+                    );
+                    EXPECT(beginBindings.has_value());
+                    if (beginBindings) {
+                        EXPECT(beginBindings->beginSearchAddr == 0x006760F0u);
+                        EXPECT(beginBindings->adjustGoalAddr == 0x0067BD40u);
+                        EXPECT(beginBindings->searchInitAddr == 0x0067A180u);
+                        EXPECT(beginBindings->searchSliceAddr == 0x006761E0u);
+                        EXPECT(beginBindings->routerFootprintCostAddr == 0x00678C10u);
+                        EXPECT(beginBindings->moveCostAddr == 0x00678D20u);
+
+                        // Negative tampered-buffer checks on a copy of .text around CRouter code.
+                        const uintptr_t regionStartVa = 0x00676000u;
+                        const uintptr_t regionEndVa = 0x0067C100u;
+                        const size_t regionStartOff = static_cast<size_t>(regionStartVa - textBaseVa);
+                        const size_t regionLen = static_cast<size_t>(regionEndVa - regionStartVa);
+                        if (regionStartOff + regionLen <= textSec->bytes.size()) {
+                            std::vector<uint8_t> tampered(
+                                textSec->bytes.begin() + static_cast<ptrdiff_t>(regionStartOff),
+                                textSec->bytes.begin() + static_cast<ptrdiff_t>(regionStartOff + regionLen));
+
+                            // Baseline slice succeeds.
+                            EXPECT(bw::ResolveBeginSearchBindings(
+                                tampered.data(), tampered.size(), regionStartVa,
+                                static_cast<uintptr_t>(*beginSearchVa),
+                                static_cast<uintptr_t>(*searchSliceVa),
+                                sliceBindings->expandSimpleAddr,
+                                static_cast<uintptr_t>(*moveCostVa)).has_value());
+
+                            // Mismatched searchSliceVa cross-check must fail.
+                            EXPECT(!bw::ResolveBeginSearchBindings(
+                                tampered.data(), tampered.size(), regionStartVa,
+                                static_cast<uintptr_t>(*beginSearchVa),
+                                static_cast<uintptr_t>(*searchSliceVa) + 1u,
+                                sliceBindings->expandSimpleAddr,
+                                static_cast<uintptr_t>(*moveCostVa)).has_value());
+
+                            auto checkTamperByte = [&](uintptr_t targetVa) {
+                                const size_t idx = static_cast<size_t>(targetVa - regionStartVa);
+                                const uint8_t saved = tampered[idx];
+                                tampered[idx] = static_cast<uint8_t>(saved ^ 0xFFu);
+                                EXPECT(!bw::ResolveBeginSearchBindings(
+                                    tampered.data(), tampered.size(), regionStartVa,
+                                    static_cast<uintptr_t>(*beginSearchVa),
+                                    static_cast<uintptr_t>(*searchSliceVa),
+                                    sliceBindings->expandSimpleAddr,
+                                    static_cast<uintptr_t>(*moveCostVa)).has_value());
+                                tampered[idx] = saved;
+                            };
+
+                            checkTamperByte(*beginSearchVa + bw::kBeginSearchRetOffset);
+                            checkTamperByte(beginBindings->adjustGoalAddr + bw::kAdjustGoalRetOffset);
+                            checkTamperByte(beginBindings->searchInitAddr + bw::kSearchInitEarlyRetOffset);
+                            checkTamperByte(sliceBindings->expandSimpleAddr + bw::kExpandSimpleFootprintCall1Offset);
+                            checkTamperByte(beginBindings->routerFootprintCostAddr + bw::kRouterFootprintCostRetOffset);
+                            checkTamperByte(*moveCostVa + bw::kMoveCostRetOffset);
+                        }
+                    }
+                }
             }
         }
     }
@@ -5432,6 +5508,568 @@ void TestSmartAStarCore() {
     }
 }
 
+void TestSmartAStarRouterIntegration() {
+    auto writeU8 = [](uint8_t* base, size_t off, uint8_t v) {
+        std::memcpy(base + off, &v, sizeof(v));
+    };
+    auto readU8 = [](const uint8_t* base, size_t off) -> uint8_t {
+        uint8_t v = 0;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+    auto writeI32 = [](uint8_t* base, size_t off, int32_t v) {
+        std::memcpy(base + off, &v, sizeof(v));
+    };
+    auto readI32 = [](const uint8_t* base, size_t off) -> int32_t {
+        int32_t v = 0;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+    auto readU32 = [](const uint8_t* base, size_t off) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+    auto writeF32 = [](uint8_t* base, size_t off, float v) {
+        std::memcpy(base + off, &v, sizeof(v));
+    };
+    auto writePtr = [](uint8_t* base, size_t off, void* v) {
+        std::memcpy(base + off, &v, sizeof(v));
+    };
+    auto readPtr = [](const uint8_t* base, size_t off) -> void* {
+        void* v = nullptr;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+
+    // 1. Negative byte-decoder checks for ResolveBeginSearchBindings.
+    {
+        std::vector<uint8_t> zeros(0x4000u, 0x00u);
+        EXPECT(!bw::ResolveBeginSearchBindings(
+            nullptr, 0x4000u, 0x00676000u, 0x006760F0u, 0x006761E0u, 0x00678FC0u, 0x00678D20u).has_value());
+        EXPECT(!bw::ResolveBeginSearchBindings(
+            zeros.data(), 0u, 0x00676000u, 0x006760F0u, 0x006761E0u, 0x00678FC0u, 0x00678D20u).has_value());
+        EXPECT(!bw::ResolveBeginSearchBindings(
+            zeros.data(), zeros.size(), 0x00676000u, 0x00675000u, 0x006761E0u, 0x00678FC0u, 0x00678D20u).has_value());
+        EXPECT(!bw::ResolveBeginSearchBindings(
+            zeros.data(), zeros.size(), 0x00676000u, 0x006760F0u, 0x006761E0u, 0x00678FC0u, 0x00678D20u).has_value());
+    }
+
+    // 2. Full synthetic CRouter + Job + UnitPath + Unit vtable + 2D grid environment.
+    struct FakeUnit {
+        const uintptr_t* vtable = nullptr;
+        int32_t clearCount = 0;
+        int32_t restoreCount = 0;
+        bool footprintCleared = false;
+    };
+
+    struct FakeUnitPath {
+        FakeUnit* owner = nullptr;
+    };
+
+    struct RouterInstance {
+        alignas(16) uint8_t router[0x200]{};
+        alignas(16) uint8_t job[0xD4]{};
+        FakeUnit unit{};
+        FakeUnitPath unitPath{};
+    };
+
+    struct RouterTestWorld {
+        int32_t width = 20;
+        int32_t height = 20;
+        std::vector<uint8_t> blocked;
+        int32_t adjustGoalCalls = 0;
+        bool adjustGoalSawClearedFootprint = false;
+        int32_t adjustGoalShiftDx = 0;
+        int32_t adjustGoalShiftDy = 0;
+        int32_t footprintCostCalls = 0;
+        int32_t moveCostCalls = 0;
+        bool allFootprintCallsSawClearedUnit = true;
+        bool allMoveCallsSawClearedUnit = true;
+        int32_t origBeginSearchCalls = 0;
+        int32_t origSearchSliceCalls = 0;
+        int32_t lastOrigMaxExp = 0;
+        uint8_t lastOrigAdjust = 0;
+        uint8_t lastOrigPartial = 0;
+        int32_t fixedSliceIsEmptyCalls = 0;
+        std::map<void*, RouterInstance*> routerMap;
+
+        RouterTestWorld(int32_t w, int32_t h)
+            : width(w), height(h), blocked(static_cast<size_t>(w * h), 0u) {}
+
+        void SetWall(int32_t x, int32_t y) {
+            if (x >= 0 && y >= 0 && x < width && y < height) {
+                blocked[static_cast<size_t>(y * width + x)] = 1u;
+            }
+        }
+        bool IsBlocked(int32_t x, int32_t y) const noexcept {
+            if (x < 0 || y < 0 || x >= width || y >= height) return true;
+            return blocked[static_cast<size_t>(y * width + x)] != 0u;
+        }
+    };
+
+    static RouterTestWorld* s_world = nullptr;
+
+    struct UnitVtableAdapters {
+        static void __fastcall ClearFootprint(void* self, void* /*edx*/) {
+            auto* u = static_cast<FakeUnit*>(self);
+            ++u->clearCount;
+            u->footprintCleared = true;
+        }
+        static void __fastcall RestoreFootprint(void* self, void* /*edx*/) {
+            auto* u = static_cast<FakeUnit*>(self);
+            ++u->restoreCount;
+            u->footprintCleared = false;
+        }
+    };
+
+    static uintptr_t s_smartUnitVtable[32]{};
+    s_smartUnitVtable[bw::kUnitVtableClearFootprintOffset / sizeof(uintptr_t)] =
+        reinterpret_cast<uintptr_t>(&UnitVtableAdapters::ClearFootprint);
+    s_smartUnitVtable[bw::kUnitVtableRestoreFootprintOffset / sizeof(uintptr_t)] =
+        reinterpret_cast<uintptr_t>(&UnitVtableAdapters::RestoreFootprint);
+
+    struct SmartAdapters {
+        static RouterInstance* Lookup(void* router) {
+            if (!s_world) return nullptr;
+            const auto it = s_world->routerMap.find(router);
+            return (it != s_world->routerMap.end()) ? it->second : nullptr;
+        }
+        static void* __fastcall GetOwner(void* unitPathPtr, void* /*edx*/) {
+            return static_cast<FakeUnitPath*>(unitPathPtr)->owner;
+        }
+        static void __fastcall AdjustGoal(void* router, void* /*edx*/, void* /*job*/, int32_t* gx, int32_t* gy) {
+            ++s_world->adjustGoalCalls;
+            if (auto* inst = Lookup(router)) {
+                if (inst->unit.footprintCleared) {
+                    s_world->adjustGoalSawClearedFootprint = true;
+                }
+            }
+            if (gx) *gx += s_world->adjustGoalShiftDx;
+            if (gy) *gy += s_world->adjustGoalShiftDy;
+        }
+        static float __fastcall RouterFootprintCost(void* router, void* /*edx*/, int32_t x, int32_t y, int32_t /*dir*/) {
+            ++s_world->footprintCostCalls;
+            if (auto* inst = Lookup(router)) {
+                if (inst->unitPath.owner && !inst->unit.footprintCleared) {
+                    s_world->allFootprintCallsSawClearedUnit = false;
+                }
+            }
+            return s_world->IsBlocked(x, y) ? 0.0f : 1.0f;
+        }
+        static float __fastcall MoveCost(
+            void* router,
+            void* /*edx*/,
+            int32_t fx,
+            int32_t fy,
+            int32_t tx,
+            int32_t ty,
+            int32_t /*facingDir*/
+        ) {
+            ++s_world->moveCostCalls;
+            if (auto* inst = Lookup(router)) {
+                if (inst->unitPath.owner && !inst->unit.footprintCleared) {
+                    s_world->allMoveCallsSawClearedUnit = false;
+                }
+            }
+            if (s_world->IsBlocked(tx, ty)) {
+                return 0.0f;
+            }
+            return (fx != tx && fy != ty) ? 1.41421356f : 1.0f;
+        }
+        static void __fastcall OrigBeginSearch(
+            void* /*router*/,
+            void* /*edx*/,
+            int32_t maxExp,
+            uint8_t adjust,
+            uint8_t partial
+        ) {
+            ++s_world->origBeginSearchCalls;
+            s_world->lastOrigMaxExp = maxExp;
+            s_world->lastOrigAdjust = adjust;
+            s_world->lastOrigPartial = partial;
+        }
+        static void __fastcall OrigSearchSlice(void* /*router*/, void* /*edx*/) {
+            ++s_world->origSearchSliceCalls;
+        }
+        static bool __fastcall DummyIsEmpty(void* /*setPtr*/, void* /*edx*/) {
+            ++s_world->fixedSliceIsEmptyCalls;
+            return true;
+        }
+        static void* __fastcall DummyTop(void* /*setPtr*/, void* /*edx*/) { return nullptr; }
+        static void __fastcall DummyPop(void* /*setPtr*/, void* /*edx*/) {}
+        static void __fastcall DummyPush(void* /*setPtr*/, void* /*edx*/, void* /*node*/) {}
+        static void __fastcall DummyExpand(void* /*router*/, void* /*edx*/, void* /*node*/, int32_t, int32_t) {}
+    };
+
+    bw::SmartAStarHelpers smartHelpers{};
+    smartHelpers.getOwnerUnit = reinterpret_cast<bw::UnitPathGetOwnerFn>(&SmartAdapters::GetOwner);
+    smartHelpers.adjustGoal = reinterpret_cast<bw::CRouterAdjustGoalFn>(&SmartAdapters::AdjustGoal);
+    smartHelpers.routerFootprintCost = reinterpret_cast<bw::CRouterFootprintCostFn>(&SmartAdapters::RouterFootprintCost);
+    smartHelpers.moveCost = reinterpret_cast<bw::CRouterMoveCostFn>(&SmartAdapters::MoveCost);
+    EXPECT(smartHelpers.IsValid());
+
+    bw::SearchSliceHelpers sliceHelpers{};
+    sliceHelpers.getOwnerUnit = reinterpret_cast<bw::UnitPathGetOwnerFn>(&SmartAdapters::GetOwner);
+    sliceHelpers.nodeSetIsEmpty = reinterpret_cast<bw::NodeSetIsEmptyFn>(&SmartAdapters::DummyIsEmpty);
+    sliceHelpers.nodeSetTop = reinterpret_cast<bw::NodeSetTopFn>(&SmartAdapters::DummyTop);
+    sliceHelpers.nodeSetPop = reinterpret_cast<bw::NodeSetPopFn>(&SmartAdapters::DummyPop);
+    sliceHelpers.nodeSetPush = reinterpret_cast<bw::NodeSetPushFn>(&SmartAdapters::DummyPush);
+    sliceHelpers.expandSimple = reinterpret_cast<bw::CRouterExpandFn>(&SmartAdapters::DummyExpand);
+    sliceHelpers.expandDirectional = reinterpret_cast<bw::CRouterExpandFn>(&SmartAdapters::DummyExpand);
+    EXPECT(sliceHelpers.IsValid());
+
+    const auto origBeginFn = reinterpret_cast<bw::CRouterBeginSearchFn>(&SmartAdapters::OrigBeginSearch);
+    const auto origSliceFn = reinterpret_cast<bw::CRouterVoidFn>(&SmartAdapters::OrigSearchSlice);
+
+    auto setupRouter = [&](RouterInstance& inst,
+                           RouterTestWorld& world,
+                           int32_t sx, int32_t sy, int32_t sdir,
+                           int32_t gx, int32_t gy, int32_t gdir,
+                           int32_t turnAfter, int32_t maxTurns, bool allowBackward) {
+        inst = RouterInstance{};
+        inst.unit.vtable = s_smartUnitVtable;
+        inst.unitPath.owner = &inst.unit;
+        writePtr(inst.job, bw::kJobUnitPathOffset, &inst.unitPath);
+        writeI32(inst.job, bw::kJobStartDirOffset, (sdir >= 0) ? sdir : 0);
+        writeI32(inst.job, bw::kJobTurnAfterStepsOffset, turnAfter);
+        writeI32(inst.job, bw::kJobMaxTurnsOffset, maxTurns);
+        writeF32(inst.job, bw::kJobTurnPenaltyOffset, 1.05f);
+        writeU8(inst.job, bw::kJobBackwardAllowedOffset, allowBackward ? 1u : 0u);
+        writeF32(inst.job, bw::kJobBackwardPenaltyOffset, 1.35f);
+        writeF32(inst.job, bw::kJobBackwardChangePenaltyOffset, 1.5f);
+        writeU8(inst.job, bw::kJobAllowDiagWithoutOrthogonalsOffset, 0u);
+
+        writePtr(inst.router, bw::kRouterActiveJobOffset, inst.job);
+        writeU8(inst.router, bw::kRouterActiveFlagOffset, 1u);
+        writeI32(inst.router, bw::kRouterStartXOffset, sx);
+        writeI32(inst.router, bw::kRouterStartYOffset, sy);
+        writeI32(inst.router, bw::kRouterEndXOffset, gx);
+        writeI32(inst.router, bw::kRouterEndYOffset, gy);
+        writeI32(inst.router, bw::kRouterStartDirOffset, sdir);
+        writeI32(inst.router, bw::kRouterEndDirOffset, gdir);
+        writeU8(inst.router, bw::kRouterInitialBackwardOffset, 0u);
+        writeU8(inst.router, bw::kRouterAllowInitialTurnOffset, 1u);
+        writeI32(inst.router, bw::kRouterGridWidthOffset, world.width);
+        writeI32(inst.router, bw::kRouterGridHeightOffset, world.height);
+        world.routerMap[inst.router] = &inst;
+    };
+
+    auto verifyRetailChain = [&](const bw::RetailNode32* tail,
+                                 int32_t expectStartX, int32_t expectStartY,
+                                 int32_t expectEndX, int32_t expectEndY) {
+        EXPECT(tail != nullptr);
+        if (!tail) return;
+
+        std::vector<const bw::RetailNode32*> chain;
+        const bw::RetailNode32* cur = tail;
+        while (cur != nullptr && chain.size() < 4096u) {
+            for (int c = 0; c < 8; ++c) {
+                EXPECT(cur->children[c] == nullptr);
+            }
+            chain.push_back(cur);
+            cur = cur->parent;
+        }
+        EXPECT(cur == nullptr);
+        EXPECT(chain.size() >= 2u);
+        std::reverse(chain.begin(), chain.end());
+
+        EXPECT(bw::UnpackRetailNodeX(chain.front()->key) == expectStartX);
+        EXPECT(bw::UnpackRetailNodeY(chain.front()->key) == expectStartY);
+        EXPECT(bw::UnpackRetailNodeX(chain.back()->key) == expectEndX);
+        EXPECT(bw::UnpackRetailNodeY(chain.back()->key) == expectEndY);
+        EXPECT(std::fabs(chain.front()->g) < 1e-6f);
+        EXPECT(std::fabs(chain.front()->edgeCost) < 1e-6f);
+
+        // Strict invariant: g[i] == g[i-1] + edgeCost[i] for every step in the DLL-owned chain.
+        for (size_t i = 1; i < chain.size(); ++i) {
+            EXPECT(chain[i]->edgeCost > 0.0f);
+            EXPECT(std::isfinite(chain[i]->g));
+            EXPECT(std::fabs((chain[i - 1]->g + chain[i]->edgeCost) - chain[i]->g) < 1e-3f);
+        }
+    };
+
+    bw::PathfindingConfig pfSmart{};
+    pfSmart.enabled = true;
+    pfSmart.smartAStar = true;
+    pfSmart.fixNodeDropBug = true;
+
+    // 2a. Multi-slice FSM directional fine search with AdjustGoal=1 + chain lifetime until next BeginSearch.
+    {
+        RouterTestWorld world(20, 20);
+        for (int32_t y = 2; y <= 14; ++y) {
+            world.SetWall(9, y);
+        }
+        world.SetWall(16, 8); // Original goal is on a wall; AdjustGoal shifts it to (15, 8).
+        world.adjustGoalShiftDx = -1;
+        world.adjustGoalShiftDy = 0;
+        s_world = &world;
+
+        RouterInstance inst{};
+        setupRouter(inst, world, 2, 8, 6, 16, 8, -1, 1, 1, true);
+
+        bw::SmartAStarSessionStore store;
+        // Slice size = 12 forces multi-slice FSM stepping across BeginSearch + SearchSlice.
+        bw::ExecuteSmartAStarBeginSearch(
+            inst.router, 2048, 1u, 0u, pfSmart, true, origBeginFn, smartHelpers, store, 12);
+
+        EXPECT(world.origBeginSearchCalls == 0);
+        EXPECT(world.adjustGoalCalls == 1);
+        EXPECT(!world.adjustGoalSawClearedFootprint); // AdjustGoal manages its own clear/restore!
+        EXPECT(world.footprintCostCalls == 2);        // Goal + start footprint validated.
+        EXPECT(world.allFootprintCallsSawClearedUnit);
+        EXPECT(world.allMoveCallsSawClearedUnit);
+        EXPECT(readI32(inst.router, bw::kRouterEndXOffset) == 15);
+        EXPECT(readI32(inst.router, bw::kRouterEndYOffset) == 8);
+        EXPECT(readI32(inst.router, bw::kRouterIterLimitOffset) == 2048);
+        EXPECT(readU8(inst.router, bw::kRouterPartialAllowedOffset) == 0u);
+        EXPECT(readU32(inst.router, bw::kRouterGoalNodeIdOffset) == bw::PackRetailNodeKey(15, 8, -1));
+        EXPECT(readU8(inst.router, bw::kRouterSearchActiveOffset) == 1u);
+        EXPECT(readU8(inst.router, bw::kRouterSearchSucceededOffset) == 0u);
+        EXPECT(readPtr(inst.router, bw::kRouterCurrentNodeOffset) == nullptr);
+        EXPECT(inst.unit.clearCount == 1 && inst.unit.restoreCount == 1 && !inst.unit.footprintCleared);
+
+        int32_t extraSlices = 0;
+        while (readU8(inst.router, bw::kRouterSearchActiveOffset) != 0u && extraSlices < 300) {
+            bw::ExecuteSmartAStarSearchSlice(
+                inst.router, pfSmart, true, origSliceFn, sliceHelpers, smartHelpers, store, 12);
+            ++extraSlices;
+        }
+        EXPECT(extraSlices >= 2);
+        EXPECT(world.origSearchSliceCalls == 0);
+        EXPECT(readU8(inst.router, bw::kRouterSearchActiveOffset) == 0u);
+        EXPECT(readU8(inst.router, bw::kRouterSearchSucceededOffset) == 1u);
+        EXPECT(readI32(inst.router, bw::kRouterIterCountOffset) > 12);
+        EXPECT(inst.unit.clearCount == 1 + extraSlices);
+        EXPECT(inst.unit.restoreCount == 1 + extraSlices);
+        EXPECT(!inst.unit.footprintCleared);
+        EXPECT(world.allMoveCallsSawClearedUnit);
+        EXPECT(store.Size() == 1u);
+
+        const auto* firstChainTail =
+            static_cast<const bw::RetailNode32*>(readPtr(inst.router, bw::kRouterCurrentNodeOffset));
+        verifyRetailChain(firstChainTail, 2, 8, 15, 8);
+
+        // New BeginSearch on same router replaces the old session cleanly (store size stays 1).
+        writeI32(inst.router, bw::kRouterStartXOffset, 15);
+        writeI32(inst.router, bw::kRouterStartYOffset, 8);
+        writeI32(inst.router, bw::kRouterEndXOffset, 18);
+        writeI32(inst.router, bw::kRouterEndYOffset, 8);
+        bw::ExecuteSmartAStarBeginSearch(
+            inst.router, 512, 0u, 0u, pfSmart, true, origBeginFn, smartHelpers, store, 128);
+        EXPECT(store.Size() == 1u);
+        EXPECT(readU8(inst.router, bw::kRouterSearchActiveOffset) == 0u);
+        EXPECT(readU8(inst.router, bw::kRouterSearchSucceededOffset) == 1u);
+        const auto* secondChainTail =
+            static_cast<const bw::RetailNode32*>(readPtr(inst.router, bw::kRouterCurrentNodeOffset));
+        verifyRetailChain(secondChainTail, 15, 8, 18, 8);
+    }
+
+    // 2b. Synchronous coarse-edge evaluation loop (EvaluateCachedEdge 0x6757C0):
+    //     startDir=-1, goalDir=-1 (allStartDirections), adjustGoal=0, allowPartial=0,
+    //     while (searchActive) SearchSlice(), reading resultNode->g (+0x28).
+    {
+        RouterTestWorld world(20, 20);
+        for (int32_t y = 3; y <= 12; ++y) {
+            world.SetWall(10, y);
+        }
+        s_world = &world;
+
+        RouterInstance inst{};
+        setupRouter(inst, world, 4, 8, -1, 15, 8, -1, 0, 2, true);
+
+        bw::SmartAStarSessionStore store;
+        bw::ExecuteSmartAStarBeginSearch(
+            inst.router, 1024, 0u, 0u, pfSmart, true, origBeginFn, smartHelpers, store, 16);
+        int32_t loopSlices = 0;
+        while (readU8(inst.router, bw::kRouterSearchActiveOffset) != 0u && loopSlices < 100) {
+            bw::ExecuteSmartAStarSearchSlice(
+                inst.router, pfSmart, true, origSliceFn, sliceHelpers, smartHelpers, store, 16);
+            ++loopSlices;
+        }
+        EXPECT(world.adjustGoalCalls == 0);
+        EXPECT(readU8(inst.router, bw::kRouterSearchActiveOffset) == 0u);
+        EXPECT(readU8(inst.router, bw::kRouterSearchSucceededOffset) == 1u);
+        const auto* tail =
+            static_cast<const bw::RetailNode32*>(readPtr(inst.router, bw::kRouterCurrentNodeOffset));
+        EXPECT(tail != nullptr); // Strict invariant: succeeded => (R+0x6C != nullptr)
+        if (tail) {
+            EXPECT(std::isfinite(tail->g) && tail->g > 10.0f);
+            verifyRetailChain(tail, 4, 8, 15, 8);
+        }
+        // Budget verification accounting for up to 8 start-direction roots in allStartDirections.
+        EXPECT(readI32(inst.router, bw::kRouterIterCountOffset) <= 1024);
+
+        // Unreachable coarse edge (full barrier): must fail cleanly with R+0x6C == nullptr & session erased.
+        for (int32_t y = 0; y < world.height; ++y) {
+            world.SetWall(10, y);
+        }
+        bw::ExecuteSmartAStarBeginSearch(
+            inst.router, 1024, 0u, 0u, pfSmart, true, origBeginFn, smartHelpers, store, 64);
+        while (readU8(inst.router, bw::kRouterSearchActiveOffset) != 0u) {
+            bw::ExecuteSmartAStarSearchSlice(
+                inst.router, pfSmart, true, origSliceFn, sliceHelpers, smartHelpers, store, 64);
+        }
+        EXPECT(readU8(inst.router, bw::kRouterSearchSucceededOffset) == 0u);
+        EXPECT(readPtr(inst.router, bw::kRouterCurrentNodeOffset) == nullptr);
+        EXPECT(store.Size() == 0u);
+    }
+
+    // 2c. Partial fallback (allowPartial=1 vs 0) & immediate failure paths (start==goal, blocked fp, null job).
+    {
+        RouterTestWorld world(16, 12);
+        for (int32_t y = 0; y < world.height; ++y) {
+            world.SetWall(8, y);
+        }
+        s_world = &world;
+
+        RouterInstance inst{};
+        setupRouter(inst, world, 2, 6, 6, 13, 6, -1, 0, 4, false); // simple mode
+
+        bw::SmartAStarSessionStore store;
+        // allowPartial=1 on walled-off goal -> succeeds with best-H node at (7, 6) and non-null R+0x6C.
+        bw::ExecuteSmartAStarBeginSearch(
+            inst.router, 512, 0u, 1u, pfSmart, true, origBeginFn, smartHelpers, store, 128);
+        EXPECT(readU8(inst.router, bw::kRouterSearchActiveOffset) == 0u);
+        EXPECT(readU8(inst.router, bw::kRouterSearchSucceededOffset) == 1u);
+        const auto* partialTail =
+            static_cast<const bw::RetailNode32*>(readPtr(inst.router, bw::kRouterCurrentNodeOffset));
+        verifyRetailChain(partialTail, 2, 6, 7, 6);
+        EXPECT(store.Size() == 1u);
+
+        // start == goal -> immediate failure (R+0x144=0, R+0x145=0, R+0x6C=nullptr), zero footprint/move calls.
+        const int32_t fpBefore = world.footprintCostCalls;
+        const int32_t mvBefore = world.moveCostCalls;
+        writeI32(inst.router, bw::kRouterEndXOffset, 2);
+        writeI32(inst.router, bw::kRouterEndYOffset, 6);
+        bw::ExecuteSmartAStarBeginSearch(
+            inst.router, 512, 0u, 1u, pfSmart, true, origBeginFn, smartHelpers, store, 128);
+        EXPECT(readU8(inst.router, bw::kRouterSearchActiveOffset) == 0u);
+        EXPECT(readU8(inst.router, bw::kRouterSearchSucceededOffset) == 0u);
+        EXPECT(readPtr(inst.router, bw::kRouterCurrentNodeOffset) == nullptr);
+        EXPECT(world.footprintCostCalls == fpBefore);
+        EXPECT(world.moveCostCalls == mvBefore);
+        EXPECT(store.Size() == 0u);
+
+        // Blocked goal footprint -> immediate failure, zero MoveCost calls, balanced footprint clear/restore.
+        writeI32(inst.router, bw::kRouterEndXOffset, 8);
+        writeI32(inst.router, bw::kRouterEndYOffset, 6);
+        const int32_t clearsBefore = inst.unit.clearCount;
+        bw::ExecuteSmartAStarBeginSearch(
+            inst.router, 512, 0u, 1u, pfSmart, true, origBeginFn, smartHelpers, store, 128);
+        EXPECT(readU8(inst.router, bw::kRouterSearchActiveOffset) == 0u);
+        EXPECT(readU8(inst.router, bw::kRouterSearchSucceededOffset) == 0u);
+        EXPECT(readPtr(inst.router, bw::kRouterCurrentNodeOffset) == nullptr);
+        EXPECT(world.moveCostCalls == mvBefore);
+        EXPECT(inst.unit.clearCount == clearsBefore + 1 && inst.unit.restoreCount == clearsBefore + 1);
+        EXPECT(!inst.unit.footprintCleared);
+
+        // Blocked start footprint -> immediate failure, zero MoveCost calls, balanced footprint clear/restore.
+        writeI32(inst.router, bw::kRouterStartXOffset, 8);
+        writeI32(inst.router, bw::kRouterStartYOffset, 6);
+        writeI32(inst.router, bw::kRouterEndXOffset, 12);
+        writeI32(inst.router, bw::kRouterEndYOffset, 6);
+        bw::ExecuteSmartAStarBeginSearch(
+            inst.router, 512, 0u, 0u, pfSmart, true, origBeginFn, smartHelpers, store, 128);
+        EXPECT(readU8(inst.router, bw::kRouterSearchActiveOffset) == 0u);
+        EXPECT(readU8(inst.router, bw::kRouterSearchSucceededOffset) == 0u);
+        EXPECT(readPtr(inst.router, bw::kRouterCurrentNodeOffset) == nullptr);
+        EXPECT(world.moveCostCalls == mvBefore);
+        EXPECT(inst.unit.clearCount == inst.unit.restoreCount && !inst.unit.footprintCleared);
+
+        // Null Job* falls back cleanly to vanilla origBeginSearch.
+        writePtr(inst.router, bw::kRouterActiveJobOffset, nullptr);
+        bw::ExecuteSmartAStarBeginSearch(
+            inst.router, 256, 1u, 1u, pfSmart, true, origBeginFn, smartHelpers, store, 128);
+        EXPECT(world.origBeginSearchCalls == 1);
+        EXPECT(world.lastOrigMaxExp == 256 && world.lastOrigAdjust == 1u && world.lastOrigPartial == 1u);
+    }
+
+    // 2d. Strict MP / unknown-network / disabled / SmartAStar=0 fallback + stale session clearing
+    //     + multi-router session isolation & full teardown.
+    {
+        RouterTestWorld world(16, 16);
+        s_world = &world;
+
+        RouterInstance routerA{};
+        RouterInstance routerB{};
+        setupRouter(routerA, world, 1, 1, 6, 12, 12, -1, 0, 4, false);
+        setupRouter(routerB, world, 2, 2, 6, 10, 10, -1, 0, 4, false);
+
+        bw::SmartAStarSessionStore store;
+        // Start routerA in-progress (slice size 4) and routerB completed.
+        bw::ExecuteSmartAStarBeginSearch(
+            routerA.router, 512, 0u, 0u, pfSmart, true, origBeginFn, smartHelpers, store, 4);
+        bw::ExecuteSmartAStarBeginSearch(
+            routerB.router, 512, 0u, 0u, pfSmart, true, origBeginFn, smartHelpers, store, 128);
+        EXPECT(store.Size() == 2u);
+        EXPECT(readU8(routerA.router, bw::kRouterSearchActiveOffset) == 1u);
+        EXPECT(readU8(routerB.router, bw::kRouterSearchSucceededOffset) == 1u);
+
+        // Mid-session MP / unknown network switch on routerA: MUST clear stale session and call vanilla!
+        const int32_t mvSnap = world.moveCostCalls;
+        bw::ExecuteSmartAStarSearchSlice(
+            routerA.router, pfSmart, false, origSliceFn, sliceHelpers, smartHelpers, store, 128);
+        EXPECT(world.origSearchSliceCalls == 1);
+        EXPECT(world.moveCostCalls == mvSnap);
+        EXPECT(store.Find(routerA.router) == nullptr);
+        EXPECT(store.Find(routerB.router) != nullptr); // routerB unaffected!
+        EXPECT(store.Size() == 1u);
+
+        // BeginSearch with isSafeSinglePlayer == false on routerB clears routerB's stale session & calls vanilla!
+        bw::ExecuteSmartAStarBeginSearch(
+            routerB.router, 1024, 1u, 0u, pfSmart, false, origBeginFn, smartHelpers, store, 128);
+        EXPECT(world.origBeginSearchCalls == 1);
+        EXPECT(world.moveCostCalls == mvSnap);
+        EXPECT(store.Size() == 0u);
+
+        // SmartAStar=0 && FixNodeDropBug=1: BeginSearch -> vanilla, SearchSlice -> S3-02 ExecuteFixedSearchSlice!
+        bw::PathfindingConfig pfSliceOnly = pfSmart;
+        pfSliceOnly.smartAStar = false;
+        pfSliceOnly.fixNodeDropBug = true;
+
+        bw::ExecuteSmartAStarBeginSearch(
+            routerA.router, 512, 0u, 0u, pfSliceOnly, true, origBeginFn, smartHelpers, store, 128);
+        EXPECT(world.origBeginSearchCalls == 2);
+
+        const int32_t fixedCallsBefore = world.fixedSliceIsEmptyCalls;
+        bw::ExecuteSmartAStarSearchSlice(
+            routerA.router, pfSliceOnly, true, origSliceFn, sliceHelpers, smartHelpers, store, 128);
+        EXPECT(world.origSearchSliceCalls == 1); // Did NOT call vanilla!
+        EXPECT(world.fixedSliceIsEmptyCalls > fixedCallsBefore); // Ran S3-02 ExecuteFixedSearchSlice!
+
+        // SmartAStar=0 && FixNodeDropBug=0: both bypass cleanly to vanilla.
+        bw::PathfindingConfig pfVanilla = pfSmart;
+        pfVanilla.smartAStar = false;
+        pfVanilla.fixNodeDropBug = false;
+        bw::ExecuteSmartAStarSearchSlice(
+            routerA.router, pfVanilla, true, origSliceFn, sliceHelpers, smartHelpers, store, 128);
+        EXPECT(world.origSearchSliceCalls == 2);
+
+        // Enabled=0: clears stale session and bypasses cleanly to vanilla.
+        bw::ExecuteSmartAStarBeginSearch(
+            routerA.router, 512, 0u, 0u, pfSmart, true, origBeginFn, smartHelpers, store, 128);
+        EXPECT(store.Size() == 1u);
+        bw::PathfindingConfig pfDisabled = pfSmart;
+        pfDisabled.enabled = false;
+        bw::ExecuteSmartAStarBeginSearch(
+            routerA.router, 512, 0u, 0u, pfDisabled, true, origBeginFn, smartHelpers, store, 128);
+        EXPECT(world.origBeginSearchCalls == 3);
+        EXPECT(store.Size() == 0u);
+
+        // Teardown Clear() matches UninstallPathfindingRouterPatch cleanup.
+        bw::ExecuteSmartAStarBeginSearch(
+            routerA.router, 512, 0u, 0u, pfSmart, true, origBeginFn, smartHelpers, store, 128);
+        bw::ExecuteSmartAStarBeginSearch(
+            routerB.router, 512, 0u, 0u, pfSmart, true, origBeginFn, smartHelpers, store, 128);
+        EXPECT(store.Size() == 2u);
+        store.Clear();
+        EXPECT(store.Size() == 0u);
+    }
+
+    s_world = nullptr;
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -5451,6 +6089,7 @@ int main() {
     TestGameStateSinglePlayerGuard();
     TestPathfindingRouterLogic();
     TestSmartAStarCore();
+    TestSmartAStarRouterIntegration();
     TestRenderPassPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();
