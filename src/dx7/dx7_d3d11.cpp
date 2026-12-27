@@ -25,6 +25,34 @@ struct PresentConstantData {
 };
 static_assert(sizeof(PresentConstantData) == 16, "PresentConstantData must be 16-byte aligned");
 
+struct ClearConstantData {
+    float color[4];
+    float depth;
+    float pad[3];
+};
+static_assert(sizeof(ClearConstantData) == 32, "ClearConstantData must be 16-byte aligned");
+
+// Clean-room fullscreen-triangle clear shader for sub-rectangle D3D7 Clear (SM 4.0).
+constexpr const char kClearHlslSource[] = R"HLSL(
+cbuffer ClearCB : register(b0)
+{
+    float4 gClearColor;
+    float  gClearDepth;
+    float3 gClearPad;
+};
+
+float4 ClearVSMain(uint vid : SV_VertexID) : SV_Position
+{
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    return float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, gClearDepth, 1.0f);
+}
+
+float4 ClearPSMain() : SV_Target
+{
+    return gClearColor;
+}
+)HLSL";
+
 // Clean-room fullscreen-triangle present shader compiled via d3dcompiler_47 (SM 4.0).
 constexpr const char kPresentHlslSource[] = R"HLSL(
 cbuffer PresentCB : register(b0)
@@ -635,10 +663,81 @@ bool D3D11Backend::CreatePresentPipeline() {
         return false;
     }
 
+    // Sub-rect clear shader & state objects (base D3D11.0).
+    ID3DBlob* clearVsBlob = nullptr;
+    ID3DBlob* clearPsBlob = nullptr;
+    if (!CompileShaderBlob(kClearHlslSource, "bw_dx7_clear.hlsl", "ClearVSMain", "vs_4_0", &clearVsBlob)) {
+        return false;
+    }
+    if (!CompileShaderBlob(kClearHlslSource, "bw_dx7_clear.hlsl", "ClearPSMain", "ps_4_0", &clearPsBlob)) {
+        SafeRelease(clearVsBlob);
+        return false;
+    }
+
+    hr = device_->CreateVertexShader(
+        clearVsBlob->GetBufferPointer(),
+        clearVsBlob->GetBufferSize(),
+        nullptr,
+        &clearVs_
+    );
+    SafeRelease(clearVsBlob);
+    if (FAILED(hr) || !clearVs_) {
+        SafeRelease(clearPsBlob);
+        BW_LOG_ERROR("CreateVertexShader(clear) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(
+        clearPsBlob->GetBufferPointer(),
+        clearPsBlob->GetBufferSize(),
+        nullptr,
+        &clearPs_
+    );
+    SafeRelease(clearPsBlob);
+    if (FAILED(hr) || !clearPs_) {
+        BW_LOG_ERROR("CreatePixelShader(clear) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_BUFFER_DESC clearCbDesc{};
+    clearCbDesc.ByteWidth = sizeof(ClearConstantData);
+    clearCbDesc.Usage = D3D11_USAGE_DEFAULT;
+    clearCbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    hr = device_->CreateBuffer(&clearCbDesc, nullptr, &clearCb_);
+    if (FAILED(hr) || !clearCb_) {
+        BW_LOG_ERROR("CreateBuffer(ClearCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_BLEND_DESC noColorBsDesc{};
+    noColorBsDesc.RenderTarget[0].BlendEnable = FALSE;
+    noColorBsDesc.RenderTarget[0].RenderTargetWriteMask = 0u;
+    hr = device_->CreateBlendState(&noColorBsDesc, &clearNoColorBs_);
+    if (FAILED(hr) || !clearNoColorBs_) {
+        BW_LOG_ERROR("CreateBlendState(clearNoColor) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_DEPTH_STENCIL_DESC clearDepthDssDesc{};
+    clearDepthDssDesc.DepthEnable = TRUE;
+    clearDepthDssDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    clearDepthDssDesc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    clearDepthDssDesc.StencilEnable = FALSE;
+    hr = device_->CreateDepthStencilState(&clearDepthDssDesc, &clearDepthDss_);
+    if (FAILED(hr) || !clearDepthDss_) {
+        BW_LOG_ERROR("CreateDepthStencilState(clearDepth) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
     return true;
 }
 
 void D3D11Backend::ReleasePresentPipeline() {
+    SafeRelease(clearDepthDss_);
+    SafeRelease(clearNoColorBs_);
+    SafeRelease(clearCb_);
+    SafeRelease(clearPs_);
+    SafeRelease(clearVs_);
     SafeRelease(presentBs_);
     SafeRelease(presentDss_);
     SafeRelease(presentRs_);
@@ -926,10 +1025,132 @@ bool D3D11Backend::DrawFfpPrimitives(
         context_->Draw(vertexCount, 0u);
     }
 
-    // Unbind SRVs immediately so surfaces can safely transition to RTVs without hazards.
+    // Unbind SRVs and RTVs immediately so surfaces can safely transition between SRV and RTV.
+    UnbindPipelineViews();
+    return true;
+}
+
+void D3D11Backend::UnbindPipelineViews() noexcept {
+    if (!context_) {
+        return;
+    }
     ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
     context_->PSSetShaderResources(0u, 2u, nullSrvs);
     context_->OMSetRenderTargets(0u, nullptr, nullptr);
+    context_->VSSetShader(nullptr, nullptr, 0u);
+    context_->PSSetShader(nullptr, nullptr, 0u);
+    context_->IASetInputLayout(nullptr);
+}
+
+bool D3D11Backend::ClearSurfaceRects(
+    ID3D11RenderTargetView* targetRtv,
+    ID3D11DepthStencilView* targetDsv,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    const RECT* rects,
+    uint32_t rectCount,
+    bool clearColor,
+    const float colorRgba[4],
+    bool clearDepth,
+    float clearDepthValue,
+    bool clearStencil,
+    uint8_t clearStencilValue
+) {
+    if (!IsInitialized() || IsDeviceLost() || targetWidth == 0u || targetHeight == 0u) {
+        return false;
+    }
+    if (rectCount == 0u || !rects) {
+        return true;
+    }
+
+    const bool doColor = clearColor && (targetRtv != nullptr);
+    const bool doDepth = clearDepth && (targetDsv != nullptr);
+    bool doStencil = false;
+    if (clearStencil && targetDsv != nullptr) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+        targetDsv->GetDesc(&dsvDesc);
+        doStencil = (dsvDesc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT);
+    }
+
+    if (!doColor && !doDepth && !doStencil) {
+        return true;
+    }
+
+    UnbindPipelineViews();
+
+    const float clampedDepth = std::clamp(clearDepthValue, 0.0f, 1.0f);
+    const bool isFullTarget =
+        (rectCount == 1u) &&
+        (rects[0].left == 0) &&
+        (rects[0].top == 0) &&
+        (static_cast<uint32_t>(rects[0].right) == targetWidth) &&
+        (static_cast<uint32_t>(rects[0].bottom) == targetHeight);
+
+    if (isFullTarget) {
+        if (doColor) {
+            context_->ClearRenderTargetView(targetRtv, colorRgba);
+        }
+        if (doDepth || doStencil) {
+            UINT clearFlags = 0u;
+            if (doDepth) clearFlags |= D3D11_CLEAR_DEPTH;
+            if (doStencil) clearFlags |= D3D11_CLEAR_STENCIL;
+            if (clearFlags != 0u) {
+                context_->ClearDepthStencilView(targetDsv, clearFlags, clampedDepth, clearStencilValue);
+            }
+        }
+        return true;
+    }
+
+    // Sub-rectangle clear via clipped fullscreen triangle per rect on base D3D11.0.
+    if (!clearVs_ || !clearPs_ || !clearCb_ || !clearNoColorBs_ || !clearDepthDss_ ||
+        !presentRs_ || !presentBs_ || !presentDss_) {
+        return false;
+    }
+
+    ClearConstantData cb{};
+    if (colorRgba) {
+        cb.color[0] = colorRgba[0];
+        cb.color[1] = colorRgba[1];
+        cb.color[2] = colorRgba[2];
+        cb.color[3] = colorRgba[3];
+    }
+    cb.depth = clampedDepth;
+    context_->UpdateSubresource(clearCb_, 0u, nullptr, &cb, 0u, 0u);
+
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (doColor) {
+        context_->OMSetRenderTargets(1u, &targetRtv, doDepth ? targetDsv : nullptr);
+    } else {
+        context_->OMSetRenderTargets(0u, nullptr, doDepth ? targetDsv : nullptr);
+    }
+
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(doDepth ? clearDepthDss_ : presentDss_, 0u);
+    context_->OMSetBlendState(doColor ? presentBs_ : clearNoColorBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(clearVs_, nullptr, 0u);
+    context_->VSSetConstantBuffers(0u, 1u, &clearCb_);
+    context_->PSSetShader(doColor ? clearPs_ : nullptr, nullptr, 0u);
+    context_->PSSetConstantBuffers(0u, 1u, &clearCb_);
+
+    for (uint32_t i = 0u; i < rectCount; ++i) {
+        const RECT& r = rects[i];
+        if (r.left >= r.right || r.top >= r.bottom) {
+            continue;
+        }
+        D3D11_VIEWPORT vp{};
+        vp.TopLeftX = static_cast<float>(r.left);
+        vp.TopLeftY = static_cast<float>(r.top);
+        vp.Width = static_cast<float>(r.right - r.left);
+        vp.Height = static_cast<float>(r.bottom - r.top);
+        vp.MinDepth = 0.0f;
+        vp.MaxDepth = 1.0f;
+        context_->RSSetViewports(1u, &vp);
+        context_->Draw(3u, 0u);
+    }
+
+    UnbindPipelineViews();
     return true;
 }
 
@@ -1467,10 +1688,9 @@ bool D3D11Backend::RenderSurfaceToTarget(
 
     context_->Draw(3u, 0u);
 
-    // Immediately unbind SRV and RTV so context never holds stale references to surfaces.
-    ID3D11ShaderResourceView* nullSrv = nullptr;
-    context_->PSSetShaderResources(0u, 1u, &nullSrv);
-    context_->OMSetRenderTargets(0u, nullptr, nullptr);
+    // Immediately unbind SRVs, shaders, and RTV so context never holds stale references
+    // or bindings for subsequent 3D FFP draws.
+    UnbindPipelineViews();
     return true;
 }
 

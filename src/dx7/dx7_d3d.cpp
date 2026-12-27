@@ -2,6 +2,7 @@
 
 #include "common/bw_logger.h"
 #include "dx7/dx7_ddraw.h"
+#include "dx7/dx7_device.h"
 #include "dx7/dx7_formats.h"
 #include "dx7/dx7_guids.h"
 #include "dx7/dx7_surface.h"
@@ -253,8 +254,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3D::CreateDevice(
         return factory(owner_, this, rclsid, targetSurface, lplpD3DDevice);
     }
 
-    BW_LOG_INFO("IDirect3D7::CreateDevice stub invoked (device implementation pending s2-6)");
-    return kDDERR_UNSUPPORTED;
+    return Dx7Direct3DDevice::Create(owner_, rclsid, targetSurface, lplpD3DDevice);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3D::CreateVertexBuffer(

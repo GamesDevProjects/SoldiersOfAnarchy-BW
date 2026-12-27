@@ -1,0 +1,140 @@
+#pragma once
+
+#include "dx7/dx7_abi.h"
+#include "dx7/dx7_shaders.h"
+#include "dx7/dx7_state.h"
+
+#include <atomic>
+#include <cstdint>
+#include <vector>
+
+namespace bw::dx7 {
+
+class Dx7DirectDraw;
+class Dx7Surface;
+
+// Clean-room Direct3D 7 IDirect3DDevice7 implementation executing fixed-function draws,
+// StateBlocks, ProcessVerticesLink world-space terrain draws, and DXATextureRender
+// Strategy 0 RTT switching directly on D3D11Backend.
+class Dx7Direct3DDevice final : public IDirect3DDevice7 {
+public:
+    static HRESULT Create(
+        Dx7DirectDraw* ddraw,
+        REFCLSID rclsid,
+        Dx7Surface* renderTarget,
+        IDirect3DDevice7** outDevice
+    );
+
+    static Dx7Direct3DDevice* FromInterface(IDirect3DDevice7* iface) noexcept;
+    static int64_t GetLiveDeviceCount() noexcept;
+
+    const FfpState& GetLiveState() const noexcept { return liveState_; }
+    Dx7Surface* GetCurrentRenderTargetInternal() const noexcept { return renderTarget_; }
+    bool IsInScene() const noexcept { return inScene_; }
+    uint64_t GetProcessVerticesDrawCount() const noexcept { return processVerticesDraws_; }
+
+    // IUnknown
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
+    ULONG STDMETHODCALLTYPE AddRef() override;
+    ULONG STDMETHODCALLTYPE Release() override;
+
+    // IDirect3DDevice7
+    HRESULT STDMETHODCALLTYPE GetCaps(D3DDEVICEDESC7* lpD3DDevDesc) override;
+    HRESULT STDMETHODCALLTYPE EnumTextureFormats(LPD3DENUMPIXELFORMATSCALLBACK lpd3dEnumPixelProc, LPVOID lpArg) override;
+    HRESULT STDMETHODCALLTYPE BeginScene() override;
+    HRESULT STDMETHODCALLTYPE EndScene() override;
+    HRESULT STDMETHODCALLTYPE GetDirect3D(IDirect3D7** lplpD3D) override;
+    HRESULT STDMETHODCALLTYPE SetRenderTarget(IDirectDrawSurface7* lpNewRenderTarget, DWORD dwFlags) override;
+    HRESULT STDMETHODCALLTYPE GetRenderTarget(IDirectDrawSurface7** lplpRenderTarget) override;
+    HRESULT STDMETHODCALLTYPE Clear(DWORD dwCount, D3DRECT* lpRects, DWORD dwFlags, DWORD dwColor, float dvZ, DWORD dwStencil) override;
+    HRESULT STDMETHODCALLTYPE SetTransform(DWORD dtstTransformStateType, D3DMATRIX* lpD3DMatrix) override;
+    HRESULT STDMETHODCALLTYPE GetTransform(DWORD dtstTransformStateType, D3DMATRIX* lpD3DMatrix) override;
+    HRESULT STDMETHODCALLTYPE SetViewport(D3DVIEWPORT7* lpViewport) override;
+    HRESULT STDMETHODCALLTYPE MultiplyTransform(DWORD dtstTransformStateType, D3DMATRIX* lpD3DMatrix) override;
+    HRESULT STDMETHODCALLTYPE GetViewport(D3DVIEWPORT7* lpViewport) override;
+    HRESULT STDMETHODCALLTYPE SetMaterial(D3DMATERIAL7* lpMaterial) override;
+    HRESULT STDMETHODCALLTYPE GetMaterial(D3DMATERIAL7* lpMaterial) override;
+    HRESULT STDMETHODCALLTYPE SetLight(DWORD dwLightIndex, D3DLIGHT7* lpLight) override;
+    HRESULT STDMETHODCALLTYPE GetLight(DWORD dwLightIndex, D3DLIGHT7* lpLight) override;
+    HRESULT STDMETHODCALLTYPE SetRenderState(DWORD dwRenderStateType, DWORD dwRenderState) override;
+    HRESULT STDMETHODCALLTYPE GetRenderState(DWORD dwRenderStateType, LPDWORD lpdwRenderState) override;
+    HRESULT STDMETHODCALLTYPE BeginStateBlock() override;
+    HRESULT STDMETHODCALLTYPE EndStateBlock(LPDWORD lpdwBlockHandle) override;
+    HRESULT STDMETHODCALLTYPE PreLoad(IDirectDrawSurface7* lpddsTexture) override;
+    HRESULT STDMETHODCALLTYPE DrawPrimitive(DWORD dptPrimitiveType, DWORD dwVertexTypeDesc, LPVOID lpvVertices, DWORD dwVertexCount, DWORD dwFlags) override;
+    HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(DWORD d3dptPrimitiveType, DWORD dwVertexTypeDesc, LPVOID lpvVertices, DWORD dwVertexCount, LPWORD lpwIndices, DWORD dwIndexCount, DWORD dwFlags) override;
+    HRESULT STDMETHODCALLTYPE SetClipStatus(D3DCLIPSTATUS* lpD3DClipStatus) override;
+    HRESULT STDMETHODCALLTYPE GetClipStatus(D3DCLIPSTATUS* lpD3DClipStatus) override;
+    HRESULT STDMETHODCALLTYPE DrawPrimitiveStrided(DWORD dptPrimitiveType, DWORD dwVertexTypeDesc, D3DDRAWPRIMITIVESTRIDEDDATA* lpVertexArray, DWORD dwVertexCount, DWORD dwFlags) override;
+    HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveStrided(DWORD dptPrimitiveType, DWORD dwVertexTypeDesc, D3DDRAWPRIMITIVESTRIDEDDATA* lpVertexArray, DWORD dwVertexCount, LPWORD lpwIndices, DWORD dwIndexCount, DWORD dwFlags) override;
+    HRESULT STDMETHODCALLTYPE DrawPrimitiveVB(DWORD d3dptPrimitiveType, IDirect3DVertexBuffer7* lpd3dVertexBuffer, DWORD dwStartVertex, DWORD dwNumVertices, DWORD dwFlags) override;
+    HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveVB(DWORD d3dptPrimitiveType, IDirect3DVertexBuffer7* lpd3dVertexBuffer, DWORD dwStartVertex, DWORD dwNumVertices, LPWORD lpwIndices, DWORD dwIndexCount, DWORD dwFlags) override;
+    HRESULT STDMETHODCALLTYPE ComputeSphereVisibility(D3DVECTOR* lpCenters, float* lpRadii, DWORD dwNumSpheres, DWORD dwFlags, LPDWORD lpdwReturnValues) override;
+    HRESULT STDMETHODCALLTYPE GetTexture(DWORD dwStage, IDirectDrawSurface7** lplpTexture) override;
+    HRESULT STDMETHODCALLTYPE SetTexture(DWORD dwStage, IDirectDrawSurface7* lpTexture) override;
+    HRESULT STDMETHODCALLTYPE GetTextureStageState(DWORD dwStage, DWORD dwState, LPDWORD lpdwValue) override;
+    HRESULT STDMETHODCALLTYPE SetTextureStageState(DWORD dwStage, DWORD dwState, DWORD dwValue) override;
+    HRESULT STDMETHODCALLTYPE ValidateDevice(LPDWORD lpdwPasses) override;
+    HRESULT STDMETHODCALLTYPE ApplyStateBlock(DWORD dwBlockHandle) override;
+    HRESULT STDMETHODCALLTYPE CaptureStateBlock(DWORD dwBlockHandle) override;
+    HRESULT STDMETHODCALLTYPE DeleteStateBlock(DWORD dwBlockHandle) override;
+    HRESULT STDMETHODCALLTYPE CreateStateBlock(DWORD d3dsbtype, LPDWORD lpdwBlockHandle) override;
+    HRESULT STDMETHODCALLTYPE Load(IDirectDrawSurface7* lpDestTex, LPPOINT lpDestPoint, IDirectDrawSurface7* lpSrcTex, LPRECT lprcSrcRect, DWORD dwFlags) override;
+    HRESULT STDMETHODCALLTYPE LightEnable(DWORD dwLightIndex, BOOL bEnable) override;
+    HRESULT STDMETHODCALLTYPE GetLightEnable(DWORD dwLightIndex, BOOL* pbEnable) override;
+    HRESULT STDMETHODCALLTYPE SetClipPlane(DWORD dwIndex, float* pPlaneEquation) override;
+    HRESULT STDMETHODCALLTYPE GetClipPlane(DWORD dwIndex, float* pPlaneEquation) override;
+    HRESULT STDMETHODCALLTYPE GetInfo(DWORD dwDevInfoID, LPVOID pDevInfoStruct, DWORD dwSize) override;
+
+private:
+    Dx7Direct3DDevice(
+        Dx7DirectDraw* ddraw,
+        REFCLSID rclsid,
+        Dx7Surface* renderTarget,
+        bool hasZBuffer
+    );
+    ~Dx7Direct3DDevice();
+
+    HRESULT SubmitRawDraw(
+        const FfpState& drawState,
+        DWORD dptPrimitiveType,
+        DWORD fvf,
+        const void* rawVertices,
+        DWORD vertexCount,
+        const uint16_t* indices,
+        DWORD indexCount
+    );
+
+    HRESULT SubmitVertexBufferDraw(
+        DWORD dptPrimitiveType,
+        IDirect3DVertexBuffer7* vertexBuffer,
+        DWORD startVertex,
+        DWORD numVertices,
+        const uint16_t* indices,
+        DWORD indexCount
+    );
+
+    std::atomic<LONG> refCount_{1};
+
+    Dx7DirectDraw* ddraw_ = nullptr;      // AddRef'd
+    Dx7Surface* renderTarget_ = nullptr;  // AddRef'd
+    GUID deviceGuid_{};
+
+    bool inScene_ = false;
+    FfpState liveState_{};
+    StateBlockManager stateBlocks_;
+
+    D3DCLIPSTATUS clipStatus_{};
+    float clipPlanes_[6][4]{};
+
+    // Reusable per-draw scratch buffers (render thread only).
+    std::vector<NormalizedFfpVertex> normVertScratch_;
+    std::vector<NormalizedFfpVertex> fanVertScratch_;
+    std::vector<uint16_t> fanIndexScratch_;
+    std::vector<uint8_t> vbSnapScratch_;
+    std::vector<RECT> clearRectScratch_;
+
+    uint64_t processVerticesDraws_ = 0;
+};
+
+} // namespace bw::dx7

@@ -213,6 +213,28 @@ public:
     // Render-thread DSV allocation for depth-stencil (DDSCAPS_ZBUFFER) surfaces.
     ID3D11DepthStencilView* EnsureSurfaceDsv(Dx7Surface* surface);
 
+    // Unbinds PS shader resources (0..1), shaders, and OM render targets to avoid
+    // SRV/RTV hazards and prevent stale bindings between 2D present, Clear, and 3D FFP draws.
+    void UnbindPipelineViews() noexcept;
+
+    // Clears color and/or depth/stencil on the target RTV/DSV over one or more clipped rects.
+    // Uses native ClearRenderTargetView/ClearDepthStencilView when clearing the entire target,
+    // and a clipped fullscreen-triangle quad per sub-rect on base D3D11.0 otherwise.
+    bool ClearSurfaceRects(
+        ID3D11RenderTargetView* targetRtv,
+        ID3D11DepthStencilView* targetDsv,
+        uint32_t targetWidth,
+        uint32_t targetHeight,
+        const RECT* rects,
+        uint32_t rectCount,
+        bool clearColor,
+        const float colorRgba[4],
+        bool clearDepth,
+        float clearDepthValue,
+        bool clearStencil,
+        uint8_t clearStencilValue
+    );
+
     // Renders a source Dx7Surface (lazily synced to GPU SRV) into an arbitrary RTV using the
     // fullscreen-quad HLSL pipeline. Shared by swapchain presentation and headless offscreen tests.
     bool RenderSurfaceToTarget(
@@ -298,6 +320,13 @@ private:
     ID3D11RasterizerState* presentRs_ = nullptr;
     ID3D11DepthStencilState* presentDss_ = nullptr;
     ID3D11BlendState* presentBs_ = nullptr;
+
+    // Sub-rect Clear pipeline objects (base D3D11.0; never touch g_liveGpuResourceCount).
+    ID3D11VertexShader* clearVs_ = nullptr;
+    ID3D11PixelShader* clearPs_ = nullptr;
+    ID3D11Buffer* clearCb_ = nullptr;
+    ID3D11BlendState* clearNoColorBs_ = nullptr;
+    ID3D11DepthStencilState* clearDepthDss_ = nullptr;
 
     // FFP 3D/2D pipeline objects (internal; never touch g_liveGpuResourceCount).
     ID3D11VertexShader* ffpVs_ = nullptr;

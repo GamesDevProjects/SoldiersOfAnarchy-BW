@@ -163,6 +163,8 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_surface.cpp
     src/dx7/dx7_d3d.h
     src/dx7/dx7_d3d.cpp
+    src/dx7/dx7_device.h
+    src/dx7/dx7_device.cpp
     src/dx7/dx7_vb.h
     src/dx7/dx7_vb.cpp
     src/dx7/dx7_ddraw.h

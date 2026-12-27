@@ -1,0 +1,1112 @@
+#include "dx7/dx7_device.h"
+
+#include "common/bw_logger.h"
+#include "dx7/dx7_d3d.h"
+#include "dx7/dx7_d3d11.h"
+#include "dx7/dx7_ddraw.h"
+#include "dx7/dx7_formats.h"
+#include "dx7/dx7_guids.h"
+#include "dx7/dx7_surface.h"
+#include "dx7/dx7_vb.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace bw::dx7 {
+
+namespace {
+
+std::atomic<int64_t> g_liveDeviceCount{0};
+
+struct SurfaceReleaseGuard {
+    Dx7Surface* ptr = nullptr;
+    ~SurfaceReleaseGuard() {
+        if (ptr) {
+            ptr->Release();
+        }
+    }
+    SurfaceReleaseGuard(const SurfaceReleaseGuard&) = delete;
+    SurfaceReleaseGuard& operator=(const SurfaceReleaseGuard&) = delete;
+    explicit SurfaceReleaseGuard(Dx7Surface* p) noexcept : ptr(p) {}
+};
+
+struct VbReleaseGuard {
+    Dx7VertexBuffer* ptr = nullptr;
+    ~VbReleaseGuard() {
+        if (ptr) {
+            ptr->Release();
+        }
+    }
+    VbReleaseGuard(const VbReleaseGuard&) = delete;
+    VbReleaseGuard& operator=(const VbReleaseGuard&) = delete;
+    explicit VbReleaseGuard(Dx7VertexBuffer* p) noexcept : ptr(p) {}
+};
+
+bool ValidateAttachedZBuffer(Dx7Surface* target, Dx7Surface*& outZBuffer) noexcept {
+    outZBuffer = nullptr;
+    if (!target) {
+        return false;
+    }
+    Dx7Surface* zbuf = target->AcquireAttachedZBuffer();
+    if (!zbuf) {
+        return true;
+    }
+    const bool valid =
+        IsDepthFormat(zbuf->GetPixelFormatEnum()) &&
+        (zbuf->GetWidth() == target->GetWidth()) &&
+        (zbuf->GetHeight() == target->GetHeight());
+    if (!valid) {
+        zbuf->Release();
+        return false;
+    }
+    outZBuffer = zbuf;
+    return true;
+}
+
+bool MapPrimitiveTopology(
+    DWORD dptPrimitiveType,
+    D3D11_PRIMITIVE_TOPOLOGY& outTopology,
+    uint32_t& outMinCount,
+    bool& outIsTriangleFan
+) noexcept {
+    outIsTriangleFan = false;
+    switch (dptPrimitiveType) {
+        case kD3DPT_POINTLIST:
+            outTopology = D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
+            outMinCount = 1u;
+            return true;
+        case kD3DPT_LINELIST:
+            outTopology = D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
+            outMinCount = 2u;
+            return true;
+        case kD3DPT_LINESTRIP:
+            outTopology = D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
+            outMinCount = 2u;
+            return true;
+        case kD3DPT_TRIANGLELIST:
+            outTopology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            outMinCount = 3u;
+            return true;
+        case kD3DPT_TRIANGLESTRIP:
+            outTopology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+            outMinCount = 3u;
+            return true;
+        case kD3DPT_TRIANGLEFAN:
+            outTopology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            outMinCount = 3u;
+            outIsTriangleFan = true;
+            return true;
+        default:
+            return false;
+    }
+}
+
+uint32_t TruncatePrimitiveCount(DWORD dptPrimitiveType, uint32_t count) noexcept {
+    if (dptPrimitiveType == kD3DPT_LINELIST) {
+        return count & ~1u;
+    }
+    if (dptPrimitiveType == kD3DPT_TRIANGLELIST) {
+        return (count / 3u) * 3u;
+    }
+    return count;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Lifecycle & Static Helpers
+// ---------------------------------------------------------------------------
+
+int64_t Dx7Direct3DDevice::GetLiveDeviceCount() noexcept {
+    return g_liveDeviceCount.load(std::memory_order_acquire);
+}
+
+Dx7Direct3DDevice* Dx7Direct3DDevice::FromInterface(IDirect3DDevice7* iface) noexcept {
+    if (!iface) {
+        return nullptr;
+    }
+    return dynamic_cast<Dx7Direct3DDevice*>(iface);
+}
+
+HRESULT Dx7Direct3DDevice::Create(
+    Dx7DirectDraw* ddraw,
+    REFCLSID rclsid,
+    Dx7Surface* renderTarget,
+    IDirect3DDevice7** outDevice
+) {
+    if (!outDevice) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    *outDevice = nullptr;
+
+    if (!ddraw || !renderTarget) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    if (IsDepthFormat(renderTarget->GetPixelFormatEnum())) {
+        return kDDERR_INVALIDPIXELFORMAT;
+    }
+
+    Dx7Surface* zbufRaw = nullptr;
+    if (!ValidateAttachedZBuffer(renderTarget, zbufRaw)) {
+        BW_LOG_WARN("IDirect3D7::CreateDevice rejected target with incompatible attached Z-buffer");
+        return kDDERR_INVALIDPARAMS;
+    }
+    SurfaceReleaseGuard zGuard(zbufRaw);
+
+    D3D11Backend* backend = ddraw->EnsureD3D11Backend();
+    if (!backend || backend->IsDeviceLost()) {
+        BW_LOG_ERROR("IDirect3D7::CreateDevice failed: D3D11 backend unavailable");
+        return kD3DERR_INITFAILED;
+    }
+
+    if (!backend->EnsureSurfaceRtv(renderTarget)) {
+        BW_LOG_ERROR("IDirect3D7::CreateDevice failed: could not allocate render target RTV");
+        return kD3DERR_INITFAILED;
+    }
+    if (zGuard.ptr != nullptr && !backend->EnsureSurfaceDsv(zGuard.ptr)) {
+        BW_LOG_ERROR("IDirect3D7::CreateDevice failed: could not allocate Z-buffer DSV");
+        return kD3DERR_INITFAILED;
+    }
+
+    auto* dev = new Dx7Direct3DDevice(ddraw, rclsid, renderTarget, zGuard.ptr != nullptr);
+    *outDevice = dev;
+    BW_LOG_INFO(
+        "IDirect3DDevice7 created: target=%ux%u, hasZ=%d",
+        static_cast<unsigned>(renderTarget->GetWidth()),
+        static_cast<unsigned>(renderTarget->GetHeight()),
+        (zGuard.ptr != nullptr) ? 1 : 0
+    );
+    return kD3D_OK;
+}
+
+Dx7Direct3DDevice::Dx7Direct3DDevice(
+    Dx7DirectDraw* ddraw,
+    REFCLSID rclsid,
+    Dx7Surface* renderTarget,
+    bool hasZBuffer
+)
+    : ddraw_(ddraw),
+      renderTarget_(renderTarget),
+      deviceGuid_(rclsid),
+      liveState_(MakeDefaultFfpState(renderTarget->GetWidth(), renderTarget->GetHeight(), hasZBuffer)) {
+    ddraw_->AddRef();
+    renderTarget_->AddRef();
+    g_liveDeviceCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+Dx7Direct3DDevice::~Dx7Direct3DDevice() {
+    stateBlocks_.Reset();
+    ReleaseLiveTextures(liveState_);
+
+    if (renderTarget_) {
+        renderTarget_->Release();
+        renderTarget_ = nullptr;
+    }
+    if (ddraw_) {
+        ddraw_->Release();
+        ddraw_ = nullptr;
+    }
+    g_liveDeviceCount.fetch_sub(1, std::memory_order_release);
+}
+
+// ---------------------------------------------------------------------------
+// IUnknown
+// ---------------------------------------------------------------------------
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::QueryInterface(REFIID riid, void** ppvObject) {
+    if (!ppvObject) {
+        return E_POINTER;
+    }
+    *ppvObject = nullptr;
+    if (GuidEquals(riid, kIID_IUnknown) || GuidEquals(riid, kIID_IDirect3DDevice7)) {
+        *ppvObject = static_cast<IDirect3DDevice7*>(this);
+        AddRef();
+        return kD3D_OK;
+    }
+    return kDDERR_NOINTERFACE;
+}
+
+ULONG STDMETHODCALLTYPE Dx7Direct3DDevice::AddRef() {
+    return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+}
+
+ULONG STDMETHODCALLTYPE Dx7Direct3DDevice::Release() {
+    const LONG remaining = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (remaining == 0) {
+        delete this;
+    }
+    return static_cast<ULONG>(remaining);
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities, Texture Format Enumeration, Scene & Render Target Management
+// ---------------------------------------------------------------------------
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetCaps(D3DDEVICEDESC7* lpD3DDevDesc) {
+    if (!lpD3DDevDesc) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    FillTnLHalDeviceDesc(*lpD3DDevDesc);
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EnumTextureFormats(
+    LPD3DENUMPIXELFORMATSCALLBACK lpd3dEnumPixelProc,
+    LPVOID lpArg
+) {
+    if (!lpd3dEnumPixelProc) {
+        return kDDERR_INVALIDPARAMS;
+    }
+
+    static constexpr PixelFormat kTextureFormats[] = {
+        PixelFormat::R5G6B5,
+        PixelFormat::X1R5G5B5,
+        PixelFormat::A1R5G5B5,
+        PixelFormat::A4R4G4B4,
+        PixelFormat::X8R8G8B8,
+        PixelFormat::A8R8G8B8,
+    };
+
+    for (PixelFormat fmt : kTextureFormats) {
+        DDPIXELFORMAT pf = MakePixelFormat(fmt);
+        if (lpd3dEnumPixelProc(&pf, lpArg) == kD3DENUMRET_CANCEL) {
+            break;
+        }
+    }
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
+    if (inScene_) {
+        return kD3DERR_INBEGIN;
+    }
+    inScene_ = true;
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
+    if (!inScene_) {
+        return kD3DERR_NOTINBEGIN;
+    }
+    inScene_ = false;
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetDirect3D(IDirect3D7** lplpD3D) {
+    if (!lplpD3D) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    *lplpD3D = nullptr;
+    if (!ddraw_) {
+        return kDDERR_GENERIC;
+    }
+    IDirect3D7* d3d = ddraw_->GetDirect3D7();
+    if (!d3d) {
+        return kDDERR_GENERIC;
+    }
+    d3d->AddRef();
+    *lplpD3D = d3d;
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
+    IDirectDrawSurface7* lpNewRenderTarget,
+    DWORD /*dwFlags*/
+) {
+    if (!lpNewRenderTarget) {
+        return kDDERR_INVALIDPARAMS;
+    }
+
+    Dx7Surface* newRt = Dx7Surface::FromInterface(lpNewRenderTarget);
+    if (!newRt) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    if (IsDepthFormat(newRt->GetPixelFormatEnum())) {
+        return kDDERR_INVALIDPIXELFORMAT;
+    }
+
+    Dx7Surface* zbufRaw = nullptr;
+    if (!ValidateAttachedZBuffer(newRt, zbufRaw)) {
+        BW_LOG_WARN(
+            "IDirect3DDevice7::SetRenderTarget rejected %ux%u target due to mismatched Z-buffer",
+            static_cast<unsigned>(newRt->GetWidth()),
+            static_cast<unsigned>(newRt->GetHeight())
+        );
+        return kDDERR_INVALIDPARAMS;
+    }
+    SurfaceReleaseGuard zGuard(zbufRaw);
+
+    D3D11Backend* backend = ddraw_ ? ddraw_->EnsureD3D11Backend() : nullptr;
+    if (!backend) {
+        return kDDERR_GENERIC;
+    }
+    if (backend->IsDeviceLost()) {
+        return kDDERR_SURFACELOST;
+    }
+
+    // Ensure GPU views exist and unbind active PS SRVs / OM RTVs to prevent D3D11 hazards.
+    if (!backend->EnsureSurfaceRtv(newRt)) {
+        return kDDERR_GENERIC;
+    }
+    if (zGuard.ptr != nullptr && !backend->EnsureSurfaceDsv(zGuard.ptr)) {
+        return kDDERR_GENERIC;
+    }
+    backend->UnbindPipelineViews();
+
+    if (newRt != renderTarget_) {
+        newRt->AddRef();
+        Dx7Surface* oldRt = renderTarget_;
+        renderTarget_ = newRt;
+        if (oldRt) {
+            oldRt->Release();
+        }
+    }
+
+    // Per Direct3D 7 spec, SetRenderTarget resets viewport to the full new target dimensions.
+    liveState_.viewport.dwX = 0u;
+    liveState_.viewport.dwY = 0u;
+    liveState_.viewport.dwWidth = newRt->GetWidth();
+    liveState_.viewport.dwHeight = newRt->GetHeight();
+    liveState_.viewport.dvMinZ = 0.0f;
+    liveState_.viewport.dvMaxZ = 1.0f;
+
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetRenderTarget(IDirectDrawSurface7** lplpRenderTarget) {
+    if (!lplpRenderTarget) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    *lplpRenderTarget = renderTarget_;
+    if (renderTarget_) {
+        renderTarget_->AddRef();
+    }
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Clear(
+    DWORD dwCount,
+    D3DRECT* lpRects,
+    DWORD dwFlags,
+    DWORD dwColor,
+    float dvZ,
+    DWORD dwStencil
+) {
+    if ((dwCount > 0u && !lpRects) || (dwCount == 0u && lpRects != nullptr)) {
+        return kDDERR_INVALIDPARAMS;
+    }
+
+    constexpr DWORD kValidClearFlags = kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER | kD3DCLEAR_STENCIL;
+    if ((dwFlags & ~kValidClearFlags) != 0u || (dwFlags & kValidClearFlags) == 0u) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    if (!renderTarget_ || !ddraw_) {
+        return kDDERR_GENERIC;
+    }
+
+    D3D11Backend* backend = ddraw_->EnsureD3D11Backend();
+    if (!backend) {
+        return kDDERR_GENERIC;
+    }
+    if (backend->IsDeviceLost()) {
+        return kDDERR_SURFACELOST;
+    }
+
+    const bool wantTarget = (dwFlags & kD3DCLEAR_TARGET) != 0u;
+    const bool wantZ = (dwFlags & kD3DCLEAR_ZBUFFER) != 0u;
+    const bool wantStencil = (dwFlags & kD3DCLEAR_STENCIL) != 0u;
+
+    // Ensure RTV first so any dirty CPU pixels are uploaded before partial clear / draw.
+    ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(renderTarget_);
+    if (!rtv) {
+        return kDDERR_GENERIC;
+    }
+
+    Dx7Surface* zbufRaw = nullptr;
+    if (!ValidateAttachedZBuffer(renderTarget_, zbufRaw)) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    SurfaceReleaseGuard zGuard(zbufRaw);
+
+    ID3D11DepthStencilView* dsv = nullptr;
+    if (zGuard.ptr != nullptr) {
+        dsv = backend->EnsureSurfaceDsv(zGuard.ptr);
+        if (!dsv && (wantZ || wantStencil)) {
+            return kDDERR_GENERIC;
+        }
+    } else if ((wantZ || wantStencil) && !wantTarget) {
+        return kDDERR_INVALIDPARAMS;
+    }
+
+    const uint32_t rtW = renderTarget_->GetWidth();
+    const uint32_t rtH = renderTarget_->GetHeight();
+    if (rtW == 0u || rtH == 0u) {
+        return kD3D_OK;
+    }
+
+    // Clamp active viewport to render target bounds.
+    const LONG vpL = std::clamp<LONG>(static_cast<LONG>(liveState_.viewport.dwX), 0, static_cast<LONG>(rtW));
+    const LONG vpT = std::clamp<LONG>(static_cast<LONG>(liveState_.viewport.dwY), 0, static_cast<LONG>(rtH));
+    const LONG vpR = std::clamp<LONG>(
+        static_cast<LONG>(liveState_.viewport.dwX) + static_cast<LONG>(liveState_.viewport.dwWidth),
+        vpL,
+        static_cast<LONG>(rtW)
+    );
+    const LONG vpB = std::clamp<LONG>(
+        static_cast<LONG>(liveState_.viewport.dwY) + static_cast<LONG>(liveState_.viewport.dwHeight),
+        vpT,
+        static_cast<LONG>(rtH)
+    );
+    if (vpL >= vpR || vpT >= vpB) {
+        return kD3D_OK;
+    }
+
+    clearRectScratch_.clear();
+    if (dwCount == 0u) {
+        clearRectScratch_.push_back(RECT{vpL, vpT, vpR, vpB});
+    } else {
+        clearRectScratch_.reserve(dwCount);
+        for (DWORD i = 0u; i < dwCount; ++i) {
+            const LONG l = std::max<LONG>(lpRects[i].x1, vpL);
+            const LONG t = std::max<LONG>(lpRects[i].y1, vpT);
+            const LONG r = std::min<LONG>(lpRects[i].x2, vpR);
+            const LONG b = std::min<LONG>(lpRects[i].y2, vpB);
+            if (l < r && t < b) {
+                clearRectScratch_.push_back(RECT{l, t, r, b});
+            }
+        }
+    }
+
+    if (clearRectScratch_.empty()) {
+        return kD3D_OK;
+    }
+
+    float colorRgba[4]{};
+    UnpackD3DColorRgba(dwColor, colorRgba);
+
+    const bool ok = backend->ClearSurfaceRects(
+        rtv,
+        dsv,
+        rtW,
+        rtH,
+        clearRectScratch_.data(),
+        static_cast<uint32_t>(clearRectScratch_.size()),
+        wantTarget,
+        colorRgba,
+        wantZ && (dsv != nullptr),
+        dvZ,
+        wantStencil && (dsv != nullptr),
+        static_cast<uint8_t>(dwStencil & 0xFFu)
+    );
+    if (!ok) {
+        return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+    }
+
+    if (wantTarget) {
+        renderTarget_->MarkGpuAuthoritative();
+    }
+    return kD3D_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Transforms, Viewport, Material, Lights, Render/Texture States & StateBlocks
+// ---------------------------------------------------------------------------
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetTransform(DWORD dtstTransformStateType, D3DMATRIX* lpD3DMatrix) {
+    if (!lpD3DMatrix) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    return DispatchSetTransform(liveState_, stateBlocks_, dtstTransformStateType, *lpD3DMatrix);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetTransform(DWORD dtstTransformStateType, D3DMATRIX* lpD3DMatrix) {
+    return GetLiveTransform(liveState_, dtstTransformStateType, lpD3DMatrix);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::MultiplyTransform(DWORD dtstTransformStateType, D3DMATRIX* lpD3DMatrix) {
+    if (!lpD3DMatrix) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    return MultiplyLiveTransform(liveState_, dtstTransformStateType, *lpD3DMatrix);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetViewport(D3DVIEWPORT7* lpViewport) {
+    if (!lpViewport) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    return DispatchSetViewport(liveState_, stateBlocks_, *lpViewport);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetViewport(D3DVIEWPORT7* lpViewport) {
+    return GetLiveViewport(liveState_, lpViewport);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetMaterial(D3DMATERIAL7* lpMaterial) {
+    if (!lpMaterial) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    return DispatchSetMaterial(liveState_, stateBlocks_, *lpMaterial);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetMaterial(D3DMATERIAL7* lpMaterial) {
+    return GetLiveMaterial(liveState_, lpMaterial);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetLight(DWORD dwLightIndex, D3DLIGHT7* lpLight) {
+    if (!lpLight) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    return DispatchSetLight(liveState_, stateBlocks_, dwLightIndex, *lpLight);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetLight(DWORD dwLightIndex, D3DLIGHT7* lpLight) {
+    return GetLiveLight(liveState_, dwLightIndex, lpLight);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::LightEnable(DWORD dwLightIndex, BOOL bEnable) {
+    return DispatchSetLightEnable(liveState_, stateBlocks_, dwLightIndex, bEnable);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetLightEnable(DWORD dwLightIndex, BOOL* pbEnable) {
+    return GetLiveLightEnable(liveState_, dwLightIndex, pbEnable);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderState(DWORD dwRenderStateType, DWORD dwRenderState) {
+    return DispatchSetRenderState(liveState_, stateBlocks_, dwRenderStateType, dwRenderState);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetRenderState(DWORD dwRenderStateType, LPDWORD lpdwRenderState) {
+    return GetLiveRenderState(liveState_, dwRenderStateType, lpdwRenderState);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetTexture(DWORD dwStage, IDirectDrawSurface7** lplpTexture) {
+    return GetLiveTexture(liveState_, dwStage, lplpTexture);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetTexture(DWORD dwStage, IDirectDrawSurface7* lpTexture) {
+    return DispatchSetTexture(liveState_, stateBlocks_, dwStage, lpTexture);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetTextureStageState(DWORD dwStage, DWORD dwState, LPDWORD lpdwValue) {
+    return GetLiveTextureStageState(liveState_, dwStage, dwState, lpdwValue);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetTextureStageState(DWORD dwStage, DWORD dwState, DWORD dwValue) {
+    return DispatchSetTextureStageState(liveState_, stateBlocks_, dwStage, dwState, dwValue);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::ValidateDevice(LPDWORD lpdwPasses) {
+    return ValidateFfpDevice(liveState_, lpdwPasses);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginStateBlock() {
+    return stateBlocks_.BeginStateBlock();
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndStateBlock(LPDWORD lpdwBlockHandle) {
+    return stateBlocks_.EndStateBlock(lpdwBlockHandle);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::ApplyStateBlock(DWORD dwBlockHandle) {
+    return stateBlocks_.ApplyStateBlock(dwBlockHandle, liveState_);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::CaptureStateBlock(DWORD dwBlockHandle) {
+    return stateBlocks_.CaptureStateBlock(dwBlockHandle, liveState_);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DeleteStateBlock(DWORD dwBlockHandle) {
+    return stateBlocks_.DeleteStateBlock(dwBlockHandle);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::CreateStateBlock(DWORD d3dsbtype, LPDWORD lpdwBlockHandle) {
+    return stateBlocks_.CreateStateBlock(d3dsbtype, liveState_, lpdwBlockHandle);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::PreLoad(IDirectDrawSurface7* lpddsTexture) {
+    if (!lpddsTexture) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    Dx7Surface* surf = Dx7Surface::FromInterface(lpddsTexture);
+    if (!surf) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    D3D11Backend* backend = ddraw_ ? ddraw_->EnsureD3D11Backend() : nullptr;
+    if (backend && !backend->IsDeviceLost() && !IsDepthFormat(surf->GetPixelFormatEnum())) {
+        backend->SyncSurfaceTexture(surf, false);
+    }
+    return kD3D_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Draw Execution (All 11 FVFs, TRIANGLEFAN Expansion, ProcessVerticesLink)
+// ---------------------------------------------------------------------------
+
+HRESULT Dx7Direct3DDevice::SubmitRawDraw(
+    const FfpState& drawState,
+    DWORD dptPrimitiveType,
+    DWORD fvf,
+    const void* rawVertices,
+    DWORD vertexCount,
+    const uint16_t* indices,
+    DWORD indexCount
+) {
+    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    uint32_t minCount = 0u;
+    bool isTriangleFan = false;
+    if (!MapPrimitiveTopology(dptPrimitiveType, topology, minCount, isTriangleFan)) {
+        return kD3DERR_INVALIDPRIMITIVETYPE;
+    }
+
+    const FvfLayout layout = DescribeFvf(fvf);
+    if (!layout.valid) {
+        return kD3DERR_INVALIDVERTEXTYPE;
+    }
+
+    if (vertexCount == 0u) {
+        return kD3D_OK;
+    }
+    if (!rawVertices) {
+        return kDDERR_INVALIDPARAMS;
+    }
+
+    const bool isIndexed = (indices != nullptr);
+    const uint32_t elemCount = isIndexed ? indexCount : vertexCount;
+    if (elemCount < minCount) {
+        return kD3D_OK;
+    }
+
+    if (!renderTarget_ || !ddraw_) {
+        return kDDERR_GENERIC;
+    }
+    D3D11Backend* backend = ddraw_->EnsureD3D11Backend();
+    if (!backend) {
+        return kDDERR_GENERIC;
+    }
+    if (backend->IsDeviceLost()) {
+        return kDDERR_SURFACELOST;
+    }
+
+    if (!NormalizeFfpVertices(fvf, rawVertices, vertexCount, drawState.viewport, normVertScratch_, 0.5f)) {
+        return kD3DERR_INVALIDVERTEXTYPE;
+    }
+
+    ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(renderTarget_);
+    if (!rtv) {
+        return kDDERR_GENERIC;
+    }
+
+    Dx7Surface* zbufRaw = nullptr;
+    ID3D11DepthStencilView* dsv = nullptr;
+    if (ValidateAttachedZBuffer(renderTarget_, zbufRaw) && zbufRaw != nullptr) {
+        dsv = backend->EnsureSurfaceDsv(zbufRaw);
+    }
+    SurfaceReleaseGuard zGuard(zbufRaw);
+
+    // Sync bound Stage 0 / Stage 1 textures while guarding against SRV/RTV feedback hazard.
+    ID3D11ShaderResourceView* srvs[kMaxTextureStages] = {nullptr, nullptr};
+    for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
+        IDirectDrawSurface7* bound = liveState_.textures[s];
+        if (!bound) {
+            continue;
+        }
+        Dx7Surface* texSurf = Dx7Surface::FromInterface(bound);
+        if (!texSurf || texSurf == renderTarget_ || IsDepthFormat(texSurf->GetPixelFormatEnum())) {
+            continue;
+        }
+        srvs[s] = backend->SyncSurfaceTexture(texSurf, false);
+    }
+
+    const NormalizedFfpVertex* submitVerts = normVertScratch_.data();
+    uint32_t submitVertCount = vertexCount;
+    const uint16_t* submitIndices = indices;
+    uint32_t submitIndexCount = indexCount;
+
+    if (isTriangleFan) {
+        if (isIndexed) {
+            const uint32_t triCount = indexCount - 2u;
+            fanIndexScratch_.resize(static_cast<size_t>(triCount) * 3u);
+            const uint16_t anchor = indices[0];
+            for (uint32_t i = 0u; i < triCount; ++i) {
+                fanIndexScratch_[static_cast<size_t>(i) * 3u + 0u] = anchor;
+                fanIndexScratch_[static_cast<size_t>(i) * 3u + 1u] = indices[i + 1u];
+                fanIndexScratch_[static_cast<size_t>(i) * 3u + 2u] = indices[i + 2u];
+            }
+            submitIndices = fanIndexScratch_.data();
+            submitIndexCount = static_cast<uint32_t>(fanIndexScratch_.size());
+        } else if (vertexCount <= 65536u) {
+            const uint32_t triCount = vertexCount - 2u;
+            fanIndexScratch_.resize(static_cast<size_t>(triCount) * 3u);
+            for (uint32_t i = 0u; i < triCount; ++i) {
+                fanIndexScratch_[static_cast<size_t>(i) * 3u + 0u] = 0u;
+                fanIndexScratch_[static_cast<size_t>(i) * 3u + 1u] = static_cast<uint16_t>(i + 1u);
+                fanIndexScratch_[static_cast<size_t>(i) * 3u + 2u] = static_cast<uint16_t>(i + 2u);
+            }
+            submitIndices = fanIndexScratch_.data();
+            submitIndexCount = static_cast<uint32_t>(fanIndexScratch_.size());
+        } else {
+            const uint32_t triCount = vertexCount - 2u;
+            fanVertScratch_.resize(static_cast<size_t>(triCount) * 3u);
+            for (uint32_t i = 0u; i < triCount; ++i) {
+                fanVertScratch_[static_cast<size_t>(i) * 3u + 0u] = normVertScratch_[0];
+                fanVertScratch_[static_cast<size_t>(i) * 3u + 1u] = normVertScratch_[i + 1u];
+                fanVertScratch_[static_cast<size_t>(i) * 3u + 2u] = normVertScratch_[i + 2u];
+            }
+            submitVerts = fanVertScratch_.data();
+            submitVertCount = static_cast<uint32_t>(fanVertScratch_.size());
+            submitIndices = nullptr;
+            submitIndexCount = 0u;
+        }
+    } else if (isIndexed) {
+        submitIndexCount = TruncatePrimitiveCount(dptPrimitiveType, indexCount);
+        if (submitIndexCount < minCount) {
+            return kD3D_OK;
+        }
+    } else {
+        submitVertCount = TruncatePrimitiveCount(dptPrimitiveType, vertexCount);
+        if (submitVertCount < minCount) {
+            return kD3D_OK;
+        }
+    }
+
+    const bool ok = backend->DrawFfpPrimitives(
+        drawState,
+        fvf,
+        topology,
+        submitVerts,
+        submitVertCount,
+        submitIndices,
+        submitIndexCount,
+        rtv,
+        dsv,
+        srvs[0],
+        srvs[1]
+    );
+    if (!ok) {
+        return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+    }
+
+    renderTarget_->MarkGpuAuthoritative();
+    return kD3D_OK;
+}
+
+HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(
+    DWORD dptPrimitiveType,
+    IDirect3DVertexBuffer7* vertexBuffer,
+    DWORD startVertex,
+    DWORD numVertices,
+    const uint16_t* indices,
+    DWORD indexCount
+) {
+    if (!vertexBuffer) {
+        return kDDERR_INVALIDPARAMS;
+    }
+
+    Dx7VertexBuffer* vb = Dx7VertexBuffer::FromInterface(vertexBuffer);
+    if (!vb) {
+        return kDDERR_INVALIDPARAMS;
+    }
+
+    const DWORD vbTotal = vb->GetNumVertices();
+    if (startVertex > vbTotal || numVertices > (vbTotal - startVertex)) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    if (numVertices == 0u) {
+        return kD3D_OK;
+    }
+
+    // Honor ProcessVerticesLink (Terrain 0x252 -> 0x2C4) by drawing directly from
+    // world-space source vertices with captured matrices while preserving live textures & states.
+    ProcessVerticesLink pvLink{};
+    if (vb->AcquireProcessVerticesLink(pvLink)) {
+        VbReleaseGuard srcGuard(pvLink.srcVb);
+
+        const bool destCovered =
+            (startVertex >= pvLink.destStartIndex) &&
+            (numVertices <= pvLink.vertexCount) &&
+            ((startVertex - pvLink.destStartIndex) <= (pvLink.vertexCount - numVertices));
+
+        if (destCovered && pvLink.srcVb != nullptr) {
+            const DWORD srcOffset = pvLink.srcStartIndex + (startVertex - pvLink.destStartIndex);
+            const DWORD srcTotal = pvLink.srcVb->GetNumVertices();
+            const bool srcCovered =
+                (srcOffset <= srcTotal) &&
+                (numVertices <= (srcTotal - srcOffset));
+
+            if (srcCovered) {
+                uint64_t snapGen = 0u;
+                if (pvLink.srcVb->CopyVerticesSnapshot(vbSnapScratch_, snapGen)) {
+                    const uint32_t srcStride = pvLink.srcVb->GetStride();
+                    const size_t byteOffset = static_cast<size_t>(srcOffset) * srcStride;
+                    const size_t byteSize = static_cast<size_t>(numVertices) * srcStride;
+                    if (byteOffset + byteSize <= vbSnapScratch_.size()) {
+                        // Shallow POD copy of liveState_ (clear raw texture pointers so nothing
+                        // mistakes this temporary copy for an owning COM container).
+                        FfpState drawState = liveState_;
+                        for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
+                            drawState.textures[s] = nullptr;
+                        }
+                        drawState.world = pvLink.world;
+                        drawState.view = pvLink.view;
+                        drawState.projection = pvLink.proj;
+                        if ((pvLink.vertexOp & kD3DVOP_LIGHT) == 0u) {
+                            drawState.renderStates[kD3DRENDERSTATE_LIGHTING] = FALSE;
+                        }
+
+                        ++processVerticesDraws_;
+                        return SubmitRawDraw(
+                            drawState,
+                            dptPrimitiveType,
+                            pvLink.srcVb->GetFvf(),
+                            vbSnapScratch_.data() + byteOffset,
+                            numVertices,
+                            indices,
+                            indexCount
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Standard VB path: draw directly from the vertex buffer's own vertices.
+    uint64_t snapGen = 0u;
+    if (!vb->CopyVerticesSnapshot(vbSnapScratch_, snapGen)) {
+        return kDDERR_GENERIC;
+    }
+
+    const uint32_t stride = vb->GetStride();
+    const size_t byteOffset = static_cast<size_t>(startVertex) * stride;
+    const size_t byteSize = static_cast<size_t>(numVertices) * stride;
+    if (byteOffset + byteSize > vbSnapScratch_.size()) {
+        return kDDERR_INVALIDPARAMS;
+    }
+
+    return SubmitRawDraw(
+        liveState_,
+        dptPrimitiveType,
+        vb->GetFvf(),
+        vbSnapScratch_.data() + byteOffset,
+        numVertices,
+        indices,
+        indexCount
+    );
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawPrimitive(
+    DWORD dptPrimitiveType,
+    DWORD dwVertexTypeDesc,
+    LPVOID lpvVertices,
+    DWORD dwVertexCount,
+    DWORD /*dwFlags*/
+) {
+    if (dwVertexCount > 0u && !lpvVertices) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    return SubmitRawDraw(
+        liveState_,
+        dptPrimitiveType,
+        dwVertexTypeDesc,
+        lpvVertices,
+        dwVertexCount,
+        nullptr,
+        0u
+    );
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawIndexedPrimitive(
+    DWORD d3dptPrimitiveType,
+    DWORD dwVertexTypeDesc,
+    LPVOID lpvVertices,
+    DWORD dwVertexCount,
+    LPWORD lpwIndices,
+    DWORD dwIndexCount,
+    DWORD /*dwFlags*/
+) {
+    if (dwVertexCount == 0u || dwIndexCount == 0u) {
+        D3D11_PRIMITIVE_TOPOLOGY dummyTopo{};
+        uint32_t dummyMin = 0u;
+        bool dummyFan = false;
+        if (!MapPrimitiveTopology(d3dptPrimitiveType, dummyTopo, dummyMin, dummyFan)) {
+            return kD3DERR_INVALIDPRIMITIVETYPE;
+        }
+        if (!DescribeFvf(dwVertexTypeDesc).valid) {
+            return kD3DERR_INVALIDVERTEXTYPE;
+        }
+        return kD3D_OK;
+    }
+    if (!lpvVertices || !lpwIndices) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    return SubmitRawDraw(
+        liveState_,
+        d3dptPrimitiveType,
+        dwVertexTypeDesc,
+        lpvVertices,
+        dwVertexCount,
+        lpwIndices,
+        dwIndexCount
+    );
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawPrimitiveVB(
+    DWORD d3dptPrimitiveType,
+    IDirect3DVertexBuffer7* lpd3dVertexBuffer,
+    DWORD dwStartVertex,
+    DWORD dwNumVertices,
+    DWORD /*dwFlags*/
+) {
+    return SubmitVertexBufferDraw(
+        d3dptPrimitiveType,
+        lpd3dVertexBuffer,
+        dwStartVertex,
+        dwNumVertices,
+        nullptr,
+        0u
+    );
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawIndexedPrimitiveVB(
+    DWORD d3dptPrimitiveType,
+    IDirect3DVertexBuffer7* lpd3dVertexBuffer,
+    DWORD dwStartVertex,
+    DWORD dwNumVertices,
+    LPWORD lpwIndices,
+    DWORD dwIndexCount,
+    DWORD /*dwFlags*/
+) {
+    if (!lpd3dVertexBuffer) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    if (dwIndexCount == 0u) {
+        D3D11_PRIMITIVE_TOPOLOGY dummyTopo{};
+        uint32_t dummyMin = 0u;
+        bool dummyFan = false;
+        if (!MapPrimitiveTopology(d3dptPrimitiveType, dummyTopo, dummyMin, dummyFan)) {
+            return kD3DERR_INVALIDPRIMITIVETYPE;
+        }
+        return kD3D_OK;
+    }
+    if (!lpwIndices) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    return SubmitVertexBufferDraw(
+        d3dptPrimitiveType,
+        lpd3dVertexBuffer,
+        dwStartVertex,
+        dwNumVertices,
+        lpwIndices,
+        dwIndexCount
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Remaining IDirect3DDevice7 Methods (Clip Status/Planes, Load, Unused Strided)
+// ---------------------------------------------------------------------------
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetClipStatus(D3DCLIPSTATUS* lpD3DClipStatus) {
+    if (!lpD3DClipStatus) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    clipStatus_ = *lpD3DClipStatus;
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetClipStatus(D3DCLIPSTATUS* lpD3DClipStatus) {
+    if (!lpD3DClipStatus) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    *lpD3DClipStatus = clipStatus_;
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawPrimitiveStrided(
+    DWORD,
+    DWORD,
+    D3DDRAWPRIMITIVESTRIDEDDATA*,
+    DWORD,
+    DWORD
+) {
+    return kDDERR_UNSUPPORTED;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawIndexedPrimitiveStrided(
+    DWORD,
+    DWORD,
+    D3DDRAWPRIMITIVESTRIDEDDATA*,
+    DWORD,
+    LPWORD,
+    DWORD,
+    DWORD
+) {
+    return kDDERR_UNSUPPORTED;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::ComputeSphereVisibility(
+    D3DVECTOR* lpCenters,
+    float* lpRadii,
+    DWORD dwNumSpheres,
+    DWORD /*dwFlags*/,
+    LPDWORD lpdwReturnValues
+) {
+    if (!lpCenters || !lpRadii || !lpdwReturnValues) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    for (DWORD i = 0u; i < dwNumSpheres; ++i) {
+        lpdwReturnValues[i] = 0u;
+    }
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Load(
+    IDirectDrawSurface7* lpDestTex,
+    LPPOINT lpDestPoint,
+    IDirectDrawSurface7* lpSrcTex,
+    LPRECT lprcSrcRect,
+    DWORD /*dwFlags*/
+) {
+    if (!lpDestTex || !lpSrcTex) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    Dx7Surface* dstSurf = Dx7Surface::FromInterface(lpDestTex);
+    Dx7Surface* srcSurf = Dx7Surface::FromInterface(lpSrcTex);
+    if (!dstSurf || !srcSurf) {
+        return kDDERR_INVALIDPARAMS;
+    }
+
+    RECT srcRc = lprcSrcRect
+        ? *lprcSrcRect
+        : RECT{0, 0, static_cast<LONG>(srcSurf->GetWidth()), static_cast<LONG>(srcSurf->GetHeight())};
+    const LONG w = srcRc.right - srcRc.left;
+    const LONG h = srcRc.bottom - srcRc.top;
+    if (w <= 0 || h <= 0) {
+        return kDDERR_INVALIDRECT;
+    }
+
+    const LONG dstX = lpDestPoint ? lpDestPoint->x : 0;
+    const LONG dstY = lpDestPoint ? lpDestPoint->y : 0;
+    RECT dstRc{dstX, dstY, dstX + w, dstY + h};
+    return lpDestTex->Blt(&dstRc, lpSrcTex, &srcRc, kDDBLT_WAIT, nullptr);
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetClipPlane(DWORD dwIndex, float* pPlaneEquation) {
+    if (!pPlaneEquation || dwIndex >= 6u) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    std::memcpy(clipPlanes_[dwIndex], pPlaneEquation, sizeof(float) * 4u);
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetClipPlane(DWORD dwIndex, float* pPlaneEquation) {
+    if (!pPlaneEquation || dwIndex >= 6u) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    std::memcpy(pPlaneEquation, clipPlanes_[dwIndex], sizeof(float) * 4u);
+    return kD3D_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetInfo(DWORD, LPVOID, DWORD) {
+    return S_FALSE;
+}
+
+} // namespace bw::dx7
