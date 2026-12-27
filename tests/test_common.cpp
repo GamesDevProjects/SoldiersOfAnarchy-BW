@@ -7,6 +7,7 @@
 #include "hook/bw_design_space.h"
 #include "hook/bw_game_state.h"
 #include "hook/bw_runtime.h"
+#include "hook/bw_smart_astar.h"
 #include "hook/patch_active_pause.h"
 #include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
@@ -34,6 +35,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -4587,6 +4589,849 @@ void TestPathfindingRouterLogic() {
     }
 }
 
+void TestSmartAStarCore() {
+    // 1. RetailNode32 layout, exact offsets, key packing, and retail 8-direction geometry.
+    {
+        EXPECT(sizeof(bw::RetailNode32) == 0x38u);
+        EXPECT(offsetof(bw::RetailNode32, parent) == 0x00u);
+        EXPECT(offsetof(bw::RetailNode32, children) == 0x04u);
+        EXPECT(offsetof(bw::RetailNode32, h) == 0x24u);
+        EXPECT(offsetof(bw::RetailNode32, g) == 0x28u);
+        EXPECT(offsetof(bw::RetailNode32, edgeCost) == 0x2Cu);
+        EXPECT(offsetof(bw::RetailNode32, key) == 0x30u);
+        EXPECT(offsetof(bw::RetailNode32, backward) == 0x34u);
+
+        const int32_t expectedDx[8] = {0, -1, -1, -1, 0, +1, +1, +1};
+        const int32_t expectedDy[8] = {-1, -1, 0, +1, +1, +1, 0, -1};
+        for (int32_t d = 0; d < 8; ++d) {
+            EXPECT(bw::kSmartAStarDirDelta[d].dx == expectedDx[d]);
+            EXPECT(bw::kSmartAStarDirDelta[d].dy == expectedDy[d]);
+            const int32_t rev = (d + 4) & 7;
+            EXPECT(bw::kSmartAStarDirDelta[rev].dx == -expectedDx[d]);
+            EXPECT(bw::kSmartAStarDirDelta[rev].dy == -expectedDy[d]);
+        }
+
+        EXPECT(bw::SmartAStarDirStepDiff(0, 0) == 0);
+        EXPECT(bw::SmartAStarDirStepDiff(0, 7) == 1);
+        EXPECT(bw::SmartAStarDirStepDiff(7, 0) == 1);
+        EXPECT(bw::SmartAStarDirStepDiff(1, 6) == 3);
+        EXPECT(bw::SmartAStarDirStepDiff(2, 6) == 4);
+
+        const uint32_t packed = bw::PackRetailNodeKey(1234, 5678, 5);
+        EXPECT(bw::UnpackRetailNodeX(packed) == 1234);
+        EXPECT(bw::UnpackRetailNodeY(packed) == 5678);
+        EXPECT(bw::UnpackRetailNodeDir(packed) == 5);
+        EXPECT((packed & 0x80000000u) == 0u);
+
+        const uint64_t kFwd0 = bw::PackSmartStateKey(10, 20, 3, false, 0);
+        const uint64_t kRev0 = bw::PackSmartStateKey(10, 20, 3, true, 0);
+        const uint64_t kFwd1 = bw::PackSmartStateKey(10, 20, 3, false, 1);
+        EXPECT(kFwd0 != kRev0);
+        EXPECT(kFwd0 != kFwd1);
+        EXPECT(kRev0 != kFwd1);
+
+        bw::SmartAStarParams pSimple{};
+        pSimple.turnAfterSteps = 0;
+        pSimple.maxTurns = 4;
+        EXPECT(bw::IsSmartAStarSimpleMode(pSimple));
+        pSimple.maxTurns = 3;
+        EXPECT(!bw::IsSmartAStarSimpleMode(pSimple));
+        pSimple.maxTurns = 4;
+        pSimple.turnAfterSteps = 1;
+        EXPECT(!bw::IsSmartAStarSimpleMode(pSimple));
+    }
+
+    struct SyntheticGrid {
+        int32_t width = 0;
+        int32_t height = 0;
+        std::vector<uint8_t> blocked;
+        std::vector<float> cellCost;
+        std::map<std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t>, float> edgeOverrides;
+
+        SyntheticGrid(int32_t w, int32_t h)
+            : width(w), height(h),
+              blocked(static_cast<size_t>(w * h), 0u),
+              cellCost(static_cast<size_t>(w * h), 1.0f) {}
+
+        bool InBounds(int32_t x, int32_t y) const noexcept {
+            return x >= 0 && y >= 0 && x < width && y < height;
+        }
+        void SetWall(int32_t x, int32_t y) {
+            if (InBounds(x, y)) {
+                blocked[static_cast<size_t>(y * width + x)] = 1u;
+            }
+        }
+        void ClearWall(int32_t x, int32_t y) {
+            if (InBounds(x, y)) {
+                blocked[static_cast<size_t>(y * width + x)] = 0u;
+            }
+        }
+        void SetCellCost(int32_t x, int32_t y, float mult) {
+            if (InBounds(x, y)) {
+                cellCost[static_cast<size_t>(y * width + x)] = mult;
+            }
+        }
+        bool IsBlocked(int32_t x, int32_t y) const noexcept {
+            if (!InBounds(x, y)) return true;
+            return blocked[static_cast<size_t>(y * width + x)] != 0u;
+        }
+
+        static float MoveCost(void* ud, int32_t fx, int32_t fy, int32_t tx, int32_t ty, int32_t facing) {
+            const auto* g = static_cast<const SyntheticGrid*>(ud);
+            if (!g || g->IsBlocked(tx, ty)) {
+                return -1.0f;
+            }
+            const auto it = g->edgeOverrides.find(std::make_tuple(fx, fy, tx, ty, facing));
+            if (it != g->edgeOverrides.end()) {
+                return it->second;
+            }
+            const int32_t dx = tx - fx;
+            const int32_t dy = ty - fy;
+            const float dist = (dx != 0 && dy != 0) ? 1.41421356f : 1.0f;
+            return dist * g->cellCost[static_cast<size_t>(ty * g->width + tx)];
+        }
+
+        static float FootprintCost(void* ud, int32_t x, int32_t y, int32_t /*dir*/) {
+            const auto* g = static_cast<const SyntheticGrid*>(ud);
+            if (!g || g->IsBlocked(x, y)) {
+                return -1.0f;
+            }
+            return g->cellCost[static_cast<size_t>(y * g->width + x)];
+        }
+
+        bw::SmartAStarCallbacks Callbacks(bool withFootprint = false) {
+            bw::SmartAStarCallbacks cb{};
+            cb.moveCost = &SyntheticGrid::MoveCost;
+            cb.footprintCost = withFootprint ? &SyntheticGrid::FootprintCost : nullptr;
+            cb.userData = this;
+            return cb;
+        }
+    };
+
+    auto verifyChainIntegrity = [&](const bw::SmartAStarSolver& solver,
+                                    const SyntheticGrid& grid,
+                                    bool expectSimple,
+                                    bool enforceDiagGuard) {
+        EXPECT(solver.Succeeded());
+        const auto& chain = solver.ResultChain();
+        EXPECT(!chain.empty());
+        const bw::RetailNode32* tail = solver.ResultNode();
+        EXPECT(tail == &chain.back());
+
+        // Walk linked list backwards from ResultNode() and confirm exact 1:1 correspondence.
+        size_t walked = 0;
+        const bw::RetailNode32* cur = tail;
+        while (cur != nullptr && walked <= chain.size()) {
+            const size_t expectedIdx = chain.size() - 1 - walked;
+            EXPECT(cur == &chain[expectedIdx]);
+            for (int c = 0; c < 8; ++c) {
+                EXPECT(cur->children[c] == nullptr);
+            }
+            cur = cur->parent;
+            ++walked;
+        }
+        EXPECT(walked == chain.size());
+        EXPECT(cur == nullptr);
+
+        // Root invariants.
+        EXPECT(chain[0].parent == nullptr);
+        EXPECT(std::fabs(chain[0].g) < 1e-6f);
+        EXPECT(std::fabs(chain[0].edgeCost) < 1e-6f);
+
+        // Step-by-step geometry, passability, and cost consistency.
+        for (size_t i = 0; i < chain.size(); ++i) {
+            const int32_t x = bw::UnpackRetailNodeX(chain[i].key);
+            const int32_t y = bw::UnpackRetailNodeY(chain[i].key);
+            const int32_t dir = bw::UnpackRetailNodeDir(chain[i].key);
+            EXPECT(!grid.IsBlocked(x, y));
+            if (expectSimple) {
+                EXPECT(dir == 0);
+                EXPECT(chain[i].backward == 0u);
+            }
+            if (i > 0) {
+                const int32_t px = bw::UnpackRetailNodeX(chain[i - 1].key);
+                const int32_t py = bw::UnpackRetailNodeY(chain[i - 1].key);
+                const int32_t dx = x - px;
+                const int32_t dy = y - py;
+                EXPECT(std::abs(dx) <= 1 && std::abs(dy) <= 1 && (dx != 0 || dy != 0));
+                EXPECT(chain[i].edgeCost > 0.0f);
+                EXPECT(std::fabs((chain[i - 1].g + chain[i].edgeCost) - chain[i].g) < 1e-3f);
+                if (enforceDiagGuard && dx != 0 && dy != 0) {
+                    EXPECT(!grid.IsBlocked(px + dx, py));
+                    EXPECT(!grid.IsBlocked(px, py + dy));
+                }
+                if (!expectSimple) {
+                    const int32_t moveDir = chain[i].backward ? ((dir + 4) & 7) : dir;
+                    EXPECT(dx == bw::kSmartAStarDirDelta[moveDir].dx);
+                    EXPECT(dy == bw::kSmartAStarDirDelta[moveDir].dy);
+                }
+            }
+        }
+    };
+
+    // 2. Simple mode: optimal routing around an L-shaped wall + diagonal corner-cutting guard.
+    {
+        SyntheticGrid grid(12, 12);
+        // L-shaped barrier blocking direct path from (1,1) to (9,9).
+        for (int32_t y = 1; y <= 7; ++y) {
+            grid.SetWall(5, y);
+        }
+        for (int32_t x = 1; x <= 5; ++x) {
+            grid.SetWall(x, 7);
+        }
+        // Leave a gap at (0,7) and (5,0) and (5,8).
+
+        bw::SmartAStarParams p{};
+        p.startX = 2;
+        p.startY = 2;
+        p.goalX = 9;
+        p.goalY = 8;
+        p.turnAfterSteps = 0;
+        p.maxTurns = 4;
+        p.allowDiagWithoutOrthogonals = false;
+        p.maxExpansions = 1024;
+        p.gridWidth = grid.width;
+        p.gridHeight = grid.height;
+
+        bw::SmartAStarSolver solver;
+        EXPECT(solver.Begin(p, grid.Callbacks(true)));
+        EXPECT(solver.IsSimpleMode());
+        EXPECT(solver.StepSlice(1024) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(solver, grid, true, true);
+        EXPECT(bw::UnpackRetailNodeX(solver.ResultNode()->key) == 9);
+        EXPECT(bw::UnpackRetailNodeY(solver.ResultNode()->key) == 8);
+        EXPECT(std::fabs(solver.ResultNode()->h) < 1e-5f);
+    }
+
+    // 2b. Diagonal corner-cutting guard (false vs true) in simple mode.
+    {
+        SyntheticGrid grid(7, 7);
+        // Vertical wall at x=3 except a diagonal pinch: wall at (3,0..2) and (3,4..6),
+        // plus wall at (2,3) and (4,3) -> Wait: build a classic diagonal corner squeeze:
+        // Start (2,2), Goal (4,4), walls at (3,2) and (2,3) so (2,2)->(3,3) is a diagonal corner cut!
+        // Block the entire x=3 column except (3,3), and block (2,3) so the ONLY diagonal shortcut
+        // from (2,2) to (3,3) cuts past both (3,2) and (2,3), while an alternate route goes around (3,0).
+        for (int32_t y = 1; y <= 6; ++y) {
+            grid.SetWall(3, y);
+        }
+        grid.ClearWall(3, 3);
+        grid.SetWall(2, 3);
+        grid.SetWall(4, 2);
+
+        bw::SmartAStarParams p{};
+        p.startX = 2;
+        p.startY = 2;
+        p.goalX = 4;
+        p.goalY = 3;
+        p.turnAfterSteps = 0;
+        p.maxTurns = 4;
+        p.maxExpansions = 512;
+        p.gridWidth = grid.width;
+        p.gridHeight = grid.height;
+
+        // With guard enabled (false): cannot squeeze (2,2)->(3,3) past walls (3,2) and (2,3);
+        // must route around y=0!
+        p.allowDiagWithoutOrthogonals = false;
+        bw::SmartAStarSolver guarded;
+        EXPECT(guarded.Begin(p, grid.Callbacks()));
+        EXPECT(guarded.StepSlice(512) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(guarded, grid, true, true);
+        const float guardedCost = guarded.ResultNode()->g;
+
+        // With guard disabled (true): cuts directly (2,2)->(3,3)->(4,3).
+        p.allowDiagWithoutOrthogonals = true;
+        bw::SmartAStarSolver unguarded;
+        EXPECT(unguarded.Begin(p, grid.Callbacks()));
+        EXPECT(unguarded.StepSlice(512) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(unguarded, grid, true, false);
+        const float unguardedCost = unguarded.ResultNode()->g;
+
+        EXPECT(unguardedCost < 2.5f); // 1.414 + 1.0 = 2.414
+        EXPECT(guardedCost > unguardedCost + 2.0f);
+    }
+
+    // 3. Directional mode: optimal forward routing + diagonal corner guard.
+    {
+        SyntheticGrid grid(16, 16);
+        for (int32_t y = 2; y <= 10; ++y) {
+            grid.SetWall(7, y);
+        }
+        bw::SmartAStarParams p{};
+        p.startX = 2;
+        p.startY = 6;
+        p.startDir = 6; // East
+        p.goalX = 12;
+        p.goalY = 6;
+        p.goalDir = -1;
+        p.turnAfterSteps = 1;
+        p.maxTurns = 1;
+        p.turnPenalty = 1.05f;
+        p.backwardAllowed = false;
+        p.allowDiagWithoutOrthogonals = false;
+        p.allowInitialTurn = true;
+        p.maxExpansions = 2048;
+        p.gridWidth = grid.width;
+        p.gridHeight = grid.height;
+
+        bw::SmartAStarSolver solver;
+        EXPECT(solver.Begin(p, grid.Callbacks(true)));
+        EXPECT(!solver.IsSimpleMode());
+        EXPECT(solver.StepSlice(2048) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(solver, grid, false, true);
+        EXPECT(bw::UnpackRetailNodeX(solver.ResultNode()->key) == 12);
+        EXPECT(bw::UnpackRetailNodeY(solver.ResultNode()->key) == 6);
+        for (const auto& node : solver.ResultChain()) {
+            EXPECT(node.backward == 0u);
+        }
+    }
+
+    // 4. Directional mode: tight dead-end reversing (forward blocked, reverses out cleanly).
+    {
+        SyntheticGrid grid(16, 16);
+        // 1-cell wide dead-end chute at x=4, y=2..6 facing North into wall at (4,1).
+        grid.SetWall(4, 1);
+        for (int32_t y = 1; y <= 6; ++y) {
+            grid.SetWall(3, y);
+            grid.SetWall(5, y);
+        }
+        // Opens up at y >= 7; goal is East at (11, 8).
+
+        bw::SmartAStarParams p{};
+        p.startX = 4;
+        p.startY = 2;
+        p.startDir = 0; // North (directly into dead-end wall!)
+        p.goalX = 11;
+        p.goalY = 8;
+        p.goalDir = -1;
+        p.turnAfterSteps = 1;
+        p.maxTurns = 1;
+        p.turnPenalty = 1.05f;
+        p.backwardAllowed = true;
+        p.backwardPenalty = 1.35f;
+        p.backwardChangePenalty = 1.5f;
+        p.allowDiagWithoutOrthogonals = false;
+        p.allowInitialTurn = true;
+        p.maxExpansions = 4096;
+        p.gridWidth = grid.width;
+        p.gridHeight = grid.height;
+
+        bw::SmartAStarSolver solver;
+        EXPECT(solver.Begin(p, grid.Callbacks(true)));
+        EXPECT(solver.StepSlice(4096) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(solver, grid, false, true);
+        EXPECT(bw::UnpackRetailNodeX(solver.ResultNode()->key) == 11);
+        EXPECT(bw::UnpackRetailNodeY(solver.ResultNode()->key) == 8);
+
+        // Must have reversed out of the dead-end chute at least through y=3..6.
+        int32_t reverseSteps = 0;
+        for (size_t i = 1; i < solver.ResultChain().size(); ++i) {
+            if (solver.ResultChain()[i].backward != 0u) {
+                ++reverseSteps;
+            }
+        }
+        EXPECT(reverseSteps >= 4);
+        EXPECT(solver.ResultChain()[1].backward == 1u);
+        EXPECT(bw::UnpackRetailNodeX(solver.ResultChain()[1].key) == 4);
+        EXPECT(bw::UnpackRetailNodeY(solver.ResultChain()[1].key) == 3);
+
+        // Same dead-end with backwardAllowed=false MUST fail cleanly.
+        p.backwardAllowed = false;
+        bw::SmartAStarSolver noReverse;
+        EXPECT(noReverse.Begin(p, grid.Callbacks(true)));
+        EXPECT(noReverse.StepSlice(4096) == bw::SmartAStarStatus::Failed);
+        EXPECT(!noReverse.Succeeded());
+        EXPECT(noReverse.ResultNode() == nullptr);
+        EXPECT(noReverse.ResultChain().empty());
+    }
+
+    // 5. Zero forward/reverse CLOSED collision at identical (x, y, dir).
+    //    Forward detour reaches (5, 5, dir=0, backward=false) at g ~ 4.33 and closes FIRST.
+    //    Direct reverse reaches (5, 5, dir=0, backward=true) at g = 11.35 and must NOT collide
+    //    with CLOSED, because continuing reverse to goal (4, 6, dir=7) costs ~13.35 whereas
+    //    shifting from forward to reverse at (5, 5) with backwardChangePenalty=10 costs ~16.34.
+    {
+        SyntheticGrid grid(10, 8);
+        for (int32_t y = 0; y < grid.height; ++y) {
+            for (int32_t x = 0; x < grid.width; ++x) {
+                grid.SetWall(x, y);
+            }
+        }
+        grid.ClearWall(5, 4); // start
+        grid.ClearWall(6, 5); // forward detour hop 1
+        grid.ClearWall(5, 6); // forward detour hop 2
+        grid.ClearWall(5, 5); // convergence cell (both fwd and rev reach (5,5,dir=0))
+        grid.ClearWall(4, 6); // goal (goalDir=7, only reachable by reversing SW from (5,5))
+        for (int32_t d = 0; d < 8; ++d) {
+            grid.edgeOverrides[std::make_tuple(5, 6, 4, 6, d)] = -1.0f;
+            grid.edgeOverrides[std::make_tuple(4, 6, 5, 6, d)] = -1.0f;
+        }
+
+        bw::SmartAStarParams p{};
+        p.startX = 5;
+        p.startY = 4;
+        p.startDir = 0;
+        p.goalX = 4;
+        p.goalY = 6;
+        p.goalDir = 7;
+        p.turnAfterSteps = 0;
+        p.maxTurns = 3; // directional (< 4)
+        p.turnPenalty = 1.05f;
+        p.backwardAllowed = true;
+        p.backwardPenalty = 1.35f;
+        p.backwardChangePenalty = 10.0f;
+        p.allowDiagWithoutOrthogonals = true;
+        p.allowInitialTurn = true;
+        p.maxExpansions = 1024;
+        p.gridWidth = grid.width;
+        p.gridHeight = grid.height;
+
+        bw::SmartAStarSolver solver;
+        EXPECT(solver.Begin(p, grid.Callbacks()));
+        EXPECT(solver.StepSlice(1024) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(solver, grid, false, false);
+        // Must take the 2-step pure-reverse route (~13.35), NOT the 4-step forward+shift route (~16.34).
+        EXPECT(solver.ResultChain().size() == 3u);
+        EXPECT(solver.ResultNode()->g < 14.0f);
+        EXPECT(bw::UnpackRetailNodeDir(solver.ResultNode()->key) == 7);
+        EXPECT(solver.ResultChain()[1].backward == 1u);
+        EXPECT(solver.ResultChain()[2].backward == 1u);
+    }
+
+    // 5b. Zero straightStepsCapped CLOSED collision at identical (x, y, dir, backward):
+    //     Path A ((2,5)->(3,4)->(4,4)) reaches (4,4,dir=6,fwd,straight=0) first at g~2.46 but
+    //     cannot turn at (4,4) because straight=0 < turnAfterSteps=1 and (5,4) is walled.
+    //     Path B ((2,5)->(2,4)->(3,4)->(4,4)) reaches (4,4,dir=6,fwd,straight=1) at g~3.10 and
+    //     turns cleanly into goal (5,5,dir=5).
+    {
+        SyntheticGrid grid(8, 8);
+        for (int32_t y = 0; y < grid.height; ++y) {
+            for (int32_t x = 0; x < grid.width; ++x) {
+                grid.SetWall(x, y);
+            }
+        }
+        grid.ClearWall(2, 5); // start
+        grid.ClearWall(2, 4); // Path B hop 1
+        grid.ClearWall(3, 4); // shared (3,4)
+        grid.ClearWall(4, 4); // convergence cell (wall at (5,4))
+        grid.ClearWall(5, 5); // goal (requires turning 6->5 at (4,4))
+
+        bw::SmartAStarParams p{};
+        p.startX = 2;
+        p.startY = 5;
+        p.startDir = -1; // allStartDirections
+        p.goalX = 5;
+        p.goalY = 5;
+        p.goalDir = 5;
+        p.turnAfterSteps = 1;
+        p.maxTurns = 2;
+        p.turnPenalty = 1.05f;
+        p.backwardAllowed = false;
+        p.allowDiagWithoutOrthogonals = true;
+        p.allowInitialTurn = true;
+        p.maxExpansions = 1024;
+        p.gridWidth = grid.width;
+        p.gridHeight = grid.height;
+
+        bw::SmartAStarSolver solver;
+        EXPECT(solver.Begin(p, grid.Callbacks()));
+        EXPECT(solver.StepSlice(1024) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(solver, grid, false, false);
+        EXPECT(bw::UnpackRetailNodeX(solver.ResultNode()->key) == 5);
+        EXPECT(bw::UnpackRetailNodeY(solver.ResultNode()->key) == 5);
+        EXPECT(bw::UnpackRetailNodeDir(solver.ResultNode()->key) == 5);
+    }
+
+    // 6. Forward preference over gratuitous long-distance reversing & gear-switch anti-oscillation.
+    //    Vehicle faces West (dir=2), goal is 25 cells East (behind it) in an open field.
+    //    Even when caller passes low vanilla penalties (1.0f), solver enforces sane floors
+    //    (turn >= 1.05, backward >= 1.35, gearSwitch >= 1.5), so it executes a clean forward U-turn
+    //    and drives forward rather than reversing 25 cells or zig-zagging gears!
+    {
+        SyntheticGrid grid(50, 30);
+        bw::SmartAStarParams p{};
+        p.startX = 10;
+        p.startY = 15;
+        p.startDir = 2; // West (directly away from goal)
+        p.goalX = 35;
+        p.goalY = 15;
+        p.goalDir = -1;
+        p.turnAfterSteps = 0;
+        p.maxTurns = 1;
+        p.turnPenalty = 1.0f;           // should be clamped to >= 1.05f
+        p.backwardAllowed = true;
+        p.backwardPenalty = 1.0f;       // should be clamped to >= 1.35f
+        p.backwardChangePenalty = 0.0f; // should be clamped to >= 1.5f
+        p.allowDiagWithoutOrthogonals = false;
+        p.allowInitialTurn = true;
+        p.maxExpansions = 8192;
+        p.gridWidth = grid.width;
+        p.gridHeight = grid.height;
+
+        bw::SmartAStarSolver solver;
+        EXPECT(solver.Begin(p, grid.Callbacks()));
+        EXPECT(solver.StepSlice(8192) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(solver, grid, false, true);
+        EXPECT(bw::UnpackRetailNodeX(solver.ResultNode()->key) == 35);
+        EXPECT(bw::UnpackRetailNodeY(solver.ResultNode()->key) == 15);
+
+        int32_t forwardSteps = 0;
+        int32_t reverseSteps = 0;
+        int32_t gearSwitches = 0;
+        uint8_t prevGear = solver.ResultChain()[0].backward;
+        for (size_t i = 1; i < solver.ResultChain().size(); ++i) {
+            const uint8_t gear = solver.ResultChain()[i].backward;
+            if (gear != 0u) {
+                ++reverseSteps;
+            } else {
+                ++forwardSteps;
+            }
+            if (gear != prevGear) {
+                ++gearSwitches;
+                prevGear = gear;
+            }
+        }
+        // Must strongly prefer forward driving over long-distance reversing, with zero gear thrashing!
+        EXPECT(forwardSteps >= 20);
+        EXPECT(reverseSteps <= 4);
+        EXPECT(gearSwitches <= 2);
+    }
+
+    // 7. Strict turnAfterSteps / maxTurns / allowInitialTurn enforcement & specific goalDir.
+    {
+        SyntheticGrid grid(24, 24);
+        bw::SmartAStarParams p{};
+        p.startX = 4;
+        p.startY = 4;
+        p.startDir = 6; // East
+        p.goalX = 14;
+        p.goalY = 12;
+        p.goalDir = 4; // Must arrive facing South
+        p.turnAfterSteps = 2;
+        p.maxTurns = 1;
+        p.turnPenalty = 1.1f;
+        p.backwardAllowed = false;
+        p.allowDiagWithoutOrthogonals = false;
+        p.allowInitialTurn = false; // MUST drive 2 straight steps East before first turn!
+        p.maxExpansions = 4096;
+        p.gridWidth = grid.width;
+        p.gridHeight = grid.height;
+
+        bw::SmartAStarSolver solver;
+        EXPECT(solver.Begin(p, grid.Callbacks()));
+        EXPECT(solver.StepSlice(4096) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(solver, grid, false, true);
+        const auto& chain = solver.ResultChain();
+        EXPECT(bw::UnpackRetailNodeX(chain.back().key) == 14);
+        EXPECT(bw::UnpackRetailNodeY(chain.back().key) == 12);
+        EXPECT(bw::UnpackRetailNodeDir(chain.back().key) == 4);
+
+        // Verify allowInitialTurn=false + turnAfterSteps=2 + maxTurns=1 on EVERY step!
+        int32_t straightSinceTurn = 0;
+        for (size_t i = 1; i < chain.size(); ++i) {
+            const int32_t prevDir = bw::UnpackRetailNodeDir(chain[i - 1].key);
+            const int32_t curDir = bw::UnpackRetailNodeDir(chain[i].key);
+            const int32_t diff = bw::SmartAStarDirStepDiff(prevDir, curDir);
+            EXPECT(diff <= 1);
+            if (diff > 0) {
+                EXPECT(straightSinceTurn >= 2);
+                straightSinceTurn = 0;
+            } else {
+                ++straightSinceTurn;
+            }
+        }
+        // First 2 moves from root MUST be straight East (dir=6).
+        EXPECT(chain.size() >= 3u);
+        EXPECT(bw::UnpackRetailNodeDir(chain[1].key) == 6);
+        EXPECT(bw::UnpackRetailNodeDir(chain[2].key) == 6);
+    }
+
+    // 8. Multi-slice incremental stepping equivalence & zero 26th-node drop.
+    {
+        SyntheticGrid grid(20, 20);
+        for (int32_t y = 2; y <= 16; ++y) {
+            grid.SetWall(10, y);
+        }
+
+        bw::SmartAStarParams p{};
+        p.startX = 2;
+        p.startY = 10;
+        p.startDir = 6;
+        p.goalX = 17;
+        p.goalY = 10;
+        p.goalDir = -1;
+        p.turnAfterSteps = 1;
+        p.maxTurns = 1;
+        p.backwardAllowed = true;
+        p.allowDiagWithoutOrthogonals = false;
+        p.allowInitialTurn = true;
+        p.maxExpansions = 4096;
+        p.gridWidth = grid.width;
+        p.gridHeight = grid.height;
+
+        bw::SmartAStarSolver oneShot;
+        EXPECT(oneShot.Begin(p, grid.Callbacks()));
+        EXPECT(oneShot.StepSlice(4096) == bw::SmartAStarStatus::Succeeded);
+
+        bw::SmartAStarSolver sliced;
+        EXPECT(sliced.Begin(p, grid.Callbacks()));
+        int32_t slices = 0;
+        while (sliced.IsActive() && slices < 500) {
+            sliced.StepSlice(7); // prime slice size forces many slice boundaries
+            ++slices;
+        }
+        EXPECT(slices > 5);
+        EXPECT(sliced.Succeeded());
+        EXPECT(sliced.Expansions() == oneShot.Expansions());
+        EXPECT(sliced.ResultChain().size() == oneShot.ResultChain().size());
+        EXPECT(std::fabs(sliced.ResultNode()->g - oneShot.ResultNode()->g) < 1e-5f);
+        for (size_t i = 0; i < sliced.ResultChain().size(); ++i) {
+            EXPECT(sliced.ResultChain()[i].key == oneShot.ResultChain()[i].key);
+            EXPECT(sliced.ResultChain()[i].backward == oneShot.ResultChain()[i].backward);
+        }
+    }
+
+    // 9. allowPartial best-H fallback (both unreachable walled goal and maxExpansions cap)
+    //    + FootprintCost fast-fail + move-semantics parent pointer stability.
+    {
+        SyntheticGrid grid(16, 10);
+        // Complete vertical wall at x=8 dividing map in two; goal is on the far side at (14, 5).
+        for (int32_t y = 0; y < grid.height; ++y) {
+            grid.SetWall(8, y);
+        }
+
+        bw::SmartAStarParams p{};
+        p.startX = 2;
+        p.startY = 5;
+        p.goalX = 14;
+        p.goalY = 5;
+        p.turnAfterSteps = 0;
+        p.maxTurns = 4;
+        p.allowDiagWithoutOrthogonals = false;
+        p.maxExpansions = 512;
+        p.gridWidth = grid.width;
+        p.gridHeight = grid.height;
+
+        // allowPartial=false -> clean failure, ResultNode() == nullptr.
+        p.allowPartial = false;
+        bw::SmartAStarSolver noPartial;
+        EXPECT(noPartial.Begin(p, grid.Callbacks()));
+        EXPECT(noPartial.StepSlice(512) == bw::SmartAStarStatus::Failed);
+        EXPECT(!noPartial.Succeeded());
+        EXPECT(!noPartial.IsPartialResult());
+        EXPECT(noPartial.ResultNode() == nullptr);
+        EXPECT(noPartial.ResultChain().empty());
+
+        // allowPartial=true -> succeeds with partial chain ending right at (7, 5) (minimum H = 7.0)!
+        p.allowPartial = true;
+        bw::SmartAStarSolver withPartial;
+        EXPECT(withPartial.Begin(p, grid.Callbacks()));
+        EXPECT(withPartial.StepSlice(512) == bw::SmartAStarStatus::Succeeded);
+        EXPECT(withPartial.IsPartialResult());
+        verifyChainIntegrity(withPartial, grid, true, true);
+        EXPECT(bw::UnpackRetailNodeX(withPartial.ResultNode()->key) == 7);
+        EXPECT(bw::UnpackRetailNodeY(withPartial.ResultNode()->key) == 5);
+        EXPECT(std::fabs(withPartial.ResultNode()->h - 7.0f) < 1e-4f);
+
+        // Move-constructing SmartAStarSolver keeps ResultNode() and parent links valid.
+        bw::SmartAStarSolver movedSolver(std::move(withPartial));
+        verifyChainIntegrity(movedSolver, grid, true, true);
+        EXPECT(bw::UnpackRetailNodeX(movedSolver.ResultNode()->key) == 7);
+        EXPECT(bw::UnpackRetailNodeY(movedSolver.ResultNode()->key) == 5);
+
+        // maxExpansions cap hit on an open path with allowPartial=true returns best-H progress.
+        SyntheticGrid openGrid(40, 10);
+        p.startX = 1;
+        p.startY = 5;
+        p.goalX = 35;
+        p.goalY = 5;
+        p.maxExpansions = 10;
+        p.allowPartial = true;
+        p.gridWidth = openGrid.width;
+        p.gridHeight = openGrid.height;
+
+        bw::SmartAStarSolver capped;
+        EXPECT(capped.Begin(p, openGrid.Callbacks()));
+        EXPECT(capped.StepSlice(100) == bw::SmartAStarStatus::Succeeded);
+        EXPECT(capped.IsPartialResult());
+        EXPECT(capped.Expansions() == 10);
+        verifyChainIntegrity(capped, openGrid, true, true);
+        EXPECT(bw::UnpackRetailNodeX(capped.ResultNode()->key) > 5);
+        EXPECT(capped.ResultNode()->h < 30.0f);
+
+        // FootprintCost pre-validation rejects blocked goal immediately when allowPartial=false,
+        // but still runs partial search when allowPartial=true.
+        openGrid.SetWall(35, 5);
+        p.allowPartial = false;
+        p.maxExpansions = 256;
+        bw::SmartAStarSolver fpReject;
+        EXPECT(!fpReject.Begin(p, openGrid.Callbacks(true)));
+        EXPECT(fpReject.Status() == bw::SmartAStarStatus::Failed);
+        EXPECT(fpReject.Expansions() == 0);
+        EXPECT(fpReject.ResultNode() == nullptr);
+
+        p.allowPartial = true;
+        bw::SmartAStarSolver fpPartial;
+        EXPECT(fpPartial.Begin(p, openGrid.Callbacks(true)));
+        EXPECT(fpPartial.StepSlice(256) == bw::SmartAStarStatus::Succeeded);
+        EXPECT(fpPartial.IsPartialResult());
+        verifyChainIntegrity(fpPartial, openGrid, true, true);
+    }
+
+    // 10. Directional diagonal corner-cutting guard (false vs true), open-field straightness,
+    //     start==goal trivial chain, and invalid precondition guards.
+    {
+        // 10a. Directional diagonal pinch: wall at (3,2) and (2,3), start (2,2) facing SE (5),
+        //      goal (3,3). With allowDiagWithoutOrthogonals=false must go around; with true steps directly.
+        SyntheticGrid grid(8, 8);
+        for (int32_t y = 1; y <= 6; ++y) {
+            grid.SetWall(3, y);
+        }
+        grid.ClearWall(3, 3);
+        grid.SetWall(2, 3);
+
+        bw::SmartAStarParams p{};
+        p.startX = 2;
+        p.startY = 2;
+        p.startDir = 5; // SE
+        p.goalX = 3;
+        p.goalY = 3;
+        p.goalDir = -1;
+        p.turnAfterSteps = 0;
+        p.maxTurns = 2;
+        p.backwardAllowed = true;
+        p.allowInitialTurn = true;
+        p.maxExpansions = 1024;
+        p.gridWidth = grid.width;
+        p.gridHeight = grid.height;
+
+        p.allowDiagWithoutOrthogonals = false;
+        bw::SmartAStarSolver dirGuarded;
+        EXPECT(dirGuarded.Begin(p, grid.Callbacks()));
+        EXPECT(dirGuarded.StepSlice(1024) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(dirGuarded, grid, false, true);
+        EXPECT(dirGuarded.ResultChain().size() > 2u);
+
+        p.allowDiagWithoutOrthogonals = true;
+        bw::SmartAStarSolver dirUnguarded;
+        EXPECT(dirUnguarded.Begin(p, grid.Callbacks()));
+        EXPECT(dirUnguarded.StepSlice(1024) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(dirUnguarded, grid, false, false);
+        EXPECT(dirUnguarded.ResultChain().size() == 2u);
+
+        // 10b. Open-field optimality & straightness:
+        //      Cardinal and diagonal open-field paths track the start->goal line with zero deviation,
+        //      and off-axis open-field paths achieve exact octile-optimal cost without zig-zagging.
+        SyntheticGrid open(25, 25);
+        bw::SmartAStarParams straight{};
+        straight.startX = 2;
+        straight.startY = 5;
+        straight.goalX = 22;
+        straight.goalY = 5;
+        straight.turnAfterSteps = 0;
+        straight.maxTurns = 4;
+        straight.allowDiagWithoutOrthogonals = false;
+        straight.maxExpansions = 1024;
+        straight.gridWidth = open.width;
+        straight.gridHeight = open.height;
+
+        bw::SmartAStarSolver horizSolver;
+        EXPECT(horizSolver.Begin(straight, open.Callbacks()));
+        EXPECT(horizSolver.StepSlice(1024) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(horizSolver, open, true, true);
+        EXPECT(std::fabs(horizSolver.ResultNode()->g - 20.0f) < 1e-4f);
+        for (const auto& node : horizSolver.ResultChain()) {
+            EXPECT(bw::UnpackRetailNodeY(node.key) == 5);
+        }
+
+        bw::SmartAStarParams diag = straight;
+        diag.startX = 2;
+        diag.startY = 2;
+        diag.goalX = 18;
+        diag.goalY = 18;
+        bw::SmartAStarSolver diagSolver;
+        EXPECT(diagSolver.Begin(diag, open.Callbacks()));
+        EXPECT(diagSolver.StepSlice(1024) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(diagSolver, open, true, true);
+        EXPECT(std::fabs(diagSolver.ResultNode()->g - (16.0f * 1.41421356f)) < 1e-3f);
+        for (const auto& node : diagSolver.ResultChain()) {
+            EXPECT(bw::UnpackRetailNodeX(node.key) == bw::UnpackRetailNodeY(node.key));
+        }
+
+        bw::SmartAStarParams offAxis = straight;
+        offAxis.startX = 2;
+        offAxis.startY = 2;
+        offAxis.goalX = 22;
+        offAxis.goalY = 10;
+        bw::SmartAStarSolver offAxisSolver;
+        EXPECT(offAxisSolver.Begin(offAxis, open.Callbacks()));
+        EXPECT(offAxisSolver.StepSlice(1024) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(offAxisSolver, open, true, true);
+        EXPECT(std::fabs(offAxisSolver.ResultNode()->g - (12.0f + 8.0f * 1.41421356f)) < 1e-3f);
+        const double lineDx = static_cast<double>(offAxis.goalX - offAxis.startX);
+        const double lineDy = static_cast<double>(offAxis.goalY - offAxis.startY);
+        const double lineLen = std::hypot(lineDx, lineDy);
+        for (size_t i = 0; i < offAxisSolver.ResultChain().size(); ++i) {
+            const int32_t x = bw::UnpackRetailNodeX(offAxisSolver.ResultChain()[i].key);
+            const int32_t y = bw::UnpackRetailNodeY(offAxisSolver.ResultChain()[i].key);
+            const double perp = std::fabs((x - offAxis.startX) * lineDy - (y - offAxis.startY) * lineDx) / lineLen;
+            EXPECT(perp < 1.5);
+            if (i > 0) {
+                const int32_t px = bw::UnpackRetailNodeX(offAxisSolver.ResultChain()[i - 1].key);
+                const int32_t py = bw::UnpackRetailNodeY(offAxisSolver.ResultChain()[i - 1].key);
+                EXPECT(x - px == 1);
+                EXPECT(y - py == 0 || y - py == 1);
+            }
+        }
+
+        // Directional open-field path with turn penalty avoids zig-zags (at most 2 heading changes).
+        bw::SmartAStarParams dirSmooth = offAxis;
+        dirSmooth.startDir = 6; // East
+        dirSmooth.goalDir = -1;
+        dirSmooth.turnAfterSteps = 0;
+        dirSmooth.maxTurns = 1;
+        dirSmooth.turnPenalty = 1.05f;
+        bw::SmartAStarSolver dirSmoothSolver;
+        EXPECT(dirSmoothSolver.Begin(dirSmooth, open.Callbacks()));
+        EXPECT(dirSmoothSolver.StepSlice(2048) == bw::SmartAStarStatus::Succeeded);
+        verifyChainIntegrity(dirSmoothSolver, open, false, true);
+        int32_t dirTurns = 0;
+        for (size_t i = 1; i < dirSmoothSolver.ResultChain().size(); ++i) {
+            if (bw::UnpackRetailNodeDir(dirSmoothSolver.ResultChain()[i].key) !=
+                bw::UnpackRetailNodeDir(dirSmoothSolver.ResultChain()[i - 1].key)) {
+                ++dirTurns;
+            }
+        }
+        EXPECT(dirTurns <= 2);
+
+        // 10c. start == goal yields valid 1-node RetailNode32 chain; invalid args fail cleanly.
+        bw::SmartAStarParams same = straight;
+        same.goalX = same.startX;
+        same.goalY = same.startY;
+        bw::SmartAStarSolver sameSolver;
+        EXPECT(sameSolver.Begin(same, open.Callbacks()));
+        EXPECT(sameSolver.StepSlice(10) == bw::SmartAStarStatus::Succeeded);
+        EXPECT(sameSolver.Expansions() == 1);
+        EXPECT(sameSolver.ResultChain().size() == 1u);
+        verifyChainIntegrity(sameSolver, open, true, true);
+
+        bw::SmartAStarCallbacks nullCb{};
+        bw::SmartAStarSolver badSolver;
+        EXPECT(!badSolver.Begin(straight, nullCb));
+        EXPECT(badSolver.Status() == bw::SmartAStarStatus::Failed);
+        EXPECT(badSolver.ResultNode() == nullptr);
+
+        bw::SmartAStarParams oob = straight;
+        oob.startX = -1;
+        EXPECT(!badSolver.Begin(oob, open.Callbacks()));
+        EXPECT(badSolver.Status() == bw::SmartAStarStatus::Failed);
+
+        bw::SmartAStarParams zeroBudget = straight;
+        zeroBudget.maxExpansions = 0;
+        EXPECT(!badSolver.Begin(zeroBudget, open.Callbacks()));
+        EXPECT(badSolver.Status() == bw::SmartAStarStatus::Failed);
+    }
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -4605,6 +5450,7 @@ int main() {
     TestActivePauseLogic();
     TestGameStateSinglePlayerGuard();
     TestPathfindingRouterLogic();
+    TestSmartAStarCore();
     TestRenderPassPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();

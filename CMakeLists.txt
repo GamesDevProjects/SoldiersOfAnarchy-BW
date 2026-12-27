@@ -127,6 +127,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_widescreen_ui.cpp
     src/hook/patch_widescreen_layout.h
     src/hook/patch_widescreen_layout.cpp
+    src/hook/bw_smart_astar.h
+    src/hook/bw_smart_astar.cpp
     src/hook/patch_pathfinding_router.h
     src/hook/patch_pathfinding_router.cpp
 )
