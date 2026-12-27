@@ -244,8 +244,9 @@ void __fastcall HookedCameraContinuousRay(
     }
 
     const Vec3 before = *pos;
+    const Vec3 beforeDir = *dir;
     orig(cam, pos, dir, distance);
-    CorrectZoomRayPosition(*pos, before, *dir, minZ, maxZ);
+    CorrectZoomRayPosition(*pos, before, beforeDir, minZ, maxZ);
 }
 
 bool __fastcall HookedCameraMoveIntegrate(

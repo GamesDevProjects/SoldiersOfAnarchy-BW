@@ -12,6 +12,16 @@ enum class DisplayMode {
 
 const char* DisplayModeName(DisplayMode mode);
 
+enum class HudScale {
+    Large,  // dh = 600 (default)
+    Medium, // dh = 720
+    Small,  // dh = 900
+    Native, // dh = 1080
+};
+
+const char* HudScaleName(HudScale scale);
+float HudScaleDesignHeight(HudScale scale);
+
 struct Config {
     bool enabled = true;
     bool liveLog = true;
@@ -21,6 +31,7 @@ struct Config {
     bool keepFocus = true;
     bool fixRefusedFrames = true;
     bool widescreenHud = true;
+    HudScale hudScale = HudScale::Large;
     bool activePause = true;
     bool fixMissingSounds = true;
     bool cameraExpandLimits = true;

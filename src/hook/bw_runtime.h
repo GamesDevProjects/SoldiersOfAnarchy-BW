@@ -11,6 +11,7 @@ using MissionLifecycleCallback = void (*)(void* previousMission, void* currentMi
 
 // Shared active-mission tracker (reused by REQ-8 camera QoL and REQ-9 active pause).
 // Installs lightweight MinHook observers on Mission::Tick, MissionCleanup, and MissionDestructor.
+bool NeedsMissionTracker(const Config& cfg);
 bool InstallMissionTracker();
 void UninstallMissionTracker();
 

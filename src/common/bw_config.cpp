@@ -41,6 +41,15 @@ std::optional<DisplayMode> ParseDisplayMode(const std::string& v) {
     return std::nullopt;
 }
 
+std::optional<HudScale> ParseHudScale(const std::string& v) {
+    const std::string low = ToLower(Trim(v));
+    if (low == "large") return HudScale::Large;
+    if (low == "medium") return HudScale::Medium;
+    if (low == "small") return HudScale::Small;
+    if (low == "native") return HudScale::Native;
+    return std::nullopt;
+}
+
 float ParseFloat(const std::string& v, float fallback) {
     std::string trimmed = Trim(v);
     if (trimmed.empty()) return fallback;
@@ -105,6 +114,7 @@ constexpr const char* kDefaultIni =
     "KeepFocus=1\n"
     "FixRefusedFrames=1\n"
     "WidescreenHud=1\n"
+    "HudScale=large\n"
     "\n"
     "[QoL]\n"
     "SkipIntro=1\n"
@@ -127,6 +137,26 @@ const char* DisplayModeName(DisplayMode mode) {
         case DisplayMode::Fullscreen: return "fullscreen";
     }
     return "borderless";
+}
+
+const char* HudScaleName(HudScale scale) {
+    switch (scale) {
+        case HudScale::Large: return "large";
+        case HudScale::Medium: return "medium";
+        case HudScale::Small: return "small";
+        case HudScale::Native: return "native";
+    }
+    return "large";
+}
+
+float HudScaleDesignHeight(HudScale scale) {
+    switch (scale) {
+        case HudScale::Large: return 600.0f;
+        case HudScale::Medium: return 720.0f;
+        case HudScale::Small: return 900.0f;
+        case HudScale::Native: return 1080.0f;
+    }
+    return 600.0f;
 }
 
 Config ParseConfigText(const std::string& text) {
@@ -175,6 +205,10 @@ Config ParseConfigText(const std::string& text) {
                 cfg.fixRefusedFrames = ParseBool(val, cfg.fixRefusedFrames);
             } else if (key == "widescreenhud") {
                 cfg.widescreenHud = ParseBool(val, cfg.widescreenHud);
+            } else if (key == "hudscale") {
+                if (const auto parsed = ParseHudScale(val)) {
+                    cfg.hudScale = *parsed;
+                }
             }
         } else if (section == "qol") {
             if (key == "skipintro") cfg.skipIntro = ParseBool(val, cfg.skipIntro);

@@ -218,7 +218,170 @@ inline constexpr SignatureSpec kMissionStartFinal{
     "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 A1 ?? ?? ?? ?? 64 89 25 00 00 00 00 81 EC F4 05 00 00 A9 00 00 00 01 56 8B F1 74 33 68 CC D8 85 00"
 };
 
-inline constexpr std::array<SignatureSpec, 30> kAllSignatures{{
+// Stage 1 Slice 3A (REQ-10a Widescreen DesignSpace, Picking, Cursor, Fonts & Pillarbox Clear)
+
+// Four return addresses inside HandleMessage (kMessageHandlerMinimize1, 0x628520)
+// immediately following E8 calls to EventDispatcher (0x629870).
+inline constexpr std::array<uintptr_t, 4> kHandleMessageEventDispatchReturnOffsets{{
+    0x35Cu, // mouse motion X (type 5, axis 0x80000000)
+    0x489u, // wheel dispatch 1 (type 7)
+    0x4D8u, // wheel dispatch 2 (type 6, shared stack buffer)
+    0x94Eu, // mouse motion Y / buttons (type 5/6/7/8)
+}};
+
+inline constexpr SignatureSpec kEventDispatcher{
+    "EVENT_DISPATCHER",
+    ".text",
+    "56 8B F1 57 8D BE 9C 00 00 00 57 FF 15 ?? ?? ?? ?? 8B 4C 24 10"
+};
+
+inline constexpr SignatureSpec kSetCursorAxis{
+    "SET_CURSOR_AXIS",
+    ".text",
+    "8B 44 24 04 83 EC 10 53 56 57 33 DB 33 FF 3D 00 00 00 80 8B F1 0F 84 ?? ?? ?? ??"
+};
+
+inline constexpr SignatureSpec kUiRectTransform{
+    "UI_RECT_TRANSFORM",
+    ".text",
+    "83 EC 28 53 55 56 8B 35 ?? ?? ?? ?? 33 DB 8B E9"
+};
+
+inline constexpr SignatureSpec kDxuiCursors{
+    "DXUI_CURSORS",
+    ".text",
+    "83 EC 2C 53 8B D9 8B 43 08 85 C0 7F ?? 33 C0 5B"
+};
+
+inline constexpr SignatureSpec kUiCaption{
+    "UI_CAPTION",
+    ".text",
+    "83 EC 30 53 8B D9 8B 4C 24 ?? 8B C1 8B 10 89 54 24 24"
+};
+
+inline constexpr SignatureSpec kUiControl{
+    "UI_CONTROL",
+    ".text",
+    "A1 ?? ?? ?? ?? 81 EC 94 00 00 00 8B 80 14 01 00 00"
+};
+
+inline constexpr SignatureSpec kUiPanel{
+    "UI_PANEL",
+    ".text",
+    "81 EC ?? ?? ?? ?? 53 55 56 33 DB 33 F6 33 ED 57 8B F9"
+};
+
+inline constexpr SignatureSpec kBinkPlayer{
+    "BINK_PLAYER",
+    ".text",
+    "81 EC D8 00 00 00 56 8B F1 8B 46 14 85 C0 75 ??"
+};
+
+inline constexpr SignatureSpec kSelectorUi{
+    "SELECTOR_UI",
+    ".text",
+    "81 EC 08 01 00 00 8B 15 ?? ?? ?? ?? 8B C1 53 33 DB"
+};
+
+inline constexpr SignatureSpec kMinimapA{
+    "MINIMAP_A",
+    ".text",
+    "55 8B EC 83 E4 F8 81 EC ?? ?? ?? ?? 53 55 56 8B F1 33 ED 57 39 AE 9C 00 00 00"
+};
+
+inline constexpr SignatureSpec kMinimapB{
+    "MINIMAP_B",
+    ".text",
+    "A0 ?? ?? ?? ?? 83 EC 34 A8 20 53 57 8B D9"
+};
+
+inline constexpr SignatureSpec kMinimapC{
+    "MINIMAP_C",
+    ".text",
+    "83 EC 08 A1 ?? ?? ?? ?? 53 BB 00 00 70 C2 55"
+};
+
+inline constexpr SignatureSpec kMinimapD{
+    "MINIMAP_D",
+    ".text",
+    "83 EC 38 53 55 56 8B F1 8B 0D ?? ?? ?? ?? 33 DB"
+};
+
+inline constexpr SignatureSpec kMinimapE{
+    "MINIMAP_E",
+    ".text",
+    "83 EC 1C D9 44 24 28 D8 05 ?? ?? ?? ?? 8B 44 24 20"
+};
+
+inline constexpr SignatureSpec kCamEvent{
+    "CAM_EVENT",
+    ".text",
+    "83 EC 14 53 55 56 8B F1 33 DB 57 8A 86 D4 00 00 00 84 C0 0F 85 ?? ?? ?? ??"
+};
+
+inline constexpr SignatureSpec kUiPopupClamp{
+    "UI_POPUP_CLAMP",
+    ".text",
+    "8B 44 24 0C 8B 4C 24 04 D9 40 6C D9 C0 D8 01 8B 40 70 89 44 24 0C D8 05 ?? ?? ?? ??"
+};
+
+inline constexpr SignatureSpec kPickR1Anchor{
+    "PICK_R1_ANCHOR",
+    ".text",
+    "7C ?? 8B 4D 40 8D 94 24 A4 00 00 00 57 52 E8 2D 13 FE FF"
+};
+inline constexpr int32_t kPickR1EntryDelta = -0x3D0;
+
+inline constexpr SignatureSpec kPickR2Anchor{
+    "PICK_R2_ANCHOR",
+    ".text",
+    "7C ?? 8B 4D 40 8D 94 24 A4 00 00 00 57 52 E8 3D 0F FE FF"
+};
+inline constexpr int32_t kPickR2EntryDelta = -0x3D0;
+
+inline constexpr SignatureSpec kPickR3Anchor{
+    "PICK_R3_ANCHOR",
+    ".text",
+    "7C ?? 8B 4E 40 8D 54 24 70 53 52 E8 ?? ?? ?? ?? 8B E8 89 6C 24 20"
+};
+inline constexpr int32_t kPickR3EntryDelta = -0x3F1;
+
+inline constexpr SignatureSpec kPickR4Anchor{
+    "PICK_R4_ANCHOR",
+    ".text",
+    "7C ?? 8B 4D 40 8D 94 24 A4 00 00 00 57 52 E8 7D 06 FE FF"
+};
+inline constexpr int32_t kPickR4EntryDelta = -0x3D0;
+
+inline constexpr SignatureSpec kSelectionBoxHit{
+    "SELECTION_BOX_HIT",
+    ".text",
+    "83 EC 7C 56 8B F1 8B 8C 24 ?? ?? ?? ?? 8D 54 24 20 52 8B 01 FF 50 48"
+};
+
+inline constexpr SignatureSpec kObjectUiProject{
+    "OBJECT_UI_PROJECT",
+    ".text",
+    "83 EC 20 56 8B F1 8B 8E 6C 02 00 00 85 C9 0F 84 ?? ?? ?? ??"
+};
+
+inline constexpr SignatureSpec kInitializeFonts{
+    "INITIALIZE_FONTS",
+    ".text",
+    "83 EC 14 53 55 56 57 8B F9 E8 ?? ?? ?? ?? 50 FF 15 ?? ?? ?? ??"
+};
+inline constexpr uintptr_t kInitializeFontsCreateFontMovOffset = 0x181u;
+inline constexpr uintptr_t kInitializeFontsCreateFontDispOffset = 0x183u;
+
+inline constexpr SignatureSpec kRenderClearCall{
+    "RENDER_CLEAR_CALL",
+    ".text",
+    "6A 00 68 00 00 80 3F 6A 00 8B 08 8D 97 ?? ?? ?? ?? 6A 02 52 6A 01 50 FF 51 28"
+};
+inline constexpr uintptr_t kRenderClearPushOpcodeOffset = 0x11u;
+inline constexpr uintptr_t kRenderClearFlagsByteOffset = 0x12u;
+
+inline constexpr std::array<SignatureSpec, 54> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -249,6 +412,30 @@ inline constexpr std::array<SignatureSpec, 30> kAllSignatures{{
     kWeatherTick,
     kGlobalEffectsTick,
     kMissionStartFinal,
+    kEventDispatcher,
+    kSetCursorAxis,
+    kUiRectTransform,
+    kDxuiCursors,
+    kUiCaption,
+    kUiControl,
+    kUiPanel,
+    kBinkPlayer,
+    kSelectorUi,
+    kMinimapA,
+    kMinimapB,
+    kMinimapC,
+    kMinimapD,
+    kMinimapE,
+    kCamEvent,
+    kUiPopupClamp,
+    kPickR1Anchor,
+    kPickR2Anchor,
+    kPickR3Anchor,
+    kPickR4Anchor,
+    kSelectionBoxHit,
+    kObjectUiProject,
+    kInitializeFonts,
+    kRenderClearCall,
 }};
 
 } // namespace bw::sig

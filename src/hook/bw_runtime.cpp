@@ -9,6 +9,7 @@
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
 #include "hook/patch_skip_intro.h"
+#include "hook/patch_widescreen_core.h"
 #include "hook/patch_window_focus.h"
 
 #include <MinHook.h>
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -150,6 +152,14 @@ void UnregisterMissionLifecycleCallback(MissionLifecycleCallback callback) {
     );
 }
 
+bool NeedsMissionTracker(const Config& cfg) {
+    const bool cameraNeeds =
+        cfg.cameraExpandLimits ||
+        cfg.cameraFixZoomDrift ||
+        (std::isfinite(cfg.cameraFastMultiplier) && cfg.cameraFastMultiplier > 1.0f);
+    return cameraNeeds || cfg.activePause;
+}
+
 bool InstallMissionTracker() {
     bool expected = false;
     if (!g_missionTrackerInstalled.compare_exchange_strong(expected, true)) {
@@ -268,7 +278,9 @@ void Runtime::Initialize() {
         return;
     }
 
-    InstallMissionTracker();
+    if (NeedsMissionTracker(g_config)) {
+        InstallMissionTracker();
+    }
     InstallLiveLogPatch(g_config);
     InstallWindowFocusPatch(g_config);
     InstallDdrawFramePatch(g_config);
@@ -276,6 +288,7 @@ void Runtime::Initialize() {
     InstallMissingSoundsPatch(g_config);
     InstallCameraPatch(g_config);
     InstallActivePausePatch(g_config);
+    InstallWidescreenCorePatch(g_config);
 
     BW_LOG_INFO("MinHook ready; runtime patch modules active.");
 }
@@ -284,6 +297,7 @@ void Runtime::Shutdown() {
     if (!g_initialized.exchange(false)) {
         return;
     }
+    UninstallWidescreenCorePatch();
     UninstallActivePausePatch();
     UninstallCameraPatch();
     UninstallMissingSoundsPatch();

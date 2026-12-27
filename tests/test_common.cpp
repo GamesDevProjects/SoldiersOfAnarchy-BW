@@ -3,6 +3,7 @@
 #include "common/bw_memory.h"
 #include "common/bw_signatures.h"
 #include "hook/bw_build_info.h"
+#include "hook/bw_design_space.h"
 #include "hook/bw_runtime.h"
 #include "hook/patch_active_pause.h"
 #include "hook/patch_camera.h"
@@ -10,6 +11,7 @@
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
 #include "hook/patch_skip_intro.h"
+#include "hook/patch_widescreen_core.h"
 #include "hook/patch_window_focus.h"
 
 #include <windows.h>
@@ -153,6 +155,8 @@ void TestConfigParser() {
     EXPECT(defaults.borderlessWindow == true);
     EXPECT(defaults.keepFocus == true);
     EXPECT(defaults.fixRefusedFrames == true);
+    EXPECT(defaults.widescreenHud == true);
+    EXPECT(defaults.hudScale == bw::HudScale::Large);
     EXPECT(defaults.skipIntro == true);
     EXPECT(defaults.activePause == true);
     EXPECT(defaults.fixMissingSounds == true);
@@ -165,6 +169,14 @@ void TestConfigParser() {
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Borderless)) == "borderless");
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Windowed)) == "windowed");
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Fullscreen)) == "fullscreen");
+    EXPECT(std::string(bw::HudScaleName(bw::HudScale::Large)) == "large");
+    EXPECT(std::string(bw::HudScaleName(bw::HudScale::Medium)) == "medium");
+    EXPECT(std::string(bw::HudScaleName(bw::HudScale::Small)) == "small");
+    EXPECT(std::string(bw::HudScaleName(bw::HudScale::Native)) == "native");
+    EXPECT(std::fabs(bw::HudScaleDesignHeight(bw::HudScale::Large) - 600.0f) < 1e-6f);
+    EXPECT(std::fabs(bw::HudScaleDesignHeight(bw::HudScale::Medium) - 720.0f) < 1e-6f);
+    EXPECT(std::fabs(bw::HudScaleDesignHeight(bw::HudScale::Small) - 900.0f) < 1e-6f);
+    EXPECT(std::fabs(bw::HudScaleDesignHeight(bw::HudScale::Native) - 1080.0f) < 1e-6f);
 
     const char* sample =
         "; comment\n"
@@ -262,6 +274,14 @@ void TestConfigParser() {
     const bw::Config pauseOn = bw::ParseConfigText("[QoL]\nActivePause = true\n");
     EXPECT(pauseOn.activePause == true);
 
+    // [Display] HudScale parsing (case-insensitive, trimmed, invalid falls back to Large).
+    EXPECT(bw::ParseConfigText("[Display]\nHudScale = large\n").hudScale == bw::HudScale::Large);
+    EXPECT(bw::ParseConfigText("[Display]\nHudScale = MEDIUM \n").hudScale == bw::HudScale::Medium);
+    EXPECT(bw::ParseConfigText("[Display]\nHudScale = Small\n").hudScale == bw::HudScale::Small);
+    EXPECT(bw::ParseConfigText("[Display]\nHudScale = NATIVE\n").hudScale == bw::HudScale::Native);
+    EXPECT(bw::ParseConfigText("[Display]\nHudScale = huge\n").hudScale == bw::HudScale::Large);
+    EXPECT(bw::ParseConfigText("[Display]\nHudScale = small\nHudScale = bogus\n").hudScale == bw::HudScale::Small);
+
     // [Camera] section parsing, validation, and clamping.
     {
         const bw::Config camCustom = bw::ParseConfigText(
@@ -354,6 +374,8 @@ void TestConfigParser() {
     EXPECT(written.find("BorderlessWindow") == std::string::npos);
     EXPECT(written.find("KeepFocus=1") != std::string::npos);
     EXPECT(written.find("FixRefusedFrames=1") != std::string::npos);
+    EXPECT(written.find("WidescreenHud=1") != std::string::npos);
+    EXPECT(written.find("HudScale=large") != std::string::npos);
     EXPECT(written.find("SkipIntro=1") != std::string::npos);
     EXPECT(written.find("ActivePause=1") != std::string::npos);
     EXPECT(written.find("FixMissingSounds=1") != std::string::npos);
@@ -1366,6 +1388,367 @@ void TestActivePauseLogic() {
     bw::Config disabledCfg{};
     disabledCfg.activePause = false;
     EXPECT(!bw::InstallActivePausePatch(disabledCfg));
+
+    // 7. Lazy MissionTracker gating (Slice 2 follow-up f1).
+    {
+        bw::Config none{};
+        none.activePause = false;
+        none.cameraExpandLimits = false;
+        none.cameraFixZoomDrift = false;
+        none.cameraFastMultiplier = 1.0f;
+        EXPECT(!bw::NeedsMissionTracker(none));
+
+        auto onlyPause = none;
+        onlyPause.activePause = true;
+        EXPECT(bw::NeedsMissionTracker(onlyPause));
+
+        auto onlyExpand = none;
+        onlyExpand.cameraExpandLimits = true;
+        EXPECT(bw::NeedsMissionTracker(onlyExpand));
+
+        auto onlyDrift = none;
+        onlyDrift.cameraFixZoomDrift = true;
+        EXPECT(bw::NeedsMissionTracker(onlyDrift));
+
+        auto onlyBoost = none;
+        onlyBoost.cameraFastMultiplier = 2.0f;
+        EXPECT(bw::NeedsMissionTracker(onlyBoost));
+    }
+}
+
+void TestWidescreenCoreLogic() {
+    auto expectDesign = [&](const bw::DesignSpace& ds, float expW, float expH) {
+        EXPECT(ds.w >= 800.0f && ds.h >= 600.0f);
+        EXPECT(std::fabs(ds.w - expW) < 1e-4f);
+        EXPECT(std::fabs(ds.h - expH) < 1e-4f);
+        EXPECT(std::fabs(ds.invW - (1.0f / expW)) < 1e-6f);
+        EXPECT(std::fabs(ds.invH - (1.0f / expH)) < 1e-6f);
+        EXPECT(std::fabs(ds.halfW - (expW * 0.5f)) < 1e-4f);
+        EXPECT(std::fabs(ds.halfH - (expH * 0.5f)) < 1e-4f);
+        EXPECT(std::fabs(ds.invHalfW - (2.0f / expW)) < 1e-6f);
+        EXPECT(std::fabs(ds.invHalfH - (2.0f / expH)) < 1e-6f);
+        EXPECT(std::fabs(ds.maxX - (expW - 1.0f)) < 1e-4f);
+        EXPECT(std::fabs(ds.maxY - (expH - 1.0f)) < 1e-4f);
+        EXPECT(std::fabs(ds.edgeX - (expW - 20.0f)) < 1e-4f);
+        EXPECT(std::fabs(ds.edgeY - (expH - 20.0f)) < 1e-4f);
+        EXPECT(std::fabs(ds.threeQuarterW - (expW * 0.75f)) < 1e-4f);
+        EXPECT(std::fabs(ds.threeQuarterH - (expH * 0.75f)) < 1e-4f);
+        EXPECT(std::fabs(ds.invQuarterW - (4.0f / expW)) < 1e-6f);
+        EXPECT(std::fabs(ds.invQuarterH - (4.0f / expH)) < 1e-6f);
+    };
+
+    // 1. DesignSpace math across 4:3, 5:4, 16:9, 16:10, 21:9, 32:9 + all 4 HudScale presets.
+    {
+        bw::DesignSpace ds{};
+        expectDesign(ds, 800.0f, 600.0f);
+
+        // 4:3 and narrower (5:4) always stay stock 800x600 across all HudScale presets.
+        for (bw::HudScale scale : {bw::HudScale::Large, bw::HudScale::Medium, bw::HudScale::Small, bw::HudScale::Native}) {
+            bw::UpdateDesignSpace(ds, 800, 600, scale, true);
+            expectDesign(ds, 800.0f, 600.0f);
+            bw::UpdateDesignSpace(ds, 1024, 768, scale, true);
+            expectDesign(ds, 800.0f, 600.0f);
+            bw::UpdateDesignSpace(ds, 1600, 1200, scale, true);
+            expectDesign(ds, 800.0f, 600.0f);
+            bw::UpdateDesignSpace(ds, 1280, 1024, scale, true);
+            expectDesign(ds, 800.0f, 600.0f);
+        }
+
+        // Disabled WidescreenHud or zero dims keep stock 800x600.
+        bw::UpdateDesignSpace(ds, 1920, 1080, bw::HudScale::Large, false);
+        expectDesign(ds, 800.0f, 600.0f);
+        bw::UpdateDesignSpace(ds, 0, 1080, bw::HudScale::Large, true);
+        expectDesign(ds, 800.0f, 600.0f);
+        bw::UpdateDesignSpace(ds, 1920, 0, bw::HudScale::Large, true);
+        expectDesign(ds, 800.0f, 600.0f);
+
+        // 16:9 (1920x1080 and 2560x1440)
+        bw::UpdateDesignSpace(ds, 1920, 1080, bw::HudScale::Large, true);
+        expectDesign(ds, 1067.0f, 600.0f);
+        bw::UpdateDesignSpace(ds, 1920, 1080, bw::HudScale::Medium, true);
+        expectDesign(ds, 1280.0f, 720.0f);
+        bw::UpdateDesignSpace(ds, 1920, 1080, bw::HudScale::Small, true);
+        expectDesign(ds, 1600.0f, 900.0f);
+        bw::UpdateDesignSpace(ds, 1920, 1080, bw::HudScale::Native, true);
+        expectDesign(ds, 1920.0f, 1080.0f);
+
+        bw::UpdateDesignSpace(ds, 2560, 1440, bw::HudScale::Large, true);
+        expectDesign(ds, 1067.0f, 600.0f);
+        bw::UpdateDesignSpace(ds, 2560, 1440, bw::HudScale::Native, true);
+        expectDesign(ds, 1920.0f, 1080.0f);
+
+        // 16:10 (1920x1200)
+        bw::UpdateDesignSpace(ds, 1920, 1200, bw::HudScale::Large, true);
+        expectDesign(ds, 960.0f, 600.0f);
+        bw::UpdateDesignSpace(ds, 1920, 1200, bw::HudScale::Medium, true);
+        expectDesign(ds, 1152.0f, 720.0f);
+        bw::UpdateDesignSpace(ds, 1920, 1200, bw::HudScale::Small, true);
+        expectDesign(ds, 1440.0f, 900.0f);
+        bw::UpdateDesignSpace(ds, 1920, 1200, bw::HudScale::Native, true);
+        expectDesign(ds, 1728.0f, 1080.0f);
+
+        // 21:9 (2560x1080 and 3440x1440)
+        bw::UpdateDesignSpace(ds, 2560, 1080, bw::HudScale::Large, true);
+        expectDesign(ds, 1422.0f, 600.0f);
+        bw::UpdateDesignSpace(ds, 2560, 1080, bw::HudScale::Medium, true);
+        expectDesign(ds, 1707.0f, 720.0f);
+        bw::UpdateDesignSpace(ds, 2560, 1080, bw::HudScale::Small, true);
+        expectDesign(ds, 2133.0f, 900.0f);
+        bw::UpdateDesignSpace(ds, 2560, 1080, bw::HudScale::Native, true);
+        expectDesign(ds, 2560.0f, 1080.0f);
+
+        bw::UpdateDesignSpace(ds, 3440, 1440, bw::HudScale::Large, true);
+        expectDesign(ds, 1433.0f, 600.0f);
+        bw::UpdateDesignSpace(ds, 3440, 1440, bw::HudScale::Native, true);
+        expectDesign(ds, 2580.0f, 1080.0f);
+
+        // 32:9 (5120x1440)
+        bw::UpdateDesignSpace(ds, 5120, 1440, bw::HudScale::Large, true);
+        expectDesign(ds, 2133.0f, 600.0f);
+        bw::UpdateDesignSpace(ds, 5120, 1440, bw::HudScale::Medium, true);
+        expectDesign(ds, 2560.0f, 720.0f);
+        bw::UpdateDesignSpace(ds, 5120, 1440, bw::HudScale::Small, true);
+        expectDesign(ds, 3200.0f, 900.0f);
+        bw::UpdateDesignSpace(ds, 5120, 1440, bw::HudScale::Native, true);
+        expectDesign(ds, 3840.0f, 1080.0f);
+
+        // Lower physical heights clamp dh cleanly without downscaling below 1:1 or breaking w>=800,h>=600.
+        bw::UpdateDesignSpace(ds, 1280, 720, bw::HudScale::Native, true);
+        expectDesign(ds, 1280.0f, 720.0f);
+        bw::UpdateDesignSpace(ds, 960, 540, bw::HudScale::Native, true);
+        expectDesign(ds, 1067.0f, 600.0f);
+
+        // ResetDesignSpace restores exact stock 800x600.
+        bw::ResetDesignSpace(ds);
+        expectDesign(ds, 800.0f, 600.0f);
+
+        // Verify field pointer lookup maps every DesignSpaceField to its exact member.
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::W) == &ds.w);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::H) == &ds.h);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::InvW) == &ds.invW);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::InvH) == &ds.invH);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::HalfW) == &ds.halfW);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::HalfH) == &ds.halfH);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::InvHalfW) == &ds.invHalfW);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::InvHalfH) == &ds.invHalfH);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::MaxX) == &ds.maxX);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::MaxY) == &ds.maxY);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::EdgeX) == &ds.edgeX);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::EdgeY) == &ds.edgeY);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::ThreeQuarterW) == &ds.threeQuarterW);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::ThreeQuarterH) == &ds.threeQuarterH);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::InvQuarterW) == &ds.invQuarterW);
+        EXPECT(bw::GetDesignSpaceFieldPtr(ds, bw::DesignSpaceField::InvQuarterH) == &ds.invQuarterH);
+    }
+
+    // 2. Font scaling across all 9 Tahoma sites, preserving sign and untouched non-matching callers.
+    {
+        constexpr uintptr_t kInitBase = 0x006DA330u;
+        bw::DesignSpace ds1080Large{};
+        bw::UpdateDesignSpace(ds1080Large, 1920, 1080, bw::HudScale::Large, true);
+
+        // 1920/1067 = 1.799437..., 1080/600 = 1.8 -> min = 1.799437...
+        const int expectedLarge[9] = {25, 25, 43, 43, 21, 21, 53, 34, 34};
+        for (size_t i = 0; i < bw::kTahomaFontSites.size(); ++i) {
+            const auto& site = bw::kTahomaFontSites[i];
+            const uintptr_t ret = kInitBase + site.returnOffset;
+            EXPECT(bw::ScaleCreateFontHeight(ret, kInitBase, site.baseHeight, 1920, 1080, ds1080Large) ==
+                   expectedLarge[i]);
+            // Negative height sign must be preserved.
+            EXPECT(bw::ScaleCreateFontHeight(ret, kInitBase, -site.baseHeight, 1920, 1080, ds1080Large) ==
+                   -expectedLarge[i]);
+        }
+
+        // Native 1920x1080 (scale = 1.0): exact base heights.
+        bw::DesignSpace ds1080Native{};
+        bw::UpdateDesignSpace(ds1080Native, 1920, 1080, bw::HudScale::Native, true);
+        for (const auto& site : bw::kTahomaFontSites) {
+            EXPECT(bw::ScaleCreateFontHeight(
+                kInitBase + site.returnOffset, kInitBase, site.baseHeight, 1920, 1080, ds1080Native) ==
+                site.baseHeight);
+        }
+
+        // Minimum clamp to 1 (and -1 for negative height) on extreme downscale.
+        EXPECT(bw::ScaleCreateFontHeight(kInitBase + 0x343u, kInitBase, 12, 10, 10, ds1080Native) == 1);
+        EXPECT(bw::ScaleCreateFontHeight(kInitBase + 0x343u, kInitBase, -12, 10, 10, ds1080Native) == -1);
+
+        // Non-matching return address or invalid dimensions return original height untouched.
+        EXPECT(bw::ScaleCreateFontHeight(kInitBase + 0x100u, kInitBase, 17, 1920, 1080, ds1080Large) == 17);
+        EXPECT(bw::ScaleCreateFontHeight(0x00401000u, kInitBase, -22, 1920, 1080, ds1080Large) == -22);
+        EXPECT(bw::ScaleCreateFontHeight(kInitBase + 0x19Bu, 0, 14, 1920, 1080, ds1080Large) == 14);
+        EXPECT(bw::ScaleCreateFontHeight(kInitBase + 0x19Bu, kInitBase, 14, 0, 1080, ds1080Large) == 14);
+    }
+
+    // 3. Mouse EventDispatcher rescaling + non-mutating copy for double-dispatched wheel buffers.
+    {
+        constexpr uintptr_t kHmBase = 0x00628520u;
+        const std::array<uintptr_t, 4> allowed{{
+            kHmBase + 0x35Cu,
+            kHmBase + 0x489u,
+            kHmBase + 0x4D8u,
+            kHmBase + 0x94Eu,
+        }};
+
+        bw::DesignSpace ds{};
+        bw::UpdateDesignSpace(ds, 1920, 1080, bw::HudScale::Medium, true); // 1280 x 720 (1.6x, 1.2x)
+
+        // Motion X & Y via type == 5.
+        {
+            bw::AxisEvent origX{bw::kMouseAxisX, 400.0f};
+            bw::AxisEvent localAxis{};
+            bw::ButtonEvent localBtn{};
+            void* pX = bw::PrepareEventDispatcherPayload(
+                bw::kEventTypeMouseAxis, &origX, allowed[0], allowed, ds, localAxis, localBtn);
+            EXPECT(pX == &localAxis);
+            EXPECT(std::fabs(localAxis.value - 640.0f) < 1e-4f);
+            EXPECT(localAxis.axis == bw::kMouseAxisX);
+            EXPECT(std::fabs(origX.value - 400.0f) < 1e-6f); // source buffer untouched
+
+            bw::AxisEvent origY{bw::kMouseAxisY, 300.0f};
+            void* pY = bw::PrepareEventDispatcherPayload(
+                bw::kEventTypeMouseAxis, &origY, allowed[3], allowed, ds, localAxis, localBtn);
+            EXPECT(pY == &localAxis);
+            EXPECT(std::fabs(localAxis.value - 360.0f) < 1e-4f);
+            EXPECT(std::fabs(origY.value - 300.0f) < 1e-6f);
+
+            // Unknown axis passes through untouched.
+            bw::AxisEvent otherAxis{0x00000002u, 123.0f};
+            void* pOther = bw::PrepareEventDispatcherPayload(
+                bw::kEventTypeMouseAxis, &otherAxis, allowed[3], allowed, ds, localAxis, localBtn);
+            EXPECT(pOther == &otherAxis);
+            EXPECT(std::fabs(otherAxis.value - 123.0f) < 1e-6f);
+        }
+
+        // Double-dispatched wheel stack buffer (+0x489 type 7, then +0x4D8 type 6) NEVER double-scales!
+        {
+            bw::ButtonEvent sharedWheelBuf{};
+            sharedWheelBuf.button = 0x80000003u;
+            sharedWheelBuf.x = 500.0f;
+            sharedWheelBuf.y = 250.0f;
+            sharedWheelBuf.state = 1u;
+
+            bw::AxisEvent localAxis{};
+            bw::ButtonEvent localBtn1{};
+            void* p1 = bw::PrepareEventDispatcherPayload(
+                7u, &sharedWheelBuf, allowed[1], allowed, ds, localAxis, localBtn1);
+            EXPECT(p1 == &localBtn1);
+            EXPECT(localBtn1.button == 0x80000003u);
+            EXPECT(localBtn1.state == 1u);
+            EXPECT(std::fabs(localBtn1.x - 800.0f) < 1e-4f);
+            EXPECT(std::fabs(localBtn1.y - 300.0f) < 1e-4f);
+            // Caller stack buffer must still hold original 800x600 coordinates!
+            EXPECT(std::fabs(sharedWheelBuf.x - 500.0f) < 1e-6f);
+            EXPECT(std::fabs(sharedWheelBuf.y - 250.0f) < 1e-6f);
+
+            bw::ButtonEvent localBtn2{};
+            void* p2 = bw::PrepareEventDispatcherPayload(
+                6u, &sharedWheelBuf, allowed[2], allowed, ds, localAxis, localBtn2);
+            EXPECT(p2 == &localBtn2);
+            EXPECT(std::fabs(localBtn2.x - 800.0f) < 1e-4f);
+            EXPECT(std::fabs(localBtn2.y - 300.0f) < 1e-4f);
+            EXPECT(std::fabs(sharedWheelBuf.x - 500.0f) < 1e-6f);
+            EXPECT(std::fabs(sharedWheelBuf.y - 250.0f) < 1e-6f);
+        }
+
+        // Physical-coordinate caller (e.g. 0x6D2E37 / 0x6D2E77) is NOT rescaled.
+        {
+            bw::ButtonEvent physBtn{1u, 500.0f, 250.0f, 1u, {}};
+            bw::AxisEvent localAxis{};
+            bw::ButtonEvent localBtn{};
+            EXPECT(bw::PrepareEventDispatcherPayload(
+                7u, &physBtn, 0x006D2E37u, allowed, ds, localAxis, localBtn) == &physBtn);
+            EXPECT(bw::PrepareEventDispatcherPayload(
+                7u, &physBtn, 0x006D2E77u, allowed, ds, localAxis, localBtn) == &physBtn);
+            EXPECT(std::fabs(physBtn.x - 500.0f) < 1e-6f);
+        }
+
+        // Stock 800x600 DesignSpace passes through without copying/scaling.
+        {
+            bw::DesignSpace stockDs{};
+            bw::ButtonEvent btn{1u, 400.0f, 300.0f, 1u, {}};
+            bw::AxisEvent localAxis{};
+            bw::ButtonEvent localBtn{};
+            EXPECT(bw::PrepareEventDispatcherPayload(
+                8u, &btn, allowed[3], allowed, stockDs, localAxis, localBtn) == &btn);
+        }
+    }
+
+    // 4. X87Disp32Patcher atomic validate-all-before-write + clean restore round-trip.
+    {
+        bw::DesignSpace ds{};
+        bw::UpdateDesignSpace(ds, 1920, 1080, bw::HudScale::Large, true);
+
+        // Two synthetic 6-byte x87 instructions: fmul [1/800] (D8 0D) and fdivr [600.0] (D8 3D).
+        std::array<uint8_t, 12> synthCode{};
+        const uint32_t vaInvW = bw::ExpectedStockRdataVa(bw::DesignSpaceField::InvW);
+        const uint32_t vaH = bw::ExpectedStockRdataVa(bw::DesignSpaceField::H);
+        synthCode[0] = 0xD8u;
+        synthCode[1] = 0x0Du;
+        std::memcpy(synthCode.data() + 2, &vaInvW, sizeof(vaInvW));
+        synthCode[6] = 0xD8u;
+        synthCode[7] = 0x3Du;
+        std::memcpy(synthCode.data() + 8, &vaH, sizeof(vaH));
+        const std::array<uint8_t, 12> originalCopy = synthCode;
+
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(synthCode.data());
+
+        // Mismatch on second site must reject the ENTIRE batch and leave first site untouched!
+        {
+            bw::X87Disp32Patcher patcher{};
+            const std::vector<bw::ResolvedX87Site> badBatch{
+                {baseAddr + 0u, 0xD8u, 0x0Du, vaInvW, bw::DesignSpaceField::InvW},
+                {baseAddr + 6u, 0xD8u, 0x3Du, vaH + 4u, bw::DesignSpaceField::H}, // wrong VA
+            };
+            EXPECT(!patcher.ApplyBatch(badBatch, ds));
+            EXPECT(patcher.PatchedCount() == 0);
+            EXPECT(synthCode == originalCopy);
+        }
+
+        // Valid batch rewrites both disp32 operands to &ds.invW / &ds.h and RestoreAll restores verbatim.
+        {
+            bw::X87Disp32Patcher patcher{};
+            const std::vector<bw::ResolvedX87Site> goodBatch{
+                {baseAddr + 0u, 0xD8u, 0x0Du, vaInvW, bw::DesignSpaceField::InvW},
+                {baseAddr + 6u, 0xD8u, 0x3Du, vaH, bw::DesignSpaceField::H},
+            };
+            EXPECT(patcher.ApplyBatch(goodBatch, ds));
+            EXPECT(patcher.PatchedCount() == 2);
+
+            uint32_t patched0 = 0;
+            uint32_t patched1 = 0;
+            std::memcpy(&patched0, synthCode.data() + 2, sizeof(patched0));
+            std::memcpy(&patched1, synthCode.data() + 8, sizeof(patched1));
+            EXPECT(synthCode[0] == 0xD8u && synthCode[1] == 0x0Du);
+            EXPECT(synthCode[6] == 0xD8u && synthCode[7] == 0x3Du);
+            EXPECT(patched0 == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&ds.invW)));
+            EXPECT(patched1 == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&ds.h)));
+
+            patcher.RestoreAll();
+            EXPECT(patcher.PatchedCount() == 0);
+            EXPECT(synthCode == originalCopy);
+        }
+    }
+
+    // 5. VerifyCreateFontMovSite & VerifyRenderClearPushSite helpers.
+    {
+        const uint8_t validMov[6] = {0x8Bu, 0x3Du, 0x54u, 0x60u, 0x7Bu, 0x00u};
+        const auto iatVa = bw::VerifyCreateFontMovSite(validMov, sizeof(validMov));
+        EXPECT(iatVa.has_value() && *iatVa == 0x007B6054u);
+        const uint8_t badMov[6] = {0x8Bu, 0x35u, 0x54u, 0x60u, 0x7Bu, 0x00u};
+        EXPECT(!bw::VerifyCreateFontMovSite(badMov, sizeof(badMov)).has_value());
+        EXPECT(!bw::VerifyCreateFontMovSite(validMov, 5).has_value());
+
+        const uint8_t validPush[2] = {0x6Au, 0x02u};
+        const uint8_t alreadyPatched[2] = {0x6Au, 0x03u};
+        EXPECT(bw::VerifyRenderClearPushSite(validPush, sizeof(validPush)));
+        EXPECT(!bw::VerifyRenderClearPushSite(alreadyPatched, sizeof(alreadyPatched)));
+        EXPECT(!bw::VerifyRenderClearPushSite(validPush, 1));
+    }
+
+    // 6. Config toggle: WidescreenHud=0 installs nothing.
+    bw::Config disabledCfg{};
+    disabledCfg.widescreenHud = false;
+    EXPECT(!bw::InstallWidescreenCorePatch(disabledCfg));
 }
 
 void TestBuildClassifier() {
@@ -1861,6 +2244,132 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         }
     }
 
+    // Verify Slice 3A (REQ-10a): all 145 x87 disp32 sites (opcode + original .rdata VA + float value),
+    // exclusion of 0x6418EF, HandleMessage -> EventDispatcher 4 call sites, InitializeFonts CreateFontA
+    // mov + 9 Tahoma call sites, and RENDER_CLEAR_CALL D3DCLEAR_ZBUFFER byte (6A 02).
+    {
+        const uint64_t rdataBaseVa =
+            static_cast<uint64_t>(rdataSec->imageBase) + static_cast<uint64_t>(rdataSec->virtualAddress);
+
+        // 1. All 145 whitelisted x87 disp32 sites across all 22 groups.
+        size_t verifiedX87Count = 0;
+        for (const bw::WidescreenX87Group& group : bw::GetWidescreenX87Groups()) {
+            const auto matchVa = bw::ScanPeFileSectionUnique(*textSec, group.signature->pattern);
+            EXPECT(matchVa.has_value());
+            if (!matchVa) continue;
+
+            const uint32_t entryVa =
+                static_cast<uint32_t>(static_cast<int64_t>(*matchVa) + static_cast<int64_t>(group.entryDelta));
+            for (size_t i = 0; i < group.siteCount; ++i) {
+                const bw::X87OperandSite& site = group.sites[i];
+                const uint32_t instrVa = entryVa + site.offset;
+
+                // Explicitly excluded site 0x6418EF must NEVER appear in the patch table.
+                EXPECT(instrVa != bw::kExcludedPhysicalHeightScaleVa);
+                EXPECT(instrVa >= textBaseVa);
+
+                const size_t idx = static_cast<size_t>(instrVa - textBaseVa);
+                EXPECT(idx + 6 <= textSec->bytes.size());
+                if (idx + 6 > textSec->bytes.size()) continue;
+
+                const uint32_t expectedRdataVa = bw::ExpectedStockRdataVa(site.field);
+                const bool instrOk = bw::VerifyX87Disp32Instruction(
+                    textSec->bytes.data() + idx,
+                    textSec->bytes.size() - idx,
+                    site.opcode0,
+                    site.opcode1,
+                    expectedRdataVa
+                );
+                if (!instrOk) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL: [%s] x87 mismatch at %s+0x%X (VA=0x%08X, expected %02X %02X [0x%08X])\n",
+                        buildLabel,
+                        group.name,
+                        static_cast<unsigned>(site.offset),
+                        static_cast<unsigned>(instrVa),
+                        static_cast<unsigned>(site.opcode0),
+                        static_cast<unsigned>(site.opcode1),
+                        static_cast<unsigned>(expectedRdataVa)
+                    );
+                    ++g_failures;
+                }
+
+                // Verify the target .rdata float constant value itself.
+                EXPECT(expectedRdataVa >= rdataBaseVa);
+                const size_t rdataIdx = static_cast<size_t>(expectedRdataVa - rdataBaseVa);
+                EXPECT(rdataIdx + 4 <= rdataSec->bytes.size());
+                if (rdataIdx + 4 <= rdataSec->bytes.size()) {
+                    float actualVal = 0.0f;
+                    std::memcpy(&actualVal, rdataSec->bytes.data() + rdataIdx, sizeof(actualVal));
+                    const float expectedVal = bw::ExpectedStockFloatValue(site.field);
+                    EXPECT(std::fabs(actualVal - expectedVal) < 1e-6f);
+                }
+
+                ++verifiedX87Count;
+            }
+        }
+        EXPECT(verifiedX87Count == 145u);
+
+        // 2. All 4 HandleMessage -> EventDispatcher call sites decode directly to EVENT_DISPATCHER.
+        const auto handleMsgVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMessageHandlerMinimize1.pattern);
+        const auto eventDispVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kEventDispatcher.pattern);
+        EXPECT(handleMsgVa.has_value());
+        EXPECT(eventDispVa.has_value());
+        if (handleMsgVa && eventDispVa) {
+            for (uintptr_t retOff : bw::sig::kHandleMessageEventDispatchReturnOffsets) {
+                const uint32_t callVa = *handleMsgVa + static_cast<uint32_t>(retOff) - 5u;
+                EXPECT(callVa >= textBaseVa);
+                const size_t callIdx = static_cast<size_t>(callVa - textBaseVa);
+                EXPECT(callIdx + 5 <= textSec->bytes.size());
+                if (callIdx + 5 <= textSec->bytes.size()) {
+                    const auto target = bw::DecodeRel32CallTarget(
+                        textSec->bytes.data() + callIdx,
+                        textSec->bytes.size() - callIdx,
+                        static_cast<uintptr_t>(callVa)
+                    );
+                    EXPECT(target.has_value() && *target == static_cast<uintptr_t>(*eventDispVa));
+                }
+            }
+        }
+
+        // 3. InitializeFonts: +0x181 is "mov edi, [IAT CreateFontA]" and all 9 Tahoma return sites follow "FF D7".
+        const auto initFontsVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kInitializeFonts.pattern);
+        EXPECT(initFontsVa.has_value());
+        if (initFontsVa) {
+            const size_t movIdx = static_cast<size_t>(
+                (*initFontsVa - textBaseVa) + bw::sig::kInitializeFontsCreateFontMovOffset);
+            EXPECT(movIdx + 6 <= textSec->bytes.size());
+            if (movIdx + 6 <= textSec->bytes.size()) {
+                const auto iatSlot = bw::VerifyCreateFontMovSite(
+                    textSec->bytes.data() + movIdx, textSec->bytes.size() - movIdx);
+                EXPECT(iatSlot.has_value() && *iatSlot == 0x007B6054u);
+            }
+
+            for (const bw::TahomaFontSite& site : bw::kTahomaFontSites) {
+                const size_t callIdx = static_cast<size_t>(
+                    (*initFontsVa - textBaseVa) + site.returnOffset - 2u);
+                EXPECT(callIdx + 2 <= textSec->bytes.size());
+                if (callIdx + 2 <= textSec->bytes.size()) {
+                    EXPECT(textSec->bytes[callIdx] == 0xFFu && textSec->bytes[callIdx + 1] == 0xD7u);
+                }
+            }
+        }
+
+        // 4. RENDER_CLEAR_CALL + 0x11 is "6A 02" (push D3DCLEAR_ZBUFFER).
+        const auto renderClearVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kRenderClearCall.pattern);
+        EXPECT(renderClearVa.has_value());
+        if (renderClearVa) {
+            const size_t pushIdx = static_cast<size_t>(
+                (*renderClearVa - textBaseVa) + bw::sig::kRenderClearPushOpcodeOffset);
+            EXPECT(pushIdx + 2 <= textSec->bytes.size());
+            if (pushIdx + 2 <= textSec->bytes.size()) {
+                EXPECT(bw::VerifyRenderClearPushSite(
+                    textSec->bytes.data() + pushIdx, textSec->bytes.size() - pushIdx));
+            }
+        }
+    }
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -1889,6 +2398,7 @@ int main() {
     TestMissingSoundsLogic();
     TestCameraLogic();
     TestActivePauseLogic();
+    TestWidescreenCoreLogic();
     TestBuildClassifier();
     TestLiveLogHelpersAndHook();
     TestOfflinePeAoBVerification();
