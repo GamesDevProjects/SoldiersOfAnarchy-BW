@@ -36,6 +36,8 @@ struct D3D11SurfaceSyncStats {
     uint64_t csmCasterDraws = 0;
     uint64_t ssaoPassesRendered = 0;
     uint64_t fxaaPassesRendered = 0;
+    uint64_t lootOverlayPassesRendered = 0;
+    uint64_t lootMarkersRendered = 0;
 };
 
 struct DynamicRingStats {
@@ -175,6 +177,11 @@ public:
         return postVs_ != nullptr && ssaoPs_ != nullptr && ssaoBlurPs_ != nullptr &&
                ssaoCompositePs_ != nullptr && fxaaPs_ != nullptr &&
                ssaoCb_ != nullptr && fxaaCb_ != nullptr && ssaoMultiplyBs_ != nullptr;
+    }
+    bool AreLootOverlayShadersReady() const noexcept {
+        return lootOverlayVs_ != nullptr && lootOverlayPs_ != nullptr &&
+               lootOverlayInputLayout_ != nullptr && lootOverlayBs_ != nullptr &&
+               vertexRing_.IsValid();
     }
     uint32_t GetSsaoTargetWidth() const noexcept { return ssaoWidth_; }
     uint32_t GetSsaoTargetHeight() const noexcept { return ssaoHeight_; }
@@ -343,6 +350,16 @@ public:
         const D3DVIEWPORT7& viewport
     );
 
+    // Renders crisp resolution-scaled high-contrast diamond and corner-bracket indicators for
+    // projected Mission loot markers in a single batched draw call directly onto targetSurface.
+    // Must run strictly AFTER optional FXAA at WorldEnd and strictly BEFORE 2D GUI/HUD draws.
+    bool ExecuteLootOverlayPass(
+        Dx7Surface* targetSurface,
+        const D3DVIEWPORT7& viewport,
+        const ProjectedLootMarker* markers,
+        uint32_t markerCount
+    );
+
     // Unbinds PS shader resources (0..2), shaders, and OM render targets to avoid
     // SRV/RTV/DSV hazards and prevent stale bindings between 2D present, Clear, CSM, and 3D FFP draws.
     void UnbindPipelineViews() noexcept;
@@ -500,6 +517,13 @@ private:
     ID3D11Buffer* ssaoCb_ = nullptr;
     ID3D11Buffer* fxaaCb_ = nullptr;
     ID3D11BlendState* ssaoMultiplyBs_ = nullptr;
+
+    // Stage 4 batched screen-space loot highlight overlay (internal; never touches g_liveGpuResourceCount).
+    ID3D11VertexShader* lootOverlayVs_ = nullptr;
+    ID3D11PixelShader* lootOverlayPs_ = nullptr;
+    ID3D11InputLayout* lootOverlayInputLayout_ = nullptr;
+    ID3D11BlendState* lootOverlayBs_ = nullptr;
+    std::vector<LootOverlayVertex> lootOverlayVerts_;
 
     uint32_t ssaoWidth_ = 0u;
     uint32_t ssaoHeight_ = 0u;

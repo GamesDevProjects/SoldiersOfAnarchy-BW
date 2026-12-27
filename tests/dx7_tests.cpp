@@ -11037,6 +11037,510 @@ void TestStage4SsaoFxaaAndDepthSrvWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestStage4LootOverlayProjectionAndWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // 1. Pure ProjectLootMarkerToScreen unit tests
+    {
+        // Camera at (0, -5, 0) looking along +Y with +Z up, +X right:
+        // view maps (wx, wy, wz) -> (wx, wz, wy + 5).
+        D3DMATRIX view = MakeIdentityD3DMatrix();
+        view.m[0][0] = 1.0f; view.m[0][1] = 0.0f; view.m[0][2] = 0.0f; view.m[0][3] = 0.0f;
+        view.m[1][0] = 0.0f; view.m[1][1] = 0.0f; view.m[1][2] = 1.0f; view.m[1][3] = 0.0f;
+        view.m[2][0] = 0.0f; view.m[2][1] = 1.0f; view.m[2][2] = 0.0f; view.m[2][3] = 0.0f;
+        view.m[3][0] = 0.0f; view.m[3][1] = 0.0f; view.m[3][2] = 5.0f; view.m[3][3] = 1.0f;
+
+        // LH perspective: FOV 90 deg (cot = 1.0), aspect 1.0, near = 1.0, far = 100.0
+        D3DMATRIX proj{};
+        const float zNear = 1.0f;
+        const float zFar = 100.0f;
+        proj.m[0][0] = 1.0f;
+        proj.m[1][1] = 1.0f;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+
+        const D3DVIEWPORT7 vp{0u, 0u, 800u, 600u, 0.0f, 1.0f};
+        float sx = -1.0f, sy = -1.0f;
+
+        // Center point (0, 0, 0) -> view (0, 0, 5) -> ndc (0, 0) -> (400, 300)
+        const float centerPos[3] = {0.0f, 0.0f, 0.0f};
+        EXPECT(ProjectLootMarkerToScreen(centerPos, view, proj, vp, sx, sy));
+        EXPECT(std::fabs(sx - 400.0f) < 1.0e-3f);
+        EXPECT(std::fabs(sy - 300.0f) < 1.0e-3f);
+
+        // Off-center (+2.5, 0, +2.5) -> view (2.5, 2.5, 5) -> ndc (+0.5, +0.5) -> (600, 150)
+        const float offCenterPos[3] = {2.5f, 0.0f, 2.5f};
+        EXPECT(ProjectLootMarkerToScreen(offCenterPos, view, proj, vp, sx, sy));
+        EXPECT(std::fabs(sx - 600.0f) < 1.0e-3f);
+        EXPECT(std::fabs(sy - 150.0f) < 1.0e-3f);
+
+        // Non-zero viewport offset (dwX=40, dwY=20, 800x600)
+        const D3DVIEWPORT7 offsetVp{40u, 20u, 800u, 600u, 0.0f, 1.0f};
+        const float bottomLeftPos[3] = {-2.5f, 0.0f, -2.5f}; // ndc (-0.5, -0.5) -> (40+200, 20+450)
+        EXPECT(ProjectLootMarkerToScreen(bottomLeftPos, view, proj, offsetVp, sx, sy));
+        EXPECT(std::fabs(sx - 240.0f) < 1.0e-3f);
+        EXPECT(std::fabs(sy - 470.0f) < 1.0e-3f);
+
+        // Behind camera (wy = -10 -> viewZ = -5, clip.w = -5 <= 1e-4f) -> rejected
+        const float behindPos[3] = {0.0f, -10.0f, 0.0f};
+        EXPECT(!ProjectLootMarkerToScreen(behindPos, view, proj, vp, sx, sy));
+
+        // On camera plane (wy = -5 -> clip.w = 0) -> rejected
+        const float onPlanePos[3] = {0.0f, -5.0f, 0.0f};
+        EXPECT(!ProjectLootMarkerToScreen(onPlanePos, view, proj, vp, sx, sy));
+
+        // Closer than near plane (wy = -4.5 -> viewZ = 0.5 < zNear=1.0 -> clip.z < 0) -> rejected
+        const float beforeNearPos[3] = {0.0f, -4.5f, 0.0f};
+        EXPECT(!ProjectLootMarkerToScreen(beforeNearPos, view, proj, vp, sx, sy));
+
+        // Beyond far plane (wy = 120 -> viewZ = 125 > zFar=100 -> clip.z > clip.w) -> rejected
+        const float beyondFarPos[3] = {0.0f, 120.0f, 0.0f};
+        EXPECT(!ProjectLootMarkerToScreen(beyondFarPos, view, proj, vp, sx, sy));
+
+        // Far outside viewport horizontally (ndcX = +2.0 -> sx = 1200) -> rejected
+        const float offScreenPos[3] = {10.0f, 0.0f, 0.0f};
+        EXPECT(!ProjectLootMarkerToScreen(offScreenPos, view, proj, vp, sx, sy));
+
+        // Slightly past edge within margin (ndcX = 1.01 -> sx = 804 <= 800 + 20) -> accepted
+        const float nearEdgePos[3] = {5.05f, 0.0f, 0.0f};
+        EXPECT(ProjectLootMarkerToScreen(nearEdgePos, view, proj, vp, sx, sy));
+        EXPECT(std::fabs(sx - 804.0f) < 1.0e-2f);
+
+        // NaN, Inf, null pointer, and zero-sized viewport -> rejected
+        const float nanPos[3] = {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f};
+        const float infPos[3] = {0.0f, std::numeric_limits<float>::infinity(), 0.0f};
+        EXPECT(!ProjectLootMarkerToScreen(nanPos, view, proj, vp, sx, sy));
+        EXPECT(!ProjectLootMarkerToScreen(infPos, view, proj, vp, sx, sy));
+        EXPECT(!ProjectLootMarkerToScreen(nullptr, view, proj, vp, sx, sy));
+        const D3DVIEWPORT7 zeroVp{0u, 0u, 0u, 600u, 0.0f, 1.0f};
+        EXPECT(!ProjectLootMarkerToScreen(centerPos, view, proj, zeroVp, sx, sy));
+    }
+
+    // 2. Headless WARP Render Tests (Stage 4 S4-07 Loot Overlay)
+    ResetBridgeState();
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    IDirectDraw7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    EXPECT(dd != nullptr);
+    if (!dd) return;
+
+    Dx7DirectDraw* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.debugLayer = false;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    EXPECT(backend != nullptr && backend->AreLootOverlayShadersReady());
+
+    auto createSurf = [&](uint32_t w, uint32_t h, DWORD caps, PixelFormat fmt) -> IDirectDrawSurface7* {
+        DDSURFACEDESC2 d{};
+        d.dwSize = sizeof(d);
+        d.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        d.dwWidth = w;
+        d.dwHeight = h;
+        d.ddsCaps.dwCaps = caps;
+        d.ddpfPixelFormat = MakePixelFormat(fmt);
+        IDirectDrawSurface7* s = nullptr;
+        EXPECT(dd->CreateSurface(&d, &s, nullptr) == kDD_OK);
+        return s;
+    };
+
+    auto readbackSurf = [&](IDirectDrawSurface7* surf, std::vector<uint8_t>& outRgba, uint32_t& outW, uint32_t& outH) -> bool {
+        Dx7Surface* impl = Dx7Surface::FromInterface(surf);
+        if (!impl || !impl->GetGpuTexture()) return false;
+        return backend->ReadbackTexture2D(impl->GetGpuTexture(), 0u, outRgba, outW, outH);
+    };
+
+    constexpr uint32_t kW = 192u;
+    constexpr uint32_t kH = 192u;
+    IDirectDrawSurface7* mainRt = createSurf(kW, kH, kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE, PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* mainZ = createSurf(kW, kH, kDDSCAPS_ZBUFFER, PixelFormat::Z24X8);
+    IDirectDrawSurface7* minimapRtt = createSurf(32u, 32u, kDDSCAPS_TEXTURE | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY, PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* minimapZ = createSurf(32u, 32u, kDDSCAPS_ZBUFFER, PixelFormat::Z24X8);
+    EXPECT(mainRt && mainZ && minimapRtt && minimapZ);
+    EXPECT(mainRt->AddAttachedSurface(mainZ) == kDD_OK);
+    EXPECT(minimapRtt->AddAttachedSurface(minimapZ) == kDD_OK);
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+    IDirect3DDevice7* devIface = nullptr;
+    EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &devIface) == kD3D_OK);
+
+    if (devIface && backend && mainRt && mainZ && minimapRtt) {
+        Dx7Direct3DDevice* devImpl = Dx7Direct3DDevice::FromInterface(devIface);
+        EXPECT(devImpl != nullptr);
+
+        struct PosDiffVert {
+            float x, y, z;
+            DWORD diffuse;
+        };
+        struct GuiVert {
+            float sx, sy, sz, rhw;
+            DWORD diffuse;
+        };
+        constexpr DWORD kPosDiffFvf = kD3DFVF_XYZ | kD3DFVF_DIFFUSE;
+        constexpr DWORD kGuiFvf = kD3DFVF_XYZRHW | kD3DFVF_DIFFUSE;
+
+        // Camera at (0, -5, 0) looking along +Y, +Z up, +X right.
+        D3DMATRIX idMat = MakeIdentityD3DMatrix();
+        D3DMATRIX missionView = MakeIdentityD3DMatrix();
+        missionView.m[0][0] = 1.0f; missionView.m[0][1] = 0.0f; missionView.m[0][2] = 0.0f; missionView.m[0][3] = 0.0f;
+        missionView.m[1][0] = 0.0f; missionView.m[1][1] = 0.0f; missionView.m[1][2] = 1.0f; missionView.m[1][3] = 0.0f;
+        missionView.m[2][0] = 0.0f; missionView.m[2][1] = 1.0f; missionView.m[2][2] = 0.0f; missionView.m[2][3] = 0.0f;
+        missionView.m[3][0] = 0.0f; missionView.m[3][1] = 0.0f; missionView.m[3][2] = 5.0f; missionView.m[3][3] = 1.0f;
+
+        D3DMATRIX missionProj{};
+        const float zNear = 1.0f;
+        const float zFar = 100.0f;
+        missionProj.m[0][0] = 1.0f;
+        missionProj.m[1][1] = 1.0f;
+        missionProj.m[2][2] = zFar / (zFar - zNear);
+        missionProj.m[2][3] = 1.0f;
+        missionProj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+
+        // Distinct minimap camera (translated + scaled) to verify RTT draws never corrupt Mission camera.
+        D3DMATRIX minimapView = MakeIdentityD3DMatrix();
+        minimapView.m[3][0] = 50.0f;
+        minimapView.m[3][1] = -30.0f;
+        minimapView.m[3][2] = 20.0f;
+        D3DMATRIX minimapProj = MakeIdentityD3DMatrix();
+
+        // High-contrast 3D white diagonal triangle on left side of screen (x in [-4.5..-1.5], z in [-3..+3], y=0)
+        // so FXAA measurably smooths its diagonal edge while markers sit on clean mid-gray right side.
+        const PosDiffVert diagWorldTri[3] = {
+            {-4.5f, 0.0f, -3.0f, 0xFFFFFFFFu},
+            {-1.5f, 0.0f,  3.0f, 0xFFFFFFFFu},
+            {-1.5f, 0.0f, -3.0f, 0xFFFFFFFFu},
+        };
+
+        // Crate at world (+0.416667, 0.0, 0.0) -> ndcX = +0.083333 -> sx = 104.0, sy = 96.0
+        // Item  at world (+2.916667, 0.0, 0.0) -> ndcX = +0.583333 -> sx = 152.0, sy = 96.0
+        const BwDx7LootMarker kTwoMarkers[2] = {
+            {{0.4166667f, 0.0f, 0.0f}, kLootMarkerKindCrate},
+            {{2.9166667f, 0.0f, 0.0f}, kLootMarkerKindItem},
+        };
+
+        const D3DVIEWPORT7 mainVp{0u, 0u, kW, kH, 0.0f, 1.0f};
+        float crateSx = 0.0f, crateSy = 0.0f;
+        float itemSx = 0.0f, itemSy = 0.0f;
+        EXPECT(ProjectLootMarkerToScreen(kTwoMarkers[0].pos, missionView, missionProj, mainVp, crateSx, crateSy));
+        EXPECT(ProjectLootMarkerToScreen(kTwoMarkers[1].pos, missionView, missionProj, mainVp, itemSx, itemSy));
+        const uint32_t cratePx = static_cast<uint32_t>(std::floor(crateSx));
+        const uint32_t cratePy = static_cast<uint32_t>(std::floor(crateSy));
+        const uint32_t itemPx = static_cast<uint32_t>(std::floor(itemSx));
+        const uint32_t itemPy = static_cast<uint32_t>(std::floor(itemSy));
+        EXPECT(cratePx == 104u && cratePy == 96u);
+        EXPECT(itemPx == 152u && itemPy == 96u);
+
+        // Post-WorldEnd pure magenta 2D HUD quad covering [106..124, 86..106] (right half of crate!).
+        // Note: NormalizeFfpVertices adds +0.5f D3D7 pixel-center offset, so sx in [105.5..123.5] covers pixels [106..123].
+        const GuiVert hudOverlapQuad[6] = {
+            {105.5f,  85.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {123.5f,  85.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {123.5f, 105.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {105.5f,  85.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {123.5f, 105.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {105.5f, 105.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+        };
+
+        auto pxAt = [&](const std::vector<uint8_t>& img, uint32_t x, uint32_t y) -> const uint8_t* {
+            return &img[(y * kW + x) * 4u];
+        };
+
+        auto renderLootFrame = [&](
+            SceneMode mode,
+            bool fxaaOn,
+            bool dynLightsOn,
+            bool midSceneFlushRtt,
+            bool drawHudOverlap,
+            bool callWorldEnd,
+            const BwDx7LootMarker* markers,
+            uint32_t markerCount,
+            bool skipSubmitCall,
+            std::vector<uint8_t>& outRgba
+        ) {
+            ShadowsConfig sc{};
+            sc.enabled = false;
+            backend->SetShadowsConfigOverride(true, sc);
+
+            GraphicsConfig gc{};
+            gc.ssao = false;
+            gc.fxaa = fxaaOn;
+            gc.dynamicLights = dynLightsOn;
+            gc.adaptiveFog = false;
+            backend->SetGraphicsConfigOverride(true, gc);
+
+            SetBridgeSceneMode(static_cast<uint32_t>(mode));
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &missionView);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &missionProj);
+            devIface->SetViewport(const_cast<D3DVIEWPORT7*>(&mainVp));
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            // Mid-gray background (140, 140, 140) so bright gold/cyan fills AND dark #101216 outlines both contrast strongly!
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF8C8C8Cu, 1.0f, 0u) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kPosDiffFvf, const_cast<PosDiffVert*>(diagWorldTri), 3u, 0u) == kD3D_OK);
+
+            if (midSceneFlushRtt) {
+                EXPECT(devIface->SetRenderTarget(minimapRtt, 0u) == kD3D_OK);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &minimapView);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &minimapProj);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF102030u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kPosDiffFvf, const_cast<PosDiffVert*>(diagWorldTri), 3u, 0u) == kD3D_OK);
+                EXPECT(devIface->SetRenderTarget(mainRt, 0u) == kD3D_OK);
+            }
+
+            if (!skipSubmitCall) {
+                SubmitBridgeLootMarkers(markers, markerCount);
+            }
+
+            if (callWorldEnd) {
+                MarkBridgeWorldGeometryEnd();
+                MarkBridgeWorldEnd();
+                MarkBridgeWorldEnd(); // duplicate in same scene must be ignored
+            }
+
+            if (drawHudOverlap) {
+                devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_FALSE);
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(hudOverlapQuad), 6u, 0u) == kD3D_OK);
+            }
+
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(readbackSurf(mainRt, outRgba, rw, rh));
+            EXPECT(rw == kW && rh == kH);
+        };
+
+        // (a) All effects disabled (Fxaa=0, Ssao=0, DynamicLights=0, ShadowMap=0) -> immediate path renders markers cleanly!
+        std::vector<uint8_t> imgEffectsOff;
+        const uint64_t overlayPasses0 = backend->GetStats().lootOverlayPassesRendered;
+        const uint64_t overlayMarkers0 = backend->GetStats().lootMarkersRendered;
+        renderLootFrame(SceneMode::Mission, false, false, false, false, true, kTwoMarkers, 2u, false, imgEffectsOff);
+        EXPECT(backend->GetStats().lootOverlayPassesRendered == overlayPasses0 + 1u);
+        EXPECT(backend->GetStats().lootMarkersRendered == overlayMarkers0 + 2u);
+
+        // Verify distinct Crate (warm gold #FFD24A + dark outline + corner brackets) vs Ground Item (cyan/mint #52F2D6 + dark outline, no brackets).
+        const uint8_t* crateCenter = pxAt(imgEffectsOff, cratePx, cratePy);
+        const uint8_t* itemCenter = pxAt(imgEffectsOff, itemPx, itemPy);
+        // Crate center: warm gold/amber (~250, 207, 77)
+        EXPECT(crateCenter[0] > 235u && crateCenter[1] >= 195u && crateCenter[1] <= 220u && crateCenter[2] < 90u);
+        // Item center: crisp cyan/mint (~84, 238, 211)
+        EXPECT(itemCenter[0] < 100u && itemCenter[1] > 225u && itemCenter[2] > 200u);
+
+        // Dark #101216 outline ring around crate diamond (at distance 5 px from center: crateDiamondIn=4.125, crateDiamondOut=5.625).
+        const uint8_t* crateOutlinePx = pxAt(imgEffectsOff, cratePx - 5u, cratePy);
+        EXPECT(crateOutlinePx[0] < 65u && crateOutlinePx[1] < 65u && crateOutlinePx[2] < 65u);
+
+        // Dark #101216 outline ring around item diamond (at distance 4 px from center: itemDiamondIn=3.15, itemDiamondOut=4.5).
+        const uint8_t* itemOutlinePx = pxAt(imgEffectsOff, itemPx - 4u, itemPy);
+        EXPECT(itemOutlinePx[0] < 65u && itemOutlinePx[1] < 65u && itemOutlinePx[2] < 65u);
+
+        // Crate outer top-left corner bracket at (cratePx - 10, cratePy - 10) is warm gold, while item has NO brackets!
+        const uint8_t* crateBracketPx = pxAt(imgEffectsOff, cratePx - 10u, cratePy - 10u);
+        const uint8_t* itemCornerBgPx = pxAt(imgEffectsOff, itemPx - 10u, itemPy - 10u);
+        EXPECT(crateBracketPx[0] > 225u && crateBracketPx[1] >= 185u && crateBracketPx[2] < 100u);
+        EXPECT(PixelNear(itemCornerBgPx, 140u, 140u, 140u, 255u, 1u));
+
+        // (b) FXAA=1 + Post-WorldEnd HUD overlap: verify FXAA smooths 3D triangle, does NOT blur markers
+        //     (bit-for-bit identical item & unoccluded crate pixels vs FXAA=0!), and HUD cleanly overwrites markers!
+        std::vector<uint8_t> imgFxaaHud;
+        const uint64_t fxaaPre = backend->GetStats().fxaaPassesRendered;
+        const uint64_t overlayPreB = backend->GetStats().lootOverlayPassesRendered;
+        renderLootFrame(SceneMode::Mission, true, false, false, true, true, kTwoMarkers, 2u, false, imgFxaaHud);
+        EXPECT(backend->GetStats().fxaaPassesRendered == fxaaPre + 1u);
+        EXPECT(backend->GetStats().lootOverlayPassesRendered == overlayPreB + 1u);
+
+        // Confirm FXAA actually smoothed the 3D diagonal triangle on the left side (x in [10..70], y in [30..160]).
+        auto countTriAntiAliased = [&](const std::vector<uint8_t>& img) -> uint32_t {
+            uint32_t count = 0u;
+            for (uint32_t y = 30u; y <= 160u; ++y) {
+                for (uint32_t x = 10u; x <= 70u; ++x) {
+                    const uint8_t r = pxAt(img, x, y)[0];
+                    if (r > 145u && r < 250u) {
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        };
+        EXPECT(countTriAntiAliased(imgEffectsOff) == 0u);
+        EXPECT(countTriAntiAliased(imgFxaaHud) >= 20u);
+
+        // Item marker bounding box [itemPx-14 .. itemPx+14, itemPy-14 .. itemPy+14] must be BIT-FOR-BIT
+        // identical between FXAA=0 and FXAA=1 (proves overlay ran strictly AFTER FXAA with zero blur!).
+        bool itemBitExactAfterFxaa = true;
+        for (uint32_t y = itemPy - 14u; y <= itemPy + 14u && itemBitExactAfterFxaa; ++y) {
+            for (uint32_t x = itemPx - 14u; x <= itemPx + 14u; ++x) {
+                const uint8_t* a = pxAt(imgEffectsOff, x, y);
+                const uint8_t* b = pxAt(imgFxaaHud, x, y);
+                if (a[0] != b[0] || a[1] != b[1] || a[2] != b[2]) {
+                    itemBitExactAfterFxaa = false;
+                    break;
+                }
+            }
+        }
+        EXPECT(itemBitExactAfterFxaa);
+
+        // Unoccluded left half of crate [cratePx-13 .. cratePx, cratePy-13 .. cratePy+13] is also BIT-FOR-BIT identical!
+        bool crateLeftBitExact = true;
+        for (uint32_t y = cratePy - 13u; y <= cratePy + 13u && crateLeftBitExact; ++y) {
+            for (uint32_t x = cratePx - 13u; x <= cratePx; ++x) {
+                const uint8_t* a = pxAt(imgEffectsOff, x, y);
+                const uint8_t* b = pxAt(imgFxaaHud, x, y);
+                if (a[0] != b[0] || a[1] != b[1] || a[2] != b[2]) {
+                    crateLeftBitExact = false;
+                    break;
+                }
+            }
+        }
+        EXPECT(crateLeftBitExact);
+
+        // Post-WorldEnd 2D HUD quad [107..122, 87..104] overwrites right half of crate with exact crisp magenta (255, 0, 255)!
+        bool hudOverwroteCleanly = true;
+        for (uint32_t y = 87u; y <= 104u && hudOverwroteCleanly; ++y) {
+            for (uint32_t x = 107u; x <= 122u; ++x) {
+                const uint8_t* p = pxAt(imgFxaaHud, x, y);
+                if (p[0] != 255u || p[1] != 0u || p[2] != 255u) {
+                    hudOverwroteCleanly = false;
+                    break;
+                }
+            }
+        }
+        EXPECT(hudOverwroteCleanly);
+
+        // (c) Mid-scene flush (SetRenderTarget to minimapRtt and back before WorldEnd, empty queue at WorldEnd):
+        //     Mission camera must survive the mid-scene flush and render markers at exact same screen positions!
+        std::vector<uint8_t> imgMidFlush;
+        const uint64_t midFlushesBefore = devImpl->GetMidSceneFlushCount();
+        const uint64_t overlayPreC = backend->GetStats().lootOverlayPassesRendered;
+        renderLootFrame(SceneMode::Mission, true, true, true, false, true, kTwoMarkers, 2u, false, imgMidFlush);
+        EXPECT(devImpl->GetMidSceneFlushCount() == midFlushesBefore + 1u);
+        EXPECT(backend->GetStats().lootOverlayPassesRendered == overlayPreC + 1u);
+        EXPECT(PixelNear(pxAt(imgMidFlush, cratePx, cratePy), crateCenter[0], crateCenter[1], crateCenter[2], 255u, 1u));
+        EXPECT(PixelNear(pxAt(imgMidFlush, itemPx, itemPy), itemCenter[0], itemCenter[1], itemCenter[2], 255u, 1u));
+
+        // (d) Zero markers when count == 0 AND zero stale markers on next frame without SubmitBridgeLootMarkers!
+        std::vector<uint8_t> imgEmpty, imgNoSubmitNextFrame;
+        const uint64_t overlayPreD = backend->GetStats().lootOverlayPassesRendered;
+        renderLootFrame(SceneMode::Mission, false, false, false, false, true, nullptr, 0u, false, imgEmpty);
+        EXPECT(backend->GetStats().lootOverlayPassesRendered == overlayPreD);
+        EXPECT(PixelNear(pxAt(imgEmpty, cratePx, cratePy), 140u, 140u, 140u, 255u, 1u));
+        EXPECT(PixelNear(pxAt(imgEmpty, itemPx, itemPy), 140u, 140u, 140u, 255u, 1u));
+
+        // Submit markers in one frame, then next frame skips SubmitBridgeLootMarkers -> BeginBridgeFrame clears stale markers!
+        std::vector<uint8_t> imgSeed;
+        renderLootFrame(SceneMode::Mission, false, false, false, false, true, kTwoMarkers, 2u, false, imgSeed);
+        const uint64_t overlayPreStale = backend->GetStats().lootOverlayPassesRendered;
+        renderLootFrame(SceneMode::Mission, false, false, false, false, true, nullptr, 0u, true, imgNoSubmitNextFrame);
+        EXPECT(backend->GetStats().lootOverlayPassesRendered == overlayPreStale);
+        EXPECT(PixelNear(pxAt(imgNoSubmitNextFrame, cratePx, cratePy), 140u, 140u, 140u, 255u, 1u));
+        EXPECT(PixelNear(pxAt(imgNoSubmitNextFrame, itemPx, itemPy), 140u, 140u, 140u, 255u, 1u));
+
+        // (e) Zero marker drawing when sceneMode != Mission (Bunker, Start, Unknown) OR on plain EndScene fallback!
+        const SceneMode nonMissionModes[3] = {SceneMode::Bunker, SceneMode::Start, SceneMode::Unknown};
+        for (SceneMode nm : nonMissionModes) {
+            std::vector<uint8_t> imgNonMission;
+            const uint64_t overlayPreNm = backend->GetStats().lootOverlayPassesRendered;
+            renderLootFrame(nm, false, false, false, false, true, kTwoMarkers, 2u, false, imgNonMission);
+            EXPECT(backend->GetStats().lootOverlayPassesRendered == overlayPreNm);
+            EXPECT(PixelNear(pxAt(imgNonMission, cratePx, cratePy), 140u, 140u, 140u, 255u, 1u));
+            EXPECT(PixelNear(pxAt(imgNonMission, itemPx, itemPy), 140u, 140u, 140u, 255u, 1u));
+        }
+
+        // Plain EndScene without WorldEnd must NEVER render loot overlay!
+        {
+            std::vector<uint8_t> imgPlainEndScene;
+            const uint64_t overlayPrePlain = backend->GetStats().lootOverlayPassesRendered;
+            renderLootFrame(SceneMode::Mission, false, false, false, false, false, kTwoMarkers, 2u, false, imgPlainEndScene);
+            EXPECT(backend->GetStats().lootOverlayPassesRendered == overlayPrePlain);
+            EXPECT(PixelNear(pxAt(imgPlainEndScene, cratePx, cratePy), 140u, 140u, 140u, 255u, 1u));
+            EXPECT(PixelNear(pxAt(imgPlainEndScene, itemPx, itemPy), 140u, 140u, 140u, 255u, 1u));
+        }
+
+        // (f) Zero D3D11 state leakage into subsequent depth-tested 3D + 2D draws on the following frame.
+        {
+            // Render a loot overlay frame first, then immediately render a depth-tested occlusion frame.
+            std::vector<uint8_t> tmp;
+            renderLootFrame(SceneMode::Mission, true, true, false, false, true, kTwoMarkers, 2u, false, tmp);
+
+            // Next frame: near green quad at y = -1.0, far red quad at y = +2.0 (must stay Z-occluded!).
+            const PosDiffVert nearGreen[6] = {
+                {-2.0f, -1.0f, -2.0f, 0xFF00C800u},
+                {-2.0f, -1.0f,  2.0f, 0xFF00C800u},
+                { 2.0f, -1.0f,  2.0f, 0xFF00C800u},
+                {-2.0f, -1.0f, -2.0f, 0xFF00C800u},
+                { 2.0f, -1.0f,  2.0f, 0xFF00C800u},
+                { 2.0f, -1.0f, -2.0f, 0xFF00C800u},
+            };
+            const PosDiffVert farRed[6] = {
+                {-2.0f,  2.0f, -2.0f, 0xFFC80000u},
+                {-2.0f,  2.0f,  2.0f, 0xFFC80000u},
+                { 2.0f,  2.0f,  2.0f, 0xFFC80000u},
+                {-2.0f,  2.0f, -2.0f, 0xFFC80000u},
+                { 2.0f,  2.0f,  2.0f, 0xFFC80000u},
+                { 2.0f,  2.0f, -2.0f, 0xFFC80000u},
+            };
+
+            GraphicsConfig gc{};
+            backend->SetGraphicsConfigOverride(true, gc);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &missionView);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &missionProj);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kPosDiffFvf, const_cast<PosDiffVert*>(nearGreen), 6u, 0u) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kPosDiffFvf, const_cast<PosDiffVert*>(farRed), 6u, 0u) == kD3D_OK);
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            std::vector<uint8_t> postStateImg;
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(readbackSurf(mainRt, postStateImg, rw, rh));
+            const uint8_t* centerPx = pxAt(postStateImg, kW / 2u, kH / 2u);
+            EXPECT(centerPx[0] == 0u && centerPx[1] == 200u && centerPx[2] == 0u);
+        }
+
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (minimapZ) minimapZ->Release();
+    if (minimapRtt) minimapRtt->Release();
+    if (mainZ) mainZ->Release();
+    if (mainRt) mainRt->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    ResetBridgeState();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -11252,6 +11756,7 @@ int main() {
     TestStage4AdaptiveFogMaxFpsAndBridge();
     TestStage4WorldRecorderAndDynamicLightsWarp();
     TestStage4SsaoFxaaAndDepthSrvWarp();
+    TestStage4LootOverlayProjectionAndWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

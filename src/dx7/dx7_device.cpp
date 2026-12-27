@@ -280,6 +280,81 @@ float ComputeAdaptiveFogDensity(float rawDensity, float cameraZ, bool enabled) n
     return rawDensity * scale;
 }
 
+bool ProjectLootMarkerToScreen(
+    const float worldPos[3],
+    const D3DMATRIX& view,
+    const D3DMATRIX& proj,
+    const D3DVIEWPORT7& vp,
+    float& outX,
+    float& outY
+) noexcept {
+    outX = 0.0f;
+    outY = 0.0f;
+    if (!worldPos || vp.dwWidth == 0u || vp.dwHeight == 0u) {
+        return false;
+    }
+    if (!std::isfinite(worldPos[0]) || !std::isfinite(worldPos[1]) || !std::isfinite(worldPos[2])) {
+        return false;
+    }
+
+    auto mulRowVec4 = [](const float v[4], const D3DMATRIX& m, float out[4]) noexcept {
+        for (int c = 0; c < 4; ++c) {
+            out[c] = v[0] * m.m[0][c] +
+                     v[1] * m.m[1][c] +
+                     v[2] * m.m[2][c] +
+                     v[3] * m.m[3][c];
+        }
+    };
+
+    const float wp[4] = {worldPos[0], worldPos[1], worldPos[2], 1.0f};
+    float viewPos[4]{};
+    float clip[4]{};
+    mulRowVec4(wp, view, viewPos);
+    mulRowVec4(viewPos, proj, clip);
+
+    if (!std::isfinite(clip[0]) || !std::isfinite(clip[1]) ||
+        !std::isfinite(clip[2]) || !std::isfinite(clip[3])) {
+        return false;
+    }
+    if (clip[3] <= 1.0e-4f) {
+        return false;
+    }
+    if (clip[2] < 0.0f || clip[2] > clip[3]) {
+        return false;
+    }
+
+    const float invW = 1.0f / clip[3];
+    const float ndcX = clip[0] * invW;
+    const float ndcY = clip[1] * invW;
+    if (!std::isfinite(ndcX) || !std::isfinite(ndcY)) {
+        return false;
+    }
+
+    const float vpX = static_cast<float>(vp.dwX);
+    const float vpY = static_cast<float>(vp.dwY);
+    const float vpW = static_cast<float>(vp.dwWidth);
+    const float vpH = static_cast<float>(vp.dwHeight);
+
+    const float sx = vpX + (ndcX + 1.0f) * 0.5f * vpW;
+    const float sy = vpY + (1.0f - ndcY) * 0.5f * vpH;
+    if (!std::isfinite(sx) || !std::isfinite(sy)) {
+        return false;
+    }
+
+    // Small viewport-scaled margin so partially visible edge markers don't pop out prematurely
+    // while far off-screen coordinates are rejected without wrapping.
+    const float marginX = std::clamp(vpW * 0.025f, 2.0f, 48.0f);
+    const float marginY = std::clamp(vpH * 0.025f, 2.0f, 48.0f);
+    if (sx < (vpX - marginX) || sx > (vpX + vpW + marginX) ||
+        sy < (vpY - marginY) || sy > (vpY + vpH + marginY)) {
+        return false;
+    }
+
+    outX = sx;
+    outY = sy;
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle & Static Helpers
 // ---------------------------------------------------------------------------
@@ -369,9 +444,12 @@ Dx7Direct3DDevice::Dx7Direct3DDevice(
       sceneGeometryProj_(MakeIdentityD3DMatrix()),
       liveState_(MakeDefaultFfpState(renderTarget->GetWidth(), renderTarget->GetHeight(), hasZBuffer)),
       capturedCameraView_(MakeIdentityD3DMatrix()),
-      capturedCameraProj_(MakeIdentityD3DMatrix()) {
+      capturedCameraProj_(MakeIdentityD3DMatrix()),
+      sceneCameraView_(MakeIdentityD3DMatrix()),
+      sceneCameraProj_(MakeIdentityD3DMatrix()) {
     sceneGeometryViewport_ = liveState_.viewport;
     capturedCameraViewport_ = liveState_.viewport;
+    sceneCameraViewport_ = liveState_.viewport;
     ddraw_->AddRef();
     renderTarget_->AddRef();
     mainBackbuffer_->AddRef();
@@ -597,7 +675,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
             deviceTurnCv_.notify_all();
             return kDDERR_SURFACELOST;
         }
-        result = FlushRecordedFrame(backend, /*isEndOfScene=*/true, /*isWorldEndFlush=*/false);
+        result = FlushRecordedFrame(backend, /*isEndOfScene=*/true);
     } else if (renderTarget_ == mainBackbuffer_) {
         if (!csmRenderedThisScene_) {
             SetBridgeCsmReady(false);
@@ -1206,7 +1284,7 @@ void Dx7Direct3DDevice::CaptureMainSceneCamera(
     bool isTerrainDraw,
     bool isCasterCandidate
 ) noexcept {
-    if (renderTarget_ != mainBackbuffer_) {
+    if (renderTarget_ != mainBackbuffer_ || worldEndFlushedInScene_) {
         return;
     }
     const uint32_t priority = isTerrainDraw ? 3u : (isCasterCandidate ? 2u : 1u);
@@ -1215,6 +1293,12 @@ void Dx7Direct3DDevice::CaptureMainSceneCamera(
         capturedCameraView_ = drawState.view;
         capturedCameraProj_ = drawState.projection;
         capturedCameraViewport_ = drawState.viewport;
+    }
+    if (priority > sceneCameraPriority_ || (priority == 3u && sceneCameraPriority_ == 3u)) {
+        sceneCameraPriority_ = priority;
+        sceneCameraView_ = drawState.view;
+        sceneCameraProj_ = drawState.projection;
+        sceneCameraViewport_ = drawState.viewport;
     }
 }
 
@@ -1262,25 +1346,12 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
             self->worldEndCmdIndex_ = static_cast<uint32_t>(self->recordedCommands_.size());
             D3D11Backend* backend = self->ddraw_ ? self->ddraw_->EnsureD3D11Backend() : nullptr;
             if (backend && !backend->IsDeviceLost()) {
+                HRESULT flushHr = kD3D_OK;
                 if (!self->recordedCommands_.empty()) {
-                    (void)self->FlushRecordedFrame(backend, /*isEndOfScene=*/false, /*isWorldEndFlush=*/true);
-                } else if (self->worldPassHas3DDrawsInScene_ &&
-                           !self->fxaaExecutedThisScene_ &&
-                           backend->ArePostProcessShadersReady() &&
-                           backend->GetEffectiveGraphicsConfig().fxaa) {
-                    const dx7_bridge::SceneMode curMode = GetBridgeSceneMode();
-                    const bool isWorldMode =
-                        (curMode == dx7_bridge::SceneMode::Mission) ||
-                        (curMode == dx7_bridge::SceneMode::Bunker) ||
-                        (self->worldPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
-                    if (isWorldMode) {
-                        const D3DVIEWPORT7& vp = self->hasSceneGeometryProj_
-                            ? self->sceneGeometryViewport_
-                            : self->liveState_.viewport;
-                        if (backend->ExecuteFxaaPass(self->renderTarget_, vp)) {
-                            self->fxaaExecutedThisScene_ = true;
-                        }
-                    }
+                    flushHr = self->FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+                }
+                if (SUCCEEDED(flushHr)) {
+                    self->ExecuteWorldEndPostPasses(backend);
                 }
             }
         }
@@ -1288,14 +1359,85 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
     }
 }
 
+void Dx7Direct3DDevice::ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcept {
+    if (!backend || backend->IsDeviceLost() || renderTarget_ != mainBackbuffer_) {
+        return;
+    }
+
+    const dx7_bridge::SceneMode curMode = GetBridgeSceneMode();
+    const bool isWorldMode =
+        (curMode == dx7_bridge::SceneMode::Mission) ||
+        (curMode == dx7_bridge::SceneMode::Bunker) ||
+        (worldPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
+    const GraphicsConfig graphicsCfg = backend->GetEffectiveGraphicsConfig();
+
+    // 1. Optional 3D-only FXAA strictly at WorldEnd (before loot overlay and 2D GUI/HUD).
+    if (graphicsCfg.fxaa &&
+        !fxaaExecutedThisScene_ &&
+        isWorldMode &&
+        worldPassHas3DDrawsInScene_ &&
+        backend->ArePostProcessShadersReady()) {
+        const D3DVIEWPORT7& fxaaVp = hasSceneGeometryProj_
+            ? sceneGeometryViewport_
+            : ((sceneCameraPriority_ > 0u) ? sceneCameraViewport_ : liveState_.viewport);
+        if (backend->ExecuteFxaaPass(renderTarget_, fxaaVp)) {
+            fxaaExecutedThisScene_ = true;
+        }
+    }
+
+    // 2. Crisp Mission-only loot highlight overlay strictly AFTER optional FXAA and strictly
+    //    BEFORE 2D GUI/HUD draws (never in Bunker/Start/menus, never from plain EndScene).
+    if (!lootOverlayExecutedThisScene_ &&
+        curMode == dx7_bridge::SceneMode::Mission &&
+        sceneCameraPriority_ > 0u &&
+        backend->AreLootOverlayShadersReady()) {
+        try {
+            const std::vector<BwDx7LootMarker> submitted = CopyBridgeSubmittedLootMarkers();
+            if (!submitted.empty()) {
+                projectedLootScratch_.clear();
+                projectedLootScratch_.reserve(submitted.size());
+                for (const BwDx7LootMarker& m : submitted) {
+                    float sx = 0.0f;
+                    float sy = 0.0f;
+                    if (ProjectLootMarkerToScreen(
+                            m.pos,
+                            sceneCameraView_,
+                            sceneCameraProj_,
+                            sceneCameraViewport_,
+                            sx,
+                            sy)) {
+                        projectedLootScratch_.push_back(ProjectedLootMarker{sx, sy, m.kind});
+                    }
+                }
+                if (!projectedLootScratch_.empty()) {
+                    if (backend->ExecuteLootOverlayPass(
+                            renderTarget_,
+                            sceneCameraViewport_,
+                            projectedLootScratch_.data(),
+                            static_cast<uint32_t>(projectedLootScratch_.size()))) {
+                        lootOverlayExecutedThisScene_ = true;
+                    }
+                }
+            }
+        } catch (...) {
+            // Best-effort overlay: never terminate or break frame rendering on allocation failure.
+        }
+    }
+}
+
 void Dx7Direct3DDevice::ResetScenePostProcessState() noexcept {
     ssaoExecutedThisScene_ = false;
     fxaaExecutedThisScene_ = false;
+    lootOverlayExecutedThisScene_ = false;
     worldPassHas3DDrawsInScene_ = false;
     hasSceneGeometryProj_ = false;
     sceneGeometryProjPriority_ = 0u;
     sceneGeometryProj_ = MakeIdentityD3DMatrix();
     sceneGeometryViewport_ = liveState_.viewport;
+    sceneCameraPriority_ = 0u;
+    sceneCameraView_ = MakeIdentityD3DMatrix();
+    sceneCameraProj_ = MakeIdentityD3DMatrix();
+    sceneCameraViewport_ = liveState_.viewport;
 }
 
 void Dx7Direct3DDevice::ClearRecordedFrame() noexcept {
@@ -1367,7 +1509,7 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
     return kD3D_OK;
 }
 
-HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene, bool isWorldEndFlush) {
+HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene) {
     if (!backend || !renderTarget_) {
         ClearRecordedFrame();
         SetBridgeCsmReady(false);
@@ -1533,7 +1675,6 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     (void)backend->UpdateDynamicLightsConstants(dynLightsCb);
 
     HRESULT replayHr = kD3D_OK;
-    bool hasAny3DDrawInBatch = false;
     for (const RecordedCommand& cmd : recordedCommands_) {
         if (cmd.kind == RecordedCmdKind::WorldGeometryEnd) {
             // Explicit world-geometry boundary marker: run depth-based contact-shadow SSAO
@@ -1676,7 +1817,6 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                 break;
             }
             if (!draw.isTransformed2D) {
-                hasAny3DDrawInBatch = true;
                 worldPassHas3DDrawsInScene_ = true;
                 if (draw.state.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE &&
                     draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u) {
@@ -1689,24 +1829,6 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                     }
                 }
             }
-        }
-    }
-
-    // 3D-only FXAA strictly at WorldEnd (right after all 3D world & FX draws finish,
-    // strictly BEFORE future loot markers, minimap RTT, and 2D GUI/HUD draws).
-    if (SUCCEEDED(replayHr) &&
-        isWorldEndFlush &&
-        graphicsCfg.fxaa &&
-        !fxaaExecutedThisScene_ &&
-        isWorldFlush &&
-        renderTarget_ == mainBackbuffer_ &&
-        (hasAny3DDrawInBatch || worldPassHas3DDrawsInScene_) &&
-        backend->ArePostProcessShadersReady()) {
-        const D3DVIEWPORT7& fxaaVp = hasSceneGeometryProj_
-            ? sceneGeometryViewport_
-            : ((capturedCameraPriority_ > 0u) ? capturedCameraViewport_ : liveState_.viewport);
-        if (backend->ExecuteFxaaPass(renderTarget_, fxaaVp)) {
-            fxaaExecutedThisScene_ = true;
         }
     }
 
@@ -1955,8 +2077,9 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
 
     const CsmTerrainConstants* immediateCsmCb = nullptr;
     CsmTerrainConstants localCsmCb{};
+    bool immediateTerrainDraw = false;
     if (renderTarget_ == mainBackbuffer_) {
-        const bool isTerrainDraw = ClassifyTerrainDraw(
+        immediateTerrainDraw = ClassifyTerrainDraw(
             renderTarget_, mainBackbuffer_, layout, fvf, fromProcessVerticesLink
         );
         const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
@@ -1964,7 +2087,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         float sunDir[3]{};
         bool hasCamPos = false;
         bool hasSunDir = false;
-        if (isTerrainDraw) {
+        if (immediateTerrainDraw) {
             ExtractCameraAndSunFromState(
                 drawState,
                 hasCapturedSun_,
@@ -1978,7 +2101,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         PopulateCsmTerrainConstants(
             nullptr,
             /*csmActiveForDraw=*/false,
-            isTerrainDraw,
+            immediateTerrainDraw,
             layout.isTransformed,
             layout.hasNormal,
             localCsmCb,
@@ -2001,7 +2124,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         backend->GetEffectiveGraphicsConfig().adaptiveFog
     );
 
-    return SubmitNormalizedDrawToBackend(
+    const HRESULT drawHr = SubmitNormalizedDrawToBackend(
         backend,
         rtv,
         dsv,
@@ -2016,6 +2139,44 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         immediateCsmCb,
         fogDensityOverride
     );
+    if (SUCCEEDED(drawHr) &&
+        inScene_ &&
+        renderTarget_ == mainBackbuffer_ &&
+        !worldEndFlushedInScene_ &&
+        !layout.isTransformed) {
+        const dx7_bridge::SceneMode immMode = GetBridgeSceneMode();
+        if (immMode == dx7_bridge::SceneMode::Mission) {
+            missionPassLatched_ = true;
+            worldPassLatched_ = true;
+        } else if (immMode == dx7_bridge::SceneMode::Bunker) {
+            worldPassLatched_ = true;
+        }
+
+        const bool isTriangleTopology =
+            (topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+             topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        const bool isCasterCandidate =
+            !immediateTerrainDraw &&
+            isTriangleTopology &&
+            (drawState.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE) &&
+            (drawState.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u) &&
+            ((drawState.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] == 0u) ||
+             (drawState.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u));
+
+        CaptureMainSceneCamera(drawState, immediateTerrainDraw, isCasterCandidate);
+        worldPassHas3DDrawsInScene_ = true;
+        if (drawState.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE &&
+            drawState.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u) {
+            const uint32_t pri = immediateTerrainDraw ? 3u : (isCasterCandidate ? 2u : 1u);
+            if (!hasSceneGeometryProj_ || pri >= sceneGeometryProjPriority_) {
+                hasSceneGeometryProj_ = true;
+                sceneGeometryProjPriority_ = pri;
+                sceneGeometryProj_ = drawState.projection;
+                sceneGeometryViewport_ = drawState.viewport;
+            }
+        }
+    }
+    return drawHr;
 }
 
 HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(

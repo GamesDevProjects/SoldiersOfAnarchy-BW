@@ -18,6 +18,19 @@ namespace bw::dx7 {
 // When enabled and rawDensity > 0, scales rawDensity by lerp(1.0f, 0.60f, smoothstep(45.0f, 145.0f, cameraZ)).
 float ComputeAdaptiveFogDensity(float rawDensity, float cameraZ, bool enabled) noexcept;
 
+// Pure 3D-to-screen projection helper matching dx7_shaders.h row-vector convention:
+//   clip = float4(x, y, z, 1) * view * proj
+// Rejects non-finite inputs, behind-camera (clip.w <= 1e-4f), out-of-frustum depth
+// (clip.z < 0 or clip.z > clip.w), and off-viewport coordinates (beyond a small edge margin).
+bool ProjectLootMarkerToScreen(
+    const float worldPos[3],
+    const D3DMATRIX& view,
+    const D3DMATRIX& proj,
+    const D3DVIEWPORT7& vp,
+    float& outX,
+    float& outY
+) noexcept;
+
 class D3D11Backend;
 class Dx7DirectDraw;
 class Dx7Surface;
@@ -56,6 +69,7 @@ public:
     bool WasWorldGeometryEndMarkedInScene() const noexcept { return worldGeometryEndSeenInScene_; }
     bool WasWorldEndMarkedInScene() const noexcept { return worldEndSeenInScene_; }
     bool WasWorldEndFlushedInScene() const noexcept { return worldEndFlushedInScene_; }
+    bool HasCapturedSceneCamera() const noexcept { return sceneCameraPriority_ > 0u; }
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -166,7 +180,8 @@ private:
     uint32_t AppendToRecordedArena(const void* data, uint32_t byteSize, uint32_t alignment);
     void ClearRecordedFrame() noexcept;
     void ResetScenePostProcessState() noexcept;
-    HRESULT FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene, bool isWorldEndFlush = false);
+    void ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcept;
+    HRESULT FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene);
 
     HRESULT SubmitNormalizedDrawToBackend(
         D3D11Backend* backend,
@@ -229,6 +244,7 @@ private:
     bool hasFlushedThisScene_ = false;
     bool ssaoExecutedThisScene_ = false;
     bool fxaaExecutedThisScene_ = false;
+    bool lootOverlayExecutedThisScene_ = false;
     bool worldPassHas3DDrawsInScene_ = false;
     bool hasSceneGeometryProj_ = false;
     uint32_t sceneGeometryProjPriority_ = 0u;
@@ -241,10 +257,16 @@ private:
     float clipPlanes_[6][4]{};
 
     // Captured main-scene camera & directional sun light (updated only on mainBackbuffer_).
+    // capturedCamera* resets per flush for CSM; sceneCamera* persists through WorldEnd
+    // (surviving mid-scene flushes and disabled effects) until BeginScene / EndScene.
     uint32_t capturedCameraPriority_ = 0u;
     D3DMATRIX capturedCameraView_{};
     D3DMATRIX capturedCameraProj_{};
     D3DVIEWPORT7 capturedCameraViewport_{};
+    uint32_t sceneCameraPriority_ = 0u;
+    D3DMATRIX sceneCameraView_{};
+    D3DMATRIX sceneCameraProj_{};
+    D3DVIEWPORT7 sceneCameraViewport_{};
     bool hasCapturedSun_ = false;
     D3DVECTOR capturedSunDir_{0.0f, -1.0f, 0.0f};
 
@@ -260,6 +282,7 @@ private:
     std::vector<uint16_t> fanIndexScratch_;
     std::vector<uint8_t> vbSnapScratch_;
     std::vector<RECT> clearRectScratch_;
+    std::vector<ProjectedLootMarker> projectedLootScratch_;
 
     uint64_t processVerticesDraws_ = 0;
     uint64_t recordedFrames_ = 0;

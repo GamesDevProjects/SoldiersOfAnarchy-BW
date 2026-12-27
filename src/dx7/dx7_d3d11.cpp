@@ -494,6 +494,8 @@ void D3D11Backend::Shutdown() {
     uploadScratch_.shrink_to_fit();
     readbackScratch_.clear();
     readbackScratch_.shrink_to_fit();
+    lootOverlayVerts_.clear();
+    lootOverlayVerts_.shrink_to_fit();
     deviceLost_.store(false, std::memory_order_release);
     renderThreadId_.store(0u, std::memory_order_release);
     {
@@ -1281,6 +1283,71 @@ bool D3D11Backend::CreatePostProcessPipeline() {
         return false;
     }
 
+    // Batched screen-space loot highlight overlay shaders, input layout, and alpha-blend state.
+    ID3DBlob* lootVsBlob = nullptr;
+    ID3DBlob* lootPsBlob = nullptr;
+    if (!CompileShaderBlob(kLootOverlayHlslSource, "bw_dx7_loot_overlay.hlsl", "LootOverlayVSMain", "vs_4_0", &lootVsBlob)) {
+        return false;
+    }
+    if (!CompileShaderBlob(kLootOverlayHlslSource, "bw_dx7_loot_overlay.hlsl", "LootOverlayPSMain", "ps_4_0", &lootPsBlob)) {
+        SafeRelease(lootVsBlob);
+        return false;
+    }
+
+    hr = device_->CreateVertexShader(
+        lootVsBlob->GetBufferPointer(),
+        lootVsBlob->GetBufferSize(),
+        nullptr,
+        &lootOverlayVs_
+    );
+    if (FAILED(hr) || !lootOverlayVs_) {
+        SafeRelease(lootVsBlob);
+        SafeRelease(lootPsBlob);
+        BW_LOG_ERROR("CreateVertexShader(LootOverlay) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreateInputLayout(
+        kLootOverlayInputElements,
+        kLootOverlayInputElementCount,
+        lootVsBlob->GetBufferPointer(),
+        lootVsBlob->GetBufferSize(),
+        &lootOverlayInputLayout_
+    );
+    SafeRelease(lootVsBlob);
+    if (FAILED(hr) || !lootOverlayInputLayout_) {
+        SafeRelease(lootPsBlob);
+        BW_LOG_ERROR("CreateInputLayout(LootOverlay) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(
+        lootPsBlob->GetBufferPointer(),
+        lootPsBlob->GetBufferSize(),
+        nullptr,
+        &lootOverlayPs_
+    );
+    SafeRelease(lootPsBlob);
+    if (FAILED(hr) || !lootOverlayPs_) {
+        BW_LOG_ERROR("CreatePixelShader(LootOverlay) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_BLEND_DESC lootBsDesc{};
+    lootBsDesc.RenderTarget[0].BlendEnable = TRUE;
+    lootBsDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    lootBsDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    lootBsDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    lootBsDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    lootBsDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    lootBsDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    lootBsDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    hr = device_->CreateBlendState(&lootBsDesc, &lootOverlayBs_);
+    if (FAILED(hr) || !lootOverlayBs_) {
+        BW_LOG_ERROR("CreateBlendState(lootOverlay) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
     return true;
 }
 
@@ -1302,6 +1369,10 @@ void D3D11Backend::ReleasePostProcessTargets() noexcept {
 
 void D3D11Backend::ReleasePostProcessPipeline() {
     ReleasePostProcessTargets();
+    SafeRelease(lootOverlayBs_);
+    SafeRelease(lootOverlayInputLayout_);
+    SafeRelease(lootOverlayPs_);
+    SafeRelease(lootOverlayVs_);
     SafeRelease(ssaoMultiplyBs_);
     SafeRelease(fxaaCb_);
     SafeRelease(ssaoCb_);
@@ -2881,6 +2952,217 @@ bool D3D11Backend::ExecuteFxaaPass(
     UnbindPipelineViews();
     targetSurface->MarkGpuAuthoritative();
     ++stats_.fxaaPassesRendered;
+    return true;
+}
+
+bool D3D11Backend::ExecuteLootOverlayPass(
+    Dx7Surface* targetSurface,
+    const D3DVIEWPORT7& viewport,
+    const ProjectedLootMarker* markers,
+    uint32_t markerCount
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !AreLootOverlayShadersReady() ||
+        !presentRs_ || !presentDss_) {
+        return false;
+    }
+    if (!targetSurface || !markers || markerCount == 0u) {
+        return false;
+    }
+
+    const uint32_t rtW = targetSurface->GetWidth();
+    const uint32_t rtH = targetSurface->GetHeight();
+    if (rtW == 0u || rtH == 0u) {
+        return false;
+    }
+
+    ID3D11RenderTargetView* targetRtv = EnsureSurfaceRtv(targetSurface);
+    if (!targetRtv) {
+        return false;
+    }
+
+    const uint32_t vpH = (viewport.dwHeight > 0u) ? viewport.dwHeight : rtH;
+    const float scale = std::clamp(static_cast<float>(vpH) / 1080.0f, 0.75f, 2.25f);
+
+    const float invRtW = 1.0f / static_cast<float>(rtW);
+    const float invRtH = 1.0f / static_cast<float>(rtH);
+
+    // High-contrast palette:
+    // - Dark outline: #101216 (~80-85% alpha) for instant readability on snow, desert, grass, night.
+    // - Crate fill:   #FFD24A (warm gold/amber) diamond + corner brackets.
+    // - Item fill:    #52F2D6 (crisp cyan/mint) smaller diamond.
+    constexpr float kOutlineBracketColor[4] = {16.0f / 255.0f, 18.0f / 255.0f, 22.0f / 255.0f, 0.80f};
+    constexpr float kOutlineDiamondColor[4] = {16.0f / 255.0f, 18.0f / 255.0f, 22.0f / 255.0f, 0.84f};
+    constexpr float kCrateFillColor[4]      = {255.0f / 255.0f, 210.0f / 255.0f, 74.0f / 255.0f, 0.96f};
+    constexpr float kCrateBracketColor[4]   = {255.0f / 255.0f, 210.0f / 255.0f, 74.0f / 255.0f, 0.92f};
+    constexpr float kItemFillColor[4]       = {82.0f / 255.0f, 242.0f / 255.0f, 214.0f / 255.0f, 0.96f};
+
+    lootOverlayVerts_.clear();
+    const uint32_t cappedCount = std::min(markerCount, dx7_bridge::kMaxSubmittedLootMarkers);
+    lootOverlayVerts_.reserve(static_cast<size_t>(cappedCount) * 108u);
+
+    auto makeVert = [&](float px, float py, const float rgba[4]) noexcept -> LootOverlayVertex {
+        LootOverlayVertex v{};
+        v.pos[0] = (px * invRtW) * 2.0f - 1.0f;
+        v.pos[1] = 1.0f - (py * invRtH) * 2.0f;
+        v.color[0] = rgba[0];
+        v.color[1] = rgba[1];
+        v.color[2] = rgba[2];
+        v.color[3] = rgba[3];
+        return v;
+    };
+
+    auto emitTri = [&](float x0, float y0, float x1, float y1, float x2, float y2, const float rgba[4]) {
+        lootOverlayVerts_.push_back(makeVert(x0, y0, rgba));
+        lootOverlayVerts_.push_back(makeVert(x1, y1, rgba));
+        lootOverlayVerts_.push_back(makeVert(x2, y2, rgba));
+    };
+
+    auto emitRect = [&](float x0, float y0, float x1, float y1, const float rgba[4]) {
+        emitTri(x0, y0, x1, y0, x1, y1, rgba);
+        emitTri(x0, y0, x1, y1, x0, y1, rgba);
+    };
+
+    auto emitDiamond = [&](float cx, float cy, float radius, const float rgba[4]) {
+        const float topX = cx;
+        const float topY = cy - radius;
+        const float rightX = cx + radius;
+        const float rightY = cy;
+        const float bottomX = cx;
+        const float bottomY = cy + radius;
+        const float leftX = cx - radius;
+        const float leftY = cy;
+        emitTri(topX, topY, rightX, rightY, bottomX, bottomY, rgba);
+        emitTri(topX, topY, bottomX, bottomY, leftX, leftY, rgba);
+    };
+
+    const float boxHalf = std::round(13.0f * scale);
+    const float armLen = std::max(3.0f, std::round(5.0f * scale));
+    const float stroke = std::max(1.0f, std::round(2.0f * scale));
+    const float pad = std::max(1.0f, std::round(1.0f * scale));
+    const float crateDiamondOut = 7.5f * scale;
+    const float crateDiamondIn = 5.5f * scale;
+    const float itemDiamondOut = 6.0f * scale;
+    const float itemDiamondIn = 4.2f * scale;
+
+    auto emitCornerBrackets = [&](float px, float py) {
+        const float left = px - boxHalf;
+        const float right = (px + 1.0f) + boxHalf;
+        const float top = py - boxHalf;
+        const float bottom = (py + 1.0f) + boxHalf;
+
+        // Pass 1: Non-overlapping dark outlines for all 4 L-shaped corner brackets.
+        // Top-left
+        emitRect(left - pad, top - pad, left + armLen + pad, top + stroke + pad, kOutlineBracketColor);
+        emitRect(left - pad, top + stroke + pad, left + stroke + pad, top + armLen + pad, kOutlineBracketColor);
+        // Top-right
+        emitRect(right - armLen - pad, top - pad, right + pad, top + stroke + pad, kOutlineBracketColor);
+        emitRect(right - stroke - pad, top + stroke + pad, right + pad, top + armLen + pad, kOutlineBracketColor);
+        // Bottom-left
+        emitRect(left - pad, bottom - stroke - pad, left + armLen + pad, bottom + pad, kOutlineBracketColor);
+        emitRect(left - pad, bottom - armLen - pad, left + stroke + pad, bottom - stroke - pad, kOutlineBracketColor);
+        // Bottom-right
+        emitRect(right - armLen - pad, bottom - stroke - pad, right + pad, bottom + pad, kOutlineBracketColor);
+        emitRect(right - stroke - pad, bottom - armLen - pad, right + pad, bottom - stroke - pad, kOutlineBracketColor);
+
+        // Pass 2: Non-overlapping warm gold/amber fills for all 4 corner brackets.
+        // Top-left
+        emitRect(left, top, left + armLen, top + stroke, kCrateBracketColor);
+        emitRect(left, top + stroke, left + stroke, top + armLen, kCrateBracketColor);
+        // Top-right
+        emitRect(right - armLen, top, right, top + stroke, kCrateBracketColor);
+        emitRect(right - stroke, top + stroke, right, top + armLen, kCrateBracketColor);
+        // Bottom-left
+        emitRect(left, bottom - stroke, left + armLen, bottom, kCrateBracketColor);
+        emitRect(left, bottom - armLen, left + stroke, bottom - stroke, kCrateBracketColor);
+        // Bottom-right
+        emitRect(right - armLen, bottom - stroke, right, bottom, kCrateBracketColor);
+        emitRect(right - stroke, bottom - armLen, right, bottom - stroke, kCrateBracketColor);
+    };
+
+    uint32_t drawnMarkers = 0u;
+
+    // Emit ground items first, then crates second so supply crates stay prominently visible.
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        const uint32_t wantedKind = (pass == 0u)
+            ? dx7_bridge::kLootMarkerKindItem
+            : dx7_bridge::kLootMarkerKindCrate;
+
+        for (uint32_t i = 0u; i < cappedCount; ++i) {
+            const ProjectedLootMarker& m = markers[i];
+            if (m.kind != wantedKind) {
+                continue;
+            }
+            if (!std::isfinite(m.screenX) || !std::isfinite(m.screenY)) {
+                continue;
+            }
+
+            const float px = std::floor(m.screenX);
+            const float py = std::floor(m.screenY);
+            const float cx = px + 0.5f;
+            const float cy = py + 0.5f;
+
+            if (wantedKind == dx7_bridge::kLootMarkerKindCrate) {
+                emitCornerBrackets(px, py);
+                emitDiamond(cx, cy, crateDiamondOut, kOutlineDiamondColor);
+                emitDiamond(cx, cy, crateDiamondIn, kCrateFillColor);
+            } else {
+                emitDiamond(cx, cy, itemDiamondOut, kOutlineDiamondColor);
+                emitDiamond(cx, cy, itemDiamondIn, kItemFillColor);
+            }
+            ++drawnMarkers;
+        }
+    }
+
+    if (lootOverlayVerts_.empty() || drawnMarkers == 0u) {
+        return false;
+    }
+
+    ID3D11Buffer* vb = nullptr;
+    uint32_t vbOffset = 0u;
+    const uint32_t vbBytes = static_cast<uint32_t>(lootOverlayVerts_.size() * sizeof(LootOverlayVertex));
+    if (!UploadDynamicVertices(
+            lootOverlayVerts_.data(),
+            vbBytes,
+            static_cast<uint32_t>(sizeof(LootOverlayVertex)),
+            vb,
+            vbOffset)) {
+        return false;
+    }
+
+    UnbindPipelineViews();
+
+    D3D11_VIEWPORT fullVp{};
+    fullVp.TopLeftX = 0.0f;
+    fullVp.TopLeftY = 0.0f;
+    fullVp.Width = static_cast<float>(rtW);
+    fullVp.Height = static_cast<float>(rtH);
+    fullVp.MinDepth = 0.0f;
+    fullVp.MaxDepth = 1.0f;
+
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const UINT stride = static_cast<UINT>(sizeof(LootOverlayVertex));
+    const UINT offset = static_cast<UINT>(vbOffset);
+
+    context_->OMSetRenderTargets(1u, &targetRtv, nullptr);
+    context_->RSSetViewports(1u, &fullVp);
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(presentDss_, 0u);
+    context_->OMSetBlendState(lootOverlayBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(lootOverlayInputLayout_);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->IASetVertexBuffers(0u, 1u, &vb, &stride, &offset);
+    context_->VSSetShader(lootOverlayVs_, nullptr, 0u);
+    context_->PSSetShader(lootOverlayPs_, nullptr, 0u);
+    context_->Draw(static_cast<UINT>(lootOverlayVerts_.size()), 0u);
+
+    ID3D11Buffer* nullVb = nullptr;
+    const UINT zero = 0u;
+    context_->IASetVertexBuffers(0u, 1u, &nullVb, &zero, &zero);
+    UnbindPipelineViews();
+    targetSurface->MarkGpuAuthoritative();
+    ++stats_.lootOverlayPassesRendered;
+    stats_.lootMarkersRendered += drawnMarkers;
     return true;
 }
 

@@ -2069,4 +2069,57 @@ float4 FxaaPSMain(PostVSOut i) : SV_Target
 }
 )HLSL";
 
+// ---------------------------------------------------------------------------
+// Stage 4 Screen-Space Loot Highlight Overlay (Post-FXAA, Pre-HUD at WorldEnd)
+// ---------------------------------------------------------------------------
+
+struct LootOverlayVertex {
+    float pos[2];   // Clip-space NDC x, y (-1..+1)
+    float color[4]; // RGBA float4 (0..1)
+};
+static_assert(sizeof(LootOverlayVertex) == 24, "LootOverlayVertex must be tightly packed 24 bytes");
+static_assert(std::is_trivially_copyable_v<LootOverlayVertex>, "LootOverlayVertex must be POD");
+
+inline constexpr D3D11_INPUT_ELEMENT_DESC kLootOverlayInputElements[] = {
+    {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0, static_cast<UINT>(offsetof(LootOverlayVertex, pos)),   D3D11_INPUT_PER_VERTEX_DATA, 0},
+    {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(LootOverlayVertex, color)), D3D11_INPUT_PER_VERTEX_DATA, 0},
+};
+inline constexpr UINT kLootOverlayInputElementCount =
+    static_cast<UINT>(sizeof(kLootOverlayInputElements) / sizeof(kLootOverlayInputElements[0]));
+
+struct ProjectedLootMarker {
+    float screenX = 0.0f;
+    float screenY = 0.0f;
+    uint32_t kind = dx7_bridge::kLootMarkerKindItem;
+};
+
+inline constexpr const char kLootOverlayHlslSource[] = R"HLSL(
+// Soldiers of Anarchy: Basov Works - Clean-Room Stage 4 Loot Overlay Shader (SM 4.0)
+
+struct LootVSIn
+{
+    float2 pos   : POSITION;
+    float4 color : COLOR0;
+};
+
+struct LootVSOut
+{
+    float4 pos   : SV_Position;
+    float4 color : COLOR0;
+};
+
+LootVSOut LootOverlayVSMain(LootVSIn i)
+{
+    LootVSOut o;
+    o.pos = float4(i.pos, 0.0f, 1.0f);
+    o.color = i.color;
+    return o;
+}
+
+float4 LootOverlayPSMain(LootVSOut i) : SV_Target
+{
+    return i.color;
+}
+)HLSL";
+
 } // namespace bw::dx7
