@@ -156,19 +156,25 @@ bool InstallLiveLogPatch(const Config& cfg) {
 }
 
 void UninstallLiveLogPatch() {
-    if (!g_installed.exchange(false)) {
+    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
 
-    CreateFileAFn orig = g_origCreateFileA.exchange(nullptr, std::memory_order_acq_rel);
+    CreateFileAFn orig = g_origCreateFileA.load(std::memory_order_acquire);
     if (orig) {
-        PatchIatSlot(
-            GetModuleHandleW(nullptr),
-            "KERNEL32.dll",
-            "CreateFileA",
-            reinterpret_cast<void*>(orig),
-            nullptr
-        );
+        if (!PatchIatSlot(
+                GetModuleHandleW(nullptr),
+                "KERNEL32.dll",
+                "CreateFileA",
+                reinterpret_cast<void*>(orig),
+                nullptr)) {
+            g_installed.store(true, std::memory_order_release);
+            BW_LOG_WARN(
+                "LiveLog: failed to restore KERNEL32!CreateFileA IAT slot; keeping original target active."
+            );
+            return;
+        }
+        g_origCreateFileA.store(nullptr, std::memory_order_release);
     }
     g_rotated.store(false, std::memory_order_release);
 }

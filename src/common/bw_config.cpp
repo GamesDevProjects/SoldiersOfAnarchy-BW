@@ -48,7 +48,6 @@ constexpr const char* kDefaultIni =
     "\n"
     "[Display]\n"
     "DisplayMode=borderless\n"
-    "BorderlessWindow=1\n"
     "KeepFocus=1\n"
     "FixRefusedFrames=1\n"
     "WidescreenHud=1\n"

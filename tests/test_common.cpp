@@ -1,5 +1,6 @@
 #include "common/bw_aob.h"
 #include "common/bw_config.h"
+#include "common/bw_memory.h"
 #include "common/bw_signatures.h"
 #include "hook/bw_build_info.h"
 #include "hook/patch_ddraw_frame.h"
@@ -32,6 +33,33 @@ void Expect(bool cond, const char* expr, int line) {
 }
 
 #define EXPECT(expr) Expect((expr), #expr, __LINE__)
+
+using TestCreateFileAFn = HANDLE(WINAPI*)(
+    LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+
+TestCreateFileAFn g_chainedOrigCreateFileA = nullptr;
+int g_chainedCreateFileACalls = 0;
+
+HANDLE WINAPI TestChainedCreateFileA(
+    LPCSTR lpFileName,
+    DWORD dwDesiredAccess,
+    DWORD dwShareMode,
+    LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+    DWORD dwCreationDisposition,
+    DWORD dwFlagsAndAttributes,
+    HANDLE hTemplateFile
+) {
+    ++g_chainedCreateFileACalls;
+    return g_chainedOrigCreateFileA(
+        lpFileName,
+        dwDesiredAccess,
+        dwShareMode,
+        lpSecurityAttributes,
+        dwCreationDisposition,
+        dwFlagsAndAttributes,
+        hTemplateFile
+    );
+}
 
 std::string ReadTextFile(const std::filesystem::path& path) {
     std::ifstream ifs(path, std::ios::binary);
@@ -84,6 +112,30 @@ void TestAoBScanner() {
     EXPECT(va.has_value() && *va == 0x00401002u);
     EXPECT(!bw::CountPeFileSectionMatches(synthetic, "ZZ").has_value());
     EXPECT(!bw::ScanPeFileSectionUnique(synthetic, "90").has_value()); // 2 matches -> nullopt
+
+    // Unconditional PE32 disk smoke test against the running bw_tests.exe binary itself.
+    std::wstring selfExePath(MAX_PATH, L'\0');
+    DWORD selfPathLen = 0;
+    while (true) {
+        selfPathLen = GetModuleFileNameW(nullptr, selfExePath.data(), static_cast<DWORD>(selfExePath.size()));
+        if (selfPathLen == 0 || selfPathLen < selfExePath.size()) {
+            selfExePath.resize(selfPathLen);
+            break;
+        }
+        selfExePath.resize(selfExePath.size() * 2);
+    }
+    EXPECT(!selfExePath.empty());
+    const auto selfText = bw::LoadPeFileSection(selfExePath, ".text");
+    EXPECT(selfText.has_value());
+    if (selfText) {
+        EXPECT(!selfText->bytes.empty());
+        EXPECT(selfText->imageBase != 0);
+        EXPECT(selfText->virtualAddress != 0);
+        EXPECT(selfText->rawOffset != 0);
+        const auto wildcardCount = bw::CountPeFileSectionMatches(selfExePath, ".text", "??");
+        EXPECT(wildcardCount.has_value() && *wildcardCount == selfText->bytes.size());
+    }
+    EXPECT(!bw::LoadPeFileSection(selfExePath, ".no_such").has_value());
 }
 
 void TestConfigParser() {
@@ -161,6 +213,15 @@ void TestConfigParser() {
     EXPECT(legacyOn.displayMode == bw::DisplayMode::Borderless);
     EXPECT(legacyOn.borderlessWindow == true);
 
+    const bw::Config legacyOff = bw::ParseConfigText("[Display]\nBorderlessWindow = 0\n");
+    EXPECT(legacyOff.displayMode == bw::DisplayMode::Fullscreen);
+    EXPECT(legacyOff.borderlessWindow == false);
+
+    const bw::Config invalidWithLegacyOff =
+        bw::ParseConfigText("[Display]\nDisplayMode = invalid_mode\nBorderlessWindow = 0\n");
+    EXPECT(invalidWithLegacyOff.displayMode == bw::DisplayMode::Fullscreen);
+    EXPECT(invalidWithLegacyOff.borderlessWindow == false);
+
     const bw::Config invalidMode = bw::ParseConfigText("[Display]\nDisplayMode = invalid_mode\n");
     EXPECT(invalidMode.displayMode == bw::DisplayMode::Borderless);
     EXPECT(invalidMode.borderlessWindow == true);
@@ -183,12 +244,14 @@ void TestConfigParser() {
     const bw::Config soundsOn = bw::ParseConfigText("[QoL]\nFixMissingSounds = true\n");
     EXPECT(soundsOn.fixMissingSounds == true);
 
-    // Verify LoadConfig writes DisplayMode=borderless, FixRefusedFrames=1, SkipIntro=1, FixMissingSounds=1, and LiveLog=1 in default INI.
+    // Verify LoadConfig writes DisplayMode=borderless (without redundant BorderlessWindow),
+    // FixRefusedFrames=1, SkipIntro=1, FixMissingSounds=1, and LiveLog=1 in default INI.
     const auto dir = MakeUniqueTempDir(L"cfg");
     const auto iniPath = dir / L"soa_bw.ini";
     const bw::Config loaded = bw::LoadConfig(iniPath.wstring());
     EXPECT(loaded.liveLog == true);
     EXPECT(loaded.displayMode == bw::DisplayMode::Borderless);
+    EXPECT(loaded.borderlessWindow == true);
     EXPECT(loaded.keepFocus == true);
     EXPECT(loaded.fixRefusedFrames == true);
     EXPECT(loaded.skipIntro == true);
@@ -196,11 +259,18 @@ void TestConfigParser() {
     const std::string written = ReadTextFile(iniPath);
     EXPECT(written.find("LiveLog=1") != std::string::npos);
     EXPECT(written.find("DisplayMode=borderless") != std::string::npos);
+    EXPECT(written.find("BorderlessWindow") == std::string::npos);
     EXPECT(written.find("KeepFocus=1") != std::string::npos);
     EXPECT(written.find("FixRefusedFrames=1") != std::string::npos);
     EXPECT(written.find("SkipIntro=1") != std::string::npos);
     EXPECT(written.find("FixMissingSounds=1") != std::string::npos);
     EXPECT(written.find("\xE2\x80\x94") == std::string::npos); // zero em dashes
+
+    const bw::Config reloaded = bw::LoadConfig(iniPath.wstring());
+    EXPECT(reloaded.displayMode == bw::DisplayMode::Borderless);
+    EXPECT(reloaded.borderlessWindow == true);
+    EXPECT(reloaded.keepFocus == true);
+    EXPECT(reloaded.liveLog == true);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -208,8 +278,24 @@ void TestConfigParser() {
 
 void TestWindowFocusLogic() {
     const bw::WindowRect workArea{0, 40, 1920, 1080}; // 1920x1040 work area (e.g. top taskbar)
+    const bw::MonitorMetrics primary2560{bw::WindowRect{0, 0, 2560, 1440}, workArea};
+    const bw::MonitorMetrics primary1920{bw::WindowRect{0, 0, 1920, 1080}, workArea};
+    const bw::MonitorMetrics offsetMonitor{
+        bw::WindowRect{1920, 100, 3840, 1180},
+        bw::WindowRect{1920, 140, 3840, 1180}
+    };
+    const bw::MonitorMetrics emptyMonitor{bw::WindowRect{0, 0, 0, 0}, workArea};
 
-    // 1. Borderless mode: WS_POPUP | WS_VISIBLE, strip WS_EX_TOPMOST, (0, 0), desktop size.
+    // 0. Live primary monitor query returns valid rcMonitor and rcWork bounds.
+    {
+        const bw::MonitorMetrics live = bw::QueryPrimaryMonitorMetrics();
+        EXPECT(live.monitor.right > live.monitor.left);
+        EXPECT(live.monitor.bottom > live.monitor.top);
+        EXPECT(live.workArea.right > live.workArea.left);
+        EXPECT(live.workArea.bottom > live.workArea.top);
+    }
+
+    // 1. Borderless mode: WS_POPUP | WS_VISIBLE, strip WS_EX_TOPMOST, monitor origin and size.
     {
         bw::WindowCreateParams in{};
         in.exStyle = WS_EX_APPWINDOW | WS_EX_TOPMOST;
@@ -220,7 +306,7 @@ void TestWindowFocusLogic() {
         in.height = 600;
 
         const bw::WindowCreateParams out = bw::ComputeWindowCreateParams(
-            bw::DisplayMode::Borderless, in, 2560, 1440, workArea, 1920, 1080, false);
+            bw::DisplayMode::Borderless, in, primary2560, 1920, 1080, false);
         EXPECT(out.style == static_cast<uint32_t>(WS_POPUP | WS_VISIBLE));
         EXPECT((out.exStyle & WS_EX_TOPMOST) == 0);
         EXPECT((out.exStyle & WS_EX_APPWINDOW) != 0);
@@ -229,15 +315,27 @@ void TestWindowFocusLogic() {
         EXPECT(out.width == 2560);
         EXPECT(out.height == 1440);
 
-        // Fallback to registry resolution if desktop metrics are unavailable.
+        // Non-zero monitor origin (rcMonitor.left/top) is respected alongside dimensions.
+        const bw::WindowCreateParams offsetOut = bw::ComputeWindowCreateParams(
+            bw::DisplayMode::Borderless, in, offsetMonitor, 1280, 720, false);
+        EXPECT(offsetOut.x == 1920);
+        EXPECT(offsetOut.y == 100);
+        EXPECT(offsetOut.width == 1920);
+        EXPECT(offsetOut.height == 1080);
+
+        // Fallback to registry resolution at (0, 0) if monitor metrics are unavailable.
         const bw::WindowCreateParams regFallback = bw::ComputeWindowCreateParams(
-            bw::DisplayMode::Borderless, in, 0, 0, workArea, 1600, 900, false);
+            bw::DisplayMode::Borderless, in, emptyMonitor, 1600, 900, false);
+        EXPECT(regFallback.x == 0);
+        EXPECT(regFallback.y == 0);
         EXPECT(regFallback.width == 1600);
         EXPECT(regFallback.height == 900);
 
-        // Fallback to passed dimensions if both desktop and registry are unavailable.
+        // Fallback to passed dimensions if both monitor and registry are unavailable.
         const bw::WindowCreateParams passFallback = bw::ComputeWindowCreateParams(
-            bw::DisplayMode::Borderless, in, 0, 0, workArea, 0, 0, false);
+            bw::DisplayMode::Borderless, in, emptyMonitor, 0, 0, false);
+        EXPECT(passFallback.x == 0);
+        EXPECT(passFallback.y == 0);
         EXPECT(passFallback.width == 800);
         EXPECT(passFallback.height == 600);
     }
@@ -253,7 +351,7 @@ void TestWindowFocusLogic() {
         in.height = 600;
 
         const bw::WindowCreateParams out = bw::ComputeWindowCreateParams(
-            bw::DisplayMode::Windowed, in, 1920, 1080, workArea, 1280, 720, false);
+            bw::DisplayMode::Windowed, in, primary1920, 1280, 720, false);
         EXPECT((out.style & WS_OVERLAPPEDWINDOW) == WS_OVERLAPPEDWINDOW);
         EXPECT((out.style & WS_POPUP) == 0);
         EXPECT((out.exStyle & WS_EX_TOPMOST) == 0);
@@ -271,7 +369,7 @@ void TestWindowFocusLogic() {
 
         // When registry resolution is absent, falls back to passed width/height (still adjusted).
         const bw::WindowCreateParams fallbackOut = bw::ComputeWindowCreateParams(
-            bw::DisplayMode::Windowed, in, 1920, 1080, workArea, 0, 0, false);
+            bw::DisplayMode::Windowed, in, primary1920, 0, 0, false);
         RECT expectedFallback{0, 0, 800, 600};
         EXPECT(AdjustWindowRectEx(&expectedFallback, fallbackOut.style, FALSE, fallbackOut.exStyle) != FALSE);
         EXPECT(fallbackOut.width == expectedFallback.right - expectedFallback.left);
@@ -279,7 +377,7 @@ void TestWindowFocusLogic() {
 
         // Oversized client area must clamp top-left to workArea so the title bar stays reachable.
         const bw::WindowCreateParams oversized = bw::ComputeWindowCreateParams(
-            bw::DisplayMode::Windowed, in, 1920, 1080, workArea, 1920, 1080, false);
+            bw::DisplayMode::Windowed, in, primary1920, 1920, 1080, false);
         EXPECT(oversized.x == workArea.left);
         EXPECT(oversized.y == workArea.top);
     }
@@ -295,7 +393,7 @@ void TestWindowFocusLogic() {
         in.height = 600;
 
         const bw::WindowCreateParams out = bw::ComputeWindowCreateParams(
-            bw::DisplayMode::Fullscreen, in, 1920, 1080, workArea, 1280, 720, false);
+            bw::DisplayMode::Fullscreen, in, primary1920, 1280, 720, false);
         EXPECT(out.exStyle == in.exStyle);
         EXPECT(out.style == in.style);
         EXPECT(out.x == in.x);
@@ -875,6 +973,55 @@ void TestLiveLogHelpersAndHook() {
         }
         EXPECT(!std::filesystem::exists(prevPath));
         bw::UninstallLiveLogPatch();
+    }
+
+    // Verify UninstallLiveLogPatch restores a chained CreateFileA IAT target verbatim.
+    {
+        void* origSlot = nullptr;
+        void* const selfMod = GetModuleHandleW(nullptr);
+        const bool chainInstalled = bw::PatchIatSlot(
+            selfMod,
+            "KERNEL32.dll",
+            "CreateFileA",
+            reinterpret_cast<void*>(&TestChainedCreateFileA),
+            &origSlot
+        );
+        EXPECT(chainInstalled && origSlot != nullptr);
+
+        if (chainInstalled && origSlot != nullptr) {
+            g_chainedOrigCreateFileA = reinterpret_cast<TestCreateFileAFn>(origSlot);
+            g_chainedCreateFileACalls = 0;
+
+            EXPECT(bw::InstallLiveLogPatch(enabledCfg));
+            HANDLE hChained = CreateFileA(
+                logPath.c_str(),
+                GENERIC_WRITE,
+                0,
+                nullptr,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr
+            );
+            EXPECT(hChained != INVALID_HANDLE_VALUE);
+            if (hChained != INVALID_HANDLE_VALUE) {
+                CloseHandle(hChained);
+            }
+            EXPECT(g_chainedCreateFileACalls >= 1);
+
+            bw::UninstallLiveLogPatch();
+
+            void* restoredSlot = nullptr;
+            const bool restoredOk = bw::PatchIatSlot(
+                selfMod,
+                "KERNEL32.dll",
+                "CreateFileA",
+                origSlot,
+                &restoredSlot
+            );
+            EXPECT(restoredOk);
+            EXPECT(restoredSlot == reinterpret_cast<void*>(&TestChainedCreateFileA));
+            g_chainedOrigCreateFileA = nullptr;
+        }
     }
 
     std::filesystem::remove_all(dir, ec);

@@ -135,39 +135,6 @@ bool ReadRegistryDisplayResolution(int32_t& widthOut, int32_t& heightOut) {
     return true;
 }
 
-WindowRect QueryPrimaryWorkArea() {
-    HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    if (mon) {
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoA(mon, &mi)) {
-            return WindowRect{
-                static_cast<int32_t>(mi.rcWork.left),
-                static_cast<int32_t>(mi.rcWork.top),
-                static_cast<int32_t>(mi.rcWork.right),
-                static_cast<int32_t>(mi.rcWork.bottom)
-            };
-        }
-    }
-
-    RECT rc{};
-    if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &rc, 0)) {
-        return WindowRect{
-            static_cast<int32_t>(rc.left),
-            static_cast<int32_t>(rc.top),
-            static_cast<int32_t>(rc.right),
-            static_cast<int32_t>(rc.bottom)
-        };
-    }
-
-    return WindowRect{
-        0,
-        0,
-        static_cast<int32_t>(GetSystemMetrics(SM_CXSCREEN)),
-        static_cast<int32_t>(GetSystemMetrics(SM_CYSCREEN))
-    };
-}
-
 template <typename Fn>
 Fn ResolveUser32Proc(const char* name) {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -224,9 +191,7 @@ HWND WINAPI HookedCreateWindowExA(
     if (intercept) {
         const DisplayMode mode = g_displayMode.load(std::memory_order_acquire);
         if (mode != DisplayMode::Fullscreen) {
-            const int32_t desktopW = static_cast<int32_t>(GetSystemMetrics(SM_CXSCREEN));
-            const int32_t desktopH = static_cast<int32_t>(GetSystemMetrics(SM_CYSCREEN));
-            const WindowRect workArea = QueryPrimaryWorkArea();
+            const MonitorMetrics metrics = QueryPrimaryMonitorMetrics();
             int32_t regW = 0;
             int32_t regH = 0;
             ReadRegistryDisplayResolution(regW, regH);
@@ -242,9 +207,7 @@ HWND WINAPI HookedCreateWindowExA(
             const WindowCreateParams out = ComputeWindowCreateParams(
                 mode,
                 input,
-                desktopW,
-                desktopH,
-                workArea,
+                metrics,
                 regW,
                 regH,
                 hMenu != nullptr
@@ -365,12 +328,56 @@ LONG WINAPI HookedSetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong) {
 
 } // namespace
 
+MonitorMetrics QueryPrimaryMonitorMetrics() {
+    HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (mon) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoA(mon, &mi)) {
+            return MonitorMetrics{
+                WindowRect{
+                    static_cast<int32_t>(mi.rcMonitor.left),
+                    static_cast<int32_t>(mi.rcMonitor.top),
+                    static_cast<int32_t>(mi.rcMonitor.right),
+                    static_cast<int32_t>(mi.rcMonitor.bottom)
+                },
+                WindowRect{
+                    static_cast<int32_t>(mi.rcWork.left),
+                    static_cast<int32_t>(mi.rcWork.top),
+                    static_cast<int32_t>(mi.rcWork.right),
+                    static_cast<int32_t>(mi.rcWork.bottom)
+                }
+            };
+        }
+    }
+
+    const WindowRect fallbackMonitor{
+        0,
+        0,
+        static_cast<int32_t>(GetSystemMetrics(SM_CXSCREEN)),
+        static_cast<int32_t>(GetSystemMetrics(SM_CYSCREEN))
+    };
+
+    RECT rc{};
+    if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &rc, 0)) {
+        return MonitorMetrics{
+            fallbackMonitor,
+            WindowRect{
+                static_cast<int32_t>(rc.left),
+                static_cast<int32_t>(rc.top),
+                static_cast<int32_t>(rc.right),
+                static_cast<int32_t>(rc.bottom)
+            }
+        };
+    }
+
+    return MonitorMetrics{fallbackMonitor, fallbackMonitor};
+}
+
 WindowCreateParams ComputeWindowCreateParams(
     DisplayMode mode,
     const WindowCreateParams& input,
-    int32_t desktopWidth,
-    int32_t desktopHeight,
-    const WindowRect& workArea,
+    const MonitorMetrics& metrics,
     int32_t regWidth,
     int32_t regHeight,
     bool hasMenu
@@ -384,21 +391,27 @@ WindowCreateParams ComputeWindowCreateParams(
 
     if (mode == DisplayMode::Borderless) {
         out.style = static_cast<uint32_t>(WS_POPUP | WS_VISIBLE);
-        out.x = 0;
-        out.y = 0;
 
-        if (desktopWidth > 0 && desktopHeight > 0) {
-            out.width = desktopWidth;
-            out.height = desktopHeight;
-        } else if (IsValidRegistryResolution(regWidth, regHeight)) {
-            out.width = regWidth;
-            out.height = regHeight;
-        } else if (IsValidPassedDimension(input.width) && IsValidPassedDimension(input.height)) {
-            out.width = input.width;
-            out.height = input.height;
+        const int32_t monW = metrics.monitor.right - metrics.monitor.left;
+        const int32_t monH = metrics.monitor.bottom - metrics.monitor.top;
+        if (monW > 0 && monH > 0) {
+            out.x = metrics.monitor.left;
+            out.y = metrics.monitor.top;
+            out.width = monW;
+            out.height = monH;
         } else {
-            out.width = kFallbackWidth;
-            out.height = kFallbackHeight;
+            out.x = 0;
+            out.y = 0;
+            if (IsValidRegistryResolution(regWidth, regHeight)) {
+                out.width = regWidth;
+                out.height = regHeight;
+            } else if (IsValidPassedDimension(input.width) && IsValidPassedDimension(input.height)) {
+                out.width = input.width;
+                out.height = input.height;
+            } else {
+                out.width = kFallbackWidth;
+                out.height = kFallbackHeight;
+            }
         }
         return out;
     }
@@ -427,6 +440,7 @@ WindowCreateParams ComputeWindowCreateParams(
         out.height = clientH;
     }
 
+    const WindowRect& workArea = metrics.workArea;
     const int32_t workW = workArea.right - workArea.left;
     const int32_t workH = workArea.bottom - workArea.top;
     if (workW > 0 && workH > 0) {

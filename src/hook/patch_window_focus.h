@@ -13,6 +13,11 @@ struct WindowRect {
     int32_t bottom = 0;
 };
 
+struct MonitorMetrics {
+    WindowRect monitor{};
+    WindowRect workArea{};
+};
+
 struct WindowCreateParams {
     uint32_t exStyle = 0;
     uint32_t style = 0;
@@ -22,19 +27,21 @@ struct WindowCreateParams {
     int32_t height = 0;
 };
 
+// Queries both full monitor bounds (rcMonitor) and work area (rcWork) for the primary monitor
+// from a single MONITORINFO call, falling back to GetSystemMetrics / SPI_GETWORKAREA on failure.
+MonitorMetrics QueryPrimaryMonitorMetrics();
+
 // Computes CreateWindowExA parameters for Borderless, Windowed, or Fullscreen presentation.
-// - Borderless: forces WS_POPUP | WS_VISIBLE, strips WS_EX_TOPMOST, sizes to desktop
-//   dimensions (falling back to registry resolution, then passed dimensions) at (0, 0).
+// - Borderless: forces WS_POPUP | WS_VISIBLE, strips WS_EX_TOPMOST, sizes to metrics.monitor
+//   origin and dimensions (falling back to (0, 0) with registry resolution, then passed dimensions).
 // - Windowed: keeps WS_OVERLAPPEDWINDOW, strips WS_EX_TOPMOST, expands desired client size
 //   (preferring registry DisplayModeWidth/Height over passed dimensions) via AdjustWindowRectEx,
-//   and centers within workArea while keeping the top-left inside workArea.
+//   and centers within metrics.workArea while keeping the top-left inside metrics.workArea.
 // - Fullscreen: returns input unchanged.
 WindowCreateParams ComputeWindowCreateParams(
     DisplayMode mode,
     const WindowCreateParams& input,
-    int32_t desktopWidth,
-    int32_t desktopHeight,
-    const WindowRect& workArea,
+    const MonitorMetrics& metrics,
     int32_t regWidth,
     int32_t regHeight,
     bool hasMenu
