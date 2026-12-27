@@ -85,6 +85,7 @@ add_library(bw_common STATIC
     src/common/bw_aob.cpp
     src/common/bw_memory.h
     src/common/bw_memory.cpp
+    src/common/bw_signatures.h
 )
 target_include_directories(bw_common PUBLIC src)
 target_link_libraries(bw_common PUBLIC minhook)
@@ -99,6 +100,8 @@ add_library(bw_hook_core STATIC
     src/hook/bw_build_info.cpp
     src/hook/bw_runtime.h
     src/hook/bw_runtime.cpp
+    src/hook/patch_live_log.h
+    src/hook/patch_live_log.cpp
 )
 target_include_directories(bw_hook_core PUBLIC src)
 target_link_libraries(bw_hook_core PUBLIC bw_common user32)

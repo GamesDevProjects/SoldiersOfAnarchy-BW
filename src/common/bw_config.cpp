@@ -34,6 +34,7 @@ constexpr const char* kDefaultIni =
     "; Soldiers of Anarchy: Basov Works configuration\n"
     "[General]\n"
     "Enabled=1\n"
+    "LiveLog=1\n"
     "LogVerbose=0\n"
     "\n"
     "[Display]\n"
@@ -75,6 +76,7 @@ Config ParseConfigText(const std::string& text) {
 
         if (section == "general") {
             if (key == "enabled") cfg.enabled = ParseBool(val, cfg.enabled);
+            else if (key == "livelog") cfg.liveLog = ParseBool(val, cfg.liveLog);
             else if (key == "logverbose") cfg.logVerbose = ParseBool(val, cfg.logVerbose);
         } else if (section == "display") {
             if (key == "borderlesswindow") cfg.borderlessWindow = ParseBool(val, cfg.borderlessWindow);

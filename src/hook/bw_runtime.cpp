@@ -1,6 +1,7 @@
 #include "hook/bw_runtime.h"
 
 #include "common/bw_logger.h"
+#include "hook/patch_live_log.h"
 
 #include <MinHook.h>
 #include <windows.h>
@@ -64,6 +65,8 @@ void Runtime::Initialize() {
         return;
     }
 
+    InstallLiveLogPatch(g_config);
+
     BW_LOG_INFO("MinHook ready; runtime patch modules active.");
 }
 
@@ -71,6 +74,7 @@ void Runtime::Shutdown() {
     if (!g_initialized.exchange(false)) {
         return;
     }
+    UninstallLiveLogPatch();
     MH_DisableHook(MH_ALL_HOOKS);
     MH_Uninitialize();
     BW_LOG_INFO("Soldiers of Anarchy: Basov Works shutdown complete.");

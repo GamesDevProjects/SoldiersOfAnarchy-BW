@@ -3,6 +3,8 @@
 #include <windows.h>
 
 #include <cstring>
+#include <fstream>
+#include <limits>
 
 namespace bw {
 
@@ -124,6 +126,149 @@ std::optional<uintptr_t> FindStringInSection(
         }
     }
     return std::nullopt;
+}
+
+std::optional<PeFileSection> LoadPeFileSection(
+    const std::filesystem::path& pePath,
+    std::string_view sectionName
+) {
+    if (sectionName.empty() || sectionName.size() > IMAGE_SIZEOF_SHORT_NAME) {
+        return std::nullopt;
+    }
+
+    std::ifstream ifs(pePath, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) return std::nullopt;
+
+    const std::streamoff endPos = ifs.tellg();
+    if (endPos < static_cast<std::streamoff>(sizeof(IMAGE_DOS_HEADER))) {
+        return std::nullopt;
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(endPos);
+
+    ifs.seekg(0, std::ios::beg);
+    IMAGE_DOS_HEADER dos{};
+    ifs.read(reinterpret_cast<char*>(&dos), sizeof(dos));
+    if (!ifs.good() || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0) {
+        return std::nullopt;
+    }
+
+    const uint64_t ntOffset = static_cast<uint64_t>(dos.e_lfanew);
+    constexpr uint64_t kMinNtHeaderSize =
+        offsetof(IMAGE_NT_HEADERS32, OptionalHeader) + offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory);
+    if (ntOffset > fileSize || kMinNtHeaderSize > fileSize - ntOffset) {
+        return std::nullopt;
+    }
+
+    ifs.seekg(static_cast<std::streamoff>(ntOffset), std::ios::beg);
+    IMAGE_NT_HEADERS32 nt{};
+    const uint64_t ntReadSize =
+        (sizeof(IMAGE_NT_HEADERS32) <= fileSize - ntOffset) ? sizeof(IMAGE_NT_HEADERS32) : kMinNtHeaderSize;
+    ifs.read(reinterpret_cast<char*>(&nt), static_cast<std::streamsize>(ntReadSize));
+    if (!ifs.good() || nt.Signature != IMAGE_NT_SIGNATURE) {
+        return std::nullopt;
+    }
+    if (nt.FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+        return std::nullopt;
+    }
+    if (nt.FileHeader.SizeOfOptionalHeader < offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory)) {
+        return std::nullopt;
+    }
+
+    const uint64_t secTableOffset =
+        ntOffset + offsetof(IMAGE_NT_HEADERS32, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
+    const uint64_t secTableBytes =
+        static_cast<uint64_t>(nt.FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
+    if (secTableOffset > fileSize || secTableBytes > fileSize - secTableOffset) {
+        return std::nullopt;
+    }
+
+    std::vector<IMAGE_SECTION_HEADER> sections(nt.FileHeader.NumberOfSections);
+    if (!sections.empty()) {
+        ifs.seekg(static_cast<std::streamoff>(secTableOffset), std::ios::beg);
+        ifs.read(
+            reinterpret_cast<char*>(sections.data()),
+            static_cast<std::streamsize>(secTableBytes)
+        );
+        if (!ifs.good()) return std::nullopt;
+    }
+
+    for (const auto& sec : sections) {
+        char nameBuf[IMAGE_SIZEOF_SHORT_NAME + 1]{};
+        std::memcpy(nameBuf, sec.Name, IMAGE_SIZEOF_SHORT_NAME);
+        if (sectionName != nameBuf) continue;
+
+        uint32_t readSize = sec.SizeOfRawData;
+        if (sec.Misc.VirtualSize != 0 && sec.Misc.VirtualSize < readSize) {
+            readSize = sec.Misc.VirtualSize;
+        }
+        if (static_cast<uint64_t>(sec.PointerToRawData) > fileSize ||
+            static_cast<uint64_t>(readSize) > fileSize - sec.PointerToRawData) {
+            return std::nullopt;
+        }
+
+        PeFileSection out{};
+        out.imageBase = nt.OptionalHeader.ImageBase;
+        out.virtualAddress = sec.VirtualAddress;
+        out.rawOffset = sec.PointerToRawData;
+        if (readSize > 0) {
+            out.bytes.resize(readSize);
+            ifs.seekg(static_cast<std::streamoff>(sec.PointerToRawData), std::ios::beg);
+            ifs.read(reinterpret_cast<char*>(out.bytes.data()), static_cast<std::streamsize>(readSize));
+            if (!ifs.good()) return std::nullopt;
+        }
+        return out;
+    }
+
+    return std::nullopt;
+}
+
+std::optional<size_t> CountPeFileSectionMatches(
+    const PeFileSection& section,
+    std::string_view pattern
+) {
+    const auto parsed = ParseAoBPattern(pattern);
+    if (!parsed) return std::nullopt;
+    return ScanSpan(section.bytes.data(), section.bytes.size(), *parsed).size();
+}
+
+std::optional<size_t> CountPeFileSectionMatches(
+    const std::filesystem::path& pePath,
+    std::string_view sectionName,
+    std::string_view pattern
+) {
+    const auto sec = LoadPeFileSection(pePath, sectionName);
+    if (!sec) return std::nullopt;
+    return CountPeFileSectionMatches(*sec, pattern);
+}
+
+std::optional<uint32_t> ScanPeFileSectionUnique(
+    const PeFileSection& section,
+    std::string_view pattern
+) {
+    const auto parsed = ParseAoBPattern(pattern);
+    if (!parsed) return std::nullopt;
+    const auto hits = ScanSpan(section.bytes.data(), section.bytes.size(), *parsed);
+    if (hits.size() != 1) return std::nullopt;
+
+    const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(section.bytes.data());
+    const uint64_t offset = static_cast<uint64_t>(hits.front() - baseAddr);
+    const uint64_t va =
+        static_cast<uint64_t>(section.imageBase) +
+        static_cast<uint64_t>(section.virtualAddress) +
+        offset;
+    if (va > std::numeric_limits<uint32_t>::max()) return std::nullopt;
+    return static_cast<uint32_t>(va);
+}
+
+std::optional<uint32_t> ScanPeFileSectionUnique(
+    const std::filesystem::path& pePath,
+    std::string_view sectionName,
+    std::string_view pattern
+) {
+    const auto sec = LoadPeFileSection(pePath, sectionName);
+    if (!sec) return std::nullopt;
+    return ScanPeFileSectionUnique(*sec, pattern);
 }
 
 } // namespace bw

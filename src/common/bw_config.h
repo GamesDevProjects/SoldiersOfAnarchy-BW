@@ -6,6 +6,7 @@ namespace bw {
 
 struct Config {
     bool enabled = true;
+    bool liveLog = true;
     bool skipIntro = true;
     bool borderlessWindow = true;
     bool keepFocus = true;
