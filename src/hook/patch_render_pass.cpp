@@ -45,6 +45,7 @@ std::atomic<RenderMethodFn> g_origMissionSelectorRender{nullptr};
 
 RenderPassBridgeClient g_bridgeClient;
 std::atomic<PreWorldEndCallback> g_preWorldEndCallback{nullptr};
+std::atomic<PreWorldEndLootCallback> g_preWorldEndLootCallback{nullptr};
 
 HRESULT __fastcall HookedMissionRender(void* self, void* /*edx*/) {
     RenderMethodFn orig = g_origMissionRender.load(std::memory_order_acquire);
@@ -102,6 +103,10 @@ RenderPassBridgeClient& GetRenderPassBridgeClient() noexcept {
 
 void SetPreWorldEndCallback(PreWorldEndCallback cb) noexcept {
     g_preWorldEndCallback.store(cb, std::memory_order_release);
+}
+
+void SetPreWorldEndLootCallback(PreWorldEndLootCallback cb) noexcept {
+    g_preWorldEndLootCallback.store(cb, std::memory_order_release);
 }
 
 Dx7BridgeDispatch ResolveDx7BridgeExports(HMODULE ddrawModule) noexcept {
@@ -265,7 +270,8 @@ bool RenderPassBridgeClient::NotifyWorldGeometryEndOnce() noexcept {
 }
 
 bool RenderPassBridgeClient::NotifyWorldEndOnce() noexcept {
-    if (!IsWorldSceneMode(CurrentSceneMode())) {
+    const dx7_bridge::SceneMode mode = CurrentSceneMode();
+    if (!IsWorldSceneMode(mode)) {
         return false;
     }
     if (!worldGeometryEndFired_.load(std::memory_order_acquire)) {
@@ -278,6 +284,9 @@ bool RenderPassBridgeClient::NotifyWorldEndOnce() noexcept {
     if (this == &g_bridgeClient) {
         if (PreWorldEndCallback cb = g_preWorldEndCallback.load(std::memory_order_acquire)) {
             cb();
+        }
+        if (PreWorldEndLootCallback lootCb = g_preWorldEndLootCallback.load(std::memory_order_acquire)) {
+            lootCb(mode);
         }
     }
     const Dx7BridgeDispatch d = RefreshAndGet();

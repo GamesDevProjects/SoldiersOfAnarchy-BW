@@ -127,6 +127,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_render_pass.cpp
     src/hook/patch_dynamic_lights.h
     src/hook/patch_dynamic_lights.cpp
+    src/hook/patch_loot_highlight.h
+    src/hook/patch_loot_highlight.cpp
     src/hook/bw_design_space.h
     src/hook/bw_design_space.cpp
     src/hook/patch_widescreen_core.h

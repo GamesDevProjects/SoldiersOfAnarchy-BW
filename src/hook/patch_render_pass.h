@@ -146,6 +146,11 @@ RenderPassBridgeClient& GetRenderPassBridgeClient() noexcept;
 using PreWorldEndCallback = void(*)() noexcept;
 void SetPreWorldEndCallback(PreWorldEndCallback cb) noexcept;
 
+// Independent pre-WorldEnd callback invoked right before WorldEnd notifies ddraw.dll
+// (used by Stage 4C FoW-safe loot marker collection so it never collides with dynamic lights).
+using PreWorldEndLootCallback = void(*)(dx7_bridge::SceneMode mode) noexcept;
+void SetPreWorldEndLootCallback(PreWorldEndLootCallback cb) noexcept;
+
 // Evaluates StockShadowRttGen detour behavior: early-returns S_OK when bridge requests skip,
 // otherwise scopes PassTag to Default while invoking orig(self) so internal 128x128 RTT
 // caster draws are never misclassified as LandscapeTerrain.

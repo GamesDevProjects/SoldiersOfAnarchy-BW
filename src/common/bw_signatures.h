@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
+#include <optional>
 
 namespace bw::sig {
 
@@ -754,9 +756,69 @@ inline constexpr SignatureSpec kResourceResolvePath{
     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC 40 01 00 00 53 8B 9C 24 54 01 00 00 55 56 8B E9 57"
 };
 
+// Stage 4 Slice 3 Task 1 (REQ-6 / REQ-7: FoW-Safe Loot Highlight Library Slots)
+
+// Commando_LootArea (0x6FB3E0 RU / 0x6FB420 EN):
+//   83 EC 18          sub esp, 0x18
+//   A1 [imm32]        mov eax, [g_objectLibrary]   (0x00875A50 RU / 0x00875A60 EN)
+inline constexpr SignatureSpec kObjectLibrarySlot{
+    "OBJECT_LIBRARY_SLOT",
+    ".text",
+    "83 EC 18 A1 ?? ?? ?? ?? 55 57 8B F9 8B 68 6C 8B 40 70 3B E8"
+};
+inline constexpr uintptr_t kObjectLibrarySlotImmOffset = 0x04u;
+
+// PlayerLibrary lookup site (0x5C5C13 RU & EN):
+//   8B 0D [disp32]    mov ecx, [g_playerLibrary]   (0x00875A74 RU / 0x00875A84 EN)
+inline constexpr SignatureSpec kPlayerLibrarySlot{
+    "PLAYER_LIBRARY_SLOT",
+    ".text",
+    "8B 0D ?? ?? ?? ?? 56 E8 31 FB FF FF 85 C0 74 1D 83 78 48 01 75 17"
+};
+inline constexpr uintptr_t kPlayerLibrarySlotDispOffset = 0x02u;
+
+// Decodes the 32-bit global CY2KKIObjectLibrary* slot VA from a kObjectLibrarySlot match.
+inline std::optional<uint32_t> DecodeObjectLibrarySlotVa(
+    const uint8_t* matchBytes,
+    size_t maxBytes
+) noexcept {
+    if (!matchBytes || maxBytes < kObjectLibrarySlotImmOffset + sizeof(uint32_t)) {
+        return std::nullopt;
+    }
+    if (matchBytes[0] != 0x83u || matchBytes[1] != 0xECu ||
+        matchBytes[2] != 0x18u || matchBytes[3] != 0xA1u) {
+        return std::nullopt;
+    }
+    uint32_t slotVa = 0u;
+    std::memcpy(&slotVa, matchBytes + kObjectLibrarySlotImmOffset, sizeof(slotVa));
+    if (slotVa == 0u) {
+        return std::nullopt;
+    }
+    return slotVa;
+}
+
+// Decodes the 32-bit global PlayerLibrary* slot VA from a kPlayerLibrarySlot match.
+inline std::optional<uint32_t> DecodePlayerLibrarySlotVa(
+    const uint8_t* matchBytes,
+    size_t maxBytes
+) noexcept {
+    if (!matchBytes || maxBytes < kPlayerLibrarySlotDispOffset + sizeof(uint32_t)) {
+        return std::nullopt;
+    }
+    if (matchBytes[0] != 0x8Bu || matchBytes[1] != 0x0Du) {
+        return std::nullopt;
+    }
+    uint32_t slotVa = 0u;
+    std::memcpy(&slotVa, matchBytes + kPlayerLibrarySlotDispOffset, sizeof(slotVa));
+    if (slotVa == 0u) {
+        return std::nullopt;
+    }
+    return slotVa;
+}
+
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 110> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 112> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -867,6 +929,8 @@ inline constexpr std::array<SignatureSpec, 110> kAllSignatures{{
     kKeymapLoadTable,
     kKeymapLoad,
     kResourceResolvePath,
+    kObjectLibrarySlot,
+    kPlayerLibrarySlot,
 }};
 
 } // namespace bw::sig

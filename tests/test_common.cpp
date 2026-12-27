@@ -15,6 +15,7 @@
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_dynamic_lights.h"
 #include "hook/patch_live_log.h"
+#include "hook/patch_loot_highlight.h"
 #include "hook/patch_missing_sounds.h"
 #include "hook/patch_mission5b_voice.h"
 #include "hook/patch_modern_controls.h"
@@ -1673,6 +1674,7 @@ void TestActivePauseLogic() {
         none.cameraFastMultiplier = 1.0f;
         none.pathfinding.enabled = false;
         none.graphics.dynamicLights = false;
+        none.controls.lootHighlight = false;
         EXPECT(!bw::NeedsMissionTracker(none));
 
         auto onlyPause = none;
@@ -4643,6 +4645,72 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                 }
             }
 
+            // Stage 4 Slice 3 Task 1 (REQ-6 / REQ-7): CY2KKIObjectLibrary & PlayerLibrary slot AoBs
+            // resolve 1:1 uniquely on BOTH RU and EN with zero VA collisions against prior signatures
+            // and decode exact expected global slot VAs (0x875A50/0x875A60 and 0x875A74/0x875A84).
+            {
+                const auto objLibCount =
+                    bw::CountPeFileSectionMatches(*textSec, bw::sig::kObjectLibrarySlot.pattern);
+                const auto objLibVa =
+                    bw::ScanPeFileSectionUnique(*textSec, bw::sig::kObjectLibrarySlot.pattern);
+                const auto playerLibCount =
+                    bw::CountPeFileSectionMatches(*textSec, bw::sig::kPlayerLibrarySlot.pattern);
+                const auto playerLibVa =
+                    bw::ScanPeFileSectionUnique(*textSec, bw::sig::kPlayerLibrarySlot.pattern);
+
+                const uint32_t expectedObjLibMatchVa = expectSimonSchusterLogo ? 0x006FB420u : 0x006FB3E0u;
+                const uint32_t expectedObjLibSlotVa = expectSimonSchusterLogo ? 0x00875A60u : 0x00875A50u;
+                const uint32_t expectedPlayerLibMatchVa = 0x005C5C13u;
+                const uint32_t expectedPlayerLibSlotVa = expectSimonSchusterLogo ? 0x00875A84u : 0x00875A74u;
+
+                EXPECT(objLibCount.has_value() && *objLibCount == 1u);
+                EXPECT(objLibVa.has_value() && *objLibVa == expectedObjLibMatchVa);
+                EXPECT(playerLibCount.has_value() && *playerLibCount == 1u);
+                EXPECT(playerLibVa.has_value() && *playerLibVa == expectedPlayerLibMatchVa);
+
+                if (objLibVa && playerLibVa) {
+                    EXPECT(priorTargets.find(*objLibVa) == priorTargets.end());
+                    EXPECT(stage4Vas.find(*objLibVa) == stage4Vas.end());
+                    EXPECT(stage4LightVas.find(*objLibVa) == stage4LightVas.end());
+                    EXPECT(stage4CtrlVas.find(*objLibVa) == stage4CtrlVas.end());
+
+                    EXPECT(priorTargets.find(*playerLibVa) == priorTargets.end());
+                    EXPECT(stage4Vas.find(*playerLibVa) == stage4Vas.end());
+                    EXPECT(stage4LightVas.find(*playerLibVa) == stage4LightVas.end());
+                    EXPECT(stage4CtrlVas.find(*playerLibVa) == stage4CtrlVas.end());
+                    EXPECT(*objLibVa != *playerLibVa);
+
+                    const size_t objIdx = static_cast<size_t>(*objLibVa - textBaseVa);
+                    const size_t playerIdx = static_cast<size_t>(*playerLibVa - textBaseVa);
+                    EXPECT(objIdx + 20u <= textSec->bytes.size());
+                    EXPECT(playerIdx + 22u <= textSec->bytes.size());
+
+                    if (objIdx + 20u <= textSec->bytes.size() && playerIdx + 22u <= textSec->bytes.size()) {
+                        const auto decodedObjSlot = bw::sig::DecodeObjectLibrarySlotVa(
+                            textSec->bytes.data() + objIdx,
+                            textSec->bytes.size() - objIdx
+                        );
+                        const auto decodedPlayerSlot = bw::sig::DecodePlayerLibrarySlotVa(
+                            textSec->bytes.data() + playerIdx,
+                            textSec->bytes.size() - playerIdx
+                        );
+                        EXPECT(decodedObjSlot.has_value() && *decodedObjSlot == expectedObjLibSlotVa);
+                        EXPECT(decodedPlayerSlot.has_value() && *decodedPlayerSlot == expectedPlayerLibSlotVa);
+
+                        // Negative tampered-opcode checks on copies of real matched bytes.
+                        uint8_t badObj[16]{};
+                        std::memcpy(badObj, textSec->bytes.data() + objIdx, sizeof(badObj));
+                        badObj[3] = 0x90u;
+                        EXPECT(!bw::sig::DecodeObjectLibrarySlotVa(badObj, sizeof(badObj)).has_value());
+
+                        uint8_t badPlayer[16]{};
+                        std::memcpy(badPlayer, textSec->bytes.data() + playerIdx, sizeof(badPlayer));
+                        badPlayer[1] = 0x90u;
+                        EXPECT(!bw::sig::DecodePlayerLibrarySlotVa(badPlayer, sizeof(badPlayer)).has_value());
+                    }
+                }
+            }
+
             // Decode and cross-check the 67-entry retail table VA (0x00865820) from real .text bytes.
             const size_t getDefIdx = static_cast<size_t>(0x006C65F0u - textBaseVa);
             const size_t loadTblIdx = static_cast<size_t>(0x006C7170u - textBaseVa);
@@ -5123,6 +5191,79 @@ void TestRenderPassPatchLogic() {
         EXPECT(s_s4.lootCount == 2u);
         s4Client.SubmitLootMarkers(nullptr, 0u);
         EXPECT(s_s4.lootCount == 0u);
+    }
+
+    // 5. Independent PreWorldEndCallback (dynamic lights) and PreWorldEndLootCallback (loot highlight).
+    {
+        struct PreWorldEndMock {
+            int dynCalls = 0;
+            int lootCalls = 0;
+            SceneMode lastLootMode = SceneMode::Unknown;
+            std::vector<std::string> order;
+        };
+        static PreWorldEndMock s_pre;
+        s_pre = PreWorldEndMock{};
+
+        auto dynCb = +[]() noexcept {
+            ++s_pre.dynCalls;
+            s_pre.order.push_back("dyn");
+        };
+        auto lootCb = +[](SceneMode mode) noexcept {
+            ++s_pre.lootCalls;
+            s_pre.lastLootMode = mode;
+            s_pre.order.push_back("loot");
+        };
+
+        bw::RenderPassBridgeClient& globalClient = bw::GetRenderPassBridgeClient();
+        globalClient.Reset();
+        bw::SetPreWorldEndCallback(dynCb);
+        bw::SetPreWorldEndLootCallback(lootCb);
+
+        // Mission frame: both callbacks fire once strictly on NotifyWorldEndOnce.
+        globalClient.BeginWorldRenderFrame();
+        {
+            bw::ScopedSceneMode missionScope(globalClient, SceneMode::Mission);
+            EXPECT(globalClient.NotifyWorldGeometryEndOnce());
+            EXPECT(s_pre.dynCalls == 0 && s_pre.lootCalls == 0);
+            EXPECT(globalClient.NotifyWorldEndOnce());
+            EXPECT(s_pre.dynCalls == 1 && s_pre.lootCalls == 1);
+            EXPECT(s_pre.lastLootMode == SceneMode::Mission);
+            EXPECT((s_pre.order == std::vector<std::string>{"dyn", "loot"}));
+            // Duplicate NotifyWorldEndOnce in same frame is a no-op.
+            EXPECT(!globalClient.NotifyWorldEndOnce());
+            EXPECT(s_pre.dynCalls == 1 && s_pre.lootCalls == 1);
+        }
+
+        // Clearing dynCb leaves lootCb completely unaffected (and receives Bunker mode).
+        bw::SetPreWorldEndCallback(nullptr);
+        s_pre.order.clear();
+        globalClient.BeginWorldRenderFrame();
+        {
+            bw::ScopedSceneMode bunkerScope(globalClient, SceneMode::Bunker);
+            EXPECT(globalClient.NotifyWorldGeometryEndOnce());
+            EXPECT(globalClient.NotifyWorldEndOnce());
+            EXPECT(s_pre.dynCalls == 1 && s_pre.lootCalls == 2);
+            EXPECT(s_pre.lastLootMode == SceneMode::Bunker);
+            EXPECT((s_pre.order == std::vector<std::string>{"loot"}));
+        }
+
+        // Clearing lootCb leaves dynCb completely unaffected.
+        bw::SetPreWorldEndCallback(dynCb);
+        bw::SetPreWorldEndLootCallback(nullptr);
+        s_pre.order.clear();
+        globalClient.BeginWorldRenderFrame();
+        {
+            bw::ScopedSceneMode missionScope(globalClient, SceneMode::Mission);
+            EXPECT(globalClient.NotifyWorldGeometryEndOnce());
+            EXPECT(globalClient.NotifyWorldEndOnce());
+            EXPECT(s_pre.dynCalls == 2 && s_pre.lootCalls == 2);
+            EXPECT((s_pre.order == std::vector<std::string>{"dyn"}));
+        }
+
+        // Restore global callbacks & client state cleanly.
+        bw::SetPreWorldEndCallback(nullptr);
+        bw::SetPreWorldEndLootCallback(nullptr);
+        globalClient.Reset();
     }
 }
 
@@ -9008,12 +9149,440 @@ void TestDynamicLightsHarvestersLogic() {
         onlyDyn.cameraFastMultiplier = 1.0f;
         onlyDyn.activePause = false;
         onlyDyn.pathfinding.enabled = false;
+        onlyDyn.controls.lootHighlight = false;
         onlyDyn.graphics.dynamicLights = true;
         EXPECT(bw::NeedsMissionTracker(onlyDyn));
 
         onlyDyn.graphics.dynamicLights = false;
         EXPECT(!bw::NeedsMissionTracker(onlyDyn));
         EXPECT(!bw::InstallDynamicLightsPatch(onlyDyn));
+    }
+}
+
+void TestLootHighlightLogic() {
+    // 1. Slot VA decoders (valid RU/EN bytes + negative edge cases).
+    {
+        const uint8_t ruObj[8] = {0x83u, 0xECu, 0x18u, 0xA1u, 0x50u, 0x5Au, 0x87u, 0x00u};
+        const uint8_t enObj[8] = {0x83u, 0xECu, 0x18u, 0xA1u, 0x60u, 0x5Au, 0x87u, 0x00u};
+        const uint8_t zeroObj[8] = {0x83u, 0xECu, 0x18u, 0xA1u, 0x00u, 0x00u, 0x00u, 0x00u};
+        const auto decRuObj = bw::sig::DecodeObjectLibrarySlotVa(ruObj, sizeof(ruObj));
+        const auto decEnObj = bw::sig::DecodeObjectLibrarySlotVa(enObj, sizeof(enObj));
+        EXPECT(decRuObj.has_value() && *decRuObj == 0x00875A50u);
+        EXPECT(decEnObj.has_value() && *decEnObj == 0x00875A60u);
+        EXPECT(!bw::sig::DecodeObjectLibrarySlotVa(nullptr, 8u).has_value());
+        EXPECT(!bw::sig::DecodeObjectLibrarySlotVa(ruObj, 7u).has_value());
+        EXPECT(!bw::sig::DecodeObjectLibrarySlotVa(zeroObj, sizeof(zeroObj)).has_value());
+
+        const uint8_t ruPl[6] = {0x8Bu, 0x0Du, 0x74u, 0x5Au, 0x87u, 0x00u};
+        const uint8_t enPl[6] = {0x8Bu, 0x0Du, 0x84u, 0x5Au, 0x87u, 0x00u};
+        const uint8_t zeroPl[6] = {0x8Bu, 0x0Du, 0x00u, 0x00u, 0x00u, 0x00u};
+        const auto decRuPl = bw::sig::DecodePlayerLibrarySlotVa(ruPl, sizeof(ruPl));
+        const auto decEnPl = bw::sig::DecodePlayerLibrarySlotVa(enPl, sizeof(enPl));
+        EXPECT(decRuPl.has_value() && *decRuPl == 0x00875A74u);
+        EXPECT(decEnPl.has_value() && *decEnPl == 0x00875A84u);
+        EXPECT(!bw::sig::DecodePlayerLibrarySlotVa(nullptr, 6u).has_value());
+        EXPECT(!bw::sig::DecodePlayerLibrarySlotVa(ruPl, 5u).has_value());
+        EXPECT(!bw::sig::DecodePlayerLibrarySlotVa(zeroPl, sizeof(zeroPl)).has_value());
+    }
+
+    // 2. Runtime gating predicate (ShouldCollectLootMarkers).
+    {
+        bw::LootHighlightGateContext ok{};
+        ok.sceneMode = bw::dx7_bridge::SceneMode::Mission;
+        ok.featureEnabled = true;
+        ok.windowForeground = true;
+        ok.hasMission = true;
+        ok.missionHotkeyAllowed = true;
+        ok.highlightKeyHeld = true;
+        EXPECT(bw::ShouldCollectLootMarkers(ok));
+
+        auto c = ok; c.sceneMode = bw::dx7_bridge::SceneMode::Unknown; EXPECT(!bw::ShouldCollectLootMarkers(c));
+        c = ok; c.sceneMode = bw::dx7_bridge::SceneMode::Start;        EXPECT(!bw::ShouldCollectLootMarkers(c));
+        c = ok; c.sceneMode = bw::dx7_bridge::SceneMode::Bunker;       EXPECT(!bw::ShouldCollectLootMarkers(c));
+        c = ok; c.featureEnabled = false;                              EXPECT(!bw::ShouldCollectLootMarkers(c));
+        c = ok; c.windowForeground = false;                            EXPECT(!bw::ShouldCollectLootMarkers(c));
+        c = ok; c.hasMission = false;                                  EXPECT(!bw::ShouldCollectLootMarkers(c));
+        c = ok; c.missionHotkeyAllowed = false;                        EXPECT(!bw::ShouldCollectLootMarkers(c));
+        c = ok; c.highlightKeyHeld = false;                            EXPECT(!bw::ShouldCollectLootMarkers(c));
+    }
+
+    // Helper structs modeling retail Player, PlayerLibrary, MSVC6 std::list, LootObject, ObjectLibrary.
+    struct FakePlayer {
+        alignas(8) uint8_t bytes[0x60]{};
+        void SetLocalFlag(uint32_t flag) {
+            std::memcpy(bytes + bw::kPlayerIsLocalFlagOffset, &flag, sizeof(flag));
+        }
+    };
+
+    struct FakePlayerLibrary {
+        alignas(8) uint8_t bytes[0x40]{};
+        void SetCachedLocal(const void* ptr) {
+            std::memcpy(bytes + bw::kPlayerLibraryCachedLocalOffset, &ptr, sizeof(ptr));
+        }
+        void SetVectorRaw(uintptr_t beginAddr, uintptr_t endAddr) {
+            std::memcpy(bytes + bw::kPlayerLibraryVecBeginOffset, &beginAddr, sizeof(beginAddr));
+            std::memcpy(bytes + bw::kPlayerLibraryVecEndOffset, &endAddr, sizeof(endAddr));
+        }
+        void SetPlayers(const std::vector<const void*>& vec) {
+            const uintptr_t b = vec.empty() ? 0u : reinterpret_cast<uintptr_t>(vec.data());
+            const uintptr_t e = b + vec.size() * sizeof(const void*);
+            SetVectorRaw(b, e);
+        }
+    };
+
+    struct SyntheticList {
+        bw::RetailVisibilityNode sentinel{};
+        std::vector<bw::RetailVisibilityNode> nodes;
+        bw::RetailVisibilityList header{};
+
+        void Build(const std::vector<const void*>& values) {
+            nodes.clear();
+            nodes.resize(values.size());
+            if (values.empty()) {
+                sentinel.next = &sentinel;
+                sentinel.prev = &sentinel;
+                sentinel.value = nullptr;
+            } else {
+                for (size_t i = 0; i < values.size(); ++i) {
+                    nodes[i].value = values[i];
+                    nodes[i].prev = (i == 0) ? &sentinel : &nodes[i - 1];
+                    nodes[i].next = (i + 1 == values.size()) ? &sentinel : &nodes[i + 1];
+                }
+                sentinel.next = &nodes.front();
+                sentinel.prev = &nodes.back();
+                sentinel.value = nullptr;
+            }
+            header.head = &sentinel;
+            header.size = static_cast<uint32_t>(values.size());
+        }
+    };
+
+    struct FakeLootObj {
+        alignas(8) uint8_t bytes[0x1D0]{};
+        SyntheticList visList;
+        SyntheticList exclList;
+        std::vector<const void*> crateItems;
+        uint32_t dummyPayload = 0x12345678u;
+
+        void InitValid(
+            uint32_t typeId,
+            float x,
+            float y,
+            float z,
+            const void* localPlayer
+        ) {
+            std::memset(bytes, 0, sizeof(bytes));
+            std::memcpy(bytes + bw::kLootObjTypeIdOffset, &typeId, sizeof(typeId));
+            std::memcpy(bytes + bw::kLootObjPosXOffset, &x, sizeof(x));
+            std::memcpy(bytes + bw::kLootObjPosYOffset, &y, sizeof(y));
+            std::memcpy(bytes + bw::kLootObjPosZOffset, &z, sizeof(z));
+            bytes[bw::kLootObjActiveFlagOffset] = 1u;
+            bytes[bw::kLootObjVisibleFlagOffset] = 1u;
+
+            visList.Build({localPlayer});
+            exclList.Build({});
+            SyncLists();
+
+            if (typeId == bw::kLootObjTypeGroundItem) {
+                const void* p = &dummyPayload;
+                std::memcpy(bytes + bw::kLootObjItemPayloadOffset, &p, sizeof(p));
+            } else if (typeId == bw::kLootObjTypeSupplyCrate) {
+                crateItems = {&dummyPayload};
+                SyncCrateItems();
+            }
+        }
+
+        void SyncLists() {
+            std::memcpy(bytes + bw::kLootObjVisibilityListOffset, &visList.header, sizeof(visList.header));
+            std::memcpy(bytes + bw::kLootObjExclusionListOffset, &exclList.header, sizeof(exclList.header));
+        }
+
+        void SyncCrateItems() {
+            const uintptr_t b = crateItems.empty() ? 0u : reinterpret_cast<uintptr_t>(crateItems.data());
+            const uintptr_t e = b + crateItems.size() * sizeof(const void*);
+            std::memcpy(bytes + bw::kLootObjCrateItemsBeginOffset, &b, sizeof(b));
+            std::memcpy(bytes + bw::kLootObjCrateItemsEndOffset, &e, sizeof(e));
+        }
+    };
+
+    struct FakeObjectLibrary {
+        alignas(8) uint8_t bytes[0x90]{};
+        void SetVectorRaw(uintptr_t beginAddr, uintptr_t endAddr) {
+            std::memcpy(bytes + bw::kObjectLibraryVecBeginOffset, &beginAddr, sizeof(beginAddr));
+            std::memcpy(bytes + bw::kObjectLibraryVecEndOffset, &endAddr, sizeof(endAddr));
+        }
+        void SetObjects(const std::vector<const void*>& vec) {
+            const uintptr_t b = vec.empty() ? 0u : reinterpret_cast<uintptr_t>(vec.data());
+            const uintptr_t e = b + vec.size() * sizeof(const void*);
+            SetVectorRaw(b, e);
+        }
+    };
+
+    FakePlayer localPl{};
+    localPl.SetLocalFlag(1u);
+    FakePlayer aiPl1{};
+    aiPl1.SetLocalFlag(0u);
+    FakePlayer aiPl2{};
+    aiPl2.SetLocalFlag(2u);
+    FakePlayer extraLocalPl{};
+    extraLocalPl.SetLocalFlag(1u);
+
+    // 3. ResolveLocalPlayer tests (unique, cached match/null/mismatch, ambiguous, none, invalid vector).
+    {
+        FakePlayerLibrary plLib{};
+        std::vector<const void*> plVec = {&aiPl1, &localPl, &aiPl2};
+        plLib.SetPlayers(plVec);
+        plLib.SetCachedLocal(nullptr);
+        EXPECT(bw::ResolveLocalPlayer(&plLib) == &localPl);
+
+        plLib.SetCachedLocal(&localPl);
+        EXPECT(bw::ResolveLocalPlayer(&plLib) == &localPl);
+
+        // Mismatched cached pointer -> fail closed.
+        plLib.SetCachedLocal(&aiPl1);
+        EXPECT(bw::ResolveLocalPlayer(&plLib) == nullptr);
+
+        // Ambiguous (>1 local players) -> fail closed.
+        std::vector<const void*> ambigVec = {&localPl, &extraLocalPl};
+        plLib.SetPlayers(ambigVec);
+        plLib.SetCachedLocal(nullptr);
+        EXPECT(bw::ResolveLocalPlayer(&plLib) == nullptr);
+
+        // Zero local players -> fail closed.
+        std::vector<const void*> noLocalVec = {&aiPl1, &aiPl2};
+        plLib.SetPlayers(noLocalVec);
+        EXPECT(bw::ResolveLocalPlayer(&plLib) == nullptr);
+
+        // Null / empty / unaligned / oversized (>64) vectors -> fail closed.
+        EXPECT(bw::ResolveLocalPlayer(nullptr) == nullptr);
+        plLib.SetVectorRaw(0u, 0u);
+        EXPECT(bw::ResolveLocalPlayer(&plLib) == nullptr);
+        plLib.SetVectorRaw(0x1001u, 0x1005u);
+        EXPECT(bw::ResolveLocalPlayer(&plLib) == nullptr);
+        std::vector<const void*> hugePl(65u, &aiPl1);
+        hugePl[0] = &localPl;
+        plLib.SetPlayers(hugePl);
+        EXPECT(bw::ResolveLocalPlayer(&plLib) == nullptr);
+    }
+
+    // 4. Visibility list verification (valid, empty, null, size mismatch, bad backlink, cyclic, oversized).
+    {
+        SyntheticList list{};
+        bool found = false;
+
+        list.Build({});
+        EXPECT(bw::ValidateAndSearchVisibilityList(&list.header, &localPl, found) && !found);
+        EXPECT(!bw::VisibilityListContains(&list.header, &localPl));
+
+        list.Build({&aiPl1, &localPl, &aiPl2});
+        EXPECT(bw::ValidateAndSearchVisibilityList(&list.header, &localPl, found) && found);
+        EXPECT(bw::VisibilityListContains(&list.header, &localPl));
+        EXPECT(bw::ValidateAndSearchVisibilityList(&list.header, &extraLocalPl, found) && !found);
+
+        // Null list / null head / null needle fail closed.
+        EXPECT(!bw::ValidateAndSearchVisibilityList(nullptr, &localPl, found));
+        bw::RetailVisibilityList nullHead{nullptr, 0u};
+        EXPECT(!bw::ValidateAndSearchVisibilityList(&nullHead, &localPl, found));
+        EXPECT(!bw::ValidateAndSearchVisibilityList(&list.header, nullptr, found));
+
+        // Corrupt size (too small or too large).
+        bw::RetailVisibilityList badSizeSmall = list.header;
+        badSizeSmall.size = 2u;
+        EXPECT(!bw::ValidateAndSearchVisibilityList(&badSizeSmall, &localPl, found));
+        bw::RetailVisibilityList badSizeLarge = list.header;
+        badSizeLarge.size = 4u;
+        EXPECT(!bw::ValidateAndSearchVisibilityList(&badSizeLarge, &localPl, found));
+
+        // Oversized (> 256) fails closed immediately.
+        bw::RetailVisibilityList hugeSize = list.header;
+        hugeSize.size = bw::kMaxVisibilityListNodes + 1u;
+        EXPECT(!bw::ValidateAndSearchVisibilityList(&hugeSize, &localPl, found));
+
+        // Broken backlink fails closed even if needle appeared earlier in the list.
+        SyntheticList badBacklink{};
+        badBacklink.Build({&localPl, &aiPl1});
+        badBacklink.nodes[1].prev = &badBacklink.sentinel; // corrupt prev!
+        EXPECT(!bw::ValidateAndSearchVisibilityList(&badBacklink.header, &localPl, found));
+        EXPECT(!bw::VisibilityListContains(&badBacklink.header, &localPl));
+
+        // Self-cycle fails closed with bounded loop (no infinite hang).
+        SyntheticList selfCycle{};
+        selfCycle.Build({&localPl, &aiPl1});
+        selfCycle.nodes[1].next = &selfCycle.nodes[1];
+        EXPECT(!bw::ValidateAndSearchVisibilityList(&selfCycle.header, &localPl, found));
+
+        // Mutual 2-node cycle fails closed.
+        SyntheticList mutualCycle{};
+        mutualCycle.Build({&localPl, &aiPl1});
+        mutualCycle.nodes[1].next = &mutualCycle.nodes[0];
+        EXPECT(!bw::ValidateAndSearchVisibilityList(&mutualCycle.header, &localPl, found));
+    }
+
+    // 5. Full synthetic loot filtering matrix.
+    {
+        FakePlayerLibrary plLib{};
+        std::vector<const void*> plVec = {&aiPl1, &localPl};
+        plLib.SetPlayers(plVec);
+        plLib.SetCachedLocal(&localPl);
+
+        // Accepted #1: non-empty 0x0B supply crate (exclusion list has only aiPl1, not localPl).
+        FakeLootObj validCrate{};
+        validCrate.InitValid(bw::kLootObjTypeSupplyCrate, 10.0f, 20.0f, 3.0f, &localPl);
+        validCrate.exclList.Build({&aiPl1});
+        validCrate.SyncLists();
+
+        // Accepted #2: valid 0x05 ground item with non-null payload.
+        FakeLootObj validItem{};
+        validItem.InitValid(bw::kLootObjTypeGroundItem, -5.0f, 42.5f, 1.0f, &localPl);
+
+        // Rejected: empty 0x0B crate (begin == end == 0, and non-null begin == end).
+        FakeLootObj emptyCrateZero{};
+        emptyCrateZero.InitValid(bw::kLootObjTypeSupplyCrate, 1.0f, 2.0f, 3.0f, &localPl);
+        emptyCrateZero.crateItems.clear();
+        emptyCrateZero.SyncCrateItems();
+
+        FakeLootObj emptyCrateEqual{};
+        emptyCrateEqual.InitValid(bw::kLootObjTypeSupplyCrate, 1.0f, 2.0f, 3.0f, &localPl);
+        const uintptr_t eqAddr = reinterpret_cast<uintptr_t>(&emptyCrateEqual.dummyPayload);
+        std::memcpy(emptyCrateEqual.bytes + bw::kLootObjCrateItemsBeginOffset, &eqAddr, sizeof(eqAddr));
+        std::memcpy(emptyCrateEqual.bytes + bw::kLootObjCrateItemsEndOffset, &eqAddr, sizeof(eqAddr));
+
+        // Rejected: null-payload 0x05 ground item.
+        FakeLootObj nullPayloadItem{};
+        nullPayloadItem.InitValid(bw::kLootObjTypeGroundItem, 1.0f, 2.0f, 3.0f, &localPl);
+        const void* nullPtr = nullptr;
+        std::memcpy(nullPayloadItem.bytes + bw::kLootObjItemPayloadOffset, &nullPtr, sizeof(nullPtr));
+
+        // Rejected: ALL mines and bombs (0x0A, 0x0C, 0x10, 0x11) even with valid FoW + payload + crate items!
+        auto initExplosive = [&](FakeLootObj& obj, uint32_t typeId) {
+            obj.InitValid(typeId, 50.0f, 60.0f, 2.0f, &localPl);
+            const void* p = &obj.dummyPayload;
+            std::memcpy(obj.bytes + bw::kLootObjItemPayloadOffset, &p, sizeof(p));
+            obj.crateItems = {p};
+            obj.SyncCrateItems();
+        };
+        FakeLootObj mine{};            initExplosive(mine, bw::kLootObjTypeMine);
+        FakeLootObj timeBomb{};        initExplosive(timeBomb, bw::kLootObjTypeTimeBomb);
+        FakeLootObj followMine{};      initExplosive(followMine, bw::kLootObjTypeFollowMine);
+        FakeLootObj followMineDecoy{}; initExplosive(followMineDecoy, bw::kLootObjTypeFollowMineDecoy);
+        FakeLootObj randomUnit{};      initExplosive(randomUnit, 0x04u);
+
+        // Rejected: hidden FoW (localPlayer absent, empty vis list, +0xB4 == 0, +0xB5 == 0).
+        FakeLootObj fowOtherPlayer{};
+        fowOtherPlayer.InitValid(bw::kLootObjTypeSupplyCrate, 7.0f, 8.0f, 9.0f, &aiPl1);
+
+        FakeLootObj fowEmptyList{};
+        fowEmptyList.InitValid(bw::kLootObjTypeGroundItem, 7.0f, 8.0f, 9.0f, &localPl);
+        fowEmptyList.visList.Build({});
+        fowEmptyList.SyncLists();
+
+        FakeLootObj inactiveObj{};
+        inactiveObj.InitValid(bw::kLootObjTypeSupplyCrate, 7.0f, 8.0f, 9.0f, &localPl);
+        inactiveObj.bytes[bw::kLootObjActiveFlagOffset] = 0u;
+
+        FakeLootObj invisibleObj{};
+        invisibleObj.InitValid(bw::kLootObjTypeGroundItem, 7.0f, 8.0f, 9.0f, &localPl);
+        invisibleObj.bytes[bw::kLootObjVisibleFlagOffset] = 0u;
+
+        // Rejected: exclusion list contains localPlayer.
+        FakeLootObj excludedObj{};
+        excludedObj.InitValid(bw::kLootObjTypeSupplyCrate, 11.0f, 12.0f, 13.0f, &localPl);
+        excludedObj.exclList.Build({&aiPl1, &localPl});
+        excludedObj.SyncLists();
+
+        // Rejected: corrupt/cyclic +0xE8 visibility list & corrupt/null +0x190 exclusion list.
+        FakeLootObj corruptVisObj{};
+        corruptVisObj.InitValid(bw::kLootObjTypeSupplyCrate, 14.0f, 15.0f, 16.0f, &localPl);
+        corruptVisObj.visList.nodes[0].next = &corruptVisObj.visList.nodes[0]; // self-cycle!
+
+        FakeLootObj corruptExclObj{};
+        corruptExclObj.InitValid(bw::kLootObjTypeGroundItem, 14.0f, 15.0f, 16.0f, &localPl);
+        corruptExclObj.exclList.header.head = nullptr; // null sentinel fails closed!
+        corruptExclObj.SyncLists();
+
+        // Rejected: non-finite world position.
+        FakeLootObj nanPosObj{};
+        nanPosObj.InitValid(bw::kLootObjTypeGroundItem, std::numeric_limits<float>::quiet_NaN(), 2.0f, 3.0f, &localPl);
+
+        std::vector<const void*> allObjs = {
+            nullptr,
+            &emptyCrateZero,
+            &emptyCrateEqual,
+            &nullPayloadItem,
+            &mine,
+            &timeBomb,
+            &followMine,
+            &followMineDecoy,
+            &randomUnit,
+            &fowOtherPlayer,
+            &fowEmptyList,
+            &inactiveObj,
+            &invisibleObj,
+            &excludedObj,
+            &corruptVisObj,
+            &corruptExclObj,
+            &nanPosObj,
+            &validCrate,
+            &validItem,
+        };
+
+        FakeObjectLibrary objLib{};
+        objLib.SetObjects(allObjs);
+
+        BwDx7LootMarker out[16]{};
+        const uint32_t count = bw::CollectVisibleLootMarkers(&objLib, &plLib, out, 16u);
+        EXPECT(count == 2u);
+        if (count == 2u) {
+            EXPECT(out[0].kind == bw::dx7_bridge::kLootMarkerKindCrate);
+            EXPECT(std::fabs(out[0].pos[0] - 10.0f) < 1e-5f);
+            EXPECT(std::fabs(out[0].pos[1] - 20.0f) < 1e-5f);
+            EXPECT(std::fabs(out[0].pos[2] - (3.0f + bw::kLootMarkerCrateZLift)) < 1e-5f);
+
+            EXPECT(out[1].kind == bw::dx7_bridge::kLootMarkerKindItem);
+            EXPECT(std::fabs(out[1].pos[0] - (-5.0f)) < 1e-5f);
+            EXPECT(std::fabs(out[1].pos[1] - 42.5f) < 1e-5f);
+            EXPECT(std::fabs(out[1].pos[2] - (1.0f + bw::kLootMarkerItemZLift)) < 1e-5f);
+        }
+
+        // Ambiguous PlayerLibrary -> returns 0 even when valid loot exists.
+        std::vector<const void*> ambigPlayers = {&localPl, &extraLocalPl};
+        plLib.SetPlayers(ambigPlayers);
+        plLib.SetCachedLocal(nullptr);
+        EXPECT(bw::CollectVisibleLootMarkers(&objLib, &plLib, out, 16u) == 0u);
+
+        // Restore valid PlayerLibrary and verify max marker cap (300 objects -> capped at 256).
+        plLib.SetPlayers(plVec);
+        plLib.SetCachedLocal(&localPl);
+
+        std::vector<const void*> manyCrates(300u, &validCrate);
+        objLib.SetObjects(manyCrates);
+        BwDx7LootMarker cappedOut[300]{};
+        EXPECT(bw::CollectVisibleLootMarkers(&objLib, &plLib, cappedOut, 300u) ==
+               bw::dx7_bridge::kMaxSubmittedLootMarkers);
+        // Smaller caller cap is also honored.
+        EXPECT(bw::CollectVisibleLootMarkers(&objLib, &plLib, cappedOut, 5u) == 5u);
+    }
+
+    // 6. NeedsMissionTracker & config toggle guards.
+    {
+        bw::Config onlyLoot{};
+        onlyLoot.cameraExpandLimits = false;
+        onlyLoot.cameraFixZoomDrift = false;
+        onlyLoot.cameraFastMultiplier = 1.0f;
+        onlyLoot.activePause = false;
+        onlyLoot.pathfinding.enabled = false;
+        onlyLoot.graphics.dynamicLights = false;
+        onlyLoot.controls.lootHighlight = true;
+        EXPECT(bw::NeedsMissionTracker(onlyLoot));
+
+        onlyLoot.controls.lootHighlight = false;
+        EXPECT(!bw::NeedsMissionTracker(onlyLoot));
+        EXPECT(!bw::InstallLootHighlightPatch(onlyLoot));
+
+        bw::Config disabledAll = onlyLoot;
+        disabledAll.enabled = false;
+        disabledAll.controls.lootHighlight = true;
+        EXPECT(!bw::InstallLootHighlightPatch(disabledAll));
     }
 }
 
@@ -9678,6 +10247,7 @@ int main() {
     TestPathfindingMoveScriptHooks();
     TestRenderPassPatchLogic();
     TestDynamicLightsHarvestersLogic();
+    TestLootHighlightLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();
     TestWidescreenLayoutLogic();
