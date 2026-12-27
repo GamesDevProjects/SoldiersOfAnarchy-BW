@@ -16,6 +16,7 @@
 #include "hook/patch_dynamic_lights.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
+#include "hook/patch_mission5b_voice.h"
 #include "hook/patch_modern_controls.h"
 #include "hook/patch_pathfinding_movescript.h"
 #include "hook/patch_pathfinding_router.h"
@@ -4597,6 +4598,50 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                 EXPECT(stage4CtrlVas.insert(*va).second);
             }
             EXPECT(stage4CtrlVas.size() == 6u);
+
+            // Stage 4 Slice 2 Task 2 (REQ-5 / REQ-7): Mission 5b RESOURCE_RESOLVE_PATH (0x656230)
+            // resolves 1:1 uniquely on BOTH RU and EN with zero collisions against prior signatures,
+            // is verified as the E8 target of both 0x61102D (existence check) and 0x5F2E2D (DirectShow
+            // path resolution), and has a verified __thiscall 1-arg `ret 4` (C2 04 00) epilogue.
+            {
+                const auto resPathCount =
+                    bw::CountPeFileSectionMatches(*textSec, bw::sig::kResourceResolvePath.pattern);
+                const auto resPathVa =
+                    bw::ScanPeFileSectionUnique(*textSec, bw::sig::kResourceResolvePath.pattern);
+                EXPECT(resPathCount.has_value() && *resPathCount == 1u);
+                EXPECT(resPathVa.has_value() && *resPathVa == 0x00656230u);
+                if (resPathVa) {
+                    EXPECT(priorTargets.find(*resPathVa) == priorTargets.end());
+                    EXPECT(stage4Vas.find(*resPathVa) == stage4Vas.end());
+                    EXPECT(stage4LightVas.find(*resPathVa) == stage4LightVas.end());
+                    EXPECT(stage4CtrlVas.find(*resPathVa) == stage4CtrlVas.end());
+
+                    auto verifyCallSiteToResolvePath = [&](uint32_t callVa) {
+                        EXPECT(callVa >= textBaseVa);
+                        const size_t idx = static_cast<size_t>(callVa - textBaseVa);
+                        EXPECT(idx + 5u <= textSec->bytes.size());
+                        if (idx + 5u <= textSec->bytes.size()) {
+                            EXPECT(textSec->bytes[idx] == 0xE8u);
+                            int32_t rel32 = 0;
+                            std::memcpy(&rel32, &textSec->bytes[idx + 1u], sizeof(rel32));
+                            const uint32_t targetVa = static_cast<uint32_t>(
+                                static_cast<int64_t>(callVa + 5u) + static_cast<int64_t>(rel32)
+                            );
+                            EXPECT(targetVa == *resPathVa);
+                        }
+                    };
+                    verifyCallSiteToResolvePath(0x0061102Du);
+                    verifyCallSiteToResolvePath(0x005F2E2Du);
+
+                    const size_t retIdx = static_cast<size_t>(0x0065648Au - textBaseVa);
+                    EXPECT(retIdx + 3u <= textSec->bytes.size());
+                    if (retIdx + 3u <= textSec->bytes.size()) {
+                        EXPECT(textSec->bytes[retIdx] == 0xC2u &&
+                               textSec->bytes[retIdx + 1u] == 0x04u &&
+                               textSec->bytes[retIdx + 2u] == 0x00u);
+                    }
+                }
+            }
 
             // Decode and cross-check the 67-entry retail table VA (0x00865820) from real .text bytes.
             const size_t getDefIdx = static_cast<size_t>(0x006C65F0u - textBaseVa);
@@ -9412,6 +9457,178 @@ void TestModernControlsLogic() {
     EXPECT(!bw::InstallModernControlsPatch(disabledCfg));
 }
 
+void TestMission5bVoiceLogic() {
+    // 1. Bare filename and mixed-case matching.
+    {
+        std::string out = "stale";
+        EXPECT(bw::TryBuildMission5bVoiceAlias("mis5b_Weingut_Dialog_A_008_fem.mp3", out));
+        EXPECT(out == "mis5b_weingut_dialog_A_008 fem.mp3");
+
+        EXPECT(bw::TryBuildMission5bVoiceAlias("MIS5B_WEINGUT_DIALOG_A_008_FEM.MP3", out));
+        EXPECT(out == "mis5b_weingut_dialog_A_008 fem.mp3");
+
+        EXPECT(bw::TryBuildMission5bVoiceAlias("Mis5B_weingut_DIALOG_a_008_FeM.Mp3", out));
+        EXPECT(out == "mis5b_weingut_dialog_A_008 fem.mp3");
+    }
+
+    // 2. Preserved directory prefixes ('/', '\\', mixed separators, leading root separator).
+    {
+        std::string out;
+        EXPECT(bw::TryBuildMission5bVoiceAlias("missions/mis5b/mis5b_Weingut_Dialog_A_008_fem.mp3", out));
+        EXPECT(out == "missions/mis5b/mis5b_weingut_dialog_A_008 fem.mp3");
+
+        EXPECT(bw::TryBuildMission5bVoiceAlias("missions\\mis5b\\MIS5B_Weingut_Dialog_A_008_FEM.mp3", out));
+        EXPECT(out == "missions\\mis5b\\mis5b_weingut_dialog_A_008 fem.mp3");
+
+        EXPECT(bw::TryBuildMission5bVoiceAlias("missions/mis5b\\mis5b_Weingut_Dialog_A_008_fem.mp3", out));
+        EXPECT(out == "missions/mis5b\\mis5b_weingut_dialog_A_008 fem.mp3");
+
+        EXPECT(bw::TryBuildMission5bVoiceAlias("/mis5b_Weingut_Dialog_A_008_fem.mp3", out));
+        EXPECT(out == "/mis5b_weingut_dialog_A_008 fem.mp3");
+
+        EXPECT(bw::TryBuildMission5bVoiceAlias("\\mis5b_Weingut_Dialog_A_008_fem.mp3", out));
+        EXPECT(out == "\\mis5b_weingut_dialog_A_008 fem.mp3");
+    }
+
+    // 3. Explicit Mission 3 non-interference, already-spaced rejection, and unrelated/empty paths.
+    {
+        const char* const rejected[] = {
+            "",
+            "/",
+            "\\",
+            "mis3_sklaven_dialog_009.mp3",
+            "missions/mis3/mis3_sklaven_dialog_009.mp3",
+            "missions\\mis3\\MIS3_SKLAVEN_DIALOG_009.MP3",
+            "mis5b_weingut_dialog_A_008 fem.mp3",
+            "missions/mis5b/mis5b_weingut_dialog_A_008 fem.mp3",
+            "mis5b_Weingut_Dialog_A_008_fem.mp3/",
+            "mis5b_Weingut_Dialog_A_008_fem.mp3\\",
+            "mis5b_Weingut_Dialog_A_008_fem.wav",
+            "prefix_mis5b_Weingut_Dialog_A_008_fem.mp3",
+            "mis5b_Weingut_Dialog_A_008_fem.mp3.bak",
+            "sounds/InGame/explosion_house_1.wav",
+        };
+        for (const char* path : rejected) {
+            std::string out = "sentinel";
+            EXPECT(!bw::TryBuildMission5bVoiceAlias(path, out));
+            EXPECT(out == "sentinel");
+        }
+    }
+
+    // 4. Miss-only fallback orchestration: preserves self, returns retail pointer directly,
+    //    records resolved alias, skips unrelated/Mission 3 paths, and blocks nested recursion.
+    {
+        struct MockResolveCtx {
+            void* expectedSelf = nullptr;
+            std::string matchPath;
+            const char* returnPtr = nullptr;
+            bool triggerRecursion = false;
+            int calls = 0;
+            int nestedHits = 0;
+            bool selfMatched = true;
+            std::vector<std::string> attempted;
+        };
+
+        auto mockLookup = [](void* self, const char* filename, void* rawCtx) -> const char* {
+            auto* ctx = static_cast<MockResolveCtx*>(rawCtx);
+            ++ctx->calls;
+            if (self != ctx->expectedSelf) {
+                ctx->selfMatched = false;
+            }
+            ctx->attempted.emplace_back(filename ? filename : "");
+
+            if (ctx->triggerRecursion) {
+                ctx->triggerRecursion = false;
+                const char* nested = bw::TryMission5bVoiceFallback(
+                    self,
+                    "mis5b_Weingut_Dialog_A_008_fem.mp3",
+                    +[](void*, const char*, void*) -> const char* { return "nested"; },
+                    nullptr
+                );
+                if (nested != nullptr) {
+                    ++ctx->nestedHits;
+                }
+            }
+
+            if (filename && ctx->matchPath == filename) {
+                return ctx->returnPtr;
+            }
+            return nullptr;
+        };
+
+        void* const fakeSelf = reinterpret_cast<void*>(0x10203040);
+        const char* const fakeRetailBuf = "C:\\soa\\missions\\mis5b_weingut_dialog_A_008 fem.mp3";
+
+        // 4a. Matching path hits alias and blocks recursion.
+        {
+            MockResolveCtx ctx{};
+            ctx.expectedSelf = fakeSelf;
+            ctx.matchPath = "missions\\mis5b\\mis5b_weingut_dialog_A_008 fem.mp3";
+            ctx.returnPtr = fakeRetailBuf;
+            ctx.triggerRecursion = true;
+
+            std::string resolvedAlias;
+            const char* res = bw::TryMission5bVoiceFallback(
+                fakeSelf,
+                "missions\\mis5b\\MIS5B_Weingut_Dialog_A_008_fem.mp3",
+                mockLookup,
+                &ctx,
+                &resolvedAlias
+            );
+            EXPECT(res == fakeRetailBuf);
+            EXPECT(resolvedAlias == ctx.matchPath);
+            EXPECT(ctx.calls == 1);
+            EXPECT(ctx.selfMatched);
+            EXPECT(ctx.nestedHits == 0);
+        }
+
+        // 4b. Mission 3, unrelated, and null paths make zero retry lookups.
+        {
+            MockResolveCtx ctx{};
+            ctx.expectedSelf = fakeSelf;
+            EXPECT(bw::TryMission5bVoiceFallback(fakeSelf, "mis3_sklaven_dialog_009.mp3", mockLookup, &ctx) == nullptr);
+            EXPECT(bw::TryMission5bVoiceFallback(fakeSelf, "missions/mis5b/other.mp3", mockLookup, &ctx) == nullptr);
+            EXPECT(bw::TryMission5bVoiceFallback(fakeSelf, nullptr, mockLookup, &ctx) == nullptr);
+            EXPECT(ctx.calls == 0);
+        }
+
+        // 4c. Alias lookup miss returns nullptr cleanly without touching resolvedAliasOut.
+        {
+            MockResolveCtx ctx{};
+            ctx.expectedSelf = fakeSelf;
+            ctx.matchPath = "never_matches";
+            ctx.returnPtr = fakeRetailBuf;
+
+            std::string resolvedAlias = "unchanged";
+            const char* res = bw::TryMission5bVoiceFallback(
+                fakeSelf,
+                "mis5b_Weingut_Dialog_A_008_fem.mp3",
+                mockLookup,
+                &ctx,
+                &resolvedAlias
+            );
+            EXPECT(res == nullptr);
+            EXPECT(resolvedAlias == "unchanged");
+            EXPECT(ctx.calls == 1);
+        }
+    }
+
+    // 5. Config gating: FixMission5bVoice=0 disables cleanly even when FixMissingSounds=1,
+    //    and Enabled=0 disables cleanly even when FixMission5bVoice=1.
+    {
+        bw::Config disabledVoice{};
+        disabledVoice.enabled = true;
+        disabledVoice.fixMissingSounds = true;
+        disabledVoice.fixMission5bVoice = false;
+        EXPECT(!bw::InstallMission5bVoicePatch(disabledVoice));
+
+        bw::Config disabledAll{};
+        disabledAll.enabled = false;
+        disabledAll.fixMission5bVoice = true;
+        EXPECT(!bw::InstallMission5bVoicePatch(disabledAll));
+    }
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -9448,6 +9665,7 @@ int main() {
     TestDdrawFrameLogic();
     TestSkipIntroLogic();
     TestMissingSoundsLogic();
+    TestMission5bVoiceLogic();
     TestCameraLogic();
     TestInputGuardLogic();
     TestModernControlsLogic();

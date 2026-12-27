@@ -10,6 +10,7 @@
 #include "hook/patch_dynamic_lights.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
+#include "hook/patch_mission5b_voice.h"
 #include "hook/patch_modern_controls.h"
 #include "hook/patch_pathfinding_movescript.h"
 #include "hook/patch_pathfinding_router.h"
@@ -298,6 +299,7 @@ void Runtime::Initialize() {
     InstallDdrawFramePatch(g_config);
     InstallSkipIntroPatch(g_config);
     InstallMissingSoundsPatch(g_config);
+    InstallMission5bVoicePatch(g_config);
     InstallInputGuardPatch(g_config);
     InstallModernControlsPatch(g_config);
     InstallCameraPatch(g_config);
@@ -338,6 +340,7 @@ void Runtime::Shutdown() {
     UninstallCameraPatch();
     UninstallModernControlsPatch();
     UninstallInputGuardPatch();
+    UninstallMission5bVoicePatch();
     UninstallMissingSoundsPatch();
     UninstallSkipIntroPatch();
     UninstallDdrawFramePatch();

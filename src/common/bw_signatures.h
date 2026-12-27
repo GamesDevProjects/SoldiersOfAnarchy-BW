@@ -746,9 +746,17 @@ inline constexpr SignatureSpec kKeymapLoad{
     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 5C 53 55 56 57 8B 7C 24 7C 8B F1"
 };
 
+// Stage 4 Slice 2 Task 2 (REQ-5: Mission 5b Muted Female Voice Fix)
+
+inline constexpr SignatureSpec kResourceResolvePath{
+    "RESOURCE_RESOLVE_PATH",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC 40 01 00 00 53 8B 9C 24 54 01 00 00 55 56 8B E9 57"
+};
+
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 109> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 110> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -858,6 +866,7 @@ inline constexpr std::array<SignatureSpec, 109> kAllSignatures{{
     kKeymapGetDefaults,
     kKeymapLoadTable,
     kKeymapLoad,
+    kResourceResolvePath,
 }};
 
 } // namespace bw::sig
