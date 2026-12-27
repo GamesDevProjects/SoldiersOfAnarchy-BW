@@ -1,11 +1,13 @@
 #include "dx7/dx7_ddraw.h"
 
 #include "common/bw_logger.h"
+#include "dx7/dx7_formats.h"
 #include "dx7/dx7_guids.h"
 
 #include <dxgi.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <tuple>
@@ -196,184 +198,62 @@ bool IsValidCapsSize(DWORD dwSize) noexcept {
     return dwSize >= 0x88u && dwSize <= sizeof(DDCAPS);
 }
 
+bool SurfaceMatchesDescFilter(const DDSURFACEDESC2& actual, const DDSURFACEDESC2& filter) noexcept {
+    if ((filter.dwFlags & kDDSD_CAPS) != 0) {
+        if ((actual.ddsCaps.dwCaps & filter.ddsCaps.dwCaps) != filter.ddsCaps.dwCaps) return false;
+        if ((actual.ddsCaps.dwCaps2 & filter.ddsCaps.dwCaps2) != filter.ddsCaps.dwCaps2) return false;
+    }
+    if ((filter.dwFlags & kDDSD_WIDTH) != 0 && actual.dwWidth != filter.dwWidth) return false;
+    if ((filter.dwFlags & kDDSD_HEIGHT) != 0 && actual.dwHeight != filter.dwHeight) return false;
+    if ((filter.dwFlags & kDDSD_BACKBUFFERCOUNT) != 0 && actual.dwBackBufferCount != filter.dwBackBufferCount) return false;
+    if ((filter.dwFlags & kDDSD_MIPMAPCOUNT) != 0 && actual.dwMipMapCount != filter.dwMipMapCount) return false;
+    if ((filter.dwFlags & kDDSD_PIXELFORMAT) != 0) {
+        if (actual.ddpfPixelFormat.dwFlags != filter.ddpfPixelFormat.dwFlags ||
+            actual.ddpfPixelFormat.dwRGBBitCount != filter.ddpfPixelFormat.dwRGBBitCount ||
+            actual.ddpfPixelFormat.dwRBitMask != filter.ddpfPixelFormat.dwRBitMask ||
+            actual.ddpfPixelFormat.dwGBitMask != filter.ddpfPixelFormat.dwGBitMask ||
+            actual.ddpfPixelFormat.dwBBitMask != filter.ddpfPixelFormat.dwBBitMask ||
+            actual.ddpfPixelFormat.dwRGBAlphaBitMask != filter.ddpfPixelFormat.dwRGBAlphaBitMask) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 void FillRgbPixelFormat(DDPIXELFORMAT& pf, DWORD bpp) noexcept {
-    std::memset(&pf, 0, sizeof(pf));
-    pf.dwSize = sizeof(DDPIXELFORMAT);
-    pf.dwFlags = kDDPF_RGB;
-    if (bpp == 16u) {
-        pf.dwRGBBitCount = 16u;
-        pf.dwRBitMask = 0x0000F800u;
-        pf.dwGBitMask = 0x000007E0u;
-        pf.dwBBitMask = 0x0000001Fu;
-        pf.dwRGBAlphaBitMask = 0x00000000u;
-    } else {
-        pf.dwRGBBitCount = 32u;
-        pf.dwRBitMask = 0x00FF0000u;
-        pf.dwGBitMask = 0x0000FF00u;
-        pf.dwBBitMask = 0x000000FFu;
-        pf.dwRGBAlphaBitMask = 0x00000000u;
-    }
+    pf = MakePixelFormat((bpp == 16u) ? PixelFormat::R5G6B5 : PixelFormat::X8R8G8B8);
 }
-
-// ---------------------------------------------------------------------------
-// Dx7Clipper
-// ---------------------------------------------------------------------------
-
-HRESULT STDMETHODCALLTYPE Dx7Clipper::QueryInterface(REFIID riid, void** ppvObject) {
-    if (!ppvObject) return E_POINTER;
-    *ppvObject = nullptr;
-    if (GuidEquals(riid, kIID_IUnknown) || GuidEquals(riid, kIID_IDirectDrawClipper)) {
-        *ppvObject = static_cast<IDirectDrawClipper*>(this);
-        AddRef();
-        return kDD_OK;
-    }
-    return kDDERR_NOINTERFACE;
-}
-
-ULONG STDMETHODCALLTYPE Dx7Clipper::AddRef() {
-    return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
-}
-
-ULONG STDMETHODCALLTYPE Dx7Clipper::Release() {
-    const LONG remaining = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (remaining == 0) {
-        delete this;
-    }
-    return static_cast<ULONG>(remaining);
-}
-
-HRESULT STDMETHODCALLTYPE Dx7Clipper::GetClipList(LPRECT, LPRGNDATA, LPDWORD) {
-    return kDDERR_UNSUPPORTED;
-}
-
-HRESULT STDMETHODCALLTYPE Dx7Clipper::GetHWnd(HWND* lphWnd) {
-    if (!lphWnd) return kDDERR_INVALIDPARAMS;
-    std::lock_guard<std::mutex> lock(mutex_);
-    *lphWnd = hwnd_;
-    return kDD_OK;
-}
-
-HRESULT STDMETHODCALLTYPE Dx7Clipper::Initialize(IDirectDraw*, DWORD) {
-    return kDD_OK;
-}
-
-HRESULT STDMETHODCALLTYPE Dx7Clipper::IsClipListChanged(BOOL* lpbChanged) {
-    if (!lpbChanged) return kDDERR_INVALIDPARAMS;
-    *lpbChanged = FALSE;
-    return kDD_OK;
-}
-
-HRESULT STDMETHODCALLTYPE Dx7Clipper::SetClipList(LPRGNDATA, DWORD) {
-    return kDD_OK;
-}
-
-HRESULT STDMETHODCALLTYPE Dx7Clipper::SetHWnd(DWORD, HWND hWnd) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    hwnd_ = hWnd;
-    return kDD_OK;
-}
-
-// ---------------------------------------------------------------------------
-// Dx7LegacyProbeSurface
-// ---------------------------------------------------------------------------
-
-Dx7LegacyProbeSurface::Dx7LegacyProbeSurface(const DDSURFACEDESC& desc) : desc_(desc) {
-    desc_.dwSize = sizeof(DDSURFACEDESC);
-}
-
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::QueryInterface(REFIID riid, void** ppvObject) {
-    if (!ppvObject) return E_POINTER;
-    *ppvObject = nullptr;
-    if (GuidEquals(riid, kIID_IUnknown) ||
-        GuidEquals(riid, kIID_IDirectDrawSurface) ||
-        GuidEquals(riid, kIID_IDirectDrawSurface2) ||
-        GuidEquals(riid, kIID_IDirectDrawSurface3) ||
-        GuidEquals(riid, kIID_IDirectDrawSurface4)) {
-        *ppvObject = static_cast<IDirectDrawSurface*>(this);
-        AddRef();
-        return kDD_OK;
-    }
-    return kDDERR_NOINTERFACE;
-}
-
-ULONG STDMETHODCALLTYPE Dx7LegacyProbeSurface::AddRef() {
-    return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
-}
-
-ULONG STDMETHODCALLTYPE Dx7LegacyProbeSurface::Release() {
-    const LONG remaining = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (remaining == 0) {
-        delete this;
-    }
-    return static_cast<ULONG>(remaining);
-}
-
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::AddAttachedSurface(IDirectDrawSurface*) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::AddOverlayDirtyRect(LPRECT) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::Blt(LPRECT, IDirectDrawSurface*, LPRECT, DWORD, DDBLTFX*) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::BltBatch(DDBLTBATCH*, DWORD, DWORD) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::BltFast(DWORD, DWORD, IDirectDrawSurface*, LPRECT, DWORD) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::DeleteAttachedSurface(DWORD, IDirectDrawSurface*) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::EnumAttachedSurfaces(LPVOID, LPDDENUMSURFACESCALLBACK) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::EnumOverlayZOrders(DWORD, LPVOID, LPDDENUMSURFACESCALLBACK) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::Flip(IDirectDrawSurface*, DWORD) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::GetAttachedSurface(DDSCAPS*, IDirectDrawSurface**) { return kDDERR_NOTFOUND; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::GetBltStatus(DWORD) { return kDD_OK; }
-
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::GetCaps(DDSCAPS* lpDDSCaps) {
-    if (!lpDDSCaps) return kDDERR_INVALIDPARAMS;
-    *lpDDSCaps = desc_.ddsCaps;
-    return kDD_OK;
-}
-
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::GetClipper(IDirectDrawClipper**) { return kDDERR_NOCLIPPERATTACHED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::GetColorKey(DWORD, DDCOLORKEY*) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::GetDC(HDC*) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::GetFlipStatus(DWORD) { return kDD_OK; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::GetOverlayPosition(LPLONG, LPLONG) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::GetPalette(IDirectDrawPalette**) { return kDDERR_UNSUPPORTED; }
-
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::GetPixelFormat(DDPIXELFORMAT* lpDDPixelFormat) {
-    if (!lpDDPixelFormat || lpDDPixelFormat->dwSize != sizeof(DDPIXELFORMAT)) {
-        return kDDERR_INVALIDPARAMS;
-    }
-    if (desc_.ddpfPixelFormat.dwSize == sizeof(DDPIXELFORMAT)) {
-        *lpDDPixelFormat = desc_.ddpfPixelFormat;
-    } else {
-        FillRgbPixelFormat(*lpDDPixelFormat, 32u);
-    }
-    return kDD_OK;
-}
-
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::GetSurfaceDesc(DDSURFACEDESC* lpDDSurfaceDesc) {
-    if (!lpDDSurfaceDesc || lpDDSurfaceDesc->dwSize != sizeof(DDSURFACEDESC)) {
-        return kDDERR_INVALIDPARAMS;
-    }
-    *lpDDSurfaceDesc = desc_;
-    return kDD_OK;
-}
-
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::Initialize(IDirectDraw*, DDSURFACEDESC*) { return kDD_OK; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::IsLost() { return kDD_OK; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::Lock(LPRECT, DDSURFACEDESC*, DWORD, HANDLE) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::ReleaseDC(HDC) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::Restore() { return kDD_OK; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::SetClipper(IDirectDrawClipper*) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::SetColorKey(DWORD, DDCOLORKEY*) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::SetOverlayPosition(LONG, LONG) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::SetPalette(IDirectDrawPalette*) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::Unlock(LPVOID) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::UpdateOverlay(LPRECT, IDirectDrawSurface*, LPRECT, DWORD, DDOVERLAYFX*) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::UpdateOverlayDisplay(DWORD) { return kDDERR_UNSUPPORTED; }
-HRESULT STDMETHODCALLTYPE Dx7LegacyProbeSurface::UpdateOverlayZOrder(DWORD, IDirectDrawSurface*) { return kDDERR_UNSUPPORTED; }
 
 // ---------------------------------------------------------------------------
 // Dx7DirectDraw
 // ---------------------------------------------------------------------------
 
-Dx7DirectDraw::Dx7DirectDraw() : legacy1_(this), legacy2_(this) {}
+Dx7DirectDraw::Dx7DirectDraw()
+    : surfaceRegistry_(std::make_shared<SurfaceRegistry>()),
+      legacy1_(this),
+      legacy2_(this) {
+    surfaceRegistry_->owner = this;
+}
+
+Dx7DirectDraw::~Dx7DirectDraw() {
+    if (surfaceRegistry_) {
+        std::lock_guard<std::mutex> lock(surfaceRegistry_->mutex);
+        surfaceRegistry_->owner = nullptr;
+    }
+}
+
+bool Dx7DirectDraw::TryAddRef() noexcept {
+    LONG cur = refCount_.load(std::memory_order_acquire);
+    while (cur > 0) {
+        if (refCount_.compare_exchange_weak(
+                cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 HWND Dx7DirectDraw::GetDeviceHwnd() const {
     std::lock_guard<std::mutex> lock(stateMutex_);
@@ -503,7 +383,20 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::CreateSurface(
         return kDDERR_INVALIDPARAMS;
     }
     *lplpDDSurface = nullptr;
-    return kDDERR_UNSUPPORTED;
+
+    DWORD width = 0, height = 0, bpp = 0, refresh = 0;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        QueryActiveDisplayModeLocked(width, height, bpp, refresh);
+    }
+
+    Dx7Surface* surface = nullptr;
+    const HRESULT hr = Dx7Surface::Create(surfaceRegistry_, *lpDDSurfaceDesc2, width, height, bpp, &surface);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    *lplpDDSurface = surface;
+    return kDD_OK;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::DuplicateSurface(
@@ -568,9 +461,64 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::EnumDisplayModes(
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::EnumSurfaces(
-    DWORD, DDSURFACEDESC2*, LPVOID, LPDDENUMSURFACESCALLBACK7 lpEnumSurfacesCallback
+    DWORD dwFlags,
+    DDSURFACEDESC2* lpDDSD2,
+    LPVOID lpContext,
+    LPDDENUMSURFACESCALLBACK7 lpEnumSurfacesCallback
 ) {
     if (!lpEnumSurfacesCallback) return kDDERR_INVALIDPARAMS;
+
+    const bool canBeCreated = (dwFlags & kDDENUMSURFACES_CANBECREATED) != 0;
+    const bool doesExist = (dwFlags & kDDENUMSURFACES_DOESEXIST) != 0;
+    const bool wantAll = (dwFlags & kDDENUMSURFACES_ALL) != 0;
+    const bool wantMatch = (dwFlags & kDDENUMSURFACES_MATCH) != 0;
+    const bool wantNoMatch = (dwFlags & kDDENUMSURFACES_NOMATCH) != 0;
+
+    if (canBeCreated && doesExist) return kDDERR_INVALIDPARAMS;
+    if (wantAll && (wantMatch || wantNoMatch)) return kDDERR_INVALIDPARAMS;
+    if (wantMatch && wantNoMatch) return kDDERR_INVALIDPARAMS;
+    if ((wantMatch || wantNoMatch) && (!lpDDSD2 || lpDDSD2->dwSize != sizeof(DDSURFACEDESC2))) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    if (lpDDSD2 != nullptr && lpDDSD2->dwSize != sizeof(DDSURFACEDESC2)) {
+        return kDDERR_INVALIDPARAMS;
+    }
+    if (canBeCreated) {
+        return kDD_OK;
+    }
+
+    // Snapshot live surfaces with TryAddRef under registry mutex, then release registry lock
+    // before reading surface descriptors or invoking user callbacks.
+    std::vector<Dx7Surface*> snapshot = surfaceRegistry_->SnapshotSurfaces();
+
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+        Dx7Surface* s = snapshot[i];
+        DDSURFACEDESC2 desc{};
+        desc.dwSize = sizeof(desc);
+        s->GetSurfaceDesc(&desc);
+
+        bool include = true;
+        if (wantMatch) {
+            include = SurfaceMatchesDescFilter(desc, *lpDDSD2);
+        } else if (wantNoMatch) {
+            include = !SurfaceMatchesDescFilter(desc, *lpDDSD2);
+        }
+
+        if (!include) {
+            s->Release();
+            continue;
+        }
+
+        // DirectDraw 7 EnumSurfaces passes an AddRef'd surface to the callback.
+        const HRESULT ret = lpEnumSurfacesCallback(s, &desc, lpContext);
+        if (ret == static_cast<HRESULT>(kDDENUMRET_CANCEL)) {
+            for (size_t j = i + 1; j < snapshot.size(); ++j) {
+                snapshot[j]->Release();
+            }
+            break;
+        }
+    }
+
     return kDD_OK;
 }
 
@@ -622,8 +570,21 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::GetFourCCCodes(LPDWORD lpNumCodes, LPDW
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::GetGDISurface(IDirectDrawSurface7** lplpGDIDDSSurface) {
-    if (lplpGDIDDSSurface) *lplpGDIDDSSurface = nullptr;
-    return kDDERR_NOTFOUND;
+    if (!lplpGDIDDSSurface) return kDDERR_INVALIDPARAMS;
+    *lplpGDIDDSSurface = nullptr;
+
+    std::vector<Dx7Surface*> snapshot = surfaceRegistry_->SnapshotSurfaces();
+    Dx7Surface* primary = nullptr;
+    for (Dx7Surface* s : snapshot) {
+        if (!primary && (s->GetCapsStruct().dwCaps & kDDSCAPS_PRIMARYSURFACE) != 0) {
+            primary = s;
+        } else {
+            s->Release();
+        }
+    }
+    if (!primary) return kDDERR_NOTFOUND;
+    *lplpGDIDDSSurface = primary;
+    return kDD_OK;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::GetMonitorFrequency(LPDWORD lpdwFrequency) {
@@ -749,9 +710,17 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::GetAvailableVidMem(
     return kDD_OK;
 }
 
-HRESULT STDMETHODCALLTYPE Dx7DirectDraw::GetSurfaceFromDC(HDC, IDirectDrawSurface7** lpDDS) {
-    if (lpDDS) *lpDDS = nullptr;
-    return kDDERR_NOTFOUND;
+HRESULT STDMETHODCALLTYPE Dx7DirectDraw::GetSurfaceFromDC(HDC hdc, IDirectDrawSurface7** lpDDS) {
+    if (!lpDDS) return kDDERR_INVALIDPARAMS;
+    *lpDDS = nullptr;
+    if (!hdc) return kDDERR_INVALIDPARAMS;
+
+    Dx7Surface* found = surfaceRegistry_->FindSurfaceByDc(hdc);
+    if (!found) {
+        return kDDERR_NOTFOUND;
+    }
+    *lpDDS = found;
+    return kDD_OK;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::RestoreAllSurfaces() {
@@ -767,7 +736,12 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::GetDeviceIdentifier(DDDEVICEIDENTIFIER2
         return kDDERR_INVALIDPARAMS;
     }
 
-    std::memset(lpdddi, 0, sizeof(DDDEVICEIDENTIFIER2));
+    // Zero only up through dwWHQLLevel (0x42C bytes) to guard #pragma pack(4) callers
+    // against a 4-byte tail overwrite past the last struct field.
+    constexpr size_t kUsedBytes = offsetof(DDDEVICEIDENTIFIER2, dwWHQLLevel) + sizeof(DWORD);
+    static_assert(kUsedBytes == 0x42C, "DDDEVICEIDENTIFIER2 packed payload size must be 0x42C");
+    std::memset(lpdddi, 0, kUsedBytes);
+
     std::snprintf(lpdddi->szDriver, sizeof(lpdddi->szDriver), "%s", "ddraw.dll");
     lpdddi->liDriverVersion.QuadPart = (1LL << 48) | (0LL << 32) | (0LL << 16) | 1LL;
     lpdddi->guidDeviceIdentifier = kBwPrimaryAdapterGuid;
@@ -842,7 +816,19 @@ HRESULT Dx7DirectDraw::CreateLegacySurfaceImpl(
         if (lplpDDSurface) *lplpDDSurface = nullptr;
         return kDDERR_INVALIDPARAMS;
     }
-    *lplpDDSurface = new Dx7LegacyProbeSurface(*lpDDSurfaceDesc);
+    *lplpDDSurface = nullptr;
+
+    DDSURFACEDESC2 desc2{};
+    ConvertLegacySurfaceDescTo2(*lpDDSurfaceDesc, desc2);
+
+    IDirectDrawSurface7* surf7 = nullptr;
+    const HRESULT hr = CreateSurface(&desc2, &surf7, pUnkOuter);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    // Transfer single ownership ref directly to legacy tear-off pointer.
+    *lplpDDSurface = static_cast<Dx7Surface*>(surf7)->GetLegacySurface();
     return kDD_OK;
 }
 
@@ -890,6 +876,40 @@ HRESULT Dx7DirectDraw::EnumDisplayModesLegacyImpl(
     return EnumDisplayModes(dwFlags, filterPtr, &ctx, thunk);
 }
 
+HRESULT Dx7DirectDraw::EnumSurfacesLegacyImpl(
+    DWORD dwFlags,
+    DDSURFACEDESC* lpDDSD,
+    LPVOID lpContext,
+    LPDDENUMSURFACESCALLBACK lpEnumSurfacesCallback
+) {
+    if (!lpEnumSurfacesCallback) return kDDERR_INVALIDPARAMS;
+    if (lpDDSD != nullptr && lpDDSD->dwSize != sizeof(DDSURFACEDESC)) {
+        return kDDERR_INVALIDPARAMS;
+    }
+
+    DDSURFACEDESC2 filter2{};
+    DDSURFACEDESC2* filterPtr = nullptr;
+    if (lpDDSD != nullptr) {
+        ConvertLegacySurfaceDescTo2(*lpDDSD, filter2);
+        filterPtr = &filter2;
+    }
+
+    struct LegacyEnumCtx {
+        LPDDENUMSURFACESCALLBACK cb;
+        LPVOID userCtx;
+    } ctx{lpEnumSurfacesCallback, lpContext};
+
+    auto thunk = [](IDirectDrawSurface7* surf7, DDSURFACEDESC2* desc2, LPVOID rawCtx) -> HRESULT {
+        auto* c = static_cast<LegacyEnumCtx*>(rawCtx);
+        auto* s = static_cast<Dx7Surface*>(surf7);
+        DDSURFACEDESC legacyDesc{};
+        ConvertSurfaceDesc2ToLegacy(*desc2, legacyDesc);
+        return c->cb(s->GetLegacySurface(), &legacyDesc, c->userCtx);
+    };
+
+    return EnumSurfaces(dwFlags, filterPtr, &ctx, thunk);
+}
+
 HRESULT Dx7DirectDraw::GetDisplayModeLegacyImpl(DDSURFACEDESC* lpDDSurfaceDesc) {
     if (!lpDDSurfaceDesc || lpDDSurfaceDesc->dwSize != sizeof(DDSURFACEDESC)) {
         return kDDERR_INVALIDPARAMS;
@@ -907,6 +927,16 @@ HRESULT Dx7DirectDraw::GetDisplayModeLegacyImpl(DDSURFACEDESC* lpDDSurfaceDesc) 
     lpDDSurfaceDesc->lPitch = desc2.lPitch;
     lpDDSurfaceDesc->dwRefreshRate = desc2.dwRefreshRate;
     lpDDSurfaceDesc->ddpfPixelFormat = desc2.ddpfPixelFormat;
+    return kDD_OK;
+}
+
+HRESULT Dx7DirectDraw::GetGDISurfaceLegacyImpl(IDirectDrawSurface** lplpGDIDDSSurface) {
+    if (!lplpGDIDDSSurface) return kDDERR_INVALIDPARAMS;
+    *lplpGDIDDSSurface = nullptr;
+    IDirectDrawSurface7* surf7 = nullptr;
+    const HRESULT hr = GetGDISurface(&surf7);
+    if (FAILED(hr)) return hr;
+    *lplpGDIDDSSurface = static_cast<Dx7Surface*>(surf7)->GetLegacySurface();
     return kDD_OK;
 }
 
@@ -936,8 +966,8 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw1::DuplicateSurface(IDi
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw1::EnumDisplayModes(DWORD dwFlags, DDSURFACEDESC* lpDDSurfaceDesc, LPVOID lpContext, LPDDENUMMODESCALLBACK lpEnumModesCallback) {
     return owner_->EnumDisplayModesLegacyImpl(dwFlags, lpDDSurfaceDesc, lpContext, lpEnumModesCallback);
 }
-HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw1::EnumSurfaces(DWORD, DDSURFACEDESC*, LPVOID, LPDDENUMSURFACESCALLBACK lpEnumSurfacesCallback) {
-    return lpEnumSurfacesCallback ? kDD_OK : kDDERR_INVALIDPARAMS;
+HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw1::EnumSurfaces(DWORD dwFlags, DDSURFACEDESC* lpDDSD, LPVOID lpContext, LPDDENUMSURFACESCALLBACK lpEnumSurfacesCallback) {
+    return owner_->EnumSurfacesLegacyImpl(dwFlags, lpDDSD, lpContext, lpEnumSurfacesCallback);
 }
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw1::FlipToGDISurface() { return owner_->FlipToGDISurface(); }
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw1::GetCaps(DDCAPS* lpDDDriverCaps, DDCAPS* lpDDHELCaps) {
@@ -950,8 +980,7 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw1::GetFourCCCodes(LPDWO
     return owner_->GetFourCCCodes(lpNumCodes, lpCodes);
 }
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw1::GetGDISurface(IDirectDrawSurface** lplpGDIDDSSurface) {
-    if (lplpGDIDDSSurface) *lplpGDIDDSSurface = nullptr;
-    return kDDERR_NOTFOUND;
+    return owner_->GetGDISurfaceLegacyImpl(lplpGDIDDSSurface);
 }
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw1::GetMonitorFrequency(LPDWORD lpdwFrequency) {
     return owner_->GetMonitorFrequency(lpdwFrequency);
@@ -1004,8 +1033,8 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw2::DuplicateSurface(IDi
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw2::EnumDisplayModes(DWORD dwFlags, DDSURFACEDESC* lpDDSurfaceDesc, LPVOID lpContext, LPDDENUMMODESCALLBACK lpEnumModesCallback) {
     return owner_->EnumDisplayModesLegacyImpl(dwFlags, lpDDSurfaceDesc, lpContext, lpEnumModesCallback);
 }
-HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw2::EnumSurfaces(DWORD, DDSURFACEDESC*, LPVOID, LPDDENUMSURFACESCALLBACK lpEnumSurfacesCallback) {
-    return lpEnumSurfacesCallback ? kDD_OK : kDDERR_INVALIDPARAMS;
+HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw2::EnumSurfaces(DWORD dwFlags, DDSURFACEDESC* lpDDSD, LPVOID lpContext, LPDDENUMSURFACESCALLBACK lpEnumSurfacesCallback) {
+    return owner_->EnumSurfacesLegacyImpl(dwFlags, lpDDSD, lpContext, lpEnumSurfacesCallback);
 }
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw2::FlipToGDISurface() { return owner_->FlipToGDISurface(); }
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw2::GetCaps(DDCAPS* lpDDDriverCaps, DDCAPS* lpDDHELCaps) {
@@ -1018,8 +1047,7 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw2::GetFourCCCodes(LPDWO
     return owner_->GetFourCCCodes(lpNumCodes, lpCodes);
 }
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw2::GetGDISurface(IDirectDrawSurface** lplpGDIDDSSurface) {
-    if (lplpGDIDDSSurface) *lplpGDIDDSSurface = nullptr;
-    return kDDERR_NOTFOUND;
+    return owner_->GetGDISurfaceLegacyImpl(lplpGDIDDSSurface);
 }
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::LegacyDirectDraw2::GetMonitorFrequency(LPDWORD lpdwFrequency) {
     return owner_->GetMonitorFrequency(lpdwFrequency);

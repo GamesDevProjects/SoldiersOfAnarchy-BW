@@ -2,11 +2,14 @@
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_config.h"
 #include "dx7/dx7_ddraw.h"
+#include "dx7/dx7_formats.h"
 #include "dx7/dx7_guids.h"
+#include "dx7/dx7_surface.h"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +18,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -848,6 +852,1214 @@ void TestDdrawDllExports() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pixel Formats, Depth Formats & DDCKEY_SRCBLT Colorkey Conversion
+// ---------------------------------------------------------------------------
+
+void TestPixelFormatsAndColorKey() {
+    using namespace bw::dx7;
+
+    const PixelFormat allFormats[] = {
+        PixelFormat::R5G6B5,
+        PixelFormat::X1R5G5B5,
+        PixelFormat::A1R5G5B5,
+        PixelFormat::A4R4G4B4,
+        PixelFormat::X8R8G8B8,
+        PixelFormat::A8R8G8B8,
+        PixelFormat::Z16,
+        PixelFormat::Z24,
+        PixelFormat::Z24X8,
+        PixelFormat::Z32,
+    };
+
+    for (PixelFormat fmt : allFormats) {
+        const DDPIXELFORMAT pf = MakePixelFormat(fmt);
+        EXPECT(pf.dwSize == sizeof(DDPIXELFORMAT));
+        EXPECT(IdentifyPixelFormat(pf) == fmt);
+        EXPECT(PixelFormatBytesPerPixel(fmt) >= 2u);
+        EXPECT(PixelFormatToDxgi(fmt) != DXGI_FORMAT_UNKNOWN);
+        // Pitch alignment to 4 bytes for odd width 3.
+        EXPECT((ComputeAlignedPitch(3u, fmt) % 4u) == 0u);
+        EXPECT(ComputeAlignedPitch(3u, fmt) >= 3u * PixelFormatBytesPerPixel(fmt));
+    }
+
+    // Verify RGBA8 round-trip accuracy for all color formats.
+    const PixelFormat colorFormats[] = {
+        PixelFormat::R5G6B5,
+        PixelFormat::X1R5G5B5,
+        PixelFormat::A1R5G5B5,
+        PixelFormat::A4R4G4B4,
+        PixelFormat::X8R8G8B8,
+        PixelFormat::A8R8G8B8,
+    };
+
+    const Rgba8 testColors[] = {
+        {0, 0, 0, 255},
+        {255, 255, 255, 255},
+        {255, 0, 0, 255},
+        {0, 255, 0, 255},
+        {0, 0, 255, 255},
+        {255, 0, 255, 255},
+        {170, 85, 255, 136},
+        {16, 32, 48, 0},
+    };
+
+    for (PixelFormat fmt : colorFormats) {
+        const DDPIXELFORMAT pf = MakePixelFormat(fmt);
+        const uint32_t w = 8u;
+        const uint32_t h = 1u;
+        const uint32_t pitch = ComputeAlignedPitch(w, fmt);
+        std::vector<uint8_t> nativeBuf(pitch * h, 0u);
+        std::vector<uint8_t> srcRgba(w * 4u);
+        std::vector<uint8_t> dstRgba(w * 4u);
+
+        for (uint32_t i = 0; i < w; ++i) {
+            srcRgba[i * 4 + 0] = testColors[i].r;
+            srcRgba[i * 4 + 1] = testColors[i].g;
+            srcRgba[i * 4 + 2] = testColors[i].b;
+            srcRgba[i * 4 + 3] = testColors[i].a;
+        }
+
+        SurfaceBufferView dstView{nativeBuf.data(), w, h, pitch, fmt, pf};
+        EXPECT(ConvertFromRgba8(srcRgba.data(), w * 4u, dstView));
+
+        ConstSurfaceBufferView srcView{nativeBuf.data(), w, h, pitch, fmt, pf};
+        EXPECT(ConvertToRgba8(srcView, dstRgba.data(), w * 4u, nullptr));
+
+        // Primaries (indices 0..5) must round-trip with exact channel fidelity.
+        for (uint32_t i = 0; i < 6; ++i) {
+            EXPECT(dstRgba[i * 4 + 0] == testColors[i].r);
+            EXPECT(dstRgba[i * 4 + 1] == testColors[i].g);
+            EXPECT(dstRgba[i * 4 + 2] == testColors[i].b);
+            EXPECT(dstRgba[i * 4 + 3] == 255u);
+        }
+
+        // Alpha handling on index 7 (alpha=0) and index 6 (alpha=136).
+        if (HasAlphaChannel(fmt)) {
+            EXPECT(dstRgba[7 * 4 + 3] == 0u);
+            if (fmt == PixelFormat::A8R8G8B8) {
+                EXPECT(dstRgba[6 * 4 + 3] == 136u);
+            } else if (fmt == PixelFormat::A4R4G4B4) {
+                EXPECT(dstRgba[6 * 4 + 3] == 136u); // 8 * 17 == 136 exact
+            } else if (fmt == PixelFormat::A1R5G5B5) {
+                EXPECT(dstRgba[6 * 4 + 3] == 255u);
+            }
+        } else {
+            EXPECT(dstRgba[7 * 4 + 3] == 255u);
+        }
+
+        // Test DDCKEY_SRCBLT with 0xFFFFFFFF (white, exact bit-mask match even on 16-bit & X8R8G8B8).
+        DDCOLORKEY whiteKey{0xFFFFFFFFu, 0xFFFFFFFFu};
+        EXPECT(ConvertToRgba8(srcView, dstRgba.data(), w * 4u, &whiteKey));
+        EXPECT(dstRgba[1 * 4 + 3] == 0u);   // white matched -> alpha 0
+        EXPECT(dstRgba[0 * 4 + 3] == 255u); // black untouched
+        EXPECT(dstRgba[2 * 4 + 3] == 255u); // red untouched
+
+        // Test DDCKEY_SRCBLT with 0x00000000 (black).
+        DDCOLORKEY blackKey{0u, 0u};
+        EXPECT(ConvertToRgba8(srcView, dstRgba.data(), w * 4u, &blackKey));
+        EXPECT(dstRgba[0 * 4 + 3] == 0u);   // black matched -> alpha 0
+        EXPECT(dstRgba[1 * 4 + 3] == 255u); // white untouched
+    }
+
+    // Color-space range colorkey test on R5G6B5.
+    {
+        const DDPIXELFORMAT pf565 = MakePixelFormat(PixelFormat::R5G6B5);
+        // Magenta (31, 0, 31) = 0xF81F; near-magenta (30, 1, 30) = (30<<11)|(1<<5)|30 = 0xF03E.
+        const DDCOLORKEY rangeKey{(30u << 11) | (0u << 5) | 30u, (31u << 11) | (2u << 5) | 31u};
+        const Rgba8 hit = RawPixelToRgba8((30u << 11) | (1u << 5) | 30u, PixelFormat::R5G6B5, pf565, &rangeKey);
+        const Rgba8 miss = RawPixelToRgba8((15u << 11) | (31u << 5) | 15u, PixelFormat::R5G6B5, pf565, &rangeKey);
+        EXPECT(hit.a == 0u);
+        EXPECT(miss.a == 255u);
+    }
+
+    // Depth formats Z16, Z24, Z24X8, Z32 -> RGBA8 -> Depth round-trip + high-precision Z-to-Z.
+    const PixelFormat depthFormats[] = {
+        PixelFormat::Z16,
+        PixelFormat::Z24,
+        PixelFormat::Z24X8,
+        PixelFormat::Z32,
+    };
+    for (PixelFormat zfmt : depthFormats) {
+        const DDPIXELFORMAT pf = MakePixelFormat(zfmt);
+        const uint8_t levels[4] = {0, 64, 128, 255};
+        std::vector<uint8_t> srcRgba(16, 255u);
+        for (int i = 0; i < 4; ++i) {
+            srcRgba[i * 4 + 0] = levels[i];
+            srcRgba[i * 4 + 1] = levels[i];
+            srcRgba[i * 4 + 2] = levels[i];
+            srcRgba[i * 4 + 3] = 255u;
+        }
+        const uint32_t pitch = ComputeAlignedPitch(4u, zfmt);
+        std::vector<uint8_t> zbuf(pitch, 0u);
+        SurfaceBufferView zDst{zbuf.data(), 4u, 1u, pitch, zfmt, pf};
+        EXPECT(ConvertFromRgba8(srcRgba.data(), 16u, zDst));
+
+        std::vector<uint8_t> outRgba(16, 0u);
+        ConstSurfaceBufferView zSrc{zbuf.data(), 4u, 1u, pitch, zfmt, pf};
+        EXPECT(ConvertToRgba8(zSrc, outRgba.data(), 16u, nullptr));
+        for (int i = 0; i < 4; ++i) {
+            EXPECT(outRgba[i * 4 + 0] == levels[i]);
+            EXPECT(outRgba[i * 4 + 1] == levels[i]);
+            EXPECT(outRgba[i * 4 + 2] == levels[i]);
+            EXPECT(outRgba[i * 4 + 3] == 255u);
+        }
+    }
+
+    // Exact Z16 -> Z24 -> Z32 -> Z16 depth normalization round-trip.
+    {
+        const DDPIXELFORMAT pf16 = MakePixelFormat(PixelFormat::Z16);
+        const DDPIXELFORMAT pf24 = MakePixelFormat(PixelFormat::Z24);
+        const DDPIXELFORMAT pf32 = MakePixelFormat(PixelFormat::Z32);
+        const uint32_t sampleZ16[] = {0x0000u, 0x0001u, 0x4000u, 0x8000u, 0xBEEFu, 0xFFFFu};
+        for (uint32_t z16 : sampleZ16) {
+            const uint32_t n32 = RawDepthToNormalized32(z16, PixelFormat::Z16, pf16);
+            const uint32_t z24 = Normalized32ToRawDepth(n32, PixelFormat::Z24, pf24);
+            const uint32_t n32b = RawDepthToNormalized32(z24, PixelFormat::Z24, pf24);
+            const uint32_t z32 = Normalized32ToRawDepth(n32b, PixelFormat::Z32, pf32);
+            const uint32_t back16 = Normalized32ToRawDepth(z32, PixelFormat::Z16, pf16);
+            EXPECT(back16 == z16);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Software Blt: Copy, Stretch (Nearest & Bilinear), Format Convert, ColorFill,
+// DepthFill, ColorKey, Mirror, ASYNC flag, and Primary Clipping
+// ---------------------------------------------------------------------------
+
+void TestSurfaceBlt() {
+    using namespace bw::dx7;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+    EXPECT(dd7->SetDisplayMode(640, 480, 32, 60, 0) == kDD_OK);
+
+    auto createColorSurf = [&](DWORD w, DWORD h, PixelFormat fmt) -> IDirectDrawSurface7* {
+        DDSURFACEDESC2 d{};
+        d.dwSize = sizeof(d);
+        d.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        d.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_SYSTEMMEMORY;
+        d.dwWidth = w;
+        d.dwHeight = h;
+        d.ddpfPixelFormat = MakePixelFormat(fmt);
+        IDirectDrawSurface7* s = nullptr;
+        EXPECT(dd7->CreateSurface(&d, &s, nullptr) == kDD_OK);
+        return s;
+    };
+
+    // 1. DDBLT_COLORFILL + format conversion Blt (X8R8G8B8 -> R5G6B5 -> A8R8G8B8).
+    IDirectDrawSurface7* s32 = createColorSurf(16, 16, PixelFormat::X8R8G8B8);
+    IDirectDrawSurface7* s16 = createColorSurf(16, 16, PixelFormat::R5G6B5);
+    IDirectDrawSurface7* sArg = createColorSurf(16, 16, PixelFormat::A8R8G8B8);
+    EXPECT(s32 && s16 && sArg);
+
+    if (s32 && s16 && sArg) {
+        DDBLTFX fx{};
+        fx.dwSize = sizeof(fx);
+        fx.dwFillColor = 0x00FF0000u; // Pure red in X8R8G8B8
+        EXPECT(s32->Blt(nullptr, nullptr, nullptr, kDDBLT_COLORFILL | kDDBLT_WAIT, &fx) == kDD_OK);
+
+        // Convert X8R8G8B8 -> R5G6B5 with DDBLT_WAIT | DDBLT_ASYNC (0x01000200).
+        EXPECT(s16->Blt(nullptr, s32, nullptr, kDDBLT_WAIT | kDDBLT_ASYNC, nullptr) == kDD_OK);
+
+        DDSURFACEDESC2 ld{};
+        ld.dwSize = sizeof(ld);
+        EXPECT(s16->Lock(nullptr, &ld, kDDLOCK_READONLY, nullptr) == kDD_OK);
+        const uint16_t px16 = *reinterpret_cast<const uint16_t*>(ld.lpSurface);
+        EXPECT(px16 == 0xF800u); // Pure red in R5G6B5
+        EXPECT(s16->Unlock(nullptr) == kDD_OK);
+
+        // Convert R5G6B5 -> A8R8G8B8.
+        EXPECT(sArg->Blt(nullptr, s16, nullptr, kDDBLT_WAIT, nullptr) == kDD_OK);
+        ld = {};
+        ld.dwSize = sizeof(ld);
+        EXPECT(sArg->Lock(nullptr, &ld, kDDLOCK_READONLY, nullptr) == kDD_OK);
+        const uint32_t px32 = *reinterpret_cast<const uint32_t*>(ld.lpSurface);
+        EXPECT(px32 == 0xFFFF0000u);
+        EXPECT(sArg->Unlock(nullptr) == kDD_OK);
+    }
+
+    // 2. DDBLT_KEYSRC + DDBLT_KEYSRCOVERRIDE (transparent magenta leaves destination green).
+    if (s32 && sArg) {
+        DDBLTFX fillGreen{};
+        fillGreen.dwSize = sizeof(fillGreen);
+        fillGreen.dwFillColor = 0xFF00FF00u;
+        EXPECT(sArg->Blt(nullptr, nullptr, nullptr, kDDBLT_COLORFILL, &fillGreen) == kDD_OK);
+
+        // Fill s32 with magenta, set top-left 4x4 to blue.
+        DDBLTFX fillMagenta{};
+        fillMagenta.dwSize = sizeof(fillMagenta);
+        fillMagenta.dwFillColor = 0x00FF00FFu;
+        EXPECT(s32->Blt(nullptr, nullptr, nullptr, kDDBLT_COLORFILL, &fillMagenta) == kDD_OK);
+
+        RECT blueRect{0, 0, 4, 4};
+        DDBLTFX fillBlue{};
+        fillBlue.dwSize = sizeof(fillBlue);
+        fillBlue.dwFillColor = 0x000000FFu;
+        EXPECT(s32->Blt(&blueRect, nullptr, nullptr, kDDBLT_COLORFILL, &fillBlue) == kDD_OK);
+
+        DDCOLORKEY ck{0x00FF00FFu, 0x00FF00FFu};
+        EXPECT(s32->SetColorKey(kDDCKEY_SRCBLT, &ck) == kDD_OK);
+        EXPECT(sArg->Blt(nullptr, s32, nullptr, kDDBLT_WAIT | kDDBLT_KEYSRC, nullptr) == kDD_OK);
+
+        DDSURFACEDESC2 ld{};
+        ld.dwSize = sizeof(ld);
+        EXPECT(sArg->Lock(nullptr, &ld, kDDLOCK_READONLY, nullptr) == kDD_OK);
+        const auto* base = static_cast<const uint8_t*>(ld.lpSurface);
+        const uint32_t p00 = *reinterpret_cast<const uint32_t*>(base);
+        const uint32_t p88 = *reinterpret_cast<const uint32_t*>(base + 8 * ld.lPitch + 8 * 4);
+        EXPECT(p00 == 0xFF0000FFu); // Blue copied
+        EXPECT(p88 == 0xFF00FF00u); // Magenta skipped -> green preserved
+        EXPECT(sArg->Unlock(nullptr) == kDD_OK);
+    }
+
+    // 3. Nearest & Bilinear stretch Blt (2x2 -> 4x4 and 4x4 -> 2x2 downsample).
+    {
+        IDirectDrawSurface7* small2 = createColorSurf(2, 2, PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* big4 = createColorSurf(4, 4, PixelFormat::A8R8G8B8);
+        if (small2 && big4) {
+            DDSURFACEDESC2 ld{};
+            ld.dwSize = sizeof(ld);
+            EXPECT(small2->Lock(nullptr, &ld, kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+            auto* b = static_cast<uint8_t*>(ld.lpSurface);
+            reinterpret_cast<uint32_t*>(b)[0] = 0xFFFF0000u; // (0,0) Red
+            reinterpret_cast<uint32_t*>(b)[1] = 0xFF0000FFu; // (1,0) Blue
+            reinterpret_cast<uint32_t*>(b + ld.lPitch)[0] = 0xFFFF0000u;
+            reinterpret_cast<uint32_t*>(b + ld.lPitch)[1] = 0xFF0000FFu;
+            EXPECT(small2->Unlock(nullptr) == kDD_OK);
+
+            // Stretch via IDirectDrawSurface7::Blt (uses bilinear for color stretch without colorkey).
+            EXPECT(big4->Blt(nullptr, small2, nullptr, kDDBLT_WAIT, nullptr) == kDD_OK);
+            ld = {};
+            ld.dwSize = sizeof(ld);
+            EXPECT(big4->Lock(nullptr, &ld, kDDLOCK_READONLY, nullptr) == kDD_OK);
+            const auto* row0 = reinterpret_cast<const uint32_t*>(ld.lpSurface);
+            EXPECT(row0[0] == 0xFFFF0000u); // Left edge pure red
+            EXPECT(row0[3] == 0xFF0000FFu); // Right edge pure blue
+            // Middle pixel (1) is interpolated between red and blue.
+            const uint8_t midR = static_cast<uint8_t>((row0[1] >> 16) & 0xFFu);
+            const uint8_t midB = static_cast<uint8_t>(row0[1] & 0xFFu);
+            EXPECT(midR > 150u && midB > 40u);
+            EXPECT(big4->Unlock(nullptr) == kDD_OK);
+
+            // Also verify explicit Nearest stretch via SoftwareBlt directly.
+            std::vector<uint32_t> srcPix = {0xFFFF0000u, 0xFF0000FFu, 0xFF00FF00u, 0xFFFFFFFFu};
+            std::vector<uint32_t> dstPix(16, 0u);
+            const DDPIXELFORMAT pf32 = MakePixelFormat(PixelFormat::A8R8G8B8);
+            ConstSurfaceBufferView sv{srcPix.data(), 2, 2, 8, PixelFormat::A8R8G8B8, pf32};
+            SurfaceBufferView dv{dstPix.data(), 4, 4, 16, PixelFormat::A8R8G8B8, pf32};
+            SoftwareBltParams bp{};
+            bp.srcRect = {0, 0, 2, 2};
+            bp.dstRect = {0, 0, 4, 4};
+            bp.filter = BltFilter::Nearest;
+            EXPECT(SoftwareBlt(dv, sv, bp));
+            EXPECT(dstPix[0] == 0xFFFF0000u && dstPix[1] == 0xFFFF0000u);
+            EXPECT(dstPix[2] == 0xFF0000FFu && dstPix[3] == 0xFF0000FFu);
+            EXPECT(dstPix[12] == 0xFF00FF00u && dstPix[15] == 0xFFFFFFFFu);
+
+            // Mirror left-right test via DDBLT_DDFX.
+            DDBLTFX mfx{};
+            mfx.dwSize = sizeof(mfx);
+            mfx.dwDDFX = kDDBLTFX_MIRRORLEFTRIGHT;
+            EXPECT(big4->Blt(nullptr, small2, nullptr, kDDBLT_WAIT | kDDBLT_DDFX, &mfx) == kDD_OK);
+            ld = {};
+            ld.dwSize = sizeof(ld);
+            EXPECT(big4->Lock(nullptr, &ld, kDDLOCK_READONLY, nullptr) == kDD_OK);
+            const auto* mrow = reinterpret_cast<const uint32_t*>(ld.lpSurface);
+            EXPECT(mrow[0] == 0xFF0000FFu); // Mirrored: blue now on left
+            EXPECT(mrow[3] == 0xFFFF0000u); // Mirrored: red now on right
+            EXPECT(big4->Unlock(nullptr) == kDD_OK);
+        }
+        if (big4) big4->Release();
+        if (small2) small2->Release();
+    }
+
+    // 4. Overlapping self-Blt on same surface.
+    if (sArg) {
+        DDBLTFX fillBlack{};
+        fillBlack.dwSize = sizeof(fillBlack);
+        fillBlack.dwFillColor = 0xFF000000u;
+        EXPECT(sArg->Blt(nullptr, nullptr, nullptr, kDDBLT_COLORFILL, &fillBlack) == kDD_OK);
+
+        RECT topRect{0, 0, 8, 4};
+        DDBLTFX fillWhite{};
+        fillWhite.dwSize = sizeof(fillWhite);
+        fillWhite.dwFillColor = 0xFFFFFFFFu;
+        EXPECT(sArg->Blt(&topRect, nullptr, nullptr, kDDBLT_COLORFILL, &fillWhite) == kDD_OK);
+
+        RECT shiftedDst{0, 2, 8, 6};
+        EXPECT(sArg->Blt(&shiftedDst, sArg, &topRect, kDDBLT_WAIT, nullptr) == kDD_OK);
+        DDSURFACEDESC2 ld{};
+        ld.dwSize = sizeof(ld);
+        EXPECT(sArg->Lock(nullptr, &ld, kDDLOCK_READONLY, nullptr) == kDD_OK);
+        const auto* base = static_cast<const uint8_t*>(ld.lpSurface);
+        EXPECT(*reinterpret_cast<const uint32_t*>(base + 5 * ld.lPitch) == 0xFFFFFFFFu);
+        EXPECT(sArg->Unlock(nullptr) == kDD_OK);
+    }
+
+    // 5. Primary surface clipped Blt (partially off-screen windowed present).
+    {
+        DDSURFACEDESC2 pd{};
+        pd.dwSize = sizeof(pd);
+        pd.dwFlags = kDDSD_CAPS;
+        pd.ddsCaps.dwCaps = kDDSCAPS_PRIMARYSURFACE;
+        IDirectDrawSurface7* primary = nullptr;
+        EXPECT(dd7->CreateSurface(&pd, &primary, nullptr) == kDD_OK);
+        if (primary && s32) {
+            DDBLTFX fillCyan{};
+            fillCyan.dwSize = sizeof(fillCyan);
+            fillCyan.dwFillColor = 0x0000FFFFu;
+            EXPECT(s32->Blt(nullptr, nullptr, nullptr, kDDBLT_COLORFILL, &fillCyan) == kDD_OK);
+
+            RECT partialOffscreen{-8, -8, 8, 8};
+            EXPECT(primary->Blt(&partialOffscreen, s32, nullptr, kDDBLT_WAIT | kDDBLT_ASYNC, nullptr) == kDD_OK);
+            RECT fullyOffscreen{-32, -32, -16, -16};
+            EXPECT(primary->Blt(&fullyOffscreen, s32, nullptr, kDDBLT_WAIT | kDDBLT_ASYNC, nullptr) == kDD_OK);
+            primary->Release();
+        }
+    }
+
+    if (sArg) sArg->Release();
+    if (s16) s16->Release();
+    if (s32) s32->Release();
+    dd7->Release();
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+}
+
+// ---------------------------------------------------------------------------
+// Surface Lock/Unlock (sub-rect + dirty gen), SetColorKey, PrivateData,
+// PageLock/PageUnlock, and EnumSurfaces
+// ---------------------------------------------------------------------------
+
+struct DummyComObject final : public IUnknown {
+    std::atomic<LONG> refs{1};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (bw::dx7::GuidEquals(riid, bw::dx7::kIID_IUnknown)) {
+            *ppv = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(refs.fetch_add(1) + 1); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG r = refs.fetch_sub(1) - 1;
+        if (r == 0) delete this;
+        return static_cast<ULONG>(r);
+    }
+};
+
+void TestSurfaceLifecycleAndMetadata() {
+    using namespace bw::dx7;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    // Odd width 5x3 R5G6B5 -> pitch aligned to 12 bytes.
+    DDSURFACEDESC2 desc{};
+    desc.dwSize = sizeof(desc);
+    desc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    desc.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_VIDEOMEMORY;
+    desc.ddsCaps.dwCaps2 = kDDSCAPS2_TEXTUREMANAGE;
+    desc.dwWidth = 5;
+    desc.dwHeight = 3;
+    desc.ddpfPixelFormat = MakePixelFormat(PixelFormat::R5G6B5);
+
+    IDirectDrawSurface7* surf = nullptr;
+    EXPECT(dd7->CreateSurface(&desc, &surf, nullptr) == kDD_OK);
+    EXPECT(surf != nullptr);
+    if (!surf) {
+        dd7->Release();
+        return;
+    }
+
+    Dx7Surface* impl = Dx7Surface::FromInterface(surf);
+    EXPECT(impl != nullptr);
+    EXPECT(impl->GetPitch() == 12u);
+
+    const uint64_t gen0 = impl->GetDirtyGeneration();
+
+    // Sub-rect Lock(WRITEONLY) -> writes to (2, 1) -> Unlock increments dirtyGen.
+    RECT subRect{2, 1, 5, 3};
+    DDSURFACEDESC2 ld{};
+    ld.dwSize = sizeof(ld);
+    EXPECT(surf->Lock(&subRect, &ld, kDDLOCK_WRITEONLY | kDDLOCK_WAIT, nullptr) == kDD_OK);
+    EXPECT(ld.lPitch == 12);
+    // Double-lock on same thread returns DDERR_SURFACEBUSY.
+    DDSURFACEDESC2 ld2{};
+    ld2.dwSize = sizeof(ld2);
+    EXPECT(surf->Lock(nullptr, &ld2, kDDLOCK_WAIT, nullptr) == kDDERR_SURFACEBUSY);
+    *reinterpret_cast<uint16_t*>(ld.lpSurface) = 0x07E0u; // Green at (2, 1)
+    EXPECT(surf->Unlock(&subRect) == kDD_OK);
+    EXPECT(surf->Unlock(nullptr) == kDDERR_NOTLOCKED);
+
+    const uint64_t gen1 = impl->GetDirtyGeneration();
+    EXPECT(gen1 > gen0);
+
+    // Read-only Lock/Unlock verifies written pixel and does NOT increment dirtyGen.
+    ld = {};
+    ld.dwSize = sizeof(ld);
+    EXPECT(surf->Lock(nullptr, &ld, kDDLOCK_READONLY | kDDLOCK_WAIT, nullptr) == kDD_OK);
+    const auto* fullBase = static_cast<const uint8_t*>(ld.lpSurface);
+    const uint16_t readBack = *reinterpret_cast<const uint16_t*>(fullBase + 1 * ld.lPitch + 2 * 2);
+    EXPECT(readBack == 0x07E0u);
+    EXPECT(surf->Unlock(nullptr) == kDD_OK);
+    EXPECT(impl->GetDirtyGeneration() == gen1);
+
+    // SetColorKey increments dirtyGen, and nullptr clears it + increments dirtyGen.
+    DDCOLORKEY ck{0x07E0u, 0x07E0u};
+    EXPECT(surf->SetColorKey(kDDCKEY_SRCBLT, &ck) == kDD_OK);
+    const uint64_t gen2 = impl->GetDirtyGeneration();
+    EXPECT(gen2 > gen1);
+
+    DDCOLORKEY queriedCk{};
+    EXPECT(surf->GetColorKey(kDDCKEY_SRCBLT, &queriedCk) == kDD_OK);
+    EXPECT(queriedCk.dwColorSpaceLowValue == 0x07E0u && queriedCk.dwColorSpaceHighValue == 0x07E0u);
+
+    std::vector<uint8_t> rgba;
+    uint32_t outW = 0, outH = 0;
+    uint64_t outGen = 0;
+    EXPECT(impl->CopyPixelsAsRgba8(rgba, outW, outH, outGen));
+    EXPECT(outW == 5u && outH == 3u && outGen == gen2);
+    // Pixel (2, 1) matched colorkey 0x07E0 -> alpha 0!
+    EXPECT(rgba[(1 * 5 + 2) * 4 + 3] == 0u);
+    EXPECT(rgba[0 * 4 + 3] == 255u);
+
+    // Clear colorkey with nullptr.
+    EXPECT(surf->SetColorKey(kDDCKEY_SRCBLT, nullptr) == kDD_OK);
+    const uint64_t gen3 = impl->GetDirtyGeneration();
+    EXPECT(gen3 > gen2);
+    EXPECT(surf->GetColorKey(kDDCKEY_SRCBLT, &queriedCk) == kDDERR_NOCOLORKEY);
+
+    // PageLock / PageUnlock.
+    EXPECT(surf->PageUnlock(0) == kDDERR_NOTPAGELOCKED);
+    EXPECT(surf->PageLock(0) == kDD_OK);
+    EXPECT(surf->PageLock(0) == kDD_OK);
+    EXPECT(surf->PageUnlock(0) == kDD_OK);
+    EXPECT(surf->PageUnlock(0) == kDD_OK);
+    EXPECT(surf->PageUnlock(0) == kDDERR_NOTPAGELOCKED);
+
+    // SetPrivateData / GetPrivateData / FreePrivateData (raw blob + IUnknown).
+    const GUID kTagBytes = {0x11111111, 0x2222, 0x3333, {1, 2, 3, 4, 5, 6, 7, 8}};
+    const GUID kTagUnk = {0xAAAAAAAA, 0xBBBB, 0xCCCC, {8, 7, 6, 5, 4, 3, 2, 1}};
+    const char payload[] = "SoA-BW-Private-Data";
+    EXPECT(surf->SetPrivateData(kTagBytes, const_cast<char*>(payload), static_cast<DWORD>(sizeof(payload)), 0) == kDD_OK);
+
+    DWORD sz = 4;
+    char smallBuf[4]{};
+    EXPECT(surf->GetPrivateData(kTagBytes, smallBuf, &sz) == kDDERR_MOREDATA);
+    EXPECT(sz == sizeof(payload));
+
+    char fullBuf[64]{};
+    DWORD fullSz = sizeof(fullBuf);
+    EXPECT(surf->GetPrivateData(kTagBytes, fullBuf, &fullSz) == kDD_OK);
+    EXPECT(fullSz == sizeof(payload) && std::strcmp(fullBuf, payload) == 0);
+    EXPECT(surf->FreePrivateData(kTagBytes) == kDD_OK);
+    EXPECT(surf->GetPrivateData(kTagBytes, fullBuf, &fullSz) == kDDERR_NOTFOUND);
+
+    auto* dummyUnk = new DummyComObject();
+    EXPECT(surf->SetPrivateData(kTagUnk, dummyUnk, sizeof(IUnknown*), kDDSPD_IUNKNOWNPOINTER) == kDD_OK);
+    EXPECT(dummyUnk->refs.load() == 2);
+
+    IUnknown* fetchedUnk = nullptr;
+    DWORD unkSz = sizeof(IUnknown*);
+    EXPECT(surf->GetPrivateData(kTagUnk, &fetchedUnk, &unkSz) == kDD_OK);
+    EXPECT(fetchedUnk == dummyUnk && dummyUnk->refs.load() == 3);
+    fetchedUnk->Release();
+    EXPECT(surf->FreePrivateData(kTagUnk) == kDD_OK);
+    EXPECT(dummyUnk->refs.load() == 1);
+    EXPECT(dummyUnk->Release() == 0);
+
+    // EnumSurfaces (ALL, MATCH, cancel, and re-entrant CreateSurface inside callback).
+    struct EnumCtx {
+        IDirectDraw7* dd;
+        int count = 0;
+        bool createdExtra = false;
+        IDirectDrawSurface7* extraSurf = nullptr;
+    } ectx{dd7};
+
+    auto enumCb = [](IDirectDrawSurface7* s, DDSURFACEDESC2* d, LPVOID raw) -> HRESULT {
+        auto* c = static_cast<EnumCtx*>(raw);
+        ++c->count;
+        if (!c->createdExtra && d->dwWidth == 5u) {
+            c->createdExtra = true;
+            DDSURFACEDESC2 extra{};
+            extra.dwSize = sizeof(extra);
+            extra.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT;
+            extra.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN;
+            extra.dwWidth = 8;
+            extra.dwHeight = 8;
+            // Must NOT deadlock registry mutex.
+            c->dd->CreateSurface(&extra, &c->extraSurf, nullptr);
+        }
+        s->Release();
+        return static_cast<HRESULT>(kDDENUMRET_OK);
+    };
+
+    EXPECT(dd7->EnumSurfaces(kDDENUMSURFACES_DOESEXIST | kDDENUMSURFACES_ALL, nullptr, &ectx, enumCb) == kDD_OK);
+    EXPECT(ectx.count == 1 && ectx.extraSurf != nullptr);
+
+    // Filtered MATCH for width == 8.
+    DDSURFACEDESC2 matchFilter{};
+    matchFilter.dwSize = sizeof(matchFilter);
+    matchFilter.dwFlags = kDDSD_WIDTH;
+    matchFilter.dwWidth = 8;
+    int matchCount = 0;
+    auto matchCb = [](IDirectDrawSurface7* s, DDSURFACEDESC2* d, LPVOID raw) -> HRESULT {
+        auto* cnt = static_cast<int*>(raw);
+        if (d->dwWidth == 8u) ++(*cnt);
+        s->Release();
+        return static_cast<HRESULT>(kDDENUMRET_OK);
+    };
+    EXPECT(dd7->EnumSurfaces(kDDENUMSURFACES_DOESEXIST | kDDENUMSURFACES_MATCH, &matchFilter, &matchCount, matchCb) == kDD_OK);
+    EXPECT(matchCount == 1);
+
+    if (ectx.extraSurf) ectx.extraSurf->Release();
+    surf->Release();
+    dd7->Release();
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+}
+
+// ---------------------------------------------------------------------------
+// Mipmap Chains, Primary/Backbuffer Flip Chain, Clipper & Z-Buffer Swap
+// ---------------------------------------------------------------------------
+
+void TestMipmapsFlipAndZBuffer() {
+    using namespace bw::dx7;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+    EXPECT(dd7->SetDisplayMode(640, 480, 32, 60, 0) == kDD_OK);
+
+    // 1. Full 256x256 mipmap chain traversed via GetAttachedSurface(0x401000).
+    {
+        DDSURFACEDESC2 md{};
+        md.dwSize = sizeof(md);
+        md.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        md.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_MIPMAP | kDDSCAPS_COMPLEX;
+        md.ddsCaps.dwCaps2 = kDDSCAPS2_TEXTUREMANAGE;
+        md.dwWidth = 256;
+        md.dwHeight = 256;
+        md.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+
+        IDirectDrawSurface7* mip0 = nullptr;
+        EXPECT(dd7->CreateSurface(&md, &mip0, nullptr) == kDD_OK);
+        EXPECT(mip0 != nullptr);
+
+        if (mip0) {
+            std::vector<IDirectDrawSurface7*> levels;
+            levels.push_back(mip0);
+
+            DDSCAPS2 searchCaps{};
+            searchCaps.dwCaps = 0x00401000u; // DDSCAPS_MIPMAP | DDSCAPS_TEXTURE (exact soa.exe query)
+            IDirectDrawSurface7* cur = mip0;
+            uint32_t expectedDim = 256;
+            for (int lvl = 0; lvl < 16; ++lvl) {
+                DDSURFACEDESC2 q{};
+                q.dwSize = sizeof(q);
+                EXPECT(cur->GetSurfaceDesc(&q) == kDD_OK);
+                EXPECT(q.dwWidth == expectedDim && q.dwHeight == expectedDim);
+                EXPECT(q.dwMipMapCount == static_cast<DWORD>(9 - lvl));
+
+                IDirectDrawSurface7* next = nullptr;
+                const HRESULT hr = cur->GetAttachedSurface(&searchCaps, &next);
+                if (expectedDim == 1u) {
+                    EXPECT(hr == kDDERR_NOTFOUND);
+                    break;
+                }
+                EXPECT(hr == kDD_OK && next != nullptr);
+                if (!next) break;
+                levels.push_back(next);
+                cur = next;
+                expectedDim >>= 1;
+            }
+            EXPECT(levels.size() == 9u);
+
+            // Release root FIRST, then children in reverse order to verify shared chain lifetime (zero UAF, zero leaks).
+            mip0->Release();
+            for (size_t i = levels.size() - 1; i >= 1; --i) {
+                levels[i]->Release();
+            }
+        }
+        EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+    }
+
+    // 2. Explicit dwMipMapCount = 3 on non-square 64x32 texture.
+    {
+        DDSURFACEDESC2 md{};
+        md.dwSize = sizeof(md);
+        md.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_MIPMAPCOUNT | kDDSD_PIXELFORMAT;
+        md.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_MIPMAP | kDDSCAPS_COMPLEX;
+        md.dwWidth = 64;
+        md.dwHeight = 32;
+        md.dwMipMapCount = 3;
+        md.ddpfPixelFormat = MakePixelFormat(PixelFormat::R5G6B5);
+
+        IDirectDrawSurface7* m0 = nullptr;
+        EXPECT(dd7->CreateSurface(&md, &m0, nullptr) == kDD_OK);
+        if (m0) {
+            DDSCAPS2 req{};
+            req.dwCaps = 0x00401000u;
+            IDirectDrawSurface7* m1 = nullptr;
+            IDirectDrawSurface7* m2 = nullptr;
+            IDirectDrawSurface7* m3 = nullptr;
+            EXPECT(m0->GetAttachedSurface(&req, &m1) == kDD_OK && m1 != nullptr);
+            EXPECT(m1 && m1->GetAttachedSurface(&req, &m2) == kDD_OK && m2 != nullptr);
+            EXPECT(m2 && m2->GetAttachedSurface(&req, &m3) == kDDERR_NOTFOUND);
+            if (m2) {
+                DDSURFACEDESC2 d2{};
+                d2.dwSize = sizeof(d2);
+                EXPECT(m2->GetSurfaceDesc(&d2) == kDD_OK);
+                EXPECT(d2.dwWidth == 16u && d2.dwHeight == 8u);
+                m2->Release();
+            }
+            if (m1) m1->Release();
+            m0->Release();
+        }
+        EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+    }
+
+    // 3. Primary + Backbuffer Flip Chain + Clipper + Z-buffer Attach / Delete / Swap.
+    {
+        DDSURFACEDESC2 pd{};
+        pd.dwSize = sizeof(pd);
+        pd.dwFlags = kDDSD_CAPS | kDDSD_BACKBUFFERCOUNT;
+        pd.ddsCaps.dwCaps = kDDSCAPS_PRIMARYSURFACE | kDDSCAPS_FLIP | kDDSCAPS_COMPLEX | kDDSCAPS_3DDEVICE;
+        pd.dwBackBufferCount = 1;
+
+        IDirectDrawSurface7* primary = nullptr;
+        EXPECT(dd7->CreateSurface(&pd, &primary, nullptr) == kDD_OK);
+        EXPECT(primary != nullptr);
+
+        // Attach clipper to primary.
+        IDirectDrawClipper* clipper = nullptr;
+        EXPECT(dd7->CreateClipper(0, &clipper, nullptr) == kDD_OK);
+        if (primary && clipper) {
+            EXPECT(clipper->SetHWnd(0, GetDesktopWindow()) == kDD_OK);
+            EXPECT(primary->SetClipper(clipper) == kDD_OK);
+
+            IDirectDrawClipper* gotClipper = nullptr;
+            EXPECT(primary->GetClipper(&gotClipper) == kDD_OK && gotClipper == clipper);
+            if (gotClipper) {
+                DWORD clipSize = 0;
+                EXPECT(gotClipper->GetClipList(nullptr, nullptr, &clipSize) == kDD_OK);
+                EXPECT(clipSize >= sizeof(RGNDATAHEADER) + sizeof(RECT));
+                gotClipper->Release();
+            }
+        }
+        if (clipper) clipper->Release();
+
+        if (primary) {
+            DDSCAPS2 bbCaps{};
+            bbCaps.dwCaps = kDDSCAPS_BACKBUFFER;
+            IDirectDrawSurface7* back = nullptr;
+            EXPECT(primary->GetAttachedSurface(&bbCaps, &back) == kDD_OK);
+            EXPECT(back != nullptr);
+
+            if (back) {
+                // Fill backbuffer with yellow, Flip, verify primary now holds yellow.
+                DDBLTFX fx{};
+                fx.dwSize = sizeof(fx);
+                fx.dwFillColor = 0x00FFFF00u;
+                EXPECT(back->Blt(nullptr, nullptr, nullptr, kDDBLT_COLORFILL, &fx) == kDD_OK);
+                EXPECT(primary->Flip(nullptr, kDDFLIP_WAIT | kDDFLIP_NOVSYNC) == kDD_OK);
+
+                DDSURFACEDESC2 ld{};
+                ld.dwSize = sizeof(ld);
+                EXPECT(primary->Lock(nullptr, &ld, kDDLOCK_READONLY, nullptr) == kDD_OK);
+                EXPECT(*reinterpret_cast<const uint32_t*>(ld.lpSurface) == 0x00FFFF00u);
+                EXPECT(primary->Unlock(nullptr) == kDD_OK);
+
+                // Create Z16 and Z24 Z-buffers, attach -> query -> detach -> swap.
+                auto createZ = [&](PixelFormat zfmt) -> IDirectDrawSurface7* {
+                    DDSURFACEDESC2 zd{};
+                    zd.dwSize = sizeof(zd);
+                    zd.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                    zd.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+                    zd.dwWidth = 640;
+                    zd.dwHeight = 480;
+                    zd.ddpfPixelFormat = MakePixelFormat(zfmt);
+                    IDirectDrawSurface7* z = nullptr;
+                    EXPECT(dd7->CreateSurface(&zd, &z, nullptr) == kDD_OK);
+                    return z;
+                };
+
+                IDirectDrawSurface7* z16 = createZ(PixelFormat::Z16);
+                IDirectDrawSurface7* z24 = createZ(PixelFormat::Z24);
+                EXPECT(z16 && z24);
+
+                if (z16 && z24) {
+                    EXPECT(back->AddAttachedSurface(z16) == kDD_OK);
+                    EXPECT(back->AddAttachedSurface(z24) == kDDERR_SURFACEALREADYATTACHED);
+                    EXPECT(back->AddAttachedSurface(back) == kDDERR_CANNOTATTACHSURFACE);
+                    EXPECT(z16->AddAttachedSurface(back) == kDDERR_CANNOTATTACHSURFACE); // cycle rejected
+
+                    DDSCAPS2 zCaps{};
+                    zCaps.dwCaps = kDDSCAPS_ZBUFFER;
+                    IDirectDrawSurface7* queriedZ = nullptr;
+                    EXPECT(back->GetAttachedSurface(&zCaps, &queriedZ) == kDD_OK && queriedZ == z16);
+                    if (queriedZ) queriedZ->Release();
+
+                    // Cannot detach implicit backbuffer.
+                    EXPECT(primary->DeleteAttachedSurface(0, back) == kDDERR_CANNOTDETACHSURFACE);
+
+                    // Detach Z16 and swap to Z24.
+                    EXPECT(back->DeleteAttachedSurface(0, z16) == kDD_OK);
+                    EXPECT(back->DeleteAttachedSurface(0, z16) == kDDERR_SURFACENOTATTACHED);
+                    EXPECT(back->AddAttachedSurface(z24) == kDD_OK);
+
+                    queriedZ = nullptr;
+                    EXPECT(back->GetAttachedSurface(&zCaps, &queriedZ) == kDD_OK && queriedZ == z24);
+                    if (queriedZ) queriedZ->Release();
+
+                    // Release caller's Z24 ref while still attached to backbuffer (must stay alive until backbuffer dies).
+                    z16->Release();
+                    z24->Release();
+                }
+                back->Release();
+            }
+            primary->Release();
+        }
+        EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+    }
+
+    dd7->Release();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+}
+
+// ---------------------------------------------------------------------------
+// Legacy Surface QI, Bink Compatibility & GetDeviceIdentifier pack(4) Guard
+// ---------------------------------------------------------------------------
+
+void TestLegacySurfaceAndBinkCompat() {
+    using namespace bw::dx7;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    // 1. GetDeviceIdentifier #pragma pack(4) guard (must write at most 0x42C bytes).
+    {
+        struct alignas(8) PackedGuard {
+            uint8_t payload[0x42C];
+            uint32_t canary;
+        };
+        PackedGuard guard{};
+        std::memset(guard.payload, 0xCC, sizeof(guard.payload));
+        guard.canary = 0xDEADBEEFu;
+
+        EXPECT(dd7->GetDeviceIdentifier(reinterpret_cast<DDDEVICEIDENTIFIER2*>(guard.payload), 0) == kDD_OK);
+        EXPECT(guard.canary == 0xDEADBEEFu);
+    }
+
+    // 2. Bink surface creation, legacy QI (Surface1/2/3 vs Surface4/7), canonical IUnknown,
+    //    and BinkDDSurfaceType GetPixelFormat/GetSurfaceDesc verification.
+    DDSURFACEDESC2 td{};
+    td.dwSize = sizeof(td);
+    td.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    td.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_SYSTEMMEMORY;
+    td.dwWidth = 256;
+    td.dwHeight = 256;
+    td.ddpfPixelFormat = MakePixelFormat(PixelFormat::R5G6B5);
+
+    IDirectDrawSurface7* s7 = nullptr;
+    EXPECT(dd7->CreateSurface(&td, &s7, nullptr) == kDD_OK);
+    EXPECT(s7 != nullptr);
+    if (s7) {
+        IDirectDrawSurface* s1 = nullptr;
+        IDirectDrawSurface* s2 = nullptr;
+        IDirectDrawSurface* s3 = nullptr;
+        IDirectDrawSurface7* s4 = nullptr;
+
+        EXPECT(s7->QueryInterface(kIID_IDirectDrawSurface, reinterpret_cast<void**>(&s1)) == kDD_OK);
+        EXPECT(s7->QueryInterface(kIID_IDirectDrawSurface2, reinterpret_cast<void**>(&s2)) == kDD_OK);
+        EXPECT(s7->QueryInterface(kIID_IDirectDrawSurface3, reinterpret_cast<void**>(&s3)) == kDD_OK);
+        EXPECT(s7->QueryInterface(kIID_IDirectDrawSurface4, reinterpret_cast<void**>(&s4)) == kDD_OK);
+
+        // Tear-off distinction: Surface1/2/3 return legacy tear-off; Surface4/7 return IDirectDrawSurface7.
+        EXPECT(s1 != nullptr && s1 == s2 && s2 == s3);
+        EXPECT(s4 == s7);
+        EXPECT(reinterpret_cast<void*>(s1) != reinterpret_cast<void*>(s7));
+
+        // Canonical COM IUnknown identity across ALL tear-offs.
+        IUnknown* u7 = nullptr;
+        IUnknown* u1 = nullptr;
+        IUnknown* u4 = nullptr;
+        EXPECT(s7->QueryInterface(kIID_IUnknown, reinterpret_cast<void**>(&u7)) == S_OK);
+        EXPECT(s1->QueryInterface(kIID_IUnknown, reinterpret_cast<void**>(&u1)) == S_OK);
+        EXPECT(s4->QueryInterface(kIID_IUnknown, reinterpret_cast<void**>(&u4)) == S_OK);
+        EXPECT(u7 != nullptr && u7 == u1 && u1 == u4);
+        if (u7) u7->Release();
+        if (u1) u1->Release();
+        if (u4) u4->Release();
+
+        // BinkDDSurfaceType checks GetPixelFormat (+0x54) and GetSurfaceDesc (+0x58) on both interfaces.
+        DDPIXELFORMAT pf1{};
+        pf1.dwSize = sizeof(pf1);
+        EXPECT(s1->GetPixelFormat(&pf1) == kDD_OK);
+        EXPECT(pf1.dwRGBBitCount == 16u && pf1.dwRBitMask == 0xF800u && pf1.dwGBitMask == 0x07E0u && pf1.dwBBitMask == 0x001Fu);
+
+        DDSURFACEDESC d1{};
+        d1.dwSize = sizeof(DDSURFACEDESC); // 0x6C
+        EXPECT(s1->GetSurfaceDesc(&d1) == kDD_OK);
+        EXPECT(d1.dwWidth == 256u && d1.dwHeight == 256u && d1.lPitch == 512);
+        EXPECT(d1.ddpfPixelFormat.dwRBitMask == 0xF800u);
+
+        // Legacy Lock(0x21 = WAIT | WRITEONLY) + Unlock(LPVOID) as called by Bink.
+        DDSURFACEDESC ld1{};
+        ld1.dwSize = sizeof(DDSURFACEDESC);
+        EXPECT(s1->Lock(nullptr, &ld1, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+        EXPECT(ld1.lpSurface != nullptr && ld1.lPitch == 512);
+        *reinterpret_cast<uint16_t*>(ld1.lpSurface) = 0x1234u;
+        EXPECT(s1->Unlock(ld1.lpSurface) == kDD_OK);
+
+        // Verify IDirectDrawSurface2/3 extra vtable slots (+0x94 PageLock, +0x98 PageUnlock).
+        using PageLockLegacyFn = HRESULT(STDMETHODCALLTYPE*)(IDirectDrawSurface*, DWORD);
+        EXPECT(GetVtableSlot<PageLockLegacyFn>(s3, 0x94)(s3, 0) == kDD_OK);
+        EXPECT(GetVtableSlot<PageLockLegacyFn>(s3, 0x98)(s3, 0) == kDD_OK);
+
+        if (s4) s4->Release();
+        if (s3) s3->Release();
+        if (s2) s2->Release();
+        if (s1) s1->Release();
+        s7->Release();
+    }
+
+    dd7->Release();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+}
+
+// ---------------------------------------------------------------------------
+// GDI GetDC / ReleaseDC DIB Sync Readback
+// ---------------------------------------------------------------------------
+
+void TestSurfaceGdiDc() {
+    using namespace bw::dx7;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    const PixelFormat dcFormats[] = {
+        PixelFormat::R5G6B5,
+        PixelFormat::X8R8G8B8,
+        PixelFormat::A8R8G8B8,
+    };
+
+    for (PixelFormat fmt : dcFormats) {
+        DDSURFACEDESC2 d{};
+        d.dwSize = sizeof(d);
+        d.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        d.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_SYSTEMMEMORY;
+        d.dwWidth = 128;
+        d.dwHeight = 32;
+        d.ddpfPixelFormat = MakePixelFormat(fmt);
+
+        IDirectDrawSurface7* surf = nullptr;
+        EXPECT(dd7->CreateSurface(&d, &surf, nullptr) == kDD_OK);
+        if (!surf) continue;
+
+        Dx7Surface* impl = Dx7Surface::FromInterface(surf);
+        const uint64_t genBefore = impl->GetDirtyGeneration();
+
+        HDC hdc = nullptr;
+        EXPECT(surf->GetDC(&hdc) == kDD_OK && hdc != nullptr);
+        // Second GetDC while active must fail.
+        HDC hdc2 = nullptr;
+        EXPECT(surf->GetDC(&hdc2) == kDDERR_DCALREADYCREATED);
+
+        // GetSurfaceFromDC must find this surface while DC is open.
+        IDirectDrawSurface7* found = nullptr;
+        EXPECT(dd7->GetSurfaceFromDC(hdc, &found) == kDD_OK && found == surf);
+        if (found) found->Release();
+
+        // Draw yellow text and a bright red bar via GDI.
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(255, 255, 0));
+        TextOutA(hdc, 4, 4, "SOA BW TEST", 11);
+
+        HBRUSH redBrush = CreateSolidBrush(RGB(255, 0, 0));
+        RECT bar{100, 4, 120, 24};
+        FillRect(hdc, &bar, redBrush);
+        DeleteObject(redBrush);
+
+        EXPECT(surf->ReleaseDC(hdc) == kDD_OK);
+        EXPECT(impl->GetDirtyGeneration() > genBefore);
+
+        found = nullptr;
+        EXPECT(dd7->GetSurfaceFromDC(hdc, &found) == kDDERR_NOTFOUND);
+
+        // Read back via CopyPixelsAsRgba8 and verify both GDI text pixels and red bar pixels synced.
+        std::vector<uint8_t> rgba;
+        uint32_t rw = 0, rh = 0;
+        uint64_t rgen = 0;
+        EXPECT(impl->CopyPixelsAsRgba8(rgba, rw, rh, rgen));
+
+        int yellowTextPixels = 0;
+        for (uint32_t y = 0; y < 24; ++y) {
+            for (uint32_t x = 0; x < 96; ++x) {
+                const uint8_t* p = &rgba[(y * rw + x) * 4];
+                if (p[0] > 200 && p[1] > 200 && p[2] < 50) {
+                    ++yellowTextPixels;
+                }
+            }
+        }
+        EXPECT(yellowTextPixels > 20);
+
+        // Verify red bar center pixel (110, 14) and opaque alpha.
+        const uint8_t* barPx = &rgba[(14 * rw + 110) * 4];
+        EXPECT(barPx[0] == 255u && barPx[1] == 0u && barPx[2] == 0u && barPx[3] == 255u);
+
+        surf->Release();
+    }
+
+    dd7->Release();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+}
+
+// ---------------------------------------------------------------------------
+// Multithreaded Stress Test modeling CDXAStateApp::LoadThread (0x645BB4)
+// ---------------------------------------------------------------------------
+
+void TestMultithreadedLoadThreadStress() {
+    using namespace bw::dx7;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+    EXPECT(dd7->SetDisplayMode(800, 600, 32, 60, 0) == kDD_OK);
+
+    // Shared surface concurrently written with solid color tags and read by reader thread.
+    DDSURFACEDESC2 sharedDesc{};
+    sharedDesc.dwSize = sizeof(sharedDesc);
+    sharedDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    sharedDesc.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_VIDEOMEMORY;
+    sharedDesc.dwWidth = 32;
+    sharedDesc.dwHeight = 32;
+    sharedDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+
+    IDirectDrawSurface7* sharedSurf = nullptr;
+    EXPECT(dd7->CreateSurface(&sharedDesc, &sharedSurf, nullptr) == kDD_OK);
+    if (!sharedSurf) {
+        dd7->Release();
+        return;
+    }
+
+    std::atomic<bool> stopReaders{false};
+    std::atomic<int> mtErrors{0};
+    std::atomic<int> enumPasses{0};
+    std::atomic<int> sharedReads{0};
+
+    // Background loader threads (4 workers modeling CDXAStateApp::LoadThread).
+    constexpr int kLoaderThreads = 4;
+    constexpr int kIterationsPerWorker = 40;
+    std::vector<std::thread> loaders;
+    loaders.reserve(kLoaderThreads);
+
+    for (int t = 0; t < kLoaderThreads; ++t) {
+        loaders.emplace_back([dd7, sharedSurf, t, &mtErrors]() {
+            const PixelFormat fmts[4] = {
+                PixelFormat::R5G6B5,
+                PixelFormat::A1R5G5B5,
+                PixelFormat::A4R4G4B4,
+                PixelFormat::A8R8G8B8,
+            };
+
+            for (int i = 0; i < kIterationsPerWorker; ++i) {
+                const PixelFormat fmt = fmts[(t + i) & 3];
+
+                // Create a mipmapped texture chain (32x32 -> 1x1).
+                DDSURFACEDESC2 td{};
+                td.dwSize = sizeof(td);
+                td.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                td.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_MIPMAP | kDDSCAPS_COMPLEX;
+                td.ddsCaps.dwCaps2 = kDDSCAPS2_TEXTUREMANAGE;
+                td.dwWidth = 32;
+                td.dwHeight = 32;
+                td.ddpfPixelFormat = MakePixelFormat(fmt);
+
+                IDirectDrawSurface7* mip0 = nullptr;
+                if (dd7->CreateSurface(&td, &mip0, nullptr) != kDD_OK || !mip0) {
+                    mtErrors.fetch_add(1);
+                    continue;
+                }
+
+                // Walk mip chain and fill every level via Lock/Unlock.
+                IDirectDrawSurface7* cur = mip0;
+                cur->AddRef();
+                DDSCAPS2 mipCaps{};
+                mipCaps.dwCaps = 0x00401000u;
+                while (cur) {
+                    DDSURFACEDESC2 ld{};
+                    ld.dwSize = sizeof(ld);
+                    if (cur->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) != kDD_OK) {
+                        mtErrors.fetch_add(1);
+                    } else {
+                        std::memset(ld.lpSurface, static_cast<int>((t * 37 + i) & 0xFF), static_cast<size_t>(ld.lPitch) * ld.dwHeight);
+                        if (cur->Unlock(nullptr) != kDD_OK) {
+                            mtErrors.fetch_add(1);
+                        }
+                    }
+
+                    IDirectDrawSurface7* next = nullptr;
+                    const HRESULT hr = cur->GetAttachedSurface(&mipCaps, &next);
+                    cur->Release();
+                    cur = (hr == kDD_OK) ? next : nullptr;
+                }
+
+                // Set colorkey on root texture.
+                DDCOLORKEY ck{0u, 0u};
+                if (mip0->SetColorKey(kDDCKEY_SRCBLT, &ck) != kDD_OK) {
+                    mtErrors.fetch_add(1);
+                }
+
+                // Create an offscreen target, format-convert Blt from mip0, attach/detach a Z-buffer.
+                DDSURFACEDESC2 dstDesc{};
+                dstDesc.dwSize = sizeof(dstDesc);
+                dstDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                dstDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN;
+                dstDesc.dwWidth = 16;
+                dstDesc.dwHeight = 16;
+                dstDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+
+                IDirectDrawSurface7* dst = nullptr;
+                if (dd7->CreateSurface(&dstDesc, &dst, nullptr) == kDD_OK && dst) {
+                    if (dst->Blt(nullptr, mip0, nullptr, kDDBLT_WAIT | kDDBLT_KEYSRC, nullptr) != kDD_OK) {
+                        mtErrors.fetch_add(1);
+                    }
+
+                    DDSURFACEDESC2 zd{};
+                    zd.dwSize = sizeof(zd);
+                    zd.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                    zd.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER;
+                    zd.dwWidth = 16;
+                    zd.dwHeight = 16;
+                    zd.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z16);
+
+                    IDirectDrawSurface7* z = nullptr;
+                    if (dd7->CreateSurface(&zd, &z, nullptr) == kDD_OK && z) {
+                        if (dst->AddAttachedSurface(z) != kDD_OK ||
+                            dst->DeleteAttachedSurface(0, z) != kDD_OK) {
+                            mtErrors.fetch_add(1);
+                        }
+                        z->Release();
+                    }
+                    dst->Release();
+                } else {
+                    mtErrors.fetch_add(1);
+                }
+
+                // Concurrently update the shared surface with a uniform color tag under Lock(WAIT).
+                if (t == 0) {
+                    DDSURFACEDESC2 sld{};
+                    sld.dwSize = sizeof(sld);
+                    if (sharedSurf->Lock(nullptr, &sld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK) {
+                        const uint32_t tagColor = 0xFF000000u |
+                            (static_cast<uint32_t>((i * 5 + 10) & 0xFF) << 16) |
+                            (static_cast<uint32_t>((i * 7 + 20) & 0xFF) << 8) |
+                            static_cast<uint32_t>((i * 11 + 30) & 0xFF);
+                        for (DWORD y = 0; y < sld.dwHeight; ++y) {
+                            auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(sld.lpSurface) + y * sld.lPitch);
+                            for (DWORD x = 0; x < sld.dwWidth; ++x) {
+                                row[x] = tagColor;
+                            }
+                        }
+                        if (sharedSurf->Unlock(nullptr) != kDD_OK) {
+                            mtErrors.fetch_add(1);
+                        }
+                    } else {
+                        mtErrors.fetch_add(1);
+                    }
+                }
+
+                mip0->Release();
+            }
+        });
+    }
+
+    // Concurrent reader/render thread enumerating live surfaces and snapshotting RGBA8 textures.
+    std::thread reader([dd7, sharedSurf, &stopReaders, &mtErrors, &enumPasses, &sharedReads]() {
+        Dx7Surface* sharedImpl = Dx7Surface::FromInterface(sharedSurf);
+        std::vector<uint8_t> rgba;
+        while (!stopReaders.load(std::memory_order_acquire)) {
+            struct ReaderCtx {
+                std::vector<uint8_t>* rgbaBuf;
+                std::atomic<int>* errors;
+            } rctx{&rgba, &mtErrors};
+
+            auto cb = [](IDirectDrawSurface7* s, DDSURFACEDESC2*, LPVOID raw) -> HRESULT {
+                auto* c = static_cast<ReaderCtx*>(raw);
+                Dx7Surface* impl = Dx7Surface::FromInterface(s);
+                if (impl && !IsDepthFormat(impl->GetPixelFormatEnum())) {
+                    uint32_t w = 0, h = 0;
+                    uint64_t gen = 0;
+                    if (!impl->CopyPixelsAsRgba8(*c->rgbaBuf, w, h, gen) || w == 0 || h == 0) {
+                        c->errors->fetch_add(1);
+                    }
+                }
+                s->Release();
+                return static_cast<HRESULT>(kDDENUMRET_OK);
+            };
+
+            if (dd7->EnumSurfaces(kDDENUMSURFACES_DOESEXIST | kDDENUMSURFACES_ALL, nullptr, &rctx, cb) != kDD_OK) {
+                mtErrors.fetch_add(1);
+            }
+            enumPasses.fetch_add(1);
+
+            // Verify no torn pixels on sharedSurf during concurrent Lock/Unlock writes.
+            uint32_t sw = 0, sh = 0;
+            uint64_t sgen = 0;
+            if (sharedImpl->CopyPixelsAsRgba8(rgba, sw, sh, sgen) && sw == 32u && sh == 32u) {
+                const uint8_t r0 = rgba[0], g0 = rgba[1], b0 = rgba[2], a0 = rgba[3];
+                for (size_t px = 4; px < rgba.size(); px += 4) {
+                    if (rgba[px] != r0 || rgba[px + 1] != g0 || rgba[px + 2] != b0 || rgba[px + 3] != a0) {
+                        mtErrors.fetch_add(1);
+                        break;
+                    }
+                }
+                sharedReads.fetch_add(1);
+            } else {
+                mtErrors.fetch_add(1);
+            }
+        }
+    });
+
+    for (auto& th : loaders) {
+        th.join();
+    }
+    stopReaders.store(true, std::memory_order_release);
+    reader.join();
+
+    EXPECT(mtErrors.load() == 0);
+    EXPECT(enumPasses.load() >= 1);
+    EXPECT(sharedReads.load() >= 1);
+
+    sharedSurf->Release();
+    dd7->Release();
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+}
+
 } // namespace
 
 int main() {
@@ -857,6 +2069,13 @@ int main() {
     TestDirectDraw7Methods();
     TestDx7ConfigAndLogging();
     TestDdrawDllExports();
+    TestPixelFormatsAndColorKey();
+    TestSurfaceBlt();
+    TestSurfaceLifecycleAndMetadata();
+    TestMipmapsFlipAndZBuffer();
+    TestLegacySurfaceAndBinkCompat();
+    TestSurfaceGdiDc();
+    TestMultithreadedLoadThreadStress();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
