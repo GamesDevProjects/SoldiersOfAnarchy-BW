@@ -698,14 +698,16 @@ struct VSIn
 
 struct VSOut
 {
-    float4 pos         : SV_Position;
-    float3 worldPos    : TEXCOORD0;
-    float3 worldNormal : TEXCOORD1;
-    float4 diffuse     : COLOR0;
-    float4 specular    : COLOR1;
-    float2 uv0         : TEXCOORD2;
-    float2 uv1         : TEXCOORD3;
-    float3 fogData     : TEXCOORD4; // x = vertex fog factor [0..1], y = fog distance, z = abs(viewZ)
+    float4 pos          : SV_Position;
+    float3 worldPos     : TEXCOORD0;
+    float3 worldNormal  : TEXCOORD1;
+    float4 diffuse      : COLOR0;
+    float4 specular     : COLOR1;
+    float2 uv0          : TEXCOORD2;
+    float2 uv1          : TEXCOORD3;
+    float3 fogData      : TEXCOORD4; // x = vertex fog factor [0..1], y = fog distance, z = abs(viewZ)
+    float4 ambientLight : TEXCOORD5; // rgb = ambient + emissive + non-sun point/spot lighting, w = 1 if HW lit else 0
+    float3 directLight  : TEXCOORD6; // rgb = direct directional sun diffuse lighting
 };
 
 struct ShadowVSOut
@@ -782,6 +784,8 @@ VSOut FfpVSMain(VSIn input)
         o.worldPos = input.worldPos;
         o.worldNormal = input.worldNormal;
         o.diffuse = input.diffuse;
+        o.ambientLight = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        o.directLight = float3(0.0f, 0.0f, 0.0f);
 
         float vtxFog = (fogEnable && hasSpecular) ? saturate(input.specular.a) : 1.0f;
         float tableDist = abs(input.pos.w);
@@ -813,7 +817,8 @@ VSOut FfpVSMain(VSIn input)
         float4 matEmis = SelectMaterialColor(emisSrc, gMatEmissive, input.diffuse, input.specular, allowVtxDiff, allowVtxSpec);
 
         float3 lightN = normNormals ? unitWorldNormal : rawWorldNormal;
-        float3 accum = matEmis.rgb + matAmb.rgb * gGlobalAmbient.rgb;
+        float3 ambientAccum = matEmis.rgb + matAmb.rgb * gGlobalAmbient.rgb;
+        float3 directSunAccum = float3(0.0f, 0.0f, 0.0f);
 
         const uint lightCount = min(gVsFlags.z, 8u);
         [loop]
@@ -824,7 +829,8 @@ VSOut FfpVSMain(VSIn input)
             {
                 float3 L = -gLights[i].direction.xyz;
                 float ndotl = hasNormal ? max(0.0f, dot(lightN, L)) : 0.0f;
-                accum += matAmb.rgb * gLights[i].ambient.rgb + matDiff.rgb * gLights[i].diffuse.rgb * ndotl;
+                ambientAccum += matAmb.rgb * gLights[i].ambient.rgb;
+                directSunAccum += matDiff.rgb * gLights[i].diffuse.rgb * ndotl;
             }
             else if (ltype == 1u || ltype == 2u) // D3DLIGHT_POINT / D3DLIGHT_SPOT
             {
@@ -852,16 +858,22 @@ VSOut FfpVSMain(VSIn input)
                         }
                     }
                     float ndotl = hasNormal ? max(0.0f, dot(lightN, L)) : 0.0f;
-                    accum += atten * (matAmb.rgb * gLights[i].ambient.rgb + matDiff.rgb * gLights[i].diffuse.rgb * ndotl);
+                    ambientAccum += atten * (matAmb.rgb * gLights[i].ambient.rgb + matDiff.rgb * gLights[i].diffuse.rgb * ndotl);
                 }
             }
         }
 
-        o.diffuse = float4(saturate(accum), saturate(matDiff.a));
+        float3 safeAmbient = max(ambientAccum, 0.0f);
+        float3 safeDirect = max(directSunAccum, 0.0f);
+        o.ambientLight = float4(safeAmbient, 1.0f);
+        o.directLight = safeDirect;
+        o.diffuse = float4(saturate(safeAmbient + safeDirect), saturate(matDiff.a));
     }
     else
     {
         o.diffuse = input.diffuse;
+        o.ambientLight = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        o.directLight = float3(0.0f, 0.0f, 0.0f);
     }
 
     float fogDist = rangeFog ? length(viewPos4.xyz) : abs(viewPos4.z);
@@ -1105,9 +1117,16 @@ float3 TerrainValueNoise2D(float2 p)
 }
 
 // World-space procedural terrain micro-detail (SoA Z-up ground plane: worldPos.xy, normal Z).
-// Preserves mean brightness (zero-mean multi-octave noise) and fades smoothly with camera distance.
+// Preserves mean brightness (zero-mean multi-octave noise), fades smoothly with camera distance,
+// and applies per-octave Nyquist attenuation from screen-space world XY derivatives to prevent
+// grazing-angle and camera-motion shimmering.
 float3 ApplyTerrainMicroDetail(float3 colorRgb, float3 worldPos, float3 worldNormal, bool hasNormal, float sunVis)
 {
+    // Compute world-space pixel footprint in uniform control flow before any per-pixel early return.
+    float2 dWorldDx = ddx(worldPos.xy);
+    float2 dWorldDy = ddy(worldPos.xy);
+    float footprint = max(length(dWorldDx), length(dWorldDy));
+
     float nLenSq = dot(worldNormal, worldNormal);
     bool validNormal = hasNormal && (nLenSq > 1.0e-6f);
     float3 unitNormal = validNormal ? (worldNormal * rsqrt(nLenSq)) : float3(0.0f, 0.0f, 1.0f);
@@ -1128,21 +1147,40 @@ float3 ApplyTerrainMicroDetail(float3 colorRgb, float3 worldPos, float3 worldNor
         return colorRgb;
     }
 
-    float2 p0 = worldPos.xy * gTerrainParams.z;
+    float baseFreq = gTerrainParams.z;
+    float nyq0 = 1.0f - smoothstep(0.15f, 0.65f, footprint * baseFreq);
+    float nyq1 = 1.0f - smoothstep(0.15f, 0.65f, footprint * (baseFreq * 2.13f));
+    float nyq2 = 1.0f - smoothstep(0.15f, 0.65f, footprint * (baseFreq * 4.51f));
+    if (nyq0 <= 1.0e-4f)
+    {
+        return colorRgb;
+    }
 
-    // 3 rotated octaves (exact 3-4-5 orthonormal rotations to avoid axis-aligned grid artifacts).
+    float2 p0 = worldPos.xy * baseFreq;
+
+    // 3 rotated octaves (exact 3-4-5 orthonormal rotations to avoid axis-aligned grid artifacts),
+    // each attenuated independently by its Nyquist footprint factor.
     float3 n0 = TerrainValueNoise2D(p0);
+    float detail = 0.55f * nyq0 * n0.x;
+    float2 grad = 0.55f * nyq0 * n0.yz;
 
-    float2 q1 = float2(0.8f * p0.x - 0.6f * p0.y, 0.6f * p0.x + 0.8f * p0.y) * 2.13f;
-    float3 n1 = TerrainValueNoise2D(q1);
-    float2 g1 = float2(0.8f * n1.y + 0.6f * n1.z, -0.6f * n1.y + 0.8f * n1.z);
+    if (nyq1 > 1.0e-4f)
+    {
+        float2 q1 = float2(0.8f * p0.x - 0.6f * p0.y, 0.6f * p0.x + 0.8f * p0.y) * 2.13f;
+        float3 n1 = TerrainValueNoise2D(q1);
+        float2 g1 = float2(0.8f * n1.y + 0.6f * n1.z, -0.6f * n1.y + 0.8f * n1.z);
+        detail += 0.30f * nyq1 * n1.x;
+        grad += 0.45f * nyq1 * g1;
+    }
 
-    float2 q2 = float2(0.6f * p0.x + 0.8f * p0.y, -0.8f * p0.x + 0.6f * p0.y) * 4.51f;
-    float3 n2 = TerrainValueNoise2D(q2);
-    float2 g2 = float2(0.6f * n2.y - 0.8f * n2.z, 0.8f * n2.y + 0.6f * n2.z);
-
-    float detail = 0.55f * n0.x + 0.30f * n1.x + 0.15f * n2.x;
-    float2 grad = 0.55f * n0.yz + 0.45f * g1 + 0.35f * g2;
+    if (nyq2 > 1.0e-4f)
+    {
+        float2 q2 = float2(0.6f * p0.x + 0.8f * p0.y, -0.8f * p0.x + 0.6f * p0.y) * 4.51f;
+        float3 n2 = TerrainValueNoise2D(q2);
+        float2 g2 = float2(0.6f * n2.y - 0.8f * n2.z, 0.8f * n2.y + 0.6f * n2.z);
+        detail += 0.15f * nyq2 * n2.x;
+        grad += 0.35f * nyq2 * g2;
+    }
 
     // Zero-mean micro-albedo contrast modulation preserving 2002 terrain luminance & palette.
     float albedoMod = 1.0f + detail * gTerrainParams.x * fade;
@@ -1253,8 +1291,27 @@ float4 FfpPSMain(VSOut i) : SV_Target
     if (csmActive && !isTransformed2D)
     {
         csmVis = ComputeCsmVisibility(i.worldPos, i.worldNormal, i.fogData.z);
-        float shadowFactor = lerp(1.0f - saturate(gShadowParams.x), 1.0f, csmVis);
-        current.rgb *= shadowFactor;
+        if (i.ambientLight.w > 0.5f)
+        {
+            // HW-lit geometry: modulate ONLY direct directional sun diffuse by shadow visibility
+            // (scaled by shadowStrength), keeping ambient + emissive + point/spot lighting intact.
+            float sunScale = lerp(1.0f - saturate(gShadowParams.x), 1.0f, csmVis);
+            float3 litTotal = saturate(i.ambientLight.rgb + i.directLight);
+            float3 shadowedTotal = saturate(i.ambientLight.rgb + i.directLight * sunScale);
+            float3 shadowRatio = float3(
+                (litTotal.r > 1.0e-4f) ? (shadowedTotal.r / litTotal.r) : 1.0f,
+                (litTotal.g > 1.0e-4f) ? (shadowedTotal.g / litTotal.g) : 1.0f,
+                (litTotal.b > 1.0e-4f) ? (shadowedTotal.b / litTotal.b) : 1.0f
+            );
+            current.rgb *= shadowRatio;
+        }
+        else
+        {
+            // Unlit vertices / terrain diffuse without HW lighting: ambient-floored shadow factor.
+            float minUnlitFactor = max(0.15f, 1.0f - saturate(gShadowParams.x));
+            float shadowFactor = lerp(minUnlitFactor, 1.0f, csmVis);
+            current.rgb *= shadowFactor;
+        }
     }
 
     // LOD-independent world-space procedural terrain micro-detail (3D terrain only, never 2D UI/HUD)

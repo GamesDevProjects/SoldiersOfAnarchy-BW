@@ -114,21 +114,26 @@ uint32_t TruncatePrimitiveCount(DWORD dptPrimitiveType, uint32_t count) noexcept
     return count;
 }
 
+inline constexpr DWORD kTerrainFvf0x252 = 0x252u;
+inline constexpr DWORD kTerrainDestFvf0x2C4 = 0x2C4u;
+
 // Classifies 3D terrain draws consistently on both Recorded (Mission CSM) and Immediate
-// (Bunker, Shadows=0, standalone) paths while strictly excluding RTT targets.
+// (Bunker, Shadows=0, standalone) paths while strictly excluding RTT targets and non-terrain
+// 3D props drawn during CLandscape::Render traversal.
 bool ClassifyTerrainDraw(
     const Dx7Surface* renderTarget,
     const Dx7Surface* mainBackbuffer,
     const FvfLayout& layout,
     DWORD fvf,
-    const FfpState& drawState,
     bool fromProcessVerticesLink
 ) noexcept {
-    return (renderTarget == mainBackbuffer) &&
-           !layout.isTransformed &&
-           ((fromProcessVerticesLink && fvf == 0x252u) ||
-            GetBridgePassTag() == dx7_bridge::PassTag::LandscapeTerrain ||
-            (fvf == 0x252u && drawState.stages[1].colorOp == kD3DTOP_MODULATE2X));
+    if (renderTarget != mainBackbuffer || layout.isTransformed) {
+        return false;
+    }
+    if (GetBridgePassTag() != dx7_bridge::PassTag::LandscapeTerrain) {
+        return false;
+    }
+    return (fvf == kTerrainFvf0x252) || fromProcessVerticesLink;
 }
 
 // Extracts world-space camera position from drawState.view and directional sun direction
@@ -1140,7 +1145,8 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                 (draw.isTerrainDraw ||
                  (draw.state.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE &&
                   draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u &&
-                  draw.state.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] == 0u));
+                  (draw.state.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] == 0u ||
+                   draw.state.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u)));
 
             float fallbackCamPos[3]{};
             float fallbackSunDir[3]{};
@@ -1311,7 +1317,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
             missionPassLatched_ = true;
         }
         const bool isTerrainDraw = ClassifyTerrainDraw(
-            renderTarget_, mainBackbuffer_, layout, fvf, drawState, fromProcessVerticesLink
+            renderTarget_, mainBackbuffer_, layout, fvf, fromProcessVerticesLink
         );
 
         const bool isTriangleTopology =
@@ -1324,7 +1330,8 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
             isTriangleTopology &&
             (drawState.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE) &&
             (drawState.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u) &&
-            (drawState.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] == 0u);
+            ((drawState.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] == 0u) ||
+             (drawState.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u));
 
         if (!layout.isTransformed) {
             CaptureMainSceneCamera(drawState, isTerrainDraw, isCasterCandidate);
@@ -1407,7 +1414,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     CsmTerrainConstants localCsmCb{};
     if (renderTarget_ == mainBackbuffer_) {
         const bool isTerrainDraw = ClassifyTerrainDraw(
-            renderTarget_, mainBackbuffer_, layout, fvf, drawState, fromProcessVerticesLink
+            renderTarget_, mainBackbuffer_, layout, fvf, fromProcessVerticesLink
         );
         const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
         float camPos[3]{};
@@ -1507,6 +1514,8 @@ HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(
                     if (byteOffset + byteSize <= vbSnapScratch_.size()) {
                         // Shallow POD copy of liveState_ (clear raw texture pointers so nothing
                         // mistakes this temporary copy for an owning COM container).
+                        // Preserves live textures, texture stage states, blend, alpha-test, depth,
+                        // and fog states set after ProcessVertices (e.g. via ApplyStateBlock).
                         FfpState drawState = liveState_;
                         for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
                             drawState.textures[s] = nullptr;
@@ -1516,7 +1525,24 @@ HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(
                         drawState.projection = pvLink.proj;
                         if ((pvLink.vertexOp & kD3DVOP_LIGHT) == 0u) {
                             drawState.renderStates[kD3DRENDERSTATE_LIGHTING] = FALSE;
+                        } else if (pvLink.hasLightingSnapshot) {
+                            drawState.renderStates[kD3DRENDERSTATE_LIGHTING] = pvLink.lightingEnable;
+                            drawState.renderStates[kD3DRENDERSTATE_NORMALIZENORMALS] = pvLink.normalizeNormals;
+                            drawState.renderStates[kD3DRENDERSTATE_COLORVERTEX] = pvLink.colorVertex;
+                            drawState.renderStates[kD3DRENDERSTATE_DIFFUSEMATERIALSOURCE] = pvLink.diffuseMaterialSource;
+                            drawState.renderStates[kD3DRENDERSTATE_AMBIENTMATERIALSOURCE] = pvLink.ambientMaterialSource;
+                            drawState.renderStates[kD3DRENDERSTATE_EMISSIVEMATERIALSOURCE] = pvLink.emissiveMaterialSource;
+                            drawState.renderStates[kD3DRENDERSTATE_SPECULARMATERIALSOURCE] = pvLink.specularMaterialSource;
+                            drawState.renderStates[kD3DRENDERSTATE_AMBIENT] = pvLink.ambient;
+                            drawState.material = pvLink.material;
+                            drawState.lightSetMask = pvLink.lightSetMask;
+                            drawState.lightEnabledMask = pvLink.lightEnabledMask;
+                            std::memcpy(drawState.lights, pvLink.lights, sizeof(drawState.lights));
                         }
+
+                        const bool isTerrainPvLink =
+                            (pvLink.srcVb->GetFvf() == kTerrainFvf0x252) &&
+                            (vb->GetFvf() == kTerrainDestFvf0x2C4);
 
                         ++processVerticesDraws_;
                         IDirectDrawSurface7* const drawTextures[kMaxTextureStages] = {
@@ -1532,7 +1558,7 @@ HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(
                             numVertices,
                             indices,
                             indexCount,
-                            /*fromProcessVerticesLink=*/true
+                            /*fromProcessVerticesLink=*/isTerrainPvLink
                         );
                     }
                 }

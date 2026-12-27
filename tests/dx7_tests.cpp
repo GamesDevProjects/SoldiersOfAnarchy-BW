@@ -7647,6 +7647,800 @@ void TestRetailSoaAbiBitChecksRenderThreadAndStateBlockRaii() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// S2-11 Audit Regressions: Ambient-Preserving CSM (P1-03), ProcessVertices
+// Lighting Snapshot (P1-04), Accurate Terrain & Alpha-Test+Blend Casters
+// (P1-06), and Per-Octave Nyquist Micro-Detail Attenuation (P1-07)
+// ---------------------------------------------------------------------------
+
+void TestS211AuditLightingCsmCastersAndNyquistDetail() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineDevs = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurfs = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineVbs = Dx7VertexBuffer::GetLiveVertexBufferCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    ResetBridgeState();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+    D3D11BackendOptions warpOpts{};
+    warpOpts.forceWarp = true;
+    warpOpts.debugLayer = false;
+    warpOpts.overrideVSync = true;
+    warpOpts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(warpOpts);
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd7->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    auto createSurface = [&](uint32_t w, uint32_t h, DWORD caps, PixelFormat fmt) -> IDirectDrawSurface7* {
+        DDSURFACEDESC2 sd{};
+        sd.dwSize = sizeof(sd);
+        sd.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        sd.ddsCaps.dwCaps = caps;
+        sd.dwWidth = w;
+        sd.dwHeight = h;
+        sd.ddpfPixelFormat = MakePixelFormat(fmt);
+        IDirectDrawSurface7* surf = nullptr;
+        EXPECT(dd7->CreateSurface(&sd, &surf, nullptr) == kDD_OK);
+        return surf;
+    };
+
+    auto fillSolidArgb = [](IDirectDrawSurface7* surf, uint32_t argb) {
+        DDSURFACEDESC2 ld{};
+        ld.dwSize = sizeof(ld);
+        EXPECT(surf->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+        for (DWORD y = 0u; y < ld.dwHeight; ++y) {
+            auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+            for (DWORD x = 0u; x < ld.dwWidth; ++x) {
+                row[x] = argb;
+            }
+        }
+        EXPECT(surf->Unlock(nullptr) == kDD_OK);
+    };
+
+    constexpr uint32_t kW = 128u;
+    constexpr uint32_t kH = 128u;
+
+    IDirectDrawSurface7* mainRt = createSurface(kW, kH, kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE, PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* mainZ = createSurface(kW, kH, kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY, PixelFormat::Z24);
+    if (mainRt && mainZ) {
+        EXPECT(mainRt->AddAttachedSurface(mainZ) == kDD_OK);
+    }
+
+    IDirect3DDevice7* dev = nullptr;
+    if (d3d && mainRt) {
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &dev) == kD3D_OK);
+    }
+
+    D3D11Backend* backend = ddImpl->GetD3D11Backend();
+    EXPECT(backend != nullptr && backend->AreShadowShadersReady() && backend->AreFfpShadersReady());
+
+    if (dev && backend && mainRt) {
+        struct RegionStats {
+            double mean = 0.0;
+            double stddev = 0.0;
+            uint8_t minVal = 255u;
+            uint8_t maxVal = 0u;
+        };
+
+        auto readSurfaceImage = [&](IDirectDrawSurface7* surf, std::vector<uint8_t>& outRgba, uint32_t& outW, uint32_t& outH) -> bool {
+            Dx7Surface* impl = Dx7Surface::FromInterface(surf);
+            if (!impl || !impl->GetGpuTexture()) return false;
+            return backend->ReadbackTexture2D(impl->GetGpuTexture(), 0u, outRgba, outW, outH);
+        };
+
+        auto readSurfacePx = [&](IDirectDrawSurface7* surf, uint32_t px, uint32_t py, uint8_t outRgba[4]) -> bool {
+            std::vector<uint8_t> rb;
+            uint32_t rw = 0u, rh = 0u;
+            if (!readSurfaceImage(surf, rb, rw, rh) || px >= rw || py >= rh) return false;
+            std::memcpy(outRgba, &rb[(py * rw + px) * 4u], 4u);
+            return true;
+        };
+
+        auto computeChannelStats = [](const std::vector<uint8_t>& rgba, uint32_t w, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ch) -> RegionStats {
+            RegionStats st{};
+            double sum = 0.0;
+            double sumSq = 0.0;
+            uint64_t count = 0u;
+            for (uint32_t y = y0; y < y1; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const uint8_t v = rgba[(y * w + x) * 4u + ch];
+                    st.minVal = std::min(st.minVal, v);
+                    st.maxVal = std::max(st.maxVal, v);
+                    sum += static_cast<double>(v);
+                    sumSq += static_cast<double>(v) * static_cast<double>(v);
+                    ++count;
+                }
+            }
+            if (count > 0u) {
+                st.mean = sum / static_cast<double>(count);
+                const double var = std::max(0.0, (sumSq / static_cast<double>(count)) - st.mean * st.mean);
+                st.stddev = std::sqrt(var);
+            }
+            return st;
+        };
+
+        struct TerrainV252 {
+            float x, y, z;
+            float nx, ny, nz;
+            DWORD diffuse;
+            float u0, v0;
+            float u1, v1;
+        };
+        static_assert(sizeof(TerrainV252) == 44, "0x252 stride");
+
+        struct MeshV112 {
+            float x, y, z;
+            float nx, ny, nz;
+            float u, v;
+        };
+        static_assert(sizeof(MeshV112) == 32, "0x112 stride");
+
+        const WORD quadIdx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+        const D3DMATRIX idMat = MakeIdentityD3DMatrix();
+        const D3DMATRIX camView = MakeLookAtLhForTest(0.0f, 20.0f, -16.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        const D3DMATRIX camProj = MakePerspectiveFovLhForTest(1.0471975f, 1.0f, 1.0f, 300.0f);
+        const D3DMATRIX camVP = MultiplyD3DMatrix(camView, camProj);
+
+        auto worldToMainPixel = [&](float wx, float wy, float wz, uint32_t& outX, uint32_t& outY) {
+            const float cx = wx * camVP.m[0][0] + wy * camVP.m[1][0] + wz * camVP.m[2][0] + camVP.m[3][0];
+            const float cy = wx * camVP.m[0][1] + wy * camVP.m[1][1] + wz * camVP.m[2][1] + camVP.m[3][1];
+            const float cw = wx * camVP.m[0][3] + wy * camVP.m[1][3] + wz * camVP.m[2][3] + camVP.m[3][3];
+            const float ndcX = cx / cw;
+            const float ndcY = cy / cw;
+            outX = static_cast<uint32_t>(std::clamp((ndcX * 0.5f + 0.5f) * static_cast<float>(kW), 0.0f, static_cast<float>(kW - 1u)));
+            outY = static_cast<uint32_t>(std::clamp((0.5f - ndcY * 0.5f) * static_cast<float>(kH), 0.0f, static_cast<float>(kH - 1u)));
+        };
+
+        // -------------------------------------------------------------------
+        // 1. P1-03: Ambient + Emissive Preserving CSM Shadows on Lit 3D Object
+        // -------------------------------------------------------------------
+        {
+            ShadowsConfig shadowCfg{};
+            shadowCfg.enabled = true;
+            shadowCfg.resolution = 1024u;
+            shadowCfg.cascade0Distance = 40.0f;
+            shadowCfg.cascade1Distance = 140.0f;
+            shadowCfg.softness = 1.0f;
+            shadowCfg.strength = 1.0f; // Full direct-sun shadow to prove ambient+emissive never crush to 0!
+            backend->SetShadowsConfigOverride(true, shadowCfg);
+
+            TerrainConfig noDetail{};
+            noDetail.microDetail = false;
+            backend->SetTerrainConfigOverride(true, noDetail);
+
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+
+            D3DLIGHT7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.85f, 0.85f, 0.85f, 1.0f};
+            sun.dcvAmbient = {0.10f, 0.10f, 0.10f, 1.0f};
+            sun.dvDirection = {0.70710678f, -0.70710678f, 0.0f}; // NdotL on +Y normal = 0.7071 -> direct = 0.601
+
+            D3DMATERIAL7 mat{};
+            mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.emissive = {0.15f, 0.05f, 0.0f, 0.0f};
+
+            // Receiver at y=0.5 spanning x in [0..6], z in [-2..2].
+            // Caster at x in [-3.5..-0.5], y=4.5 shadows receiver at x in [0.5..3.5], leaving x=5.0 lit.
+            const MeshV112 litReceiver[4] = {
+                {0.0f, 0.5f,  2.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+                {6.0f, 0.5f,  2.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+                {6.0f, 0.5f, -2.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+                {0.0f, 0.5f, -2.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+            };
+            const MeshV112 casterQuad[4] = {
+                {-3.5f, 4.5f,  2.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+                {-0.5f, 4.5f,  2.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+                {-0.5f, 4.5f, -2.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+                {-3.5f, 4.5f, -2.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+            };
+
+            auto renderLitShadowPair = [&](bool lightingOn) {
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, const_cast<D3DMATRIX*>(&idMat)) == kD3D_OK);
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_VIEW, const_cast<D3DMATRIX*>(&camView)) == kD3D_OK);
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, const_cast<D3DMATRIX*>(&camProj)) == kD3D_OK);
+                EXPECT(dev->SetMaterial(&mat) == kD3D_OK);
+                EXPECT(dev->SetLight(0u, &sun) == kD3D_OK);
+                EXPECT(dev->LightEnable(0u, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, lightingOn ? TRUE : FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF333333u) == kD3D_OK); // ~0.20
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_NORMALIZENORMALS, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                EXPECT(dev->SetTexture(1u, nullptr) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+
+                EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(dev->BeginScene() == kD3D_OK);
+                EXPECT(dev->DrawIndexedPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<MeshV112*>(litReceiver), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+                EXPECT(dev->DrawIndexedPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<MeshV112*>(casterQuad), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+                EXPECT(dev->EndScene() == kD3D_OK);
+            };
+
+            uint32_t pxShadX = 0u, pxShadY = 0u;
+            uint32_t pxLitX = 0u, pxLitY = 0u;
+            worldToMainPixel(2.0f, 0.5f, 0.0f, pxShadX, pxShadY);
+            worldToMainPixel(5.0f, 0.5f, 0.0f, pxLitX, pxLitY);
+
+            // Strength = 1.0 on lit object: ambient+emissive = (0.2+0.1+0.15, 0.2+0.1+0.05, 0.2+0.1+0.0)
+            // = (0.45, 0.35, 0.30) -> (115, 89, 77) preserved verbatim while direct sun (0.601) is removed!
+            renderLitShadowPair(true);
+            uint8_t pxLitFull[4]{}, pxShadFull[4]{};
+            EXPECT(readSurfacePx(mainRt, pxLitX, pxLitY, pxLitFull));
+            EXPECT(readSurfacePx(mainRt, pxShadX, pxShadY, pxShadFull));
+            EXPECT(PixelNear(pxLitFull, 255u, 243u, 230u, 255u, 6u));
+            EXPECT(PixelNear(pxShadFull, 115u, 89u, 77u, 255u, 6u));
+            EXPECT(pxShadFull[0] > pxShadFull[1] && pxShadFull[1] > pxShadFull[2]); // Emissive tint preserved!
+
+            // Strength = 0.65 on lit object: direct sun scales by 0.35 -> (0.45+0.21, 0.35+0.21, 0.30+0.21) ~= (168, 143, 130).
+            shadowCfg.strength = 0.65f;
+            backend->SetShadowsConfigOverride(true, shadowCfg);
+            renderLitShadowPair(true);
+            uint8_t pxShadPartial[4]{};
+            EXPECT(readSurfacePx(mainRt, pxShadX, pxShadY, pxShadPartial));
+            EXPECT(PixelNear(pxShadPartial, 168u, 143u, 130u, 255u, 8u));
+            EXPECT(pxShadPartial[0] > pxShadFull[0] + 30u);
+            EXPECT(pxShadPartial[0] < pxLitFull[0] - 50u);
+
+            // Unlit receiver at Strength = 1.0 must respect the unlit ambient floor (>= 0.15 * 255 = 38), never black!
+            shadowCfg.strength = 1.0f;
+            backend->SetShadowsConfigOverride(true, shadowCfg);
+            renderLitShadowPair(false);
+            uint8_t pxUnlitShad[4]{}, pxUnlitLit[4]{};
+            EXPECT(readSurfacePx(mainRt, pxLitX, pxLitY, pxUnlitLit));
+            EXPECT(readSurfacePx(mainRt, pxShadX, pxShadY, pxUnlitShad));
+            EXPECT(pxUnlitLit[0] >= 250u);
+            EXPECT(pxUnlitShad[0] >= 35u && pxUnlitShad[0] <= 45u);
+        }
+
+        // -------------------------------------------------------------------
+        // 2. P1-04: ProcessVertices Lighting Snapshot Invariance Across ApplyStateBlock
+        // -------------------------------------------------------------------
+        {
+            ShadowsConfig shadowOff{};
+            shadowOff.enabled = false;
+            backend->SetShadowsConfigOverride(true, shadowOff);
+            TerrainConfig noDetail{};
+            noDetail.microDetail = false;
+            backend->SetTerrainConfigOverride(true, noDetail);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+
+            D3DVERTEXBUFFERDESC srcDesc{sizeof(D3DVERTEXBUFFERDESC), 0u, 0x252u, 4u};
+            D3DVERTEXBUFFERDESC dstDesc{sizeof(D3DVERTEXBUFFERDESC), kD3DVBCAPS_SYSTEMMEMORY, 0x2C4u, 4u};
+            IDirect3DVertexBuffer7* srcVb = nullptr;
+            IDirect3DVertexBuffer7* dstVb = nullptr;
+            EXPECT(d3d->CreateVertexBuffer(&srcDesc, &srcVb, 0u) == kD3D_OK);
+            EXPECT(d3d->CreateVertexBuffer(&dstDesc, &dstVb, 0u) == kD3D_OK);
+
+            IDirectDrawSurface7* baseOpaqueTex = createSurface(8u, 8u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+            IDirectDrawSurface7* baseHalfAlphaTex = createSurface(8u, 8u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+
+            if (srcVb && dstVb && baseOpaqueTex && baseHalfAlphaTex) {
+                fillSolidArgb(baseOpaqueTex, 0xFFC8C8C8u);    // RGB=200, A=255
+                fillSolidArgb(baseHalfAlphaTex, 0x80C8C8C8u); // RGB=200, A=128 (~0.502)
+
+                void* rawSrc = nullptr;
+                EXPECT(srcVb->Lock(kDDLOCK_WAIT | kDDLOCK_WRITEONLY, &rawSrc, nullptr) == kD3D_OK);
+                auto* sv = static_cast<TerrainV252*>(rawSrc);
+                sv[0] = {-1.0f,  1.0f, 0.5f, 0.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f, 0.0f, 0.0f};
+                sv[1] = { 1.0f,  1.0f, 0.5f, 0.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f, 1.0f, 0.0f};
+                sv[2] = { 1.0f, -1.0f, 0.5f, 0.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f, 1.0f, 1.0f};
+                sv[3] = {-1.0f, -1.0f, 0.5f, 0.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f, 0.0f, 1.0f};
+                EXPECT(srcVb->Unlock() == kD3D_OK);
+
+                // Record two state blocks simulating soa.exe 0x66C0CA between ProcessVertices (0x66C0A5)
+                // and DrawIndexedPrimitiveVB (0x66C165): both turn LIGHTING OFF and corrupt Light 0 + AMBIENT,
+                // while setting texture & blend states that MUST remain active after ApplyStateBlock.
+                D3DLIGHT7 bogusBlueLight{};
+                bogusBlueLight.dltType = kD3DLIGHT_DIRECTIONAL;
+                bogusBlueLight.dcvDiffuse = {0.0f, 0.0f, 1.0f, 1.0f};
+                bogusBlueLight.dvDirection = {0.0f, -1.0f, 0.0f};
+
+                DWORD sbOpaque = 0u;
+                EXPECT(dev->BeginStateBlock() == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0x00000000u) == kD3D_OK);
+                EXPECT(dev->SetLight(0u, &bogusBlueLight) == kD3D_OK);
+                EXPECT(dev->LightEnable(0u, FALSE) == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, baseOpaqueTex) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG2, kD3DTA_DIFFUSE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_ALPHAOP, kD3DTOP_SELECTARG1) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_ALPHAARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->EndStateBlock(&sbOpaque) == kD3D_OK);
+
+                DWORD sbBlended = 0u;
+                EXPECT(dev->BeginStateBlock() == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0x00000000u) == kD3D_OK);
+                EXPECT(dev->SetLight(0u, &bogusBlueLight) == kD3D_OK);
+                EXPECT(dev->LightEnable(0u, FALSE) == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, baseHalfAlphaTex) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG2, kD3DTA_DIFFUSE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_ALPHAOP, kD3DTOP_SELECTARG1) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_ALPHAARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_SRCBLEND, kD3DBLEND_SRCALPHA) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_DESTBLEND, kD3DBLEND_INVSRCALPHA) == kD3D_OK);
+                EXPECT(dev->EndStateBlock(&sbBlended) == kD3D_OK);
+
+                // Configure genuine terrain lighting at ProcessVertices time.
+                D3DMATERIAL7 whiteMat{};
+                whiteMat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                whiteMat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+
+                D3DLIGHT7 warmSun{};
+                warmSun.dltType = kD3DLIGHT_DIRECTIONAL;
+                warmSun.dcvDiffuse = {0.8f, 0.4f, 0.2f, 1.0f};
+                warmSun.dvDirection = {0.0f, -1.0f, 0.0f}; // NdotL = 1.0
+
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, const_cast<D3DMATRIX*>(&idMat)) == kD3D_OK);
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_VIEW, const_cast<D3DMATRIX*>(&idMat)) == kD3D_OK);
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, const_cast<D3DMATRIX*>(&idMat)) == kD3D_OK);
+                EXPECT(dev->SetMaterial(&whiteMat) == kD3D_OK);
+                EXPECT(dev->SetLight(0u, &warmSun) == kD3D_OK);
+                EXPECT(dev->LightEnable(0u, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_NORMALIZENORMALS, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF333333u) == kD3D_OK); // ~0.2
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_FALSE) == kD3D_OK);
+
+                EXPECT(dstVb->ProcessVertices(
+                    kD3DVOP_TRANSFORM | kD3DVOP_LIGHT | kD3DVOP_CLIP, 0u, 4u, srcVb, 0u, dev, 0u
+                ) == kD3D_OK);
+
+                // Verify ProcessVerticesLink recorded the lighting snapshot accurately.
+                ProcessVerticesLink link{};
+                EXPECT(Dx7VertexBuffer::FromInterface(dstVb)->AcquireProcessVerticesLink(link));
+                EXPECT(link.hasLightingSnapshot);
+                EXPECT(link.lightingEnable == TRUE);
+                EXPECT(link.normalizeNormals == TRUE);
+                EXPECT(link.ambient == 0xFF333333u);
+                EXPECT((link.lightSetMask & 1u) != 0u && (link.lightEnabledMask & 1u) != 0u);
+                EXPECT(std::fabs(link.lights[0].dcvDiffuse.r - 0.8f) < 1e-5f);
+                if (link.srcVb) link.srcVb->Release();
+
+                // Apply sbOpaque (clobbers LIGHTING=FALSE, AMBIENT=0, disables Light 0) before draw!
+                EXPECT(dev->ApplyStateBlock(sbOpaque) == kD3D_OK);
+                EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(dev->BeginScene() == kD3D_OK);
+                EXPECT(dev->DrawIndexedPrimitiveVB(
+                    kD3DPT_TRIANGLELIST, dstVb, 0u, 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+                EXPECT(dev->EndScene() == kD3D_OK);
+
+                // Expected lit color: base(200) * (0.2 + 0.8, 0.2 + 0.4, 0.2 + 0.2) = (200, 120, 80).
+                uint8_t pxPvOpaque[4]{};
+                EXPECT(readSurfacePx(mainRt, 64u, 64u, pxPvOpaque));
+                EXPECT(PixelNear(pxPvOpaque, 200u, 120u, 80u, 255u, 5u));
+
+                // Apply sbBlended (also clobbers LIGHTING=FALSE, binds half-alpha texture + alpha blend):
+                // Must preserve restored lighting AND live texture/blend states from ApplyStateBlock!
+                EXPECT(dev->ApplyStateBlock(sbBlended) == kD3D_OK);
+                EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF0000C8u, 1.0f, 0u) == kD3D_OK); // BG=(0,0,200)
+                EXPECT(dev->BeginScene() == kD3D_OK);
+                EXPECT(dev->DrawIndexedPrimitiveVB(
+                    kD3DPT_TRIANGLELIST, dstVb, 0u, 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+                EXPECT(dev->EndScene() == kD3D_OK);
+
+                // Expected blended color: 0.502*(200,120,80) + 0.498*(0,0,200) ~= (100, 60, 140),
+                // alpha = 0.502*0.502 + 0.498*1.0 ~= 0.750 -> 191.
+                uint8_t pxPvBlended[4]{};
+                EXPECT(readSurfacePx(mainRt, 64u, 64u, pxPvBlended));
+                EXPECT(PixelNear(pxPvBlended, 100u, 60u, 140u, 191u, 6u));
+
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                EXPECT(dev->DeleteStateBlock(sbBlended) == kD3D_OK);
+                EXPECT(dev->DeleteStateBlock(sbOpaque) == kD3D_OK);
+            }
+
+            if (baseHalfAlphaTex) baseHalfAlphaTex->Release();
+            if (baseOpaqueTex) baseOpaqueTex->Release();
+            if (dstVb) dstVb->Release();
+            if (srcVb) srcVb->Release();
+        }
+
+        // -------------------------------------------------------------------
+        // 3. P1-06: Strict Terrain Classification under LandscapeTerrain &
+        //    Alpha-Test + Alpha-Blend Foliage Casters vs Non-Z-Writing / Pure Blend Exclusions
+        // -------------------------------------------------------------------
+        {
+            ShadowsConfig shadowCfg{};
+            shadowCfg.enabled = true;
+            shadowCfg.resolution = 1024u;
+            shadowCfg.cascade0Distance = 40.0f;
+            shadowCfg.cascade1Distance = 140.0f;
+            shadowCfg.softness = 1.0f;
+            shadowCfg.strength = 0.65f;
+            backend->SetShadowsConfigOverride(true, shadowCfg);
+
+            TerrainConfig detailOn{};
+            detailOn.microDetail = true;
+            detailOn.microDetailStrength = 0.25f;
+            detailOn.microNormalStrength = 0.0f;
+            detailOn.microDetailScale = 1.6f;
+            detailOn.microDetailFadeStart = 100.0f;
+            detailOn.microDetailFadeEnd = 150.0f;
+            backend->SetTerrainConfigOverride(true, detailOn);
+
+            IDirectDrawSurface7* terrainBaseTex = createSurface(8u, 8u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+            IDirectDrawSurface7* stockBlobTex = createSurface(8u, 8u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+            IDirectDrawSurface7* propGrayTex = createSurface(8u, 8u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+            IDirectDrawSurface7* foliageTex = createSurface(16u, 16u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+
+            D3DVERTEXBUFFERDESC srcDesc{sizeof(D3DVERTEXBUFFERDESC), 0u, 0x252u, 4u};
+            D3DVERTEXBUFFERDESC dstDesc{sizeof(D3DVERTEXBUFFERDESC), kD3DVBCAPS_SYSTEMMEMORY, 0x2C4u, 4u};
+            IDirect3DVertexBuffer7* terrainSrcVb = nullptr;
+            IDirect3DVertexBuffer7* terrainDstVb = nullptr;
+            EXPECT(d3d->CreateVertexBuffer(&srcDesc, &terrainSrcVb, 0u) == kD3D_OK);
+            EXPECT(d3d->CreateVertexBuffer(&dstDesc, &terrainDstVb, 0u) == kD3D_OK);
+
+            if (terrainBaseTex && stockBlobTex && propGrayTex && foliageTex && terrainSrcVb && terrainDstVb) {
+                fillSolidArgb(terrainBaseTex, 0xFFF0F0F0u);
+                fillSolidArgb(stockBlobTex, 0xFF202020u);
+                fillSolidArgb(propGrayTex, 0xFFA0A0A0u);
+                {
+                    DDSURFACEDESC2 ld{};
+                    ld.dwSize = sizeof(ld);
+                    EXPECT(foliageTex->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+                    for (DWORD y = 0u; y < ld.dwHeight; ++y) {
+                        auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+                        // Top half opaque green (A=255), bottom half transparent (A=0).
+                        const uint32_t color = (y < ld.dwHeight / 2u) ? 0xFF20A020u : 0x0020A020u;
+                        for (DWORD x = 0u; x < ld.dwWidth; ++x) {
+                            row[x] = color;
+                        }
+                    }
+                    EXPECT(foliageTex->Unlock(nullptr) == kDD_OK);
+                }
+
+                void* pSrc = nullptr;
+                EXPECT(terrainSrcVb->Lock(kDDLOCK_WAIT | kDDLOCK_WRITEONLY, &pSrc, nullptr) == kD3D_OK);
+                auto* tv = static_cast<TerrainV252*>(pSrc);
+                tv[0] = {-14.0f, 0.0f,  14.0f, 0.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f, 0.0f, 0.0f};
+                tv[1] = { 14.0f, 0.0f,  14.0f, 0.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f, 1.0f, 0.0f};
+                tv[2] = { 14.0f, 0.0f, -14.0f, 0.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f, 1.0f, 1.0f};
+                tv[3] = {-14.0f, 0.0f, -14.0f, 0.0f, 1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f, 0.0f, 1.0f};
+                EXPECT(terrainSrcVb->Unlock() == kD3D_OK);
+
+                D3DLIGHT7 sun{};
+                sun.dltType = kD3DLIGHT_DIRECTIONAL;
+                sun.dcvDiffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                sun.dcvAmbient = {0.2f, 0.2f, 0.2f, 1.0f};
+                sun.dvDirection = {0.70710678f, -0.70710678f, 0.0f};
+
+                auto setupMissionCamAndSun = [&]() {
+                    EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, const_cast<D3DMATRIX*>(&idMat)) == kD3D_OK);
+                    EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_VIEW, const_cast<D3DMATRIX*>(&camView)) == kD3D_OK);
+                    EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, const_cast<D3DMATRIX*>(&camProj)) == kD3D_OK);
+                    EXPECT(dev->SetLight(0u, &sun) == kD3D_OK);
+                    EXPECT(dev->LightEnable(0u, TRUE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE) == kD3D_OK);
+                };
+
+                auto drawTerrainPv = [&]() {
+                    EXPECT(terrainDstVb->ProcessVertices(kD3DVOP_TRANSFORM, 0u, 4u, terrainSrcVb, 0u, dev, 0u) == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, terrainBaseTex) == kD3D_OK);
+                    EXPECT(dev->SetTexture(1u, stockBlobTex) == kD3D_OK);
+                    EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_SELECTARG1) == kD3D_OK);
+                    EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                    EXPECT(dev->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_MODULATE2X) == kD3D_OK);
+                    EXPECT(dev->SetTextureStageState(1u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                    EXPECT(dev->SetTextureStageState(1u, kD3DTSS_COLORARG2, kD3DTA_CURRENT) == kD3D_OK);
+                    EXPECT(dev->DrawIndexedPrimitiveVB(
+                        kD3DPT_TRIANGLELIST, terrainDstVb, 0u, 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                    EXPECT(dev->SetTexture(1u, nullptr) == kD3D_OK);
+                    EXPECT(dev->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+                };
+
+                // 3A: Non-terrain 0x112 prop drawn WHILE PassTag::LandscapeTerrain is active
+                // MUST cast shadow onto terrain (not misclassified as terrain!).
+                const MeshV112 propUnderLandscape[4] = {
+                    {-4.0f, 4.0f,  2.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+                    {-1.0f, 4.0f,  2.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+                    {-1.0f, 4.0f, -2.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+                    {-4.0f, 4.0f, -2.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+                };
+
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                setupMissionCamAndSun();
+                EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(dev->BeginScene() == kD3D_OK);
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+                drawTerrainPv();
+                // Keep PassTag::LandscapeTerrain active while drawing 0x112 prop!
+                EXPECT(dev->SetTexture(0u, propGrayTex) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_SELECTARG1) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                EXPECT(dev->DrawIndexedPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<MeshV112*>(propUnderLandscape), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+                EXPECT(dev->EndScene() == kD3D_OK);
+
+                uint32_t pxShadX = 0u, pxShadY = 0u, pxLitX = 0u, pxLitY = 0u;
+                worldToMainPixel(1.5f, 0.0f, 0.0f, pxShadX, pxShadY);
+                worldToMainPixel(6.0f, 0.0f, 0.0f, pxLitX, pxLitY);
+                uint8_t pxShadProp[4]{}, pxLitProp[4]{};
+                EXPECT(readSurfacePx(mainRt, pxShadX, pxShadY, pxShadProp));
+                EXPECT(readSurfacePx(mainRt, pxLitX, pxLitY, pxLitProp));
+                EXPECT(pxLitProp[0] >= 220u);
+                EXPECT(pxShadProp[0] >= 55u && pxShadProp[0] <= 125u);
+
+                // Also verify a Z-up 0x112 prop under PassTag::LandscapeTerrain does NOT receive terrain micro-detail!
+                {
+                    const D3DMATRIX zUpView = MakeLookAtLhForTest(0.0f, 0.0f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+                    const MeshV112 zUpProp[4] = {
+                        {-60.0f,  60.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+                        { 60.0f,  60.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+                        { 60.0f, -60.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+                        {-60.0f, -60.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+                    };
+                    ShadowsConfig sOff{};
+                    sOff.enabled = false;
+                    backend->SetShadowsConfigOverride(true, sOff);
+                    SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+                    EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_VIEW, const_cast<D3DMATRIX*>(&zUpView)) == kD3D_OK);
+                    EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                    EXPECT(dev->BeginScene() == kD3D_OK);
+                    SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+                    EXPECT(dev->SetTexture(0u, propGrayTex) == kD3D_OK);
+                    EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_SELECTARG1) == kD3D_OK);
+                    EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                    EXPECT(dev->DrawIndexedPrimitive(
+                        kD3DPT_TRIANGLELIST, 0x112u, const_cast<MeshV112*>(zUpProp), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                    SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+                    EXPECT(dev->EndScene() == kD3D_OK);
+
+                    std::vector<uint8_t> imgProp;
+                    uint32_t rw = 0u, rh = 0u;
+                    EXPECT(readSurfaceImage(mainRt, imgProp, rw, rh));
+                    const RegionStats stProp = computeChannelStats(imgProp, rw, 16u, 16u, 112u, 112u, 0u);
+                    EXPECT(stProp.stddev < 0.05);
+                    EXPECT(stProp.minVal == 160u && stProp.maxVal == 160u);
+                    backend->SetShadowsConfigOverride(true, shadowCfg);
+                }
+
+                // 3B & 3C: Alpha-tested foliage WITH ALPHABLENDENABLE=TRUE casts shadow on opaque half only;
+                // pure alpha-blended FX (ALPHABLENDENABLE=TRUE, ALPHATESTENABLE=FALSE) and non-Z-writing
+                // quads (ZWRITEENABLE=FALSE) are excluded from shadow casters!
+                const MeshV112 foliageBlendCaster[4] = {
+                    {-4.0f, 4.0f,  4.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+                    {-1.0f, 4.0f,  4.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+                    {-1.0f, 4.0f, -4.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+                    {-4.0f, 4.0f, -4.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+                };
+                const MeshV112 pureBlendFx[4] = {
+                    {-9.0f, 4.0f,  4.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+                    {-6.0f, 4.0f,  4.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+                    {-6.0f, 4.0f,  0.5f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+                    {-9.0f, 4.0f,  0.5f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+                };
+                const MeshV112 noZWriteAlphaTest[4] = {
+                    {-9.0f, 4.0f, -0.5f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+                    {-6.0f, 4.0f, -0.5f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+                    {-6.0f, 4.0f, -4.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+                    {-9.0f, 4.0f, -4.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+                };
+
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                setupMissionCamAndSun();
+                EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(dev->BeginScene() == kD3D_OK);
+
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+                drawTerrainPv();
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+
+                // Foliage caster with BOTH ALPHABLENDENABLE=TRUE and ALPHATESTENABLE=TRUE.
+                EXPECT(dev->SetTexture(0u, foliageTex) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_SELECTARG1) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_ALPHAOP, kD3DTOP_SELECTARG1) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_ALPHAARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_SRCBLEND, kD3DBLEND_SRCALPHA) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_DESTBLEND, kD3DBLEND_INVSRCALPHA) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHAFUNC, kD3DCMP_GREATER) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHAREF, 128u) == kD3D_OK);
+                EXPECT(dev->DrawIndexedPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<MeshV112*>(foliageBlendCaster), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+
+                // Pure alpha-blended FX (ALPHATESTENABLE=FALSE): excluded from casters!
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, propGrayTex) == kD3D_OK);
+                EXPECT(dev->DrawIndexedPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<MeshV112*>(pureBlendFx), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+
+                // Non-Z-writing alpha-tested quad (ZWRITEENABLE=FALSE): excluded from casters!
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->DrawIndexedPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<MeshV112*>(noZWriteAlphaTest), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                EXPECT(dev->EndScene() == kD3D_OK);
+
+                uint32_t pxFolOpX = 0u, pxFolOpY = 0u;
+                uint32_t pxFolTrX = 0u, pxFolTrY = 0u;
+                uint32_t pxFxX = 0u, pxFxY = 0u;
+                uint32_t pxNoZWX = 0u, pxNoZWY = 0u;
+                worldToMainPixel(1.5f, 0.0f,  2.0f, pxFolOpX, pxFolOpY);
+                worldToMainPixel(1.5f, 0.0f, -2.0f, pxFolTrX, pxFolTrY);
+                worldToMainPixel(-3.5f, 0.0f,  2.0f, pxFxX, pxFxY);
+                worldToMainPixel(-3.5f, 0.0f, -2.0f, pxNoZWX, pxNoZWY);
+
+                uint8_t pxFolOp[4]{}, pxFolTr[4]{}, pxFx[4]{}, pxNoZW[4]{};
+                EXPECT(readSurfacePx(mainRt, pxFolOpX, pxFolOpY, pxFolOp));
+                EXPECT(readSurfacePx(mainRt, pxFolTrX, pxFolTrY, pxFolTr));
+                EXPECT(readSurfacePx(mainRt, pxFxX, pxFxY, pxFx));
+                EXPECT(readSurfacePx(mainRt, pxNoZWX, pxNoZWY, pxNoZW));
+
+                EXPECT(pxFolOp[0] >= 55u && pxFolOp[0] <= 125u); // Alpha-test + blend opaque half casts shadow!
+                EXPECT(pxFolTr[0] >= 220u);                      // Alpha-discarded half stays lit!
+                EXPECT(pxFx[0] >= 210u);                         // Pure blended FX excluded from casters!
+                EXPECT(pxNoZW[0] >= 210u);                       // Non-Z-writing quad excluded from casters!
+            }
+
+            if (terrainDstVb) terrainDstVb->Release();
+            if (terrainSrcVb) terrainSrcVb->Release();
+            if (foliageTex) foliageTex->Release();
+            if (propGrayTex) propGrayTex->Release();
+            if (stockBlobTex) stockBlobTex->Release();
+            if (terrainBaseTex) terrainBaseTex->Release();
+        }
+
+        // -------------------------------------------------------------------
+        // 4. P1-07: Per-Octave Nyquist Micro-Detail Attenuation on Grazing / High-Footprint Terrain
+        // -------------------------------------------------------------------
+        {
+            ShadowsConfig shadowOff{};
+            shadowOff.enabled = false;
+            backend->SetShadowsConfigOverride(true, shadowOff);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+
+            // Set fadeStart/fadeEnd very far so distFade == 1.0 everywhere, isolating pure
+            // screen-derivative Nyquist attenuation from camera-distance fade.
+            TerrainConfig nyqCfg{};
+            nyqCfg.microDetail = true;
+            nyqCfg.microDetailStrength = 0.28f;
+            nyqCfg.microNormalStrength = 0.22f;
+            nyqCfg.microDetailScale = 1.6f;
+            nyqCfg.microDetailFadeStart = 200.0f;
+            nyqCfg.microDetailFadeEnd = 300.0f;
+            backend->SetTerrainConfigOverride(true, nyqCfg);
+
+            IDirectDrawSurface7* baseGrayTex = createSurface(8u, 8u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+            if (baseGrayTex) {
+                fillSolidArgb(baseGrayTex, 0xFFA0A0A0u); // 160 gray
+
+                D3DLIGHT7 zUpSun{};
+                zUpSun.dltType = kD3DLIGHT_DIRECTIONAL;
+                zUpSun.dcvDiffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                zUpSun.dvDirection = {0.60f, 0.30f, -0.7416198f};
+
+                const TerrainV252 wideGround[4] = {
+                    {-180.0f,  180.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f, 0.0f, 0.0f},
+                    { 180.0f,  180.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f, 1.0f, 0.0f},
+                    { 180.0f, -180.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f, 1.0f, 1.0f},
+                    {-180.0f, -180.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f, 0.0f, 1.0f},
+                };
+
+                auto renderGroundView = [&](const D3DMATRIX& viewMat, std::vector<uint8_t>& outImg, uint32_t& outW, uint32_t& outH) {
+                    EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, const_cast<D3DMATRIX*>(&idMat)) == kD3D_OK);
+                    EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_VIEW, const_cast<D3DMATRIX*>(&viewMat)) == kD3D_OK);
+                    EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, const_cast<D3DMATRIX*>(&camProj)) == kD3D_OK);
+                    EXPECT(dev->SetLight(0u, &zUpSun) == kD3D_OK);
+                    EXPECT(dev->LightEnable(0u, TRUE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE) == kD3D_OK);
+
+                    EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                    EXPECT(dev->BeginScene() == kD3D_OK);
+                    SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+                    EXPECT(dev->SetTexture(0u, baseGrayTex) == kD3D_OK);
+                    EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_SELECTARG1) == kD3D_OK);
+                    EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                    EXPECT(dev->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+                    EXPECT(dev->DrawIndexedPrimitive(
+                        kD3DPT_TRIANGLELIST, 0x252u, const_cast<TerrainV252*>(wideGround), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                    SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+                    EXPECT(dev->EndScene() == kD3D_OK);
+                    EXPECT(readSurfaceImage(mainRt, outImg, outW, outH));
+                };
+
+                std::vector<uint8_t> imgLowFp, imgMidFp, imgHighFp, imgGrazing;
+                uint32_t rw = 0u, rh = 0u;
+
+                // Low-footprint top-down (camZ=10 -> footprint ~= 0.090, footprint*freq0 ~= 0.144 -> nyq0 == 1.0).
+                renderGroundView(MakeLookAtLhForTest(0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f), imgLowFp, rw, rh);
+                const RegionStats stLowFp = computeChannelStats(imgLowFp, rw, 16u, 16u, 112u, 112u, 0u);
+                EXPECT(stLowFp.stddev >= 5.0);
+
+                // Mid-footprint top-down (camZ=30, distFade == 1.0, footprint ~= 0.271 -> nyq0 ~= 0.40, nyq1=nyq2=0).
+                renderGroundView(MakeLookAtLhForTest(0.0f, 0.0f, 30.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f), imgMidFp, rw, rh);
+                const RegionStats stMidFp = computeChannelStats(imgMidFp, rw, 32u, 32u, 96u, 96u, 0u);
+                EXPECT(stMidFp.stddev > 0.5 && stMidFp.stddev < stLowFp.stddev * 0.75);
+
+                // High-footprint top-down (camZ=80, distFade == 1.0, footprint ~= 0.722, footprint*freq0 ~= 1.155 > 0.65 -> all octaves 0).
+                renderGroundView(MakeLookAtLhForTest(0.0f, 0.0f, 80.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f), imgHighFp, rw, rh);
+                const RegionStats stHighFp = computeChannelStats(imgHighFp, rw, 32u, 32u, 96u, 96u, 0u);
+                EXPECT(stHighFp.stddev < 0.05);
+                EXPECT(stHighFp.minVal == 160u && stHighFp.maxVal == 160u);
+
+                // Grazing-angle view across flat terrain (all visible rows inside fadeStart=200 so distFade==1.0):
+                // Lower screen rows (near ground, small ddy(worldPos.xy)) stay detailed, while upper grazing rows
+                // (stretched ddy(worldPos.xy)) smoothly attenuate via Nyquist filter!
+                renderGroundView(MakeLookAtLhForTest(0.0f, -12.0f, 2.5f, 0.0f, 10.0f, 0.0f, 0.0f, 0.0f, 1.0f), imgGrazing, rw, rh);
+                const RegionStats stNearBand = computeChannelStats(imgGrazing, rw, 16u, 96u, 112u, 124u, 0u);
+                const RegionStats stGrazingBand = computeChannelStats(imgGrazing, rw, 16u, 60u, 112u, 72u, 0u);
+                EXPECT(stNearBand.stddev >= 4.0);
+                EXPECT(stGrazingBand.stddev < stNearBand.stddev * 0.5);
+            }
+
+            if (baseGrayTex) baseGrayTex->Release();
+        }
+    }
+
+    if (dev) EXPECT(dev->Release() == 0u);
+    if (mainZ) mainZ->Release();
+    if (mainRt) mainRt->Release();
+    if (d3d) d3d->Release();
+    dd7->Release();
+
+    ResetBridgeState();
+
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDevs);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurfs);
+    EXPECT(Dx7VertexBuffer::GetLiveVertexBufferCount() == baselineVbs);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -7854,6 +8648,7 @@ int main() {
     TestD3D11WarpCsmRecorderAndShadowPass();
     TestD3D11WarpTerrainMicroDetailAndFollowupF4();
     TestRetailSoaAbiBitChecksRenderThreadAndStateBlockRaii();
+    TestS211AuditLightingCsmCastersAndNyquistDetail();
     TestWindowsSdkDx7AbiCrossCheck();
 
     if (g_failures != 0) {

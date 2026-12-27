@@ -426,6 +426,7 @@ HRESULT STDMETHODCALLTYPE Dx7VertexBuffer::ProcessVertices(
     DWORD rsDiffuseSrc = kD3DMCS_COLOR1;
     DWORD rsAmbientSrc = kD3DMCS_MATERIAL;
     DWORD rsEmissiveSrc = kD3DMCS_MATERIAL;
+    DWORD rsSpecularSrc = kD3DMCS_COLOR2;
     DWORD rsFogEnable = FALSE;
     DWORD rsFogVertexMode = kD3DFOG_NONE;
     DWORD rsFogStartBits = 0x00000000u;
@@ -447,6 +448,7 @@ HRESULT STDMETHODCALLTYPE Dx7VertexBuffer::ProcessVertices(
     queryRs(kD3DRENDERSTATE_DIFFUSEMATERIALSOURCE, rsDiffuseSrc);
     queryRs(kD3DRENDERSTATE_AMBIENTMATERIALSOURCE, rsAmbientSrc);
     queryRs(kD3DRENDERSTATE_EMISSIVEMATERIALSOURCE, rsEmissiveSrc);
+    queryRs(kD3DRENDERSTATE_SPECULARMATERIALSOURCE, rsSpecularSrc);
     queryRs(kD3DRENDERSTATE_FOGENABLE, rsFogEnable);
     queryRs(kD3DRENDERSTATE_FOGVERTEXMODE, rsFogVertexMode);
     queryRs(kD3DRENDERSTATE_FOGSTART, rsFogStartBits);
@@ -483,19 +485,33 @@ HRESULT STDMETHODCALLTYPE Dx7VertexBuffer::ProcessVertices(
         float atten2 = 0.0f;
     };
 
+    uint8_t snapLightSetMask = 0u;
+    uint8_t snapLightEnabledMask = 0u;
+    D3DLIGHT7 snapLights[8]{};
+    if (doLightOp) {
+        for (DWORD i = 0; i < 8u; ++i) {
+            BOOL enabled = FALSE;
+            if (SUCCEEDED(lpD3DDevice->GetLightEnable(i, &enabled)) && enabled != FALSE) {
+                snapLightEnabledMask |= static_cast<uint8_t>(1u << i);
+            }
+            D3DLIGHT7 light{};
+            if (SUCCEEDED(lpD3DDevice->GetLight(i, &light))) {
+                snapLightSetMask |= static_cast<uint8_t>(1u << i);
+                snapLights[i] = light;
+            }
+        }
+    }
+
     std::vector<PreparedLight> activeLights;
     const bool applyLighting = doLightOp && (rsLighting != 0u);
     if (applyLighting && layout_.hasDiffuse) {
         activeLights.reserve(8);
         for (DWORD i = 0; i < 8u; ++i) {
-            BOOL enabled = FALSE;
-            if (FAILED(lpD3DDevice->GetLightEnable(i, &enabled)) || enabled == FALSE) {
+            const uint8_t bit = static_cast<uint8_t>(1u << i);
+            if ((snapLightEnabledMask & bit) == 0u || (snapLightSetMask & bit) == 0u) {
                 continue;
             }
-            D3DLIGHT7 light{};
-            if (FAILED(lpD3DDevice->GetLight(i, &light))) {
-                continue;
-            }
+            const D3DLIGHT7& light = snapLights[i];
             PreparedLight pl{};
             pl.type = light.dltType;
             pl.diffuse = light.dcvDiffuse;
@@ -713,6 +729,34 @@ HRESULT STDMETHODCALLTYPE Dx7VertexBuffer::ProcessVertices(
         pvLink_.view = view;
         pvLink_.proj = proj;
         pvLink_.vertexOp = dwVertexOp;
+        pvLink_.hasLightingSnapshot = doLightOp;
+        if (doLightOp) {
+            pvLink_.lightingEnable = rsLighting;
+            pvLink_.normalizeNormals = rsNormalizeNormals;
+            pvLink_.colorVertex = rsColorVertex;
+            pvLink_.diffuseMaterialSource = rsDiffuseSrc;
+            pvLink_.ambientMaterialSource = rsAmbientSrc;
+            pvLink_.emissiveMaterialSource = rsEmissiveSrc;
+            pvLink_.specularMaterialSource = rsSpecularSrc;
+            pvLink_.ambient = rsAmbient;
+            pvLink_.material = mat;
+            pvLink_.lightSetMask = snapLightSetMask;
+            pvLink_.lightEnabledMask = snapLightEnabledMask;
+            std::memcpy(pvLink_.lights, snapLights, sizeof(snapLights));
+        } else {
+            pvLink_.lightingEnable = FALSE;
+            pvLink_.normalizeNormals = FALSE;
+            pvLink_.colorVertex = TRUE;
+            pvLink_.diffuseMaterialSource = kD3DMCS_COLOR1;
+            pvLink_.ambientMaterialSource = kD3DMCS_MATERIAL;
+            pvLink_.emissiveMaterialSource = kD3DMCS_MATERIAL;
+            pvLink_.specularMaterialSource = kD3DMCS_COLOR2;
+            pvLink_.ambient = 0x00000000u;
+            pvLink_.material = D3DMATERIAL7{};
+            pvLink_.lightSetMask = 0u;
+            pvLink_.lightEnabledMask = 0u;
+            std::memset(pvLink_.lights, 0, sizeof(pvLink_.lights));
+        }
         hasPvLink_ = true;
 
         dirtyGen_.fetch_add(1, std::memory_order_release);

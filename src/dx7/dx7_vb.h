@@ -46,6 +46,22 @@ struct ProcessVerticesLink {
     D3DMATRIX view{};
     D3DMATRIX proj{};
     DWORD vertexOp = 0;
+
+    // Lighting-relevant device state snapshotted at ProcessVertices time when D3DVOP_LIGHT is set,
+    // so an intervening ApplyStateBlock before DrawIndexedPrimitiveVB never corrupts terrain lighting.
+    bool hasLightingSnapshot = false;
+    DWORD lightingEnable = FALSE;
+    DWORD normalizeNormals = FALSE;
+    DWORD colorVertex = TRUE;
+    DWORD diffuseMaterialSource = kD3DMCS_COLOR1;
+    DWORD ambientMaterialSource = kD3DMCS_MATERIAL;
+    DWORD emissiveMaterialSource = kD3DMCS_MATERIAL;
+    DWORD specularMaterialSource = kD3DMCS_COLOR2;
+    DWORD ambient = 0x00000000u;
+    D3DMATERIAL7 material{};
+    uint8_t lightSetMask = 0u;
+    uint8_t lightEnabledMask = 0u;
+    D3DLIGHT7 lights[8]{};
 };
 
 // Thread-safe CPU-backed IDirect3DVertexBuffer7 supporting all 11 observed soa.exe FVFs,
