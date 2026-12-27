@@ -2851,7 +2851,350 @@ void TestWidescreenLayoutLogic() {
         EXPECT(!bw::ResolveMissionLayoutLoadTargets(nullptr, sizeof(fakeSite), 0x005FAE0Du).has_value());
     }
 
-    // 6. Config toggle: WidescreenHud=0 installs nothing.
+    // 6. Stage 1 Polish (S1-12): ComputeStartMenuViewportRect across 4:3, 16:9, 4K, 21:9,
+    //    all HudScale modes, sub-viewport origin clamping, dvMinZ/dvMaxZ preservation, and edge cases.
+    {
+        auto makeVp = [](uint32_t x, uint32_t y, uint32_t w, uint32_t h, float minZ = 0.0f, float maxZ = 1.0f) {
+            bw::D3DViewport7 vp{};
+            vp.dwX = x;
+            vp.dwY = y;
+            vp.dwWidth = w;
+            vp.dwHeight = h;
+            vp.dvMinZ = minZ;
+            vp.dvMaxZ = maxZ;
+            return vp;
+        };
+
+        // 4:3 (800x600 & 1024x768): exact no-shrink (returns std::nullopt).
+        {
+            bw::DesignSpace ds{};
+            bw::UpdateDesignSpace(ds, 800, 600, bw::HudScale::Large, true);
+            EXPECT(!bw::ComputeStartMenuViewportRect(makeVp(0, 0, 800, 600), ds).has_value());
+
+            bw::UpdateDesignSpace(ds, 1024, 768, bw::HudScale::Medium, true);
+            EXPECT(!bw::ComputeStartMenuViewportRect(makeVp(0, 0, 1024, 768), ds).has_value());
+        }
+
+        // 16:9 1920x1080 across Large, Medium, Small, Native.
+        struct VpExpect {
+            uint32_t physW;
+            uint32_t physH;
+            bw::HudScale scale;
+            uint32_t expX;
+            uint32_t expY;
+            uint32_t expW;
+            uint32_t expH;
+        };
+        const VpExpect kVpCases[] = {
+            // 16:9 1080p
+            {1920, 1080, bw::HudScale::Large,   240,   0, 1440, 1080},
+            {1920, 1080, bw::HudScale::Medium,  360,  90, 1200,  900},
+            {1920, 1080, bw::HudScale::Small,   480, 180,  960,  720},
+            {1920, 1080, bw::HudScale::Native,  560, 240,  800,  600},
+            // 16:9 4K (3840x2160)
+            {3840, 2160, bw::HudScale::Large,   480,   0, 2880, 2160},
+            {3840, 2160, bw::HudScale::Medium,  720, 180, 2400, 1800},
+            {3840, 2160, bw::HudScale::Small,   960, 360, 1920, 1440},
+            {3840, 2160, bw::HudScale::Native, 1120, 480, 1600, 1200},
+            // 21:9 UWQHD (3440x1440)
+            {3440, 1440, bw::HudScale::Large,   760,   0, 1920, 1440},
+            {3440, 1440, bw::HudScale::Medium,  920, 120, 1600, 1200},
+            {3440, 1440, bw::HudScale::Small,  1080, 240, 1280,  960},
+            {3440, 1440, bw::HudScale::Native, 1187, 320, 1066,  800},
+        };
+
+        for (const VpExpect& tc : kVpCases) {
+            bw::DesignSpace ds{};
+            bw::UpdateDesignSpace(ds, tc.physW, tc.physH, tc.scale, true);
+            const bw::D3DViewport7 saved = makeVp(0, 0, tc.physW, tc.physH, 0.125f, 0.875f);
+            const auto out = bw::ComputeStartMenuViewportRect(saved, ds);
+            EXPECT(out.has_value());
+            if (out) {
+                EXPECT(out->dwX == tc.expX);
+                EXPECT(out->dwY == tc.expY);
+                EXPECT(out->dwWidth == tc.expW);
+                EXPECT(out->dwHeight == tc.expH);
+                EXPECT(std::fabs(out->dvMinZ - 0.125f) < 1e-6f);
+                EXPECT(std::fabs(out->dvMaxZ - 0.875f) < 1e-6f);
+                // Strictly inside savedVp bounds.
+                EXPECT(out->dwX >= saved.dwX);
+                EXPECT(out->dwY >= saved.dwY);
+                EXPECT(out->dwX + out->dwWidth <= saved.dwX + saved.dwWidth);
+                EXPECT(out->dwY + out->dwHeight <= saved.dwY + saved.dwHeight);
+                EXPECT(out->dwWidth < saved.dwWidth || out->dwHeight < saved.dwHeight);
+            }
+        }
+
+        // Non-zero savedVp origin (dwX=100, dwY=50) preserves offset and stays clamped inside savedVp.
+        {
+            bw::DesignSpace ds{};
+            bw::UpdateDesignSpace(ds, 1920, 1080, bw::HudScale::Large, true);
+            const bw::D3DViewport7 saved = makeVp(100, 50, 1920, 1080, 0.25f, 0.75f);
+            const auto out = bw::ComputeStartMenuViewportRect(saved, ds);
+            EXPECT(out.has_value());
+            if (out) {
+                EXPECT(out->dwX == 340u);
+                EXPECT(out->dwY == 50u);
+                EXPECT(out->dwWidth == 1440u);
+                EXPECT(out->dwHeight == 1080u);
+                EXPECT(std::fabs(out->dvMinZ - 0.25f) < 1e-6f);
+                EXPECT(std::fabs(out->dvMaxZ - 0.75f) < 1e-6f);
+            }
+        }
+
+        // Invalid / degenerate inputs return std::nullopt.
+        {
+            bw::DesignSpace wideDs{};
+            bw::UpdateDesignSpace(wideDs, 1920, 1080, bw::HudScale::Large, true);
+            EXPECT(!bw::ComputeStartMenuViewportRect(makeVp(0, 0, 0, 1080), wideDs).has_value());
+            EXPECT(!bw::ComputeStartMenuViewportRect(makeVp(0, 0, 1920, 0), wideDs).has_value());
+            EXPECT(!bw::ComputeStartMenuViewportRect(makeVp(0, 0, 1, 1), wideDs).has_value());
+            EXPECT(!bw::ComputeStartMenuViewportRect(
+                makeVp(std::numeric_limits<uint32_t>::max() - 10u, 0, 1920, 1080), wideDs).has_value());
+
+            bw::DesignSpace badDs{};
+            badDs.w = std::numeric_limits<float>::quiet_NaN();
+            badDs.h = 600.0f;
+            EXPECT(!bw::ComputeStartMenuViewportRect(makeVp(0, 0, 1920, 1080), badDs).has_value());
+
+            badDs.w = 640.0f;
+            badDs.h = 480.0f;
+            EXPECT(!bw::ComputeStartMenuViewportRect(makeVp(0, 0, 1920, 1080), badDs).has_value());
+        }
+    }
+
+    // 7. Stage 1 Polish (S1-12): Mock COM IDirect3DDevice7 vtable RAII clip & restore tests.
+    {
+        struct FakeD3DDevice7 {
+            void* const* vtable = nullptr;
+            bw::D3DViewport7 current{};
+            long getResult = S_OK;
+            long setResult = S_OK;
+            int getCalls = 0;
+            int setCalls = 0;
+            std::vector<bw::D3DViewport7> setHistory;
+
+            static long __stdcall MockSetViewport(void* self, bw::D3DViewport7* vp) {
+                auto* dev = static_cast<FakeD3DDevice7*>(self);
+                ++dev->setCalls;
+                if (dev->setResult < 0 || !vp) {
+                    return dev->setResult < 0 ? dev->setResult : E_INVALIDARG;
+                }
+                dev->current = *vp;
+                dev->setHistory.push_back(*vp);
+                return S_OK;
+            }
+
+            static long __stdcall MockGetViewport(void* self, bw::D3DViewport7* vp) {
+                auto* dev = static_cast<FakeD3DDevice7*>(self);
+                ++dev->getCalls;
+                if (dev->getResult < 0 || !vp) {
+                    return dev->getResult < 0 ? dev->getResult : E_INVALIDARG;
+                }
+                *vp = dev->current;
+                return S_OK;
+            }
+        };
+
+        void* fakeVtable[20]{};
+        fakeVtable[bw::kD3DDevice7VtableSlotSetViewport] =
+            reinterpret_cast<void*>(&FakeD3DDevice7::MockSetViewport);
+        fakeVtable[bw::kD3DDevice7VtableSlotGetViewport] =
+            reinterpret_cast<void*>(&FakeD3DDevice7::MockGetViewport);
+
+        struct FakeSky {
+            FakeD3DDevice7* dev = nullptr;
+            bw::D3DViewport7 observedVp{};
+            long returnHr = S_OK;
+            int renderCalls = 0;
+
+            static long __thiscall Render(void* self) {
+                auto* sky = static_cast<FakeSky*>(self);
+                ++sky->renderCalls;
+                if (sky->dev) {
+                    sky->observedVp = sky->dev->current;
+                }
+                return sky->returnHr;
+            }
+        };
+
+        bw::DesignSpace skyWideDs{};
+        bw::UpdateDesignSpace(skyWideDs, 1920, 1080, bw::HudScale::Large, true);
+
+        // 7a. Widescreen S_OK: clips to {240, 0, 1440, 1080} during Render and restores {0, 0, 1920, 1080}.
+        {
+            FakeD3DDevice7 dev{};
+            dev.vtable = fakeVtable;
+            dev.current = bw::D3DViewport7{0, 0, 1920, 1080, 0.0f, 1.0f};
+            FakeSky sky{};
+            sky.dev = &dev;
+            sky.returnHr = S_OK;
+
+            const long hr = bw::ExecuteStartSkyRenderWithViewportClip(&sky, &FakeSky::Render, &dev, skyWideDs);
+            EXPECT(hr == S_OK);
+            EXPECT(sky.renderCalls == 1);
+            EXPECT(dev.getCalls == 1);
+            EXPECT(dev.setCalls == 2);
+            EXPECT(sky.observedVp.dwX == 240u && sky.observedVp.dwY == 0u);
+            EXPECT(sky.observedVp.dwWidth == 1440u && sky.observedVp.dwHeight == 1080u);
+            EXPECT(dev.current.dwX == 0u && dev.current.dwY == 0u);
+            EXPECT(dev.current.dwWidth == 1920u && dev.current.dwHeight == 1080u);
+        }
+
+        // 7b. Error HRESULT from orig: still restores saved viewport and propagates hr.
+        {
+            FakeD3DDevice7 dev{};
+            dev.vtable = fakeVtable;
+            dev.current = bw::D3DViewport7{0, 0, 1920, 1080, 0.1f, 0.9f};
+            FakeSky sky{};
+            sky.dev = &dev;
+            sky.returnHr = E_FAIL;
+
+            const long hr = bw::ExecuteStartSkyRenderWithViewportClip(&sky, &FakeSky::Render, &dev, skyWideDs);
+            EXPECT(hr == E_FAIL);
+            EXPECT(sky.renderCalls == 1);
+            EXPECT(dev.setCalls == 2);
+            EXPECT(dev.current.dwX == 0u && dev.current.dwWidth == 1920u);
+            EXPECT(std::fabs(dev.current.dvMinZ - 0.1f) < 1e-6f);
+            EXPECT(std::fabs(dev.current.dvMaxZ - 0.9f) < 1e-6f);
+        }
+
+        // 7c. 4:3 DesignSpace: never invokes SetViewport.
+        {
+            bw::DesignSpace skyStockDs{};
+            bw::UpdateDesignSpace(skyStockDs, 800, 600, bw::HudScale::Large, true);
+            FakeD3DDevice7 dev{};
+            dev.vtable = fakeVtable;
+            dev.current = bw::D3DViewport7{0, 0, 800, 600, 0.0f, 1.0f};
+            FakeSky sky{};
+            sky.dev = &dev;
+
+            const long hr = bw::ExecuteStartSkyRenderWithViewportClip(&sky, &FakeSky::Render, &dev, skyStockDs);
+            EXPECT(hr == S_OK);
+            EXPECT(sky.renderCalls == 1);
+            EXPECT(dev.getCalls == 1);
+            EXPECT(dev.setCalls == 0);
+        }
+
+        // 7d. Fail-safe on null device, GetViewport failure, and SetViewport failure.
+        {
+            FakeSky sky{};
+            EXPECT(bw::ExecuteStartSkyRenderWithViewportClip(&sky, &FakeSky::Render, nullptr, skyWideDs) == S_OK);
+            EXPECT(sky.renderCalls == 1);
+
+            FakeD3DDevice7 dev{};
+            dev.vtable = fakeVtable;
+            dev.current = bw::D3DViewport7{0, 0, 1920, 1080, 0.0f, 1.0f};
+            dev.getResult = E_FAIL;
+            sky.dev = &dev;
+            EXPECT(bw::ExecuteStartSkyRenderWithViewportClip(&sky, &FakeSky::Render, &dev, skyWideDs) == S_OK);
+            EXPECT(dev.setCalls == 0);
+
+            dev.getResult = S_OK;
+            dev.setResult = E_FAIL;
+            EXPECT(bw::ExecuteStartSkyRenderWithViewportClip(&sky, &FakeSky::Render, &dev, skyWideDs) == S_OK);
+            EXPECT(dev.setCalls == 1); // failed SetViewport does not trigger spurious restore
+        }
+    }
+
+    // 8. Stage 1 Polish (S1-12): Synthetic positive + negative tampered-buffer tests for ResolveStartSkyBindings.
+    {
+        constexpr uintptr_t kFakeTextBase = 0x00600000u;
+        constexpr size_t kStartOff = 0x0010u;
+        constexpr size_t kSkyOff = 0x0100u;
+        constexpr uint32_t kFakeDeviceGlobal = 0x00875B04u;
+
+        std::vector<uint8_t> synth(0x0300u, 0x90u);
+        // Simulate MinHook E9 detour overwriting CY2KStart::Render +0x00..+0x04!
+        synth[kStartOff + 0u] = 0xE9u;
+        synth[kStartOff + 1u] = 0xAAu;
+        synth[kStartOff + 2u] = 0xBBu;
+        synth[kStartOff + 3u] = 0xCCu;
+        synth[kStartOff + 4u] = 0xDDu;
+        // E8 rel32 call at +0x07 -> kSkyOff.
+        synth[kStartOff + bw::sig::kStartRenderSkyCallOffset] = 0xE8u;
+        const int32_t rel = static_cast<int32_t>(kSkyOff - (kStartOff + bw::sig::kStartRenderSkyReturnOffset));
+        std::memcpy(synth.data() + kStartOff + bw::sig::kStartRenderSkyCallOffset + 1u, &rel, sizeof(rel));
+
+        // CStartSky::Render prologue + 3 IDirect3DDevice7* loads.
+        const uint8_t prologue[12] = {0x83, 0xEC, 0x64, 0x53, 0x8B, 0xD9, 0x56, 0x8D, 0x44, 0x24, 0x08, 0x57};
+        const uint8_t viewTail[13] = {0x8D, 0x54, 0x24, 0x30, 0x52, 0x6A, 0x02, 0x8B, 0x08, 0x50, 0xFF, 0x51, 0x2C};
+        const uint8_t texTail[18] = {
+            0x8B, 0x93, 0x44, 0x17, 0x00, 0x00, 0x52, 0x6A, 0x00,
+            0x8B, 0x08, 0x50, 0xFF, 0x91, 0x8C, 0x00, 0x00, 0x00
+        };
+        const uint8_t dipTail[6] = {0x8D, 0xBB, 0x44, 0x14, 0x00, 0x00};
+
+        std::memcpy(synth.data() + kSkyOff, prologue, sizeof(prologue));
+        synth[kSkyOff + 0x76u] = 0xA1u;
+        std::memcpy(synth.data() + kSkyOff + 0x77u, &kFakeDeviceGlobal, sizeof(kFakeDeviceGlobal));
+        std::memcpy(synth.data() + kSkyOff + 0x7Bu, viewTail, sizeof(viewTail));
+
+        synth[kSkyOff + 0x171u] = 0xA1u;
+        std::memcpy(synth.data() + kSkyOff + 0x172u, &kFakeDeviceGlobal, sizeof(kFakeDeviceGlobal));
+        std::memcpy(synth.data() + kSkyOff + 0x176u, texTail, sizeof(texTail));
+
+        synth[kSkyOff + 0x192u] = 0xA1u;
+        std::memcpy(synth.data() + kSkyOff + 0x193u, &kFakeDeviceGlobal, sizeof(kFakeDeviceGlobal));
+        std::memcpy(synth.data() + kSkyOff + 0x197u, dipTail, sizeof(dipTail));
+
+        const auto ok = bw::ResolveStartSkyBindings(
+            synth.data(), synth.size(), kFakeTextBase, kFakeTextBase + kStartOff);
+        EXPECT(ok.has_value());
+        if (ok) {
+            EXPECT(ok->startSkyRenderAddr == kFakeTextBase + kSkyOff);
+            EXPECT(ok->d3dDeviceGlobalAddr == kFakeDeviceGlobal);
+        }
+
+        // Negative checks: null/empty/out-of-range/truncated.
+        EXPECT(!bw::ResolveStartSkyBindings(nullptr, synth.size(), kFakeTextBase, kFakeTextBase + kStartOff).has_value());
+        EXPECT(!bw::ResolveStartSkyBindings(synth.data(), 0u, kFakeTextBase, kFakeTextBase + kStartOff).has_value());
+        EXPECT(!bw::ResolveStartSkyBindings(synth.data(), synth.size(), kFakeTextBase, kFakeTextBase - 4u).has_value());
+        EXPECT(!bw::ResolveStartSkyBindings(synth.data(), kSkyOff + 0x190u, kFakeTextBase, kFakeTextBase + kStartOff).has_value());
+
+        // Tampered E8 opcode.
+        {
+            auto bad = synth;
+            bad[kStartOff + bw::sig::kStartRenderSkyCallOffset] = 0xE9u;
+            EXPECT(!bw::ResolveStartSkyBindings(bad.data(), bad.size(), kFakeTextBase, kFakeTextBase + kStartOff).has_value());
+        }
+        // Tampered CStartSky::Render prologue.
+        {
+            auto bad = synth;
+            bad[kSkyOff + 2u] = 0x40u;
+            EXPECT(!bw::ResolveStartSkyBindings(bad.data(), bad.size(), kFakeTextBase, kFakeTextBase + kStartOff).has_value());
+        }
+        // Tampered A1 opcode at +0x76.
+        {
+            auto bad = synth;
+            bad[kSkyOff + 0x76u] = 0xB8u;
+            EXPECT(!bw::ResolveStartSkyBindings(bad.data(), bad.size(), kFakeTextBase, kFakeTextBase + kStartOff).has_value());
+        }
+        // Mismatched global address across the 3 loads.
+        {
+            auto bad = synth;
+            const uint32_t wrongGlobal = kFakeDeviceGlobal + 0x10u;
+            std::memcpy(bad.data() + kSkyOff + 0x172u, &wrongGlobal, sizeof(wrongGlobal));
+            EXPECT(!bw::ResolveStartSkyBindings(bad.data(), bad.size(), kFakeTextBase, kFakeTextBase + kStartOff).has_value());
+        }
+        // Zero global address across all 3 loads.
+        {
+            auto bad = synth;
+            const uint32_t zeroGlobal = 0u;
+            std::memcpy(bad.data() + kSkyOff + 0x77u, &zeroGlobal, sizeof(zeroGlobal));
+            std::memcpy(bad.data() + kSkyOff + 0x172u, &zeroGlobal, sizeof(zeroGlobal));
+            std::memcpy(bad.data() + kSkyOff + 0x193u, &zeroGlobal, sizeof(zeroGlobal));
+            EXPECT(!bw::ResolveStartSkyBindings(bad.data(), bad.size(), kFakeTextBase, kFakeTextBase + kStartOff).has_value());
+        }
+        // Tampered SetTransform vtable offset byte.
+        {
+            auto bad = synth;
+            bad[kSkyOff + 0x7Bu + 12u] = 0x30u;
+            EXPECT(!bw::ResolveStartSkyBindings(bad.data(), bad.size(), kFakeTextBase, kFakeTextBase + kStartOff).has_value());
+        }
+    }
+
+    // 9. Config toggle: WidescreenHud=0 installs nothing.
     bw::Config disabledCfg{};
     disabledCfg.widescreenHud = false;
     EXPECT(!bw::InstallWidescreenLayoutPatch(disabledCfg));
@@ -3640,14 +3983,79 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         const auto missionRenderVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionRender.pattern);
         const auto bunkerRenderVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kBunkerRender.pattern);
         const auto startRenderVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kStartRender.pattern);
+        const auto startSkyCallSiteVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kStartSkyCallSite.pattern);
         const auto landscapeRenderVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kLandscapeRender.pattern);
         const auto stockShadowRttGenVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kStockShadowRttGen.pattern);
 
         EXPECT(missionRenderVa.has_value() && *missionRenderVa == 0x005E9490u);
         EXPECT(bunkerRenderVa.has_value() && *bunkerRenderVa == 0x00517770u);
         EXPECT(startRenderVa.has_value() && *startRenderVa == 0x00609910u);
+        EXPECT(startSkyCallSiteVa.has_value() &&
+               *startSkyCallSiteVa == 0x00609910u + bw::sig::kStartRenderSkyCallOffset);
         EXPECT(landscapeRenderVa.has_value() && *landscapeRenderVa == 0x00685FB0u);
         EXPECT(stockShadowRttGenVa.has_value() && *stockShadowRttGenVa == 0x0066DD40u);
+
+        // Verify Stage 1 Polish (S1-12): RU+EN PE32 decoding of CStartSky::Render (0x6C99E0)
+        // and global IDirect3DDevice7** (0x875B04 RU / 0x875B14 EN), plus post-MinHook resilience
+        // and tampered-buffer rejection on the real retail .text image.
+        if (startRenderVa && startSkyCallSiteVa) {
+            const auto skyBindings = bw::ResolveStartSkyBindings(
+                textSec->bytes.data(),
+                textSec->bytes.size(),
+                static_cast<uintptr_t>(textBaseVa),
+                static_cast<uintptr_t>(*startRenderVa)
+            );
+            EXPECT(skyBindings.has_value());
+            if (skyBindings) {
+                const uintptr_t expectedDeviceGlobal = expectSimonSchusterLogo ? 0x00875B14u : 0x00875B04u;
+                EXPECT(skyBindings->startSkyRenderAddr == 0x006C99E0u);
+                EXPECT(skyBindings->d3dDeviceGlobalAddr == expectedDeviceGlobal);
+
+                // Verify post-MinHook resilience: overwrite CY2KStart::Render +0x00..+0x04 with E9 jmp
+                // and verify kStartSkyCallSite + ResolveStartSkyBindings still succeed 1:1.
+                bw::PeFileSection hookedText = *textSec;
+                const size_t startIdx = static_cast<size_t>(*startRenderVa - textBaseVa);
+                hookedText.bytes[startIdx + 0u] = 0xE9u;
+                hookedText.bytes[startIdx + 1u] = 0x11u;
+                hookedText.bytes[startIdx + 2u] = 0x22u;
+                hookedText.bytes[startIdx + 3u] = 0x33u;
+                hookedText.bytes[startIdx + 4u] = 0x44u;
+                const auto postHookCallSiteVa =
+                    bw::ScanPeFileSectionUnique(hookedText, bw::sig::kStartSkyCallSite.pattern);
+                EXPECT(postHookCallSiteVa.has_value() && *postHookCallSiteVa == *startSkyCallSiteVa);
+                const auto postHookBindings = bw::ResolveStartSkyBindings(
+                    hookedText.bytes.data(),
+                    hookedText.bytes.size(),
+                    static_cast<uintptr_t>(textBaseVa),
+                    static_cast<uintptr_t>(*postHookCallSiteVa - bw::sig::kStartRenderSkyCallOffset)
+                );
+                EXPECT(postHookBindings.has_value());
+                if (postHookBindings) {
+                    EXPECT(postHookBindings->startSkyRenderAddr == 0x006C99E0u);
+                    EXPECT(postHookBindings->d3dDeviceGlobalAddr == expectedDeviceGlobal);
+                }
+
+                // Negative tampered-buffer checks on real retail .text bytes.
+                bw::PeFileSection tamperedCall = *textSec;
+                tamperedCall.bytes[startIdx + bw::sig::kStartRenderSkyCallOffset] = 0x90u;
+                EXPECT(!bw::ResolveStartSkyBindings(
+                    tamperedCall.bytes.data(),
+                    tamperedCall.bytes.size(),
+                    static_cast<uintptr_t>(textBaseVa),
+                    static_cast<uintptr_t>(*startRenderVa)
+                ).has_value());
+
+                bw::PeFileSection tamperedDev = *textSec;
+                const size_t skyIdx = static_cast<size_t>(skyBindings->startSkyRenderAddr - textBaseVa);
+                tamperedDev.bytes[skyIdx + 0x172u] ^= 0xFFu;
+                EXPECT(!bw::ResolveStartSkyBindings(
+                    tamperedDev.bytes.data(),
+                    tamperedDev.bytes.size(),
+                    static_cast<uintptr_t>(textBaseVa),
+                    static_cast<uintptr_t>(*startRenderVa)
+                ).has_value());
+            }
+        }
     }
 
     // Verify Stage 3 (REQ-2): all 17 CRouter, FootprintCost, UnitPath, CharMove, and VehMove
@@ -3684,6 +4092,7 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         existingTargets.insert(0x004E70A0u); // Network::IsMultiplayer
         existingTargets.insert(0x005F06B0u); // Mission::IsPartialPaused
         existingTargets.insert(0x006A0F60u); // LayoutLoad
+        existingTargets.insert(0x006C99E0u); // CStartSky::Render
 
         std::set<uint32_t> stage3Vas;
         for (const ExpectedStage3Sig& item : expectedStage3) {

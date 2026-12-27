@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/bw_config.h"
+#include "hook/bw_design_space.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -78,6 +79,85 @@ struct MissionLayoutLoadTargets {
     uintptr_t returnAddr = 0;     // MISSION_LAYOUT_LOAD_CALL + 0x0C
 };
 
+// Self-contained Win32 x86 Direct3D 7 viewport binary layout (matches D3DVIEWPORT7).
+struct D3DViewport7 {
+    uint32_t dwX = 0;
+    uint32_t dwY = 0;
+    uint32_t dwWidth = 0;
+    uint32_t dwHeight = 0;
+    float dvMinZ = 0.0f;
+    float dvMaxZ = 1.0f;
+};
+
+static_assert(sizeof(D3DViewport7) == 0x18u, "D3DViewport7 size must be 0x18 bytes");
+static_assert(offsetof(D3DViewport7, dwX) == 0x00u, "D3DViewport7::dwX offset mismatch");
+static_assert(offsetof(D3DViewport7, dwY) == 0x04u, "D3DViewport7::dwY offset mismatch");
+static_assert(offsetof(D3DViewport7, dwWidth) == 0x08u, "D3DViewport7::dwWidth offset mismatch");
+static_assert(offsetof(D3DViewport7, dwHeight) == 0x0Cu, "D3DViewport7::dwHeight offset mismatch");
+static_assert(offsetof(D3DViewport7, dvMinZ) == 0x10u, "D3DViewport7::dvMinZ offset mismatch");
+static_assert(offsetof(D3DViewport7, dvMaxZ) == 0x14u, "D3DViewport7::dvMaxZ offset mismatch");
+
+// Verified Win32 x86 IDirect3DDevice7 COM vtable slots (IUnknown + IDirect3DDevice7).
+inline constexpr size_t kD3DDevice7VtableSlotSetViewport = 13u; // +0x34
+inline constexpr size_t kD3DDevice7VtableSlotGetViewport = 15u; // +0x3C
+
+struct StartSkyBindings {
+    uintptr_t startSkyRenderAddr = 0;  // Decoded E8 rel32 target CStartSky::Render
+    uintptr_t d3dDeviceGlobalAddr = 0; // Decoded global IDirect3DDevice7** address in .data
+};
+
+using StartSkyRenderFn = long(__thiscall*)(void* sky);
+
+// Decodes CStartSky::Render from CY2KStart::Render + 0x07 (E8 rel32) and statically
+// extracts and cross-validates the global IDirect3DDevice7** pointer from CStartSky::Render
+// instructions (RU + EN v1.1.2.178). Does not inspect startRenderVa + 0x00..0x06 so it stays
+// valid even after patch_render_pass installs a MinHook prologue detour at CY2KStart::Render.
+std::optional<StartSkyBindings> ResolveStartSkyBindings(
+    const uint8_t* textBytes,
+    size_t textSize,
+    uintptr_t textBaseVa,
+    uintptr_t startRenderVa
+);
+
+// Computes the exact centered 4:3 Start menu pixel rectangle inside savedVp using the active
+// DesignSpace (matching rootX = (ds.w - 800) * 0.5, rootY = (ds.h - 600) * 0.5, 800x600).
+// Preserves dvMinZ/dvMaxZ and clamps strictly to savedVp bounds.
+// Returns std::nullopt when no shrink is needed (4:3, invalid dims, or equal to savedVp).
+std::optional<D3DViewport7> ComputeStartMenuViewportRect(
+    const D3DViewport7& savedVp,
+    const DesignSpace& ds
+);
+
+// RAII viewport guard for CStartSky::Render: queries GetViewport (+0x3C), sets the centered
+// 4:3 Start menu viewport via SetViewport (+0x34) when strictly smaller, and unconditionally
+// restores the saved viewport on scope exit.
+class ScopedStartSkyViewportClip {
+public:
+    ScopedStartSkyViewportClip(void* d3dDevice7, const DesignSpace& ds) noexcept;
+    ~ScopedStartSkyViewportClip();
+
+    ScopedStartSkyViewportClip(const ScopedStartSkyViewportClip&) = delete;
+    ScopedStartSkyViewportClip& operator=(const ScopedStartSkyViewportClip&) = delete;
+
+    bool Applied() const noexcept { return applied_; }
+
+private:
+    using D3DDevice7ViewportFn = long(__stdcall*)(void* device, D3DViewport7* viewport);
+
+    void* device_ = nullptr;
+    D3DDevice7ViewportFn setVp_ = nullptr;
+    D3DViewport7 savedVp_{};
+    bool applied_ = false;
+};
+
+// Executes CStartSky::Render wrapped in ScopedStartSkyViewportClip (fail-safe when d3dDevice7 is null).
+long ExecuteStartSkyRenderWithViewportClip(
+    void* sky,
+    StartSkyRenderFn orig,
+    void* d3dDevice7,
+    const DesignSpace& ds
+);
+
 struct MissionLayoutReflowStats {
     bool validSpan = false;
     size_t totalRecords = 0;
@@ -144,10 +224,11 @@ MissionLayoutReflowStats ReflowMissionLayoutObject(
 );
 
 // Installs Slice 3B Part 3 LayoutLoad hook for in-memory LAY_MISSION_MAIN.lay reflow
-// when cfg.widescreenHud is true. Writes zero loose files to disk.
+// and S1-12 CStartSky::Render 4:3 viewport clipping when cfg.widescreenHud is true.
+// Writes zero loose files to disk.
 bool InstallWidescreenLayoutPatch(const Config& cfg);
 
-// Removes the LayoutLoad hook and clears cached return address state.
+// Removes the LayoutLoad and CStartSky::Render hooks and clears cached state.
 void UninstallWidescreenLayoutPatch();
 
 } // namespace bw

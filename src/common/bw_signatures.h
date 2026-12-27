@@ -484,6 +484,17 @@ inline constexpr SignatureSpec kStartRender{
     ".text",
     "56 57 8B F9 8B 4F 2C E8 ?? ?? ?? ?? 8B F0 85 F6"
 };
+inline constexpr uintptr_t kStartRenderSkyCallOffset = 0x07u;
+inline constexpr uintptr_t kStartRenderSkyReturnOffset = 0x0Cu;
+
+// Stage 1 Polish (S1-12): post-prologue CY2KStart::Render -> CStartSky::Render call site
+// (kStartRender + 0x07). Starts past the 7-byte prologue so it remains uniquely scannable
+// even after patch_render_pass installs a MinHook prologue detour at kStartRender.
+inline constexpr SignatureSpec kStartSkyCallSite{
+    "START_SKY_CALL_SITE",
+    ".text",
+    "E8 ?? ?? ?? ?? 8B F0 85 F6 7C 0E 8B 4F 38 8B 01 FF 50 14 8B F0 85 F6 7D 3D"
+};
 
 inline constexpr SignatureSpec kLandscapeRender{
     "LANDSCAPE_RENDER",
@@ -601,9 +612,9 @@ inline constexpr SignatureSpec kVehMoveInitSeg{
     "83 EC 08 53 56 57 8B F1 E8 ?? AD F6 FF 33 DB 3B C3"
 };
 
-inline constexpr size_t kStage1And2SignatureCount = 70;
+inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 87> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 88> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -672,6 +683,7 @@ inline constexpr std::array<SignatureSpec, 87> kAllSignatures{{
     kMissionRender,
     kBunkerRender,
     kStartRender,
+    kStartSkyCallSite,
     kLandscapeRender,
     kStockShadowRttGen,
     kCRouterTick,

@@ -29,6 +29,48 @@ std::atomic<uintptr_t> g_missionLayoutLoadRet{0};
 void* g_layoutLoadTarget = nullptr;
 std::atomic<LayoutLoadFn> g_origLayoutLoad{nullptr};
 
+void* g_startSkyRenderTarget = nullptr;
+std::atomic<StartSkyRenderFn> g_origStartSkyRender{nullptr};
+std::atomic<uintptr_t> g_d3dDeviceGlobalAddr{0};
+
+// Verified CStartSky::Render instruction offsets & invariant bytes (identical in RU & EN v1.1.2.178).
+constexpr uint8_t kStartSkyPrologue[12] = {
+    0x83, 0xEC, 0x64,             // sub esp, 0x64
+    0x53,                         // push ebx
+    0x8B, 0xD9,                   // mov ebx, ecx
+    0x56,                         // push esi
+    0x8D, 0x44, 0x24, 0x08,       // lea eax, [esp+8]
+    0x57,                         // push edi
+};
+
+constexpr size_t kStartSkyViewDeviceMovOffset = 0x76u; // A1 <disp32> (mov eax, [g_lpD3DDevice7])
+constexpr uint8_t kStartSkyViewSetTransformTail[13] = {
+    0x8D, 0x54, 0x24, 0x30,       // lea edx, [esp+0x30]
+    0x52,                         // push edx
+    0x6A, 0x02,                   // push 2 (D3DTRANSFORMSTATE_VIEW)
+    0x8B, 0x08,                   // mov ecx, [eax]
+    0x50,                         // push eax
+    0xFF, 0x51, 0x2C,             // call [ecx+0x2C] (IDirect3DDevice7::SetTransform)
+};
+
+constexpr size_t kStartSkyTexDeviceMovOffset = 0x171u; // A1 <disp32> (mov eax, [g_lpD3DDevice7])
+constexpr uint8_t kStartSkySetTextureTail[18] = {
+    0x8B, 0x93, 0x44, 0x17, 0x00, 0x00, // mov edx, [ebx+0x1744]
+    0x52,                               // push edx
+    0x6A, 0x00,                         // push 0
+    0x8B, 0x08,                         // mov ecx, [eax]
+    0x50,                               // push eax
+    0xFF, 0x91, 0x8C, 0x00, 0x00, 0x00, // call [ecx+0x8C] (IDirect3DDevice7::SetTexture)
+};
+
+constexpr size_t kStartSkyDipDeviceMovOffset = 0x192u; // A1 <disp32> (mov eax, [g_lpD3DDevice7])
+constexpr uint8_t kStartSkyDipTail[6] = {
+    0x8D, 0xBB, 0x44, 0x14, 0x00, 0x00, // lea edi, [ebx+0x1444]
+};
+
+constexpr size_t kStartSkyMinRequiredBytes =
+    kStartSkyDipDeviceMovOffset + 5u + sizeof(kStartSkyDipTail);
+
 // All 42 LAY_MISSION_* element names from LAY_MISSION_MAIN.lay (version 2).
 // Matched strictly by exact ASCII name because numeric IDs repeat across records.
 inline constexpr std::array<MissionLayoutRuleEntry, kMissionLayoutRuleCount> kMissionLayoutRules{{
@@ -146,6 +188,26 @@ HRESULT __fastcall HookedLayoutLoad(void* layout, void* /*edx*/, void* stream) {
     return hr;
 }
 
+void* ReadLiveD3DDevice7(uintptr_t d3dDeviceGlobalAddr) noexcept {
+    if (d3dDeviceGlobalAddr == 0) {
+        return nullptr;
+    }
+    void* device = nullptr;
+    std::memcpy(&device, reinterpret_cast<const void*>(d3dDeviceGlobalAddr), sizeof(device));
+    return device;
+}
+
+HRESULT __fastcall HookedStartSkyRender(void* sky, void* /*edx*/) {
+    StartSkyRenderFn orig = g_origStartSkyRender.load(std::memory_order_acquire);
+    if (!orig) {
+        return E_FAIL;
+    }
+    void* const d3dDevice = ReadLiveD3DDevice7(g_d3dDeviceGlobalAddr.load(std::memory_order_acquire));
+    return static_cast<HRESULT>(
+        ExecuteStartSkyRenderWithViewportClip(sky, orig, d3dDevice, GetActiveDesignSpace())
+    );
+}
+
 } // namespace
 
 std::span<const MissionLayoutRuleEntry> GetMissionLayoutRules() {
@@ -190,6 +252,216 @@ std::optional<MissionLayoutLoadTargets> ResolveMissionLayoutLoadTargets(
         static_cast<uintptr_t>(targetSigned),
         returnAddr,
     };
+}
+
+std::optional<StartSkyBindings> ResolveStartSkyBindings(
+    const uint8_t* textBytes,
+    size_t textSize,
+    uintptr_t textBaseVa,
+    uintptr_t startRenderVa
+) {
+    if (!textBytes || textSize == 0 || textBaseVa == 0 || startRenderVa < textBaseVa) {
+        return std::nullopt;
+    }
+
+    const uintptr_t startOffset = startRenderVa - textBaseVa;
+    if (startOffset > textSize ||
+        textSize - startOffset < sig::kStartRenderSkyReturnOffset) {
+        return std::nullopt;
+    }
+
+    const uint8_t* const startSite = textBytes + startOffset;
+    if (startSite[sig::kStartRenderSkyCallOffset] != 0xE8u) {
+        return std::nullopt;
+    }
+
+    int32_t rel32 = 0;
+    std::memcpy(&rel32, startSite + sig::kStartRenderSkyCallOffset + 1u, sizeof(rel32));
+
+    const uintptr_t callReturnVa = startRenderVa + sig::kStartRenderSkyReturnOffset;
+    const int64_t skyVaSigned = static_cast<int64_t>(callReturnVa) + static_cast<int64_t>(rel32);
+    if (skyVaSigned < static_cast<int64_t>(textBaseVa) ||
+        skyVaSigned > static_cast<int64_t>(std::numeric_limits<uintptr_t>::max())) {
+        return std::nullopt;
+    }
+
+    const uintptr_t skyVa = static_cast<uintptr_t>(skyVaSigned);
+    const uintptr_t skyOffset = skyVa - textBaseVa;
+    if (skyOffset > textSize || textSize - skyOffset < kStartSkyMinRequiredBytes) {
+        return std::nullopt;
+    }
+
+    const uint8_t* const skyBytes = textBytes + skyOffset;
+    if (std::memcmp(skyBytes, kStartSkyPrologue, sizeof(kStartSkyPrologue)) != 0) {
+        return std::nullopt;
+    }
+
+    auto readMovEaxGlobal = [&](size_t movOff, const uint8_t* expectedTail, size_t tailSize) -> std::optional<uint32_t> {
+        if (skyBytes[movOff] != 0xA1u) {
+            return std::nullopt;
+        }
+        if (std::memcmp(skyBytes + movOff + 5u, expectedTail, tailSize) != 0) {
+            return std::nullopt;
+        }
+        uint32_t globalVa = 0;
+        std::memcpy(&globalVa, skyBytes + movOff + 1u, sizeof(globalVa));
+        if (globalVa == 0u) {
+            return std::nullopt;
+        }
+        return globalVa;
+    };
+
+    const auto devView = readMovEaxGlobal(
+        kStartSkyViewDeviceMovOffset,
+        kStartSkyViewSetTransformTail,
+        sizeof(kStartSkyViewSetTransformTail)
+    );
+    const auto devTex = readMovEaxGlobal(
+        kStartSkyTexDeviceMovOffset,
+        kStartSkySetTextureTail,
+        sizeof(kStartSkySetTextureTail)
+    );
+    const auto devDip = readMovEaxGlobal(
+        kStartSkyDipDeviceMovOffset,
+        kStartSkyDipTail,
+        sizeof(kStartSkyDipTail)
+    );
+
+    if (!devView || !devTex || !devDip || *devView != *devTex || *devView != *devDip) {
+        return std::nullopt;
+    }
+
+    return StartSkyBindings{
+        skyVa,
+        static_cast<uintptr_t>(*devView),
+    };
+}
+
+std::optional<D3DViewport7> ComputeStartMenuViewportRect(
+    const D3DViewport7& savedVp,
+    const DesignSpace& ds
+) {
+    if (savedVp.dwWidth == 0u || savedVp.dwHeight == 0u) {
+        return std::nullopt;
+    }
+    if (!HasActiveWidescreenDimensions(ds.w, ds.h)) {
+        return std::nullopt;
+    }
+
+    const double dw = static_cast<double>(ds.w);
+    const double dh = static_cast<double>(ds.h);
+    const double rootX = (dw - static_cast<double>(kStockDesignWidth)) * 0.5;
+    const double rootY = (dh - static_cast<double>(kStockDesignHeight)) * 0.5;
+
+    const double vpW = static_cast<double>(savedVp.dwWidth);
+    const double vpH = static_cast<double>(savedVp.dwHeight);
+
+    const auto clampPixelEdge = [](double px, uint32_t maxDim) -> uint32_t {
+        if (!std::isfinite(px) || px <= 0.0) {
+            return 0u;
+        }
+        const double rounded = std::floor(px + 0.5);
+        if (rounded >= static_cast<double>(maxDim)) {
+            return maxDim;
+        }
+        return static_cast<uint32_t>(rounded);
+    };
+
+    const uint32_t relLeft = clampPixelEdge((rootX / dw) * vpW, savedVp.dwWidth);
+    const uint32_t relRight = clampPixelEdge(
+        ((rootX + static_cast<double>(kStockDesignWidth)) / dw) * vpW,
+        savedVp.dwWidth
+    );
+    const uint32_t relTop = clampPixelEdge((rootY / dh) * vpH, savedVp.dwHeight);
+    const uint32_t relBottom = clampPixelEdge(
+        ((rootY + static_cast<double>(kStockDesignHeight)) / dh) * vpH,
+        savedVp.dwHeight
+    );
+
+    if (relRight <= relLeft || relBottom <= relTop) {
+        return std::nullopt;
+    }
+
+    const uint32_t newW = relRight - relLeft;
+    const uint32_t newH = relBottom - relTop;
+
+    if (relLeft == 0u && relTop == 0u && newW == savedVp.dwWidth && newH == savedVp.dwHeight) {
+        return std::nullopt;
+    }
+
+    if (relLeft > std::numeric_limits<uint32_t>::max() - savedVp.dwX ||
+        relTop > std::numeric_limits<uint32_t>::max() - savedVp.dwY) {
+        return std::nullopt;
+    }
+
+    D3DViewport7 menuVp{};
+    menuVp.dwX = savedVp.dwX + relLeft;
+    menuVp.dwY = savedVp.dwY + relTop;
+    menuVp.dwWidth = newW;
+    menuVp.dwHeight = newH;
+    menuVp.dvMinZ = savedVp.dvMinZ;
+    menuVp.dvMaxZ = savedVp.dvMaxZ;
+    return menuVp;
+}
+
+ScopedStartSkyViewportClip::ScopedStartSkyViewportClip(
+    void* d3dDevice7,
+    const DesignSpace& ds
+) noexcept
+    : device_(d3dDevice7) {
+    if (!device_) {
+        return;
+    }
+
+    void* const* const vtable = ReadField<void* const*>(device_, 0);
+    if (!vtable) {
+        return;
+    }
+
+    const auto getVp = reinterpret_cast<D3DDevice7ViewportFn>(vtable[kD3DDevice7VtableSlotGetViewport]);
+    const auto setVp = reinterpret_cast<D3DDevice7ViewportFn>(vtable[kD3DDevice7VtableSlotSetViewport]);
+    if (!getVp || !setVp) {
+        return;
+    }
+
+    D3DViewport7 saved{};
+    if (getVp(device_, &saved) < 0) {
+        return;
+    }
+
+    const auto clipped = ComputeStartMenuViewportRect(saved, ds);
+    if (!clipped) {
+        return;
+    }
+
+    D3DViewport7 target = *clipped;
+    if (setVp(device_, &target) < 0) {
+        return;
+    }
+
+    savedVp_ = saved;
+    setVp_ = setVp;
+    applied_ = true;
+}
+
+ScopedStartSkyViewportClip::~ScopedStartSkyViewportClip() {
+    if (applied_ && device_ && setVp_) {
+        setVp_(device_, &savedVp_);
+        applied_ = false;
+    }
+}
+
+long ExecuteStartSkyRenderWithViewportClip(
+    void* sky,
+    StartSkyRenderFn orig,
+    void* d3dDevice7,
+    const DesignSpace& ds
+) {
+    if (!orig) {
+        return static_cast<long>(E_FAIL);
+    }
+    ScopedStartSkyViewportClip clipGuard(d3dDevice7, ds);
+    return orig(sky);
 }
 
 bool ShouldReflowLayoutLoad(
@@ -478,6 +750,83 @@ bool InstallWidescreenLayoutPatch(const Config& cfg) {
         static_cast<unsigned>(targets->layoutLoadAddr),
         kMissionLayoutRules.size()
     );
+
+    // Stage 1 Polish (S1-12): hook CStartSky::Render to clip the Start menu 3D scrolling sky
+    // to the centered 4:3 menu rectangle. Resolved via the post-prologue call site so it stays
+    // compatible with patch_render_pass hooking CY2KStart::Render (kStartRender).
+    const auto startSkyCallAddr = ScanModuleSectionUnique(
+        exeBase,
+        sig::kStartSkyCallSite.section,
+        sig::kStartSkyCallSite.pattern
+    );
+    const auto dataSpan = FindModuleSection(exeBase, ".data");
+    if (!startSkyCallAddr || !dataSpan || !dataSpan->start || dataSpan->size < sizeof(void*) ||
+        *startSkyCallAddr < textStart + sig::kStartRenderSkyCallOffset) {
+        BW_LOG_WARN(
+            "WidescreenLayout: failed to locate START_SKY_CALL_SITE or .data section; Start menu sky viewport clipping inactive."
+        );
+        return true;
+    }
+
+    const uintptr_t startRenderVa = *startSkyCallAddr - sig::kStartRenderSkyCallOffset;
+    const auto skyBindings = ResolveStartSkyBindings(
+        textSpan->start,
+        textSpan->size,
+        textStart,
+        startRenderVa
+    );
+    const uintptr_t dataStart = reinterpret_cast<uintptr_t>(dataSpan->start);
+    const uintptr_t dataEnd = dataStart + dataSpan->size;
+    if (!skyBindings ||
+        skyBindings->startSkyRenderAddr < textStart ||
+        skyBindings->startSkyRenderAddr >= textEnd ||
+        skyBindings->d3dDeviceGlobalAddr < dataStart ||
+        skyBindings->d3dDeviceGlobalAddr + sizeof(void*) > dataEnd) {
+        BW_LOG_WARN(
+            "WidescreenLayout: failed to resolve CStartSky::Render bindings from 0x%08X; Start menu sky viewport clipping inactive.",
+            static_cast<unsigned>(*startSkyCallAddr)
+        );
+        return true;
+    }
+
+    void* const skyTarget = reinterpret_cast<void*>(skyBindings->startSkyRenderAddr);
+    void* skyOrig = nullptr;
+    const MH_STATUS skyCreateSt = MH_CreateHook(
+        skyTarget,
+        reinterpret_cast<void*>(&HookedStartSkyRender),
+        &skyOrig
+    );
+    if (skyCreateSt != MH_OK) {
+        BW_LOG_WARN(
+            "WidescreenLayout: MH_CreateHook(CStartSky::Render) failed: %d; Start menu sky viewport clipping inactive.",
+            static_cast<int>(skyCreateSt)
+        );
+        return true;
+    }
+
+    g_d3dDeviceGlobalAddr.store(skyBindings->d3dDeviceGlobalAddr, std::memory_order_release);
+    g_startSkyRenderTarget = skyTarget;
+    g_origStartSkyRender.store(reinterpret_cast<StartSkyRenderFn>(skyOrig), std::memory_order_release);
+
+    const MH_STATUS skyEnableSt = MH_EnableHook(skyTarget);
+    if (skyEnableSt != MH_OK) {
+        BW_LOG_WARN(
+            "WidescreenLayout: MH_EnableHook(CStartSky::Render) failed: %d; Start menu sky viewport clipping inactive.",
+            static_cast<int>(skyEnableSt)
+        );
+        MH_RemoveHook(skyTarget);
+        g_startSkyRenderTarget = nullptr;
+        g_origStartSkyRender.store(nullptr, std::memory_order_release);
+        g_d3dDeviceGlobalAddr.store(0, std::memory_order_release);
+        return true;
+    }
+
+    BW_LOG_INFO(
+        "WidescreenLayout: StartSky viewport clip active (CallSite=0x%08X, StartSkyRender=0x%08X, D3DDeviceGlobal=0x%08X).",
+        static_cast<unsigned>(*startSkyCallAddr),
+        static_cast<unsigned>(skyBindings->startSkyRenderAddr),
+        static_cast<unsigned>(skyBindings->d3dDeviceGlobalAddr)
+    );
     return true;
 }
 
@@ -485,6 +834,14 @@ void UninstallWidescreenLayoutPatch() {
     if (!g_installed.exchange(false)) {
         return;
     }
+
+    if (g_startSkyRenderTarget) {
+        MH_DisableHook(g_startSkyRenderTarget);
+        MH_RemoveHook(g_startSkyRenderTarget);
+        g_startSkyRenderTarget = nullptr;
+    }
+    g_origStartSkyRender.store(nullptr, std::memory_order_release);
+    g_d3dDeviceGlobalAddr.store(0, std::memory_order_release);
 
     if (g_layoutLoadTarget) {
         MH_DisableHook(g_layoutLoadTarget);
