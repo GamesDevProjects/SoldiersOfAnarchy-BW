@@ -1,0 +1,1161 @@
+#include "dx7/dx7_d3d11.h"
+
+#include "common/bw_logger.h"
+#include "dx7/dx7_config.h"
+#include "dx7/dx7_formats.h"
+#include "dx7/dx7_surface.h"
+
+#include <d3dcompiler.h>
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+namespace bw::dx7 {
+
+namespace {
+
+std::atomic<int64_t> g_liveGpuResourceCount{0};
+
+struct PresentConstantData {
+    float uvOffsetX;
+    float uvOffsetY;
+    float uvScaleX;
+    float uvScaleY;
+};
+static_assert(sizeof(PresentConstantData) == 16, "PresentConstantData must be 16-byte aligned");
+
+// Clean-room fullscreen-triangle present shader compiled via d3dcompiler_47 (SM 4.0).
+constexpr const char kPresentHlslSource[] = R"HLSL(
+cbuffer PresentCB : register(b0)
+{
+    float4 gUvRect;
+};
+
+struct VSOut
+{
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut VSMain(uint vid : SV_VertexID)
+{
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    VSOut o;
+    o.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+    o.uv = gUvRect.xy + uv * gUvRect.zw;
+    return o;
+}
+
+Texture2D gSrcTex : register(t0);
+SamplerState gSrcSampler : register(s0);
+
+float4 PSMain(VSOut i) : SV_Target
+{
+    float4 c = gSrcTex.SampleLevel(gSrcSampler, i.uv, 0.0f);
+    return float4(c.rgb, 1.0f);
+}
+)HLSL";
+
+template <typename T>
+void SafeRelease(T*& ptr) noexcept {
+    if (ptr) {
+        ptr->Release();
+        ptr = nullptr;
+    }
+}
+
+const char* FeatureLevelToString(D3D_FEATURE_LEVEL fl) noexcept {
+    switch (fl) {
+        case D3D_FEATURE_LEVEL_11_1: return "11.1";
+        case D3D_FEATURE_LEVEL_11_0: return "11.0";
+        case D3D_FEATURE_LEVEL_10_1: return "10.1";
+        case D3D_FEATURE_LEVEL_10_0: return "10.0";
+        default: return "unknown";
+    }
+}
+
+const char* DriverTypeToString(D3D_DRIVER_TYPE dt) noexcept {
+    switch (dt) {
+        case D3D_DRIVER_TYPE_HARDWARE: return "HARDWARE";
+        case D3D_DRIVER_TYPE_WARP: return "WARP";
+        case D3D_DRIVER_TYPE_REFERENCE: return "REFERENCE";
+        default: return "UNKNOWN";
+    }
+}
+
+std::string SanitizeAdapterName(const wchar_t* wideName) {
+    if (!wideName) return "Unknown Adapter";
+    std::string out;
+    out.reserve(128);
+    for (size_t i = 0; wideName[i] != L'\0'; ++i) {
+        const wchar_t ch = wideName[i];
+        if (ch >= 0x20 && ch <= 0x7E) {
+            out.push_back(static_cast<char>(ch));
+        } else if (ch == 0x2013 || ch == 0x2014) {
+            out.push_back('-');
+        }
+    }
+    return out.empty() ? std::string("Unknown Adapter") : out;
+}
+
+bool CompileShaderBlob(
+    const char* entryPoint,
+    const char* profile,
+    ID3DBlob** outBlob
+) {
+    if (!outBlob) return false;
+    *outBlob = nullptr;
+
+    ID3DBlob* codeBlob = nullptr;
+    ID3DBlob* errBlob = nullptr;
+    const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+
+    const HRESULT hr = D3DCompile(
+        kPresentHlslSource,
+        std::strlen(kPresentHlslSource),
+        "bw_dx7_present.hlsl",
+        nullptr,
+        nullptr,
+        entryPoint,
+        profile,
+        flags,
+        0u,
+        &codeBlob,
+        &errBlob
+    );
+
+    if (FAILED(hr) || !codeBlob) {
+        if (errBlob && errBlob->GetBufferPointer()) {
+            BW_LOG_ERROR(
+                "D3DCompile(%s, %s) failed (hr=0x%08X): %s",
+                entryPoint,
+                profile,
+                static_cast<unsigned>(hr),
+                static_cast<const char*>(errBlob->GetBufferPointer())
+            );
+        } else {
+            BW_LOG_ERROR(
+                "D3DCompile(%s, %s) failed (hr=0x%08X)",
+                entryPoint,
+                profile,
+                static_cast<unsigned>(hr)
+            );
+        }
+        SafeRelease(errBlob);
+        SafeRelease(codeBlob);
+        return false;
+    }
+
+    SafeRelease(errBlob);
+    *outBlob = codeBlob;
+    return true;
+}
+
+bool IsDeviceRemovedHr(HRESULT hr) noexcept {
+    return hr == DXGI_ERROR_DEVICE_REMOVED ||
+           hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DEVICE_HUNG ||
+           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Static GPU resource tracking
+// ---------------------------------------------------------------------------
+
+int64_t D3D11Backend::GetLiveGpuResourceCount() noexcept {
+    return g_liveGpuResourceCount.load(std::memory_order_acquire);
+}
+
+void D3D11Backend::TrackGpuResourceCreated(int64_t count) noexcept {
+    g_liveGpuResourceCount.fetch_add(count, std::memory_order_relaxed);
+}
+
+void D3D11Backend::TrackGpuResourceReleased(int64_t count) noexcept {
+    g_liveGpuResourceCount.fetch_sub(count, std::memory_order_release);
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+D3D11Backend::~D3D11Backend() {
+    Shutdown();
+}
+
+bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
+    if (IsInitialized()) {
+        return true;
+    }
+
+    options_ = options;
+    deviceLost_.store(false, std::memory_order_release);
+    lastShutdownDeviceRefCount_ = 0;
+
+    if (!CreateDeviceAndContext(options)) {
+        Shutdown();
+        return false;
+    }
+
+    if (!CreatePresentPipeline()) {
+        Shutdown();
+        return false;
+    }
+
+    BW_LOG_INFO(
+        "D3D11 backend ready: adapter='%s', driver=%s, featureLevel=%s, debugLayer=%d",
+        adapterName_.c_str(),
+        DriverTypeToString(driverType_),
+        FeatureLevelToString(featureLevel_),
+        debugLayerActive_ ? 1 : 0
+    );
+    return true;
+}
+
+void D3D11Backend::Shutdown() {
+    ReleaseSwapChain();
+    ReleasePresentPipeline();
+
+    if (context_) {
+        context_->ClearState();
+        context_->Flush();
+        context_->Release();
+        context_ = nullptr;
+    }
+
+    SafeRelease(dxgiFactory_);
+
+    if (device_) {
+        lastShutdownDeviceRefCount_ = device_->Release();
+        device_ = nullptr;
+        if (lastShutdownDeviceRefCount_ != 0u) {
+            BW_LOG_WARN(
+                "D3D11Backend::Shutdown: ID3D11Device still has %lu external ref(s)",
+                static_cast<unsigned long>(lastShutdownDeviceRefCount_)
+            );
+        }
+    }
+
+    driverType_ = D3D_DRIVER_TYPE_UNKNOWN;
+    featureLevel_ = D3D_FEATURE_LEVEL_11_0;
+    debugLayerActive_ = false;
+    adapterName_.clear();
+    uploadScratch_.clear();
+    uploadScratch_.shrink_to_fit();
+    deviceLost_.store(false, std::memory_order_release);
+}
+
+bool D3D11Backend::IsDeviceLost() const noexcept {
+    if (deviceLost_.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (device_ != nullptr) {
+        const HRESULT reason = device_->GetDeviceRemovedReason();
+        if (FAILED(reason)) {
+            deviceLost_.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+    return false;
+}
+
+void D3D11Backend::SetVSyncOverride(bool enabled, bool vsyncValue) noexcept {
+    options_.overrideVSync = enabled;
+    options_.vsyncValue = vsyncValue;
+}
+
+bool D3D11Backend::GetEffectiveVSync() const noexcept {
+    if (options_.overrideVSync) {
+        return options_.vsyncValue;
+    }
+    return GetDx7Config().renderer.vsync;
+}
+
+void D3D11Backend::CheckDeviceRemoved(HRESULT hr) noexcept {
+    if (IsDeviceRemovedHr(hr)) {
+        deviceLost_.store(true, std::memory_order_release);
+        BW_LOG_ERROR("D3D11 device lost/removed (hr=0x%08X)", static_cast<unsigned>(hr));
+    }
+}
+
+bool D3D11Backend::CreateDeviceAndContext(const D3D11BackendOptions& options) {
+    static constexpr D3D_FEATURE_LEVEL kFeatureLevels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+
+    auto tryCreate = [&](D3D_DRIVER_TYPE driverType, UINT flags) -> HRESULT {
+        D3D_FEATURE_LEVEL createdFl = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hr = D3D11CreateDevice(
+            nullptr,
+            driverType,
+            nullptr,
+            flags,
+            kFeatureLevels,
+            static_cast<UINT>(sizeof(kFeatureLevels) / sizeof(kFeatureLevels[0])),
+            D3D11_SDK_VERSION,
+            &device_,
+            &createdFl,
+            &context_
+        );
+        // On older runtimes without FL 11.1 support, E_INVALIDARG may be returned for the 11.1 entry.
+        if (hr == E_INVALIDARG) {
+            hr = D3D11CreateDevice(
+                nullptr,
+                driverType,
+                nullptr,
+                flags,
+                kFeatureLevels + 1,
+                static_cast<UINT>((sizeof(kFeatureLevels) / sizeof(kFeatureLevels[0])) - 1),
+                D3D11_SDK_VERSION,
+                &device_,
+                &createdFl,
+                &context_
+            );
+        }
+        if (SUCCEEDED(hr)) {
+            driverType_ = driverType;
+            featureLevel_ = createdFl;
+            debugLayerActive_ = (flags & D3D11_CREATE_DEVICE_DEBUG) != 0u;
+        }
+        return hr;
+    };
+
+    const UINT baseFlags = 0u;
+    const UINT requestedFlags = options.debugLayer ? (baseFlags | D3D11_CREATE_DEVICE_DEBUG) : baseFlags;
+
+    auto createWithDebugFallback = [&](D3D_DRIVER_TYPE dt) -> HRESULT {
+        HRESULT hr = tryCreate(dt, requestedFlags);
+        if (FAILED(hr) && options.debugLayer) {
+            BW_LOG_WARN(
+                "D3D11CreateDevice(%s) with DebugLayer failed (hr=0x%08X); retrying without debug layer",
+                DriverTypeToString(dt),
+                static_cast<unsigned>(hr)
+            );
+            hr = tryCreate(dt, baseFlags);
+        }
+        return hr;
+    };
+
+    HRESULT hr = E_FAIL;
+    if (options.forceWarp) {
+        hr = createWithDebugFallback(D3D_DRIVER_TYPE_WARP);
+    } else {
+        hr = createWithDebugFallback(D3D_DRIVER_TYPE_HARDWARE);
+        if (FAILED(hr)) {
+            BW_LOG_WARN(
+                "D3D11CreateDevice(HARDWARE) failed (hr=0x%08X); falling back to WARP",
+                static_cast<unsigned>(hr)
+            );
+            hr = createWithDebugFallback(D3D_DRIVER_TYPE_WARP);
+        }
+    }
+
+    if (FAILED(hr) || !device_ || !context_) {
+        BW_LOG_ERROR("D3D11CreateDevice failed completely (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    // Retrieve the parent IDXGIFactory and adapter description from the created device.
+    IDXGIDevice* dxgiDevice = nullptr;
+    hr = device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDevice));
+    if (FAILED(hr) || !dxgiDevice) {
+        BW_LOG_ERROR("ID3D11Device::QueryInterface(IDXGIDevice) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    IDXGIAdapter* adapter = nullptr;
+    hr = dxgiDevice->GetAdapter(&adapter);
+    SafeRelease(dxgiDevice);
+    if (FAILED(hr) || !adapter) {
+        BW_LOG_ERROR("IDXGIDevice::GetAdapter failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    DXGI_ADAPTER_DESC adapterDesc{};
+    if (SUCCEEDED(adapter->GetDesc(&adapterDesc))) {
+        adapterName_ = SanitizeAdapterName(adapterDesc.Description);
+    } else {
+        adapterName_ = "Unknown Adapter";
+    }
+
+    hr = adapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory_));
+    SafeRelease(adapter);
+    if (FAILED(hr) || !dxgiFactory_) {
+        BW_LOG_ERROR("IDXGIAdapter::GetParent(IDXGIFactory) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    return true;
+}
+
+bool D3D11Backend::CreatePresentPipeline() {
+    ID3DBlob* vsBlob = nullptr;
+    ID3DBlob* psBlob = nullptr;
+
+    if (!CompileShaderBlob("VSMain", "vs_4_0", &vsBlob)) {
+        return false;
+    }
+    if (!CompileShaderBlob("PSMain", "ps_4_0", &psBlob)) {
+        SafeRelease(vsBlob);
+        return false;
+    }
+
+    HRESULT hr = device_->CreateVertexShader(
+        vsBlob->GetBufferPointer(),
+        vsBlob->GetBufferSize(),
+        nullptr,
+        &presentVs_
+    );
+    SafeRelease(vsBlob);
+    if (FAILED(hr) || !presentVs_) {
+        SafeRelease(psBlob);
+        BW_LOG_ERROR("CreateVertexShader failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(
+        psBlob->GetBufferPointer(),
+        psBlob->GetBufferSize(),
+        nullptr,
+        &presentPs_
+    );
+    SafeRelease(psBlob);
+    if (FAILED(hr) || !presentPs_) {
+        BW_LOG_ERROR("CreatePixelShader failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cbDesc{};
+    cbDesc.ByteWidth = sizeof(PresentConstantData);
+    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    hr = device_->CreateBuffer(&cbDesc, nullptr, &presentCb_);
+    if (FAILED(hr) || !presentCb_) {
+        BW_LOG_ERROR("CreateBuffer(PresentCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_SAMPLER_DESC sampDesc{};
+    sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+    hr = device_->CreateSamplerState(&sampDesc, &pointSampler_);
+    if (FAILED(hr) || !pointSampler_) {
+        BW_LOG_ERROR("CreateSamplerState(point) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    hr = device_->CreateSamplerState(&sampDesc, &linearSampler_);
+    if (FAILED(hr) || !linearSampler_) {
+        BW_LOG_ERROR("CreateSamplerState(linear) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_RASTERIZER_DESC rsDesc{};
+    rsDesc.FillMode = D3D11_FILL_SOLID;
+    rsDesc.CullMode = D3D11_CULL_NONE;
+    rsDesc.DepthClipEnable = FALSE;
+    rsDesc.ScissorEnable = FALSE;
+    hr = device_->CreateRasterizerState(&rsDesc, &presentRs_);
+    if (FAILED(hr) || !presentRs_) {
+        BW_LOG_ERROR("CreateRasterizerState(present) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_DEPTH_STENCIL_DESC dssDesc{};
+    dssDesc.DepthEnable = FALSE;
+    dssDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    dssDesc.StencilEnable = FALSE;
+    hr = device_->CreateDepthStencilState(&dssDesc, &presentDss_);
+    if (FAILED(hr) || !presentDss_) {
+        BW_LOG_ERROR("CreateDepthStencilState(present) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_BLEND_DESC bsDesc{};
+    bsDesc.RenderTarget[0].BlendEnable = FALSE;
+    bsDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    hr = device_->CreateBlendState(&bsDesc, &presentBs_);
+    if (FAILED(hr) || !presentBs_) {
+        BW_LOG_ERROR("CreateBlendState(present) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    return true;
+}
+
+void D3D11Backend::ReleasePresentPipeline() {
+    SafeRelease(presentBs_);
+    SafeRelease(presentDss_);
+    SafeRelease(presentRs_);
+    SafeRelease(linearSampler_);
+    SafeRelease(pointSampler_);
+    SafeRelease(presentCb_);
+    SafeRelease(presentPs_);
+    SafeRelease(presentVs_);
+}
+
+void D3D11Backend::ExitFullscreenIfActive() {
+    if (!swapChain_) return;
+
+    BOOL isFullscreen = FALSE;
+    IDXGIOutput* targetOutput = nullptr;
+    if (SUCCEEDED(swapChain_->GetFullscreenState(&isFullscreen, &targetOutput))) {
+        SafeRelease(targetOutput);
+        if (isFullscreen != FALSE) {
+            const HRESULT hr = swapChain_->SetFullscreenState(FALSE, nullptr);
+            if (FAILED(hr)) {
+                BW_LOG_WARN("IDXGISwapChain::SetFullscreenState(FALSE) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+            }
+        }
+    }
+    swapChainExclusive_ = false;
+}
+
+void D3D11Backend::ReleaseSwapChain() {
+    if (context_) {
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+    SafeRelease(backBufferRtv_);
+    if (swapChain_) {
+        ExitFullscreenIfActive();
+        SafeRelease(swapChain_);
+    }
+    swapChainHwnd_ = nullptr;
+    swapChainWidth_ = 0;
+    swapChainHeight_ = 0;
+    swapChainExclusive_ = false;
+}
+
+bool D3D11Backend::CreateBackBufferRtv() {
+    SafeRelease(backBufferRtv_);
+    if (!swapChain_ || !device_) return false;
+
+    ID3D11Texture2D* backBuf = nullptr;
+    HRESULT hr = swapChain_->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuf));
+    if (FAILED(hr) || !backBuf) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR("IDXGISwapChain::GetBuffer(0) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreateRenderTargetView(backBuf, nullptr, &backBufferRtv_);
+    SafeRelease(backBuf);
+    if (FAILED(hr) || !backBufferRtv_) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR("CreateRenderTargetView(backBuffer) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+    return true;
+}
+
+bool D3D11Backend::EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, bool exclusiveFullscreen) {
+    if (!IsInitialized() || IsDeviceLost()) return false;
+    if (!hwnd || !IsWindow(hwnd) || width == 0u || height == 0u) return false;
+
+    const bool wantDxgiFullscreen =
+        exclusiveFullscreen &&
+        driverType_ != D3D_DRIVER_TYPE_WARP &&
+        IsWindowVisible(hwnd) != FALSE;
+
+    if (swapChain_ != nullptr && swapChainHwnd_ == hwnd) {
+        // Handle fullscreen transition if mode changed.
+        bool fullscreenChanged = false;
+        if (swapChainExclusive_ != wantDxgiFullscreen) {
+            if (!wantDxgiFullscreen) {
+                ExitFullscreenIfActive();
+                fullscreenChanged = true;
+            } else {
+                const HRESULT fsHr = swapChain_->SetFullscreenState(TRUE, nullptr);
+                if (SUCCEEDED(fsHr)) {
+                    swapChainExclusive_ = true;
+                    fullscreenChanged = true;
+                } else {
+                    BW_LOG_WARN(
+                        "IDXGISwapChain::SetFullscreenState(TRUE) declined (hr=0x%08X); staying windowed",
+                        static_cast<unsigned>(fsHr)
+                    );
+                }
+            }
+        }
+
+        if (!fullscreenChanged && swapChainWidth_ == width && swapChainHeight_ == height && backBufferRtv_ != nullptr) {
+            return true;
+        }
+
+        // Unbind and release RTV prior to ResizeBuffers.
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        SafeRelease(backBufferRtv_);
+
+        const HRESULT hr = swapChain_->ResizeBuffers(
+            0u,
+            width,
+            height,
+            DXGI_FORMAT_UNKNOWN,
+            swapChainFlags_
+        );
+        if (FAILED(hr)) {
+            CheckDeviceRemoved(hr);
+            BW_LOG_ERROR(
+                "IDXGISwapChain::ResizeBuffers(%ux%u) failed (hr=0x%08X)",
+                static_cast<unsigned>(width),
+                static_cast<unsigned>(height),
+                static_cast<unsigned>(hr)
+            );
+            return false;
+        }
+
+        if (!CreateBackBufferRtv()) {
+            return false;
+        }
+
+        swapChainWidth_ = width;
+        swapChainHeight_ = height;
+        ++stats_.resizeCalls;
+        BW_LOG_INFO(
+            "D3D11 swapchain resized to %ux%u (exclusive=%d)",
+            static_cast<unsigned>(width),
+            static_cast<unsigned>(height),
+            swapChainExclusive_ ? 1 : 0
+        );
+        return true;
+    }
+
+    // Create new swapchain (or recreate for a different HWND).
+    ReleaseSwapChain();
+
+    DXGI_SWAP_CHAIN_DESC scDesc{};
+    scDesc.BufferDesc.Width = width;
+    scDesc.BufferDesc.Height = height;
+    scDesc.BufferDesc.RefreshRate.Numerator = 0u;
+    scDesc.BufferDesc.RefreshRate.Denominator = 1u;
+    scDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scDesc.SampleDesc.Count = 1u;
+    scDesc.SampleDesc.Quality = 0u;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 1u;
+    scDesc.OutputWindow = hwnd;
+    scDesc.Windowed = TRUE;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    scDesc.Flags = swapChainFlags_;
+
+    HRESULT hr = dxgiFactory_->CreateSwapChain(device_, &scDesc, &swapChain_);
+    if (FAILED(hr) || !swapChain_) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR(
+            "IDXGIFactory::CreateSwapChain(%ux%u, hwnd=0x%08X) failed (hr=0x%08X)",
+            static_cast<unsigned>(width),
+            static_cast<unsigned>(height),
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(hwnd)),
+            static_cast<unsigned>(hr)
+        );
+        return false;
+    }
+
+    // Prevent DXGI from hijacking Alt+Enter or mutating window styles behind soa.exe's back.
+    dxgiFactory_->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+
+    swapChainHwnd_ = hwnd;
+    swapChainWidth_ = width;
+    swapChainHeight_ = height;
+    swapChainExclusive_ = false;
+
+    if (wantDxgiFullscreen) {
+        const HRESULT fsHr = swapChain_->SetFullscreenState(TRUE, nullptr);
+        if (SUCCEEDED(fsHr)) {
+            swapChainExclusive_ = true;
+            // Resize buffers to match the requested fullscreen resolution after mode transition.
+            const HRESULT rHr = swapChain_->ResizeBuffers(0u, width, height, DXGI_FORMAT_UNKNOWN, swapChainFlags_);
+            if (FAILED(rHr)) {
+                BW_LOG_WARN("Post-fullscreen ResizeBuffers failed (hr=0x%08X)", static_cast<unsigned>(rHr));
+            }
+        } else {
+            BW_LOG_WARN(
+                "IDXGISwapChain::SetFullscreenState(TRUE) declined (hr=0x%08X); continuing in borderless/windowed swapchain",
+                static_cast<unsigned>(fsHr)
+            );
+        }
+    }
+
+    if (!CreateBackBufferRtv()) {
+        ReleaseSwapChain();
+        return false;
+    }
+
+    BW_LOG_INFO(
+        "D3D11 swapchain created: %ux%u, hwnd=0x%08X, exclusive=%d",
+        static_cast<unsigned>(width),
+        static_cast<unsigned>(height),
+        static_cast<unsigned>(reinterpret_cast<uintptr_t>(hwnd)),
+        swapChainExclusive_ ? 1 : 0
+    );
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Render-thread lazy GPU texture / RTV / DSV synchronization
+// ---------------------------------------------------------------------------
+
+ID3D11ShaderResourceView* D3D11Backend::SyncSurfaceTexture(Dx7Surface* surface, bool wantRenderTarget) {
+    if (!IsInitialized() || IsDeviceLost() || !surface) {
+        return nullptr;
+    }
+    if (IsDepthFormat(surface->GetPixelFormatEnum())) {
+        return nullptr;
+    }
+
+    ++stats_.syncCalls;
+
+    // Collect mip chain starting at surface (levels 0..mipCount-1).
+    std::vector<Dx7Surface*> levels;
+    levels.reserve(12);
+    for (Dx7Surface* cur = surface; cur != nullptr; cur = cur->GetNextMipLevel()) {
+        levels.push_back(cur);
+    }
+    if (levels.empty()) {
+        return nullptr;
+    }
+
+    const uint32_t rootW = surface->GetWidth();
+    const uint32_t rootH = surface->GetHeight();
+    const uint32_t levelCount = static_cast<uint32_t>(levels.size());
+    const DDSCAPS2 rootCaps = surface->GetCapsStruct();
+    const bool needRtv = wantRenderTarget ||
+        ((rootCaps.dwCaps & (kDDSCAPS_3DDEVICE | kDDSCAPS_BACKBUFFER | kDDSCAPS_PRIMARYSURFACE)) != 0u);
+
+    const bool rootHasCk = surface->HasSrcBltColorKey();
+    const DDCOLORKEY rootCk = rootHasCk ? surface->GetSrcBltColorKey() : DDCOLORKEY{};
+
+    Dx7Surface::GpuCache& gpu = surface->GpuCacheRef();
+    std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
+
+    const bool needsCreate =
+        (gpu.deviceTag != device_) ||
+        (gpu.texture == nullptr) ||
+        (gpu.srv == nullptr) ||
+        (gpu.width != rootW) ||
+        (gpu.height != rootH) ||
+        (gpu.mipCount != levelCount) ||
+        (needRtv && gpu.rtv == nullptr);
+
+    if (needsCreate) {
+        gpu.ReleaseAll();
+
+        D3D11_TEXTURE2D_DESC texDesc{};
+        texDesc.Width = rootW;
+        texDesc.Height = rootH;
+        texDesc.MipLevels = levelCount;
+        texDesc.ArraySize = 1u;
+        texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        texDesc.SampleDesc.Count = 1u;
+        texDesc.SampleDesc.Quality = 0u;
+        texDesc.Usage = D3D11_USAGE_DEFAULT;
+        texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (needRtv ? D3D11_BIND_RENDER_TARGET : 0u);
+        texDesc.CPUAccessFlags = 0u;
+        texDesc.MiscFlags = 0u;
+
+        HRESULT hr = device_->CreateTexture2D(&texDesc, nullptr, &gpu.texture);
+        if (FAILED(hr) || !gpu.texture) {
+            CheckDeviceRemoved(hr);
+            BW_LOG_ERROR(
+                "CreateTexture2D(%ux%u, mips=%u) failed (hr=0x%08X)",
+                static_cast<unsigned>(rootW),
+                static_cast<unsigned>(rootH),
+                static_cast<unsigned>(levelCount),
+                static_cast<unsigned>(hr)
+            );
+            return nullptr;
+        }
+        TrackGpuResourceCreated(1);
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MostDetailedMip = 0u;
+        srvDesc.Texture2D.MipLevels = levelCount;
+
+        hr = device_->CreateShaderResourceView(gpu.texture, &srvDesc, &gpu.srv);
+        if (FAILED(hr) || !gpu.srv) {
+            CheckDeviceRemoved(hr);
+            gpu.ReleaseAll();
+            BW_LOG_ERROR("CreateShaderResourceView failed (hr=0x%08X)", static_cast<unsigned>(hr));
+            return nullptr;
+        }
+        TrackGpuResourceCreated(1);
+
+        if (needRtv) {
+            D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+            rtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            rtvDesc.Texture2D.MipSlice = 0u;
+
+            hr = device_->CreateRenderTargetView(gpu.texture, &rtvDesc, &gpu.rtv);
+            if (FAILED(hr) || !gpu.rtv) {
+                CheckDeviceRemoved(hr);
+                gpu.ReleaseAll();
+                BW_LOG_ERROR("CreateRenderTargetView(surface) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+                return nullptr;
+            }
+            TrackGpuResourceCreated(1);
+        }
+
+        gpu.deviceTag = device_;
+        gpu.width = rootW;
+        gpu.height = rootH;
+        gpu.mipCount = levelCount;
+        gpu.uploadedMipGens.assign(levelCount, 0u);
+        gpu.uploadedHasRootColorKey = false;
+        gpu.uploadedRootColorKey = DDCOLORKEY{};
+        ++stats_.textureAllocations;
+    }
+
+    const bool rootColorKeyChanged =
+        (gpu.uploadedHasRootColorKey != rootHasCk) ||
+        (rootHasCk &&
+         (gpu.uploadedRootColorKey.dwColorSpaceLowValue != rootCk.dwColorSpaceLowValue ||
+          gpu.uploadedRootColorKey.dwColorSpaceHighValue != rootCk.dwColorSpaceHighValue));
+
+    for (uint32_t i = 0; i < levelCount; ++i) {
+        Dx7Surface* mip = levels[i];
+        const uint64_t currentGen = mip->GetDirtyGeneration();
+        const bool inheritsRootCk = (i == 0u) || !mip->HasSrcBltColorKey();
+        const bool dirty = (gpu.uploadedMipGens[i] != currentGen) ||
+                           (rootColorKeyChanged && inheritsRootCk);
+
+        if (!dirty) {
+            continue;
+        }
+
+        uint32_t mw = 0u;
+        uint32_t mh = 0u;
+        uint64_t snapGen = 0u;
+        const DDCOLORKEY* fallbackCk = (i > 0u && rootHasCk) ? &rootCk : nullptr;
+        if (!mip->CopyPixelsAsRgba8WithFallbackColorKey(uploadScratch_, mw, mh, snapGen, fallbackCk)) {
+            BW_LOG_WARN("SyncSurfaceTexture: RGBA8 snapshot failed for mip %u", static_cast<unsigned>(i));
+            continue;
+        }
+
+        context_->UpdateSubresource(
+            gpu.texture,
+            i,
+            nullptr,
+            uploadScratch_.data(),
+            mw * 4u,
+            0u
+        );
+        gpu.uploadedMipGens[i] = snapGen;
+        ++stats_.mipUploads;
+    }
+
+    gpu.uploadedHasRootColorKey = rootHasCk;
+    gpu.uploadedRootColorKey = rootCk;
+    return gpu.srv;
+}
+
+ID3D11RenderTargetView* D3D11Backend::EnsureSurfaceRtv(Dx7Surface* surface) {
+    if (!SyncSurfaceTexture(surface, /*wantRenderTarget=*/true)) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
+    return surface->GpuCacheRef().rtv;
+}
+
+ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface) {
+    if (!IsInitialized() || IsDeviceLost() || !surface) {
+        return nullptr;
+    }
+    const PixelFormat fmt = surface->GetPixelFormatEnum();
+    if (!IsDepthFormat(fmt)) {
+        return nullptr;
+    }
+
+    const DXGI_FORMAT dxgiFmt = PixelFormatToDxgi(fmt);
+    if (dxgiFmt == DXGI_FORMAT_UNKNOWN) {
+        return nullptr;
+    }
+
+    const uint32_t w = surface->GetWidth();
+    const uint32_t h = surface->GetHeight();
+
+    Dx7Surface::GpuCache& gpu = surface->GpuCacheRef();
+    std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
+
+    if (gpu.deviceTag == device_ && gpu.depthTexture != nullptr && gpu.dsv != nullptr &&
+        gpu.width == w && gpu.height == h) {
+        return gpu.dsv;
+    }
+
+    gpu.ReleaseAll();
+
+    D3D11_TEXTURE2D_DESC depthDesc{};
+    depthDesc.Width = w;
+    depthDesc.Height = h;
+    depthDesc.MipLevels = 1u;
+    depthDesc.ArraySize = 1u;
+    depthDesc.Format = dxgiFmt;
+    depthDesc.SampleDesc.Count = 1u;
+    depthDesc.SampleDesc.Quality = 0u;
+    depthDesc.Usage = D3D11_USAGE_DEFAULT;
+    depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+    HRESULT hr = device_->CreateTexture2D(&depthDesc, nullptr, &gpu.depthTexture);
+    if (FAILED(hr) || !gpu.depthTexture) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR(
+            "CreateTexture2D(depth %ux%u, fmt=%u) failed (hr=0x%08X)",
+            static_cast<unsigned>(w),
+            static_cast<unsigned>(h),
+            static_cast<unsigned>(dxgiFmt),
+            static_cast<unsigned>(hr)
+        );
+        return nullptr;
+    }
+    TrackGpuResourceCreated(1);
+
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+    dsvDesc.Format = dxgiFmt;
+    dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    dsvDesc.Texture2D.MipSlice = 0u;
+
+    hr = device_->CreateDepthStencilView(gpu.depthTexture, &dsvDesc, &gpu.dsv);
+    if (FAILED(hr) || !gpu.dsv) {
+        CheckDeviceRemoved(hr);
+        gpu.ReleaseAll();
+        BW_LOG_ERROR("CreateDepthStencilView failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return nullptr;
+    }
+    TrackGpuResourceCreated(1);
+
+    gpu.deviceTag = device_;
+    gpu.width = w;
+    gpu.height = h;
+    gpu.mipCount = 1u;
+    return gpu.dsv;
+}
+
+// ---------------------------------------------------------------------------
+// Fullscreen-Quad Presentation
+// ---------------------------------------------------------------------------
+
+bool D3D11Backend::RenderSurfaceToTarget(
+    Dx7Surface* srcSurface,
+    ID3D11RenderTargetView* targetRtv,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    const RECT* srcRect,
+    const RECT* dstRect
+) {
+    if (!IsInitialized() || IsDeviceLost() || !ArePresentShadersReady()) return false;
+    if (!srcSurface || !targetRtv || targetWidth == 0u || targetHeight == 0u) return false;
+
+    ID3D11ShaderResourceView* srv = SyncSurfaceTexture(srcSurface, false);
+    if (!srv) return false;
+
+    const uint32_t srcW = srcSurface->GetWidth();
+    const uint32_t srcH = srcSurface->GetHeight();
+    if (srcW == 0u || srcH == 0u) return false;
+
+    RECT effectiveSrc = srcRect
+        ? *srcRect
+        : RECT{0, 0, static_cast<LONG>(srcW), static_cast<LONG>(srcH)};
+    RECT effectiveDst = dstRect
+        ? *dstRect
+        : RECT{0, 0, static_cast<LONG>(targetWidth), static_cast<LONG>(targetHeight)};
+
+    if (effectiveSrc.left >= effectiveSrc.right || effectiveSrc.top >= effectiveSrc.bottom ||
+        effectiveDst.left >= effectiveDst.right || effectiveDst.top >= effectiveDst.bottom) {
+        return false;
+    }
+
+    // Clip destination rectangle to [0..targetWidth, 0..targetHeight] while adjusting source UVs
+    // proportionally so windows partially off-screen or scrolled still map accurately.
+    const float rawDstW = static_cast<float>(effectiveDst.right - effectiveDst.left);
+    const float rawDstH = static_cast<float>(effectiveDst.bottom - effectiveDst.top);
+
+    const LONG clipL = std::max<LONG>(effectiveDst.left, 0);
+    const LONG clipT = std::max<LONG>(effectiveDst.top, 0);
+    const LONG clipR = std::min<LONG>(effectiveDst.right, static_cast<LONG>(targetWidth));
+    const LONG clipB = std::min<LONG>(effectiveDst.bottom, static_cast<LONG>(targetHeight));
+    if (clipL >= clipR || clipT >= clipB) {
+        return true; // Completely clipped off-target; nothing to draw.
+    }
+
+    const float tL = static_cast<float>(clipL - effectiveDst.left) / rawDstW;
+    const float tT = static_cast<float>(clipT - effectiveDst.top) / rawDstH;
+    const float tR = static_cast<float>(clipR - effectiveDst.left) / rawDstW;
+    const float tB = static_cast<float>(clipB - effectiveDst.top) / rawDstH;
+
+    const float srcSpanW = static_cast<float>(effectiveSrc.right - effectiveSrc.left);
+    const float srcSpanH = static_cast<float>(effectiveSrc.bottom - effectiveSrc.top);
+
+    const float u0 = (static_cast<float>(effectiveSrc.left) + tL * srcSpanW) / static_cast<float>(srcW);
+    const float v0 = (static_cast<float>(effectiveSrc.top) + tT * srcSpanH) / static_cast<float>(srcH);
+    const float u1 = (static_cast<float>(effectiveSrc.left) + tR * srcSpanW) / static_cast<float>(srcW);
+    const float v1 = (static_cast<float>(effectiveSrc.top) + tB * srcSpanH) / static_cast<float>(srcH);
+
+    const PresentConstantData cbData{u0, v0, u1 - u0, v1 - v0};
+    context_->UpdateSubresource(presentCb_, 0u, nullptr, &cbData, 0u, 0u);
+
+    const bool exactPixelMatch =
+        ((effectiveSrc.right - effectiveSrc.left) == (effectiveDst.right - effectiveDst.left)) &&
+        ((effectiveSrc.bottom - effectiveSrc.top) == (effectiveDst.bottom - effectiveDst.top));
+    ID3D11SamplerState* sampler = exactPixelMatch ? pointSampler_ : linearSampler_;
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = static_cast<float>(clipL);
+    vp.TopLeftY = static_cast<float>(clipT);
+    vp.Width = static_cast<float>(clipR - clipL);
+    vp.Height = static_cast<float>(clipB - clipT);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    context_->OMSetRenderTargets(1u, &targetRtv, nullptr);
+    context_->RSSetViewports(1u, &vp);
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(presentDss_, 0u);
+    context_->OMSetBlendState(presentBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(presentVs_, nullptr, 0u);
+    context_->VSSetConstantBuffers(0u, 1u, &presentCb_);
+    context_->PSSetShader(presentPs_, nullptr, 0u);
+    context_->PSSetSamplers(0u, 1u, &sampler);
+    context_->PSSetShaderResources(0u, 1u, &srv);
+
+    context_->Draw(3u, 0u);
+
+    // Immediately unbind SRV and RTV so context never holds stale references to surfaces.
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    context_->PSSetShaderResources(0u, 1u, &nullSrv);
+    context_->OMSetRenderTargets(0u, nullptr, nullptr);
+    return true;
+}
+
+HRESULT D3D11Backend::PresentSurface(
+    Dx7Surface* srcSurface,
+    const RECT* srcRect,
+    const RECT* dstRect
+) {
+    if (!IsInitialized() || !swapChain_ || !backBufferRtv_) {
+        return kDDERR_GENERIC;
+    }
+    if (IsDeviceLost()) {
+        return kDDERR_SURFACELOST;
+    }
+
+    if (!RenderSurfaceToTarget(srcSurface, backBufferRtv_, swapChainWidth_, swapChainHeight_, srcRect, dstRect)) {
+        return IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+    }
+
+    const UINT syncInterval = GetEffectiveVSync() ? 1u : 0u;
+    lastPresentSyncInterval_ = syncInterval;
+
+    const HRESULT hr = swapChain_->Present(syncInterval, 0u);
+    ++stats_.presentCalls;
+
+    if (hr == DXGI_STATUS_OCCLUDED) {
+        return kDD_OK;
+    }
+    if (FAILED(hr)) {
+        CheckDeviceRemoved(hr);
+        return IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+    }
+    return kDD_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic / Unit-Test Staging Readback Helpers
+// ---------------------------------------------------------------------------
+
+bool D3D11Backend::ReadbackTexture2D(
+    ID3D11Texture2D* srcTex,
+    uint32_t mipLevel,
+    std::vector<uint8_t>& outRgba8,
+    uint32_t& outWidth,
+    uint32_t& outHeight
+) {
+    if (!IsInitialized() || IsDeviceLost() || !srcTex) return false;
+
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    srcTex->GetDesc(&srcDesc);
+    if (mipLevel >= srcDesc.MipLevels) return false;
+    if (srcDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+        srcDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        return false;
+    }
+
+    const uint32_t mw = std::max<uint32_t>(1u, srcDesc.Width >> mipLevel);
+    const uint32_t mh = std::max<uint32_t>(1u, srcDesc.Height >> mipLevel);
+
+    D3D11_TEXTURE2D_DESC stagingDesc{};
+    stagingDesc.Width = mw;
+    stagingDesc.Height = mh;
+    stagingDesc.MipLevels = 1u;
+    stagingDesc.ArraySize = 1u;
+    stagingDesc.Format = srcDesc.Format;
+    stagingDesc.SampleDesc.Count = 1u;
+    stagingDesc.SampleDesc.Quality = 0u;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.BindFlags = 0u;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    ID3D11Texture2D* staging = nullptr;
+    HRESULT hr = device_->CreateTexture2D(&stagingDesc, nullptr, &staging);
+    if (FAILED(hr) || !staging) {
+        return false;
+    }
+
+    context_->CopySubresourceRegion(staging, 0u, 0u, 0u, 0u, srcTex, mipLevel, nullptr);
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    hr = context_->Map(staging, 0u, D3D11_MAP_READ, 0u, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        SafeRelease(staging);
+        return false;
+    }
+
+    outWidth = mw;
+    outHeight = mh;
+    const size_t rowBytes = static_cast<size_t>(mw) * 4u;
+    outRgba8.resize(rowBytes * mh);
+    const auto* srcBytes = static_cast<const uint8_t*>(mapped.pData);
+    for (uint32_t y = 0; y < mh; ++y) {
+        std::memcpy(outRgba8.data() + static_cast<size_t>(y) * rowBytes,
+                    srcBytes + static_cast<size_t>(y) * mapped.RowPitch,
+                    rowBytes);
+    }
+
+    context_->Unmap(staging, 0u);
+    SafeRelease(staging);
+    return true;
+}
+
+bool D3D11Backend::ReadbackSwapChainBackBuffer(
+    std::vector<uint8_t>& outRgba8,
+    uint32_t& outWidth,
+    uint32_t& outHeight
+) {
+    if (!IsInitialized() || !swapChain_) return false;
+
+    ID3D11Texture2D* backBuf = nullptr;
+    const HRESULT hr = swapChain_->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuf));
+    if (FAILED(hr) || !backBuf) {
+        return false;
+    }
+
+    const bool ok = ReadbackTexture2D(backBuf, 0u, outRgba8, outWidth, outHeight);
+    SafeRelease(backBuf);
+    return ok;
+}
+
+} // namespace bw::dx7

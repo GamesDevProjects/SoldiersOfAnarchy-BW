@@ -1,6 +1,7 @@
 #include "dx7/dx7_ddraw.h"
 
 #include "common/bw_logger.h"
+#include "dx7/dx7_config.h"
 #include "dx7/dx7_formats.h"
 #include "dx7/dx7_guids.h"
 
@@ -238,10 +239,187 @@ Dx7DirectDraw::Dx7DirectDraw()
 }
 
 Dx7DirectDraw::~Dx7DirectDraw() {
+    // Release every live surface's GPU objects deterministically BEFORE destroying ID3D11Device.
+    ReleaseAllSurfaceGpuResources();
+    d3d11Backend_.reset();
+
     if (surfaceRegistry_) {
         std::lock_guard<std::mutex> lock(surfaceRegistry_->mutex);
         surfaceRegistry_->owner = nullptr;
     }
+}
+
+void Dx7DirectDraw::ConfigureD3D11Backend(const D3D11BackendOptions& options) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    d3d11Options_ = options;
+    d3d11OptionsConfigured_ = true;
+    if (d3d11Backend_) {
+        d3d11Backend_->SetVSyncOverride(options.overrideVSync, options.vsyncValue);
+    }
+}
+
+D3D11Backend* Dx7DirectDraw::EnsureD3D11Backend() {
+    if (d3d11Backend_ && d3d11Backend_->IsInitialized()) {
+        return d3d11Backend_.get();
+    }
+
+    D3D11BackendOptions opts{};
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (d3d11OptionsConfigured_) {
+            opts = d3d11Options_;
+        } else {
+            const Dx7Config cfg = GetDx7Config();
+            opts.forceWarp = false;
+            opts.debugLayer = cfg.renderer.debugLayer;
+            opts.overrideVSync = false;
+            opts.vsyncValue = cfg.renderer.vsync;
+        }
+    }
+
+    if (!d3d11Backend_) {
+        d3d11Backend_ = std::make_unique<D3D11Backend>();
+    }
+    if (!d3d11Backend_->Initialize(opts)) {
+        d3d11Backend_.reset();
+        return nullptr;
+    }
+    return d3d11Backend_.get();
+}
+
+void Dx7DirectDraw::ReleaseAllSurfaceGpuResources() {
+    if (!surfaceRegistry_) return;
+    std::vector<Dx7Surface*> snapshot = surfaceRegistry_->SnapshotSurfaces();
+    for (Dx7Surface* s : snapshot) {
+        s->ReleaseChainGpuResources();
+        s->Release();
+    }
+}
+
+HWND Dx7DirectDraw::ResolvePresentHwnd(Dx7Surface* primary) const {
+    if (primary) {
+        IDirectDrawClipper* clipper = primary->AcquireClipper();
+        if (clipper) {
+            HWND clipperHwnd = nullptr;
+            const HRESULT hr = clipper->GetHWnd(&clipperHwnd);
+            clipper->Release();
+            if (SUCCEEDED(hr) && clipperHwnd != nullptr && IsWindow(clipperHwnd) != FALSE) {
+                return clipperHwnd;
+            }
+        }
+    }
+
+    HWND devHwnd = nullptr;
+    HWND focHwnd = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        devHwnd = deviceHwnd_;
+        focHwnd = focusHwnd_;
+    }
+    if (devHwnd != nullptr && IsWindow(devHwnd) != FALSE) {
+        return devHwnd;
+    }
+    if (focHwnd != nullptr && IsWindow(focHwnd) != FALSE) {
+        return focHwnd;
+    }
+    return nullptr;
+}
+
+HRESULT Dx7DirectDraw::PresentFromFlip(Dx7Surface* primary) {
+    if (!primary) return kDDERR_INVALIDPARAMS;
+
+    HWND hwnd = ResolvePresentHwnd(primary);
+    if (!hwnd) {
+        return kDD_OK;
+    }
+
+    bool exclusive = false;
+    uint32_t targetW = 0u;
+    uint32_t targetH = 0u;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        exclusive = exclusiveFullscreen_;
+        if (exclusive && displayModeSet_) {
+            targetW = displayWidth_;
+            targetH = displayHeight_;
+        }
+    }
+
+    if (targetW == 0u || targetH == 0u) {
+        RECT clientRc{};
+        if (GetClientRect(hwnd, &clientRc) == FALSE) {
+            return kDD_OK;
+        }
+        const LONG cw = clientRc.right - clientRc.left;
+        const LONG ch = clientRc.bottom - clientRc.top;
+        if (cw <= 0 || ch <= 0) {
+            return kDD_OK; // Minimized window; skip present cleanly.
+        }
+        targetW = static_cast<uint32_t>(cw);
+        targetH = static_cast<uint32_t>(ch);
+    }
+
+    D3D11Backend* backend = EnsureD3D11Backend();
+    if (!backend) {
+        return kDDERR_GENERIC;
+    }
+    if (backend->IsDeviceLost()) {
+        return kDDERR_SURFACELOST;
+    }
+    if (!backend->EnsureSwapChain(hwnd, targetW, targetH, exclusive)) {
+        return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+    }
+    return backend->PresentSurface(primary, nullptr, nullptr);
+}
+
+HRESULT Dx7DirectDraw::PresentFromPrimaryBlt(
+    Dx7Surface* primary,
+    Dx7Surface* src,
+    const RECT* rawDstScreenRect,
+    const RECT* rawSrcRect
+) {
+    if (!primary || !src) return kDDERR_INVALIDPARAMS;
+
+    HWND hwnd = ResolvePresentHwnd(primary);
+    if (!hwnd) {
+        return kDD_OK;
+    }
+
+    RECT clientRc{};
+    if (GetClientRect(hwnd, &clientRc) == FALSE) {
+        return kDD_OK;
+    }
+    const LONG cw = clientRc.right - clientRc.left;
+    const LONG ch = clientRc.bottom - clientRc.top;
+    if (cw <= 0 || ch <= 0) {
+        return kDD_OK; // Minimized window; skip present cleanly.
+    }
+    const uint32_t clientW = static_cast<uint32_t>(cw);
+    const uint32_t clientH = static_cast<uint32_t>(ch);
+
+    RECT dstClient{0, 0, static_cast<LONG>(clientW), static_cast<LONG>(clientH)};
+    if (rawDstScreenRect != nullptr) {
+        POINT tl{rawDstScreenRect->left, rawDstScreenRect->top};
+        POINT br{rawDstScreenRect->right, rawDstScreenRect->bottom};
+        ScreenToClient(hwnd, &tl);
+        ScreenToClient(hwnd, &br);
+        dstClient = RECT{tl.x, tl.y, br.x, br.y};
+        if (dstClient.left >= dstClient.right || dstClient.top >= dstClient.bottom) {
+            return kDD_OK;
+        }
+    }
+
+    D3D11Backend* backend = EnsureD3D11Backend();
+    if (!backend) {
+        return kDDERR_GENERIC;
+    }
+    if (backend->IsDeviceLost()) {
+        return kDDERR_SURFACELOST;
+    }
+    if (!backend->EnsureSwapChain(hwnd, clientW, clientH, /*exclusiveFullscreen=*/false)) {
+        return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+    }
+    return backend->PresentSurface(src, rawSrcRect, &dstClient);
 }
 
 bool Dx7DirectDraw::TryAddRef() noexcept {
@@ -523,6 +701,9 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::EnumSurfaces(
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::FlipToGDISurface() {
+    if (d3d11Backend_) {
+        d3d11Backend_->ExitFullscreenIfActive();
+    }
     return kDD_OK;
 }
 
@@ -610,6 +791,9 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::Initialize(GUID*) {
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::RestoreDisplayMode() {
+    if (d3d11Backend_) {
+        d3d11Backend_->ExitFullscreenIfActive();
+    }
     std::lock_guard<std::mutex> lock(stateMutex_);
     displayModeSet_ = false;
     return kDD_OK;
@@ -634,6 +818,7 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::SetCooperativeLevel(HWND hWnd, DWORD dw
         return kDDERR_INVALIDPARAMS;
     }
 
+    bool exitedExclusive = false;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         if (hasSetFocus && !hasNormal && !hasExclusive) {
@@ -645,9 +830,15 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::SetCooperativeLevel(HWND hWnd, DWORD dw
                     focusHwnd_ = hWnd;
                 }
             }
+            const bool wasExclusive = exclusiveFullscreen_;
             coopFlags_ = dwFlags;
             exclusiveFullscreen_ = hasExclusive && hasFullscreen;
+            exitedExclusive = wasExclusive && !exclusiveFullscreen_;
         }
+    }
+
+    if (exitedExclusive && d3d11Backend_) {
+        d3d11Backend_->ExitFullscreenIfActive();
     }
 
     BW_LOG_INFO(
@@ -724,10 +915,33 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::GetSurfaceFromDC(HDC hdc, IDirectDrawSu
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::RestoreAllSurfaces() {
+    // Release GPU caches on all live surfaces (and their mip/flip chains) and clear lost flags
+    // so intact CPU pixels re-upload cleanly on the next render-thread sync.
+    if (surfaceRegistry_) {
+        std::vector<Dx7Surface*> snapshot = surfaceRegistry_->SnapshotSurfaces();
+        for (Dx7Surface* s : snapshot) {
+            s->ReleaseChainGpuResources();
+            s->Restore();
+            s->Release();
+        }
+    }
+
+    if (d3d11Backend_ && d3d11Backend_->IsDeviceLost()) {
+        BW_LOG_INFO("IDirectDraw7::RestoreAllSurfaces recovering lost D3D11 device");
+        d3d11Backend_->Shutdown();
+        d3d11Backend_.reset();
+        if (!EnsureD3D11Backend()) {
+            return kDDERR_GENERIC;
+        }
+    }
+
     return kDD_OK;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::TestCooperativeLevel() {
+    if (d3d11Backend_ && d3d11Backend_->IsDeviceLost()) {
+        return kDDERR_SURFACELOST;
+    }
     return kDD_OK;
 }
 

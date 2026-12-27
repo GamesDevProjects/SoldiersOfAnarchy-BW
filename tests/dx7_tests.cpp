@@ -1,6 +1,7 @@
 #include "common/bw_logger.h"
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_config.h"
+#include "dx7/dx7_d3d11.h"
 #include "dx7/dx7_ddraw.h"
 #include "dx7/dx7_formats.h"
 #include "dx7/dx7_guids.h"
@@ -2060,6 +2061,701 @@ void TestMultithreadedLoadThreadStress() {
     EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
 }
 
+// ---------------------------------------------------------------------------
+// Headless Hidden Window Helper (zero visible windows during check_bw.cmd)
+// ---------------------------------------------------------------------------
+
+struct HiddenTestWindow {
+    HWND hwnd = nullptr;
+    ATOM atom = 0;
+
+    bool Create(int clientW, int clientH) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"SoaBwDx7HiddenTestWindowClass";
+        atom = RegisterClassW(&wc);
+
+        RECT rc{0, 0, clientW, clientH};
+        AdjustWindowRectEx(&rc, WS_POPUP, FALSE, 0);
+        hwnd = CreateWindowExW(
+            0,
+            wc.lpszClassName,
+            L"BW DX7 Hidden Test",
+            WS_POPUP, // Deliberately no WS_VISIBLE and never ShowWindow.
+            64,
+            48,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            nullptr,
+            nullptr,
+            wc.hInstance,
+            nullptr
+        );
+        return hwnd != nullptr && IsWindow(hwnd) != FALSE && IsWindowVisible(hwnd) == FALSE;
+    }
+
+    bool ResizeClient(int clientW, int clientH) {
+        if (!hwnd) return false;
+        RECT rc{0, 0, clientW, clientH};
+        AdjustWindowRectEx(&rc, WS_POPUP, FALSE, 0);
+        return SetWindowPos(
+            hwnd,
+            nullptr,
+            0,
+            0,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+        ) != FALSE;
+    }
+
+    ~HiddenTestWindow() {
+        if (hwnd) {
+            DestroyWindow(hwnd);
+            hwnd = nullptr;
+        }
+    }
+};
+
+bool PixelNear(const uint8_t* px, uint8_t r, uint8_t g, uint8_t b, uint8_t a, int tol = 4) {
+    return std::abs(static_cast<int>(px[0]) - static_cast<int>(r)) <= tol &&
+           std::abs(static_cast<int>(px[1]) - static_cast<int>(g)) <= tol &&
+           std::abs(static_cast<int>(px[2]) - static_cast<int>(b)) <= tol &&
+           std::abs(static_cast<int>(px[3]) - static_cast<int>(a)) <= tol;
+}
+
+// ---------------------------------------------------------------------------
+// Headless D3D11 WARP Tests: Init, DebugLayer Fallback, Shaders & Teardown
+// ---------------------------------------------------------------------------
+
+void TestD3D11WarpInitShadersAndTeardown() {
+    using namespace bw::dx7;
+
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    const auto tempDir = MakeUniqueTempDir(L"d3d11_init");
+    const auto logPath = tempDir / L"d3d11_init.log";
+    bw::Logger::Init(logPath.wstring());
+
+    D3D11Backend backend;
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.debugLayer = true; // Must fall back gracefully if Graphics Tools are not installed.
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+
+    EXPECT(backend.Initialize(opts));
+    EXPECT(backend.IsInitialized());
+    EXPECT(!backend.IsDeviceLost());
+    EXPECT(backend.GetDriverType() == D3D_DRIVER_TYPE_WARP);
+    EXPECT(backend.GetFeatureLevel() >= D3D_FEATURE_LEVEL_10_0);
+    EXPECT(backend.ArePresentShadersReady());
+    EXPECT(!backend.GetAdapterName().empty());
+    EXPECT(!ContainsEmDash(backend.GetAdapterName()));
+
+    backend.Shutdown();
+    EXPECT(!backend.IsInitialized());
+    EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+
+    bw::Logger::Shutdown();
+    const std::string logContent = ReadTextFile(logPath);
+    EXPECT(logContent.find("D3D11 backend ready:") != std::string::npos);
+    EXPECT(logContent.find("driver=WARP") != std::string::npos);
+    EXPECT(!ContainsEmDash(logContent));
+
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+}
+
+// ---------------------------------------------------------------------------
+// Headless D3D11 WARP Tests: Lazy Mipmap/ColorKey Upload, RTV/DSV & Offscreen Present
+// ---------------------------------------------------------------------------
+
+void TestD3D11WarpLazyMipmapColorKeyRtvDsvUpload() {
+    using namespace bw::dx7;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.debugLayer = false;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+
+    // 1. Create a 16x16 R5G6B5 mipmap chain (5 levels: 16, 8, 4, 2, 1) like soa.exe 0x624D40.
+    DDSURFACEDESC2 texDesc{};
+    texDesc.dwSize = sizeof(texDesc);
+    texDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    texDesc.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_MIPMAP | kDDSCAPS_COMPLEX;
+    texDesc.ddsCaps.dwCaps2 = kDDSCAPS2_TEXTUREMANAGE;
+    texDesc.dwWidth = 16;
+    texDesc.dwHeight = 16;
+    texDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::R5G6B5);
+
+    IDirectDrawSurface7* mip0 = nullptr;
+    EXPECT(dd7->CreateSurface(&texDesc, &mip0, nullptr) == kDD_OK);
+    EXPECT(mip0 != nullptr);
+    if (!mip0) {
+        dd7->Release();
+        return;
+    }
+
+    Dx7Surface* mip0Impl = Dx7Surface::FromInterface(mip0);
+    EXPECT(!mip0Impl->HasGpuResources()); // Lazy: zero GPU objects before render-thread sync.
+
+    // Populate all 5 mip levels: pixel (0,0) = magenta key (0xF81F), rest = level-unique color.
+    const uint16_t kMagenta565 = 0xF81Fu;
+    const uint16_t levelColors[5] = {
+        0xF800u, // mip 0: red
+        0x07E0u, // mip 1: green
+        0x001Fu, // mip 2: blue
+        0xFFE0u, // mip 3: yellow
+        0xFFFFu, // mip 4: white
+    };
+
+    Dx7Surface* mip2Impl = nullptr;
+    {
+        IDirectDrawSurface7* cur = mip0;
+        cur->AddRef();
+        DDSCAPS2 mipCaps{};
+        mipCaps.dwCaps = 0x00401000u;
+        for (int lvl = 0; lvl < 5 && cur != nullptr; ++lvl) {
+            if (lvl == 2) mip2Impl = Dx7Surface::FromInterface(cur);
+            DDSURFACEDESC2 ld{};
+            ld.dwSize = sizeof(ld);
+            EXPECT(cur->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+            for (DWORD y = 0; y < ld.dwHeight; ++y) {
+                auto* row = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+                for (DWORD x = 0; x < ld.dwWidth; ++x) {
+                    row[x] = (x == 0 && y == 0 && lvl < 4) ? kMagenta565 : levelColors[lvl];
+                }
+            }
+            EXPECT(cur->Unlock(nullptr) == kDD_OK);
+
+            IDirectDrawSurface7* next = nullptr;
+            const HRESULT hr = cur->GetAttachedSurface(&mipCaps, &next);
+            cur->Release();
+            cur = (hr == kDD_OK) ? next : nullptr;
+        }
+    }
+    EXPECT(mip2Impl != nullptr);
+
+    // Set DDCKEY_SRCBLT on root mip0 ONLY (sublevels inherit it).
+    DDCOLORKEY ck{kMagenta565, kMagenta565};
+    EXPECT(mip0->SetColorKey(kDDCKEY_SRCBLT, &ck) == kDD_OK);
+    EXPECT(!mip0Impl->HasGpuResources()); // Still lazy!
+
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    if (!backend) {
+        mip0->Release();
+        dd7->Release();
+        return;
+    }
+
+    // First sync allocates 5-mip ID3D11Texture2D + SRV and uploads all 5 levels.
+    ID3D11ShaderResourceView* srv = backend->SyncSurfaceTexture(mip0Impl);
+    EXPECT(srv != nullptr);
+    EXPECT(mip0Impl->HasGpuResources());
+    EXPECT(backend->GetStats().textureAllocations == 1u);
+    EXPECT(backend->GetStats().mipUploads == 5u);
+
+    // Verify mip 0, mip 1, and mip 2 on GPU via staging readback (including inherited colorkey alpha).
+    std::vector<uint8_t> rb;
+    uint32_t rw = 0, rh = 0;
+    EXPECT(backend->ReadbackTexture2D(mip0Impl->GetGpuTexture(), 0u, rb, rw, rh));
+    EXPECT(rw == 16u && rh == 16u);
+    EXPECT(rb[3] == 0u); // mip0 (0,0) magenta -> alpha 0
+    EXPECT(PixelNear(&rb[(1 * rw + 1) * 4], 255, 0, 0, 255)); // mip0 (1,1) red, alpha 255
+
+    EXPECT(backend->ReadbackTexture2D(mip0Impl->GetGpuTexture(), 1u, rb, rw, rh));
+    EXPECT(rw == 8u && rh == 8u);
+    EXPECT(rb[3] == 0u); // mip1 (0,0) inherited root colorkey -> alpha 0
+    EXPECT(PixelNear(&rb[(1 * rw + 1) * 4], 0, 255, 0, 255)); // mip1 (1,1) green, alpha 255
+
+    EXPECT(backend->ReadbackTexture2D(mip0Impl->GetGpuTexture(), 2u, rb, rw, rh));
+    EXPECT(rw == 4u && rh == 4u);
+    EXPECT(rb[3] == 0u); // mip2 (0,0) inherited root colorkey -> alpha 0
+    EXPECT(PixelNear(&rb[(1 * rw + 1) * 4], 0, 0, 255, 255)); // mip2 (1,1) blue, alpha 255
+
+    // Second sync with zero edits performs zero subresource uploads.
+    EXPECT(backend->SyncSurfaceTexture(mip0Impl) == srv);
+    EXPECT(backend->GetStats().mipUploads == 5u);
+
+    // Dirty only mip 2 (change non-key pixels to cyan 0x07FF) -> exactly 1 mip re-uploads.
+    {
+        DDSURFACEDESC2 ld{};
+        ld.dwSize = sizeof(ld);
+        EXPECT(mip2Impl->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+        for (DWORD y = 0; y < ld.dwHeight; ++y) {
+            auto* row = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+            for (DWORD x = 0; x < ld.dwWidth; ++x) {
+                row[x] = (x == 0 && y == 0) ? kMagenta565 : 0x07FFu;
+            }
+        }
+        EXPECT(mip2Impl->Unlock(nullptr) == kDD_OK);
+    }
+    EXPECT(backend->SyncSurfaceTexture(mip0Impl) == srv);
+    EXPECT(backend->GetStats().mipUploads == 6u);
+    EXPECT(backend->ReadbackTexture2D(mip0Impl->GetGpuTexture(), 2u, rb, rw, rh));
+    EXPECT(rb[3] == 0u);
+    EXPECT(PixelNear(&rb[(1 * rw + 1) * 4], 0, 255, 255, 255));
+
+    // Clearing root colorkey re-uploads inheriting levels so magenta becomes opaque (alpha 255),
+    // while a sublevel with its own explicit DDCKEY_SRCBLT override keeps its own alpha key.
+    Dx7Surface* mip1Impl = mip0Impl->GetNextMipLevel();
+    EXPECT(mip1Impl != nullptr);
+    if (mip1Impl) {
+        DDCOLORKEY subCk{0x07E0u, 0x07E0u}; // green key on mip 1 only
+        EXPECT(mip1Impl->SetColorKey(kDDCKEY_SRCBLT, &subCk) == kDD_OK);
+    }
+    EXPECT(mip0->SetColorKey(kDDCKEY_SRCBLT, nullptr) == kDD_OK);
+    EXPECT(backend->SyncSurfaceTexture(mip0Impl) == srv);
+    EXPECT(backend->GetStats().mipUploads == 11u);
+    EXPECT(backend->ReadbackTexture2D(mip0Impl->GetGpuTexture(), 2u, rb, rw, rh));
+    EXPECT(PixelNear(&rb[0], 255, 0, 255, 255)); // mip 2 inherited cleared root colorkey -> opaque
+    EXPECT(backend->ReadbackTexture2D(mip0Impl->GetGpuTexture(), 1u, rb, rw, rh));
+    EXPECT(PixelNear(&rb[0], 255, 0, 255, 255)); // mip 1 (0,0) magenta is no longer keyed
+    EXPECT(rb[(1 * rw + 1) * 4 + 3] == 0u);      // mip 1 (1,1) green matches mip 1's own colorkey -> alpha 0
+
+    // 2. Test RTV allocation, DSV allocation, and offscreen RenderSurfaceToTarget shader pass.
+    DDSURFACEDESC2 rttDesc{};
+    rttDesc.dwSize = sizeof(rttDesc);
+    rttDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    rttDesc.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+    rttDesc.dwWidth = 64;
+    rttDesc.dwHeight = 64;
+    rttDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+
+    IDirectDrawSurface7* rttSurf = nullptr;
+    EXPECT(dd7->CreateSurface(&rttDesc, &rttSurf, nullptr) == kDD_OK);
+    EXPECT(rttSurf != nullptr);
+
+    DDSURFACEDESC2 srcDesc = rttDesc;
+    srcDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN;
+    srcDesc.dwWidth = 32;
+    srcDesc.dwHeight = 32;
+    IDirectDrawSurface7* srcQuad = nullptr;
+    EXPECT(dd7->CreateSurface(&srcDesc, &srcQuad, nullptr) == kDD_OK);
+    EXPECT(srcQuad != nullptr);
+
+    // Fill 32x32 srcQuad with 4 color quadrants (TL=Red, TR=Green, BL=Blue, BR=Yellow).
+    if (srcQuad) {
+        DDSURFACEDESC2 ld{};
+        ld.dwSize = sizeof(ld);
+        EXPECT(srcQuad->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+        for (DWORD y = 0; y < ld.dwHeight; ++y) {
+            auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+            for (DWORD x = 0; x < ld.dwWidth; ++x) {
+                if (y < 16 && x < 16) row[x] = 0x80FF0000u;      // Red (alpha 0x80 -> present outputs 0xFF)
+                else if (y < 16 && x >= 16) row[x] = 0xFF00FF00u; // Green
+                else if (y >= 16 && x < 16) row[x] = 0xFF0000FFu; // Blue
+                else row[x] = 0xFFFFFF00u;                        // Yellow
+            }
+        }
+        EXPECT(srcQuad->Unlock(nullptr) == kDD_OK);
+    }
+
+    if (rttSurf && srcQuad) {
+        Dx7Surface* rttImpl = Dx7Surface::FromInterface(rttSurf);
+        Dx7Surface* srcImpl = Dx7Surface::FromInterface(srcQuad);
+        ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(rttImpl);
+        EXPECT(rtv != nullptr);
+
+        EXPECT(backend->RenderSurfaceToTarget(srcImpl, rtv, 64u, 64u, nullptr, nullptr));
+        EXPECT(backend->ReadbackTexture2D(rttImpl->GetGpuTexture(), 0u, rb, rw, rh));
+        EXPECT(rw == 64u && rh == 64u);
+        EXPECT(PixelNear(&rb[(8 * rw + 8) * 4], 255, 0, 0, 255));     // TL Red, opaque alpha
+        EXPECT(PixelNear(&rb[(8 * rw + 56) * 4], 0, 255, 0, 255));    // TR Green
+        EXPECT(PixelNear(&rb[(56 * rw + 8) * 4], 0, 0, 255, 255));    // BL Blue
+        EXPECT(PixelNear(&rb[(56 * rw + 56) * 4], 255, 255, 0, 255)); // BR Yellow
+    }
+
+    // Depth-stencil view (DSV) allocation for Z16 and Z32 surfaces.
+    const PixelFormat zFormats[2] = {PixelFormat::Z16, PixelFormat::Z32};
+    for (PixelFormat zf : zFormats) {
+        DDSURFACEDESC2 zd{};
+        zd.dwSize = sizeof(zd);
+        zd.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zd.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        zd.dwWidth = 64;
+        zd.dwHeight = 64;
+        zd.ddpfPixelFormat = MakePixelFormat(zf);
+
+        IDirectDrawSurface7* zSurf = nullptr;
+        EXPECT(dd7->CreateSurface(&zd, &zSurf, nullptr) == kDD_OK);
+        if (zSurf) {
+            Dx7Surface* zImpl = Dx7Surface::FromInterface(zSurf);
+            EXPECT(backend->SyncSurfaceTexture(zImpl) == nullptr);
+            EXPECT(backend->EnsureSurfaceDsv(zImpl) != nullptr);
+            zSurf->Release();
+        }
+    }
+
+    if (srcQuad) srcQuad->Release();
+    if (rttSurf) rttSurf->Release();
+    mip0->Release();
+    dd7->Release();
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
+// ---------------------------------------------------------------------------
+// Headless D3D11 WARP Tests: Windowed Blt Present, Fullscreen Flip, Resize & Recovery
+// ---------------------------------------------------------------------------
+
+void TestD3D11WarpSwapChainPresentResizeAndRecovery() {
+    using namespace bw::dx7;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    HiddenTestWindow win;
+    EXPECT(win.Create(128, 96));
+    if (!win.hwnd) return;
+
+    // --- Part A: Windowed / Borderless Blt-to-primary (0x624CF2) + Resize ---
+    {
+        IDirectDraw7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (!dd7) return;
+
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.debugLayer = false;
+        opts.overrideVSync = true;
+        opts.vsyncValue = false;
+        ddImpl->ConfigureD3D11Backend(opts);
+
+        EXPECT(dd7->SetCooperativeLevel(win.hwnd, 0x0080u) == kDD_OK);
+        EXPECT(dd7->SetCooperativeLevel(win.hwnd, 0x0808u) == kDD_OK); // DDSCL_NORMAL | DDSCL_FPUSETUP
+
+        DDSURFACEDESC2 priDesc{};
+        priDesc.dwSize = sizeof(priDesc);
+        priDesc.dwFlags = kDDSD_CAPS;
+        priDesc.ddsCaps.dwCaps = kDDSCAPS_PRIMARYSURFACE;
+        IDirectDrawSurface7* primary = nullptr;
+        EXPECT(dd7->CreateSurface(&priDesc, &primary, nullptr) == kDD_OK);
+
+        IDirectDrawClipper* clipper = nullptr;
+        EXPECT(dd7->CreateClipper(0, &clipper, nullptr) == kDD_OK);
+        if (clipper && primary) {
+            EXPECT(clipper->SetHWnd(0, win.hwnd) == kDD_OK);
+            EXPECT(primary->SetClipper(clipper) == kDD_OK);
+            clipper->Release();
+        }
+
+        DDSURFACEDESC2 bbDesc{};
+        bbDesc.dwSize = sizeof(bbDesc);
+        bbDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        bbDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+        bbDesc.dwWidth = 128;
+        bbDesc.dwHeight = 96;
+        bbDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+        IDirectDrawSurface7* backbuf = nullptr;
+        EXPECT(dd7->CreateSurface(&bbDesc, &backbuf, nullptr) == kDD_OK);
+
+        if (primary && backbuf) {
+            DDSURFACEDESC2 ld{};
+            ld.dwSize = sizeof(ld);
+            EXPECT(backbuf->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+            for (DWORD y = 0; y < ld.dwHeight; ++y) {
+                auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+                for (DWORD x = 0; x < ld.dwWidth; ++x) {
+                    if (y < 48 && x < 64) row[x] = 0x00FF0000u;      // TL Red
+                    else if (y < 48 && x >= 64) row[x] = 0x0000FF00u; // TR Green
+                    else if (y >= 48 && x < 64) row[x] = 0x000000FFu; // BL Blue
+                    else row[x] = 0x00FFFFFFu;                        // BR White
+                }
+            }
+            EXPECT(backbuf->Unlock(nullptr) == kDD_OK);
+
+            // Screen-space dest rect via ClientToScreen (exact soa.exe 0x624CF2 pattern).
+            RECT clientRc{};
+            EXPECT(GetClientRect(win.hwnd, &clientRc) != FALSE);
+            POINT tl{clientRc.left, clientRc.top};
+            POINT br{clientRc.right, clientRc.bottom};
+            ClientToScreen(win.hwnd, &tl);
+            ClientToScreen(win.hwnd, &br);
+            RECT screenDst{tl.x, tl.y, br.x, br.y};
+            RECT srcRc{0, 0, 128, 96};
+
+            EXPECT(primary->Blt(&screenDst, backbuf, &srcRc, kDDBLT_WAIT | kDDBLT_DDFX, nullptr) == kDD_OK);
+
+            D3D11Backend* backend = ddImpl->GetD3D11Backend();
+            EXPECT(backend != nullptr && backend->GetSwapChain() != nullptr);
+            if (backend) {
+                EXPECT(backend->GetSwapChainWidth() == 128u);
+                EXPECT(backend->GetSwapChainHeight() == 96u);
+                EXPECT(backend->GetStats().presentCalls == 1u);
+
+                std::vector<uint8_t> rb;
+                uint32_t rw = 0, rh = 0;
+                EXPECT(backend->ReadbackSwapChainBackBuffer(rb, rw, rh));
+                EXPECT(rw == 128u && rh == 96u);
+                EXPECT(PixelNear(&rb[(16 * rw + 16) * 4], 255, 0, 0, 255));
+                EXPECT(PixelNear(&rb[(16 * rw + 112) * 4], 0, 255, 0, 255));
+                EXPECT(PixelNear(&rb[(80 * rw + 16) * 4], 0, 0, 255, 255));
+                EXPECT(PixelNear(&rb[(80 * rw + 112) * 4], 255, 255, 255, 255));
+
+                // Clean swapchain resize when window client dimensions change.
+                EXPECT(win.ResizeClient(160, 120));
+                EXPECT(GetClientRect(win.hwnd, &clientRc) != FALSE);
+                tl = POINT{clientRc.left, clientRc.top};
+                br = POINT{clientRc.right, clientRc.bottom};
+                ClientToScreen(win.hwnd, &tl);
+                ClientToScreen(win.hwnd, &br);
+                screenDst = RECT{tl.x, tl.y, br.x, br.y};
+
+                EXPECT(primary->Blt(&screenDst, backbuf, &srcRc, kDDBLT_WAIT | kDDBLT_DDFX, nullptr) == kDD_OK);
+                EXPECT(backend->GetSwapChainWidth() == 160u);
+                EXPECT(backend->GetSwapChainHeight() == 120u);
+                EXPECT(backend->GetStats().resizeCalls >= 1u);
+
+                EXPECT(backend->ReadbackSwapChainBackBuffer(rb, rw, rh));
+                EXPECT(rw == 160u && rh == 120u);
+                EXPECT(PixelNear(&rb[(20 * rw + 20) * 4], 255, 0, 0, 255));
+                EXPECT(PixelNear(&rb[(20 * rw + 140) * 4], 0, 255, 0, 255));
+                EXPECT(PixelNear(&rb[(100 * rw + 20) * 4], 0, 0, 255, 255));
+                EXPECT(PixelNear(&rb[(100 * rw + 140) * 4], 255, 255, 255, 255));
+            }
+        }
+
+        if (backbuf) backbuf->Release();
+        if (primary) primary->Release();
+        dd7->Release();
+    }
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+
+    // --- Part B: Fullscreen Flip (0x624CC8), Config-Driven VSync, Recovery & Zero-Leak Teardown ---
+    {
+        IDirectDraw7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (!dd7) return;
+
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.debugLayer = false;
+        opts.overrideVSync = true;
+        opts.vsyncValue = true; // Must override soa.exe's hardcoded DDFLIP_NOVSYNC.
+        ddImpl->ConfigureD3D11Backend(opts);
+
+        EXPECT(dd7->SetCooperativeLevel(win.hwnd, 0x0080u) == kDD_OK);
+        EXPECT(dd7->SetCooperativeLevel(win.hwnd, 0x0D53u) == kDD_OK); // Exclusive fullscreen
+        EXPECT(dd7->SetDisplayMode(320, 240, 32, 60, 0) == kDD_OK);
+
+        DDSURFACEDESC2 priDesc{};
+        priDesc.dwSize = sizeof(priDesc);
+        priDesc.dwFlags = kDDSD_CAPS | kDDSD_BACKBUFFERCOUNT;
+        priDesc.ddsCaps.dwCaps = kDDSCAPS_PRIMARYSURFACE | kDDSCAPS_FLIP | kDDSCAPS_COMPLEX | kDDSCAPS_3DDEVICE;
+        priDesc.dwBackBufferCount = 1;
+        IDirectDrawSurface7* primary = nullptr;
+        EXPECT(dd7->CreateSurface(&priDesc, &primary, nullptr) == kDD_OK);
+
+        IDirectDrawSurface7* backbuf = nullptr;
+        if (primary) {
+            DDSCAPS2 bbCaps{};
+            bbCaps.dwCaps = kDDSCAPS_BACKBUFFER;
+            EXPECT(primary->GetAttachedSurface(&bbCaps, &backbuf) == kDD_OK);
+        }
+
+        if (primary && backbuf) {
+            auto fillSolid32 = [](IDirectDrawSurface7* surf, uint32_t xrgb) {
+                DDSURFACEDESC2 ld{};
+                ld.dwSize = sizeof(ld);
+                if (surf->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) != kDD_OK) return false;
+                for (DWORD y = 0; y < ld.dwHeight; ++y) {
+                    auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+                    for (DWORD x = 0; x < ld.dwWidth; ++x) {
+                        row[x] = xrgb;
+                    }
+                }
+                return surf->Unlock(nullptr) == kDD_OK;
+            };
+
+            // Flip with DDFLIP_WAIT | DDFLIP_NOVSYNC (exact soa.exe 0x624CC8 call); verify VSync=1 honored.
+            EXPECT(fillSolid32(backbuf, 0x0000DCFFu)); // Cyan (R=0, G=220, B=255)
+            EXPECT(primary->Flip(nullptr, kDDFLIP_WAIT | kDDFLIP_NOVSYNC) == kDD_OK);
+
+            D3D11Backend* backend = ddImpl->GetD3D11Backend();
+            EXPECT(backend != nullptr && backend->GetSwapChain() != nullptr);
+            if (backend) {
+                EXPECT(backend->GetSwapChainWidth() == 320u);
+                EXPECT(backend->GetSwapChainHeight() == 240u);
+                EXPECT(backend->GetLastPresentSyncInterval() == 1u);
+
+                std::vector<uint8_t> rb;
+                uint32_t rw = 0, rh = 0;
+                EXPECT(backend->ReadbackSwapChainBackBuffer(rb, rw, rh));
+                EXPECT(rw == 320u && rh == 240u);
+                EXPECT(PixelNear(&rb[(120 * rw + 160) * 4], 0, 220, 255, 255));
+
+                // Toggle VSync override to 0 and flip magenta.
+                opts.vsyncValue = false;
+                ddImpl->ConfigureD3D11Backend(opts);
+                EXPECT(fillSolid32(backbuf, 0x00FF14B4u)); // Magenta (R=255, G=20, B=180)
+                EXPECT(primary->Flip(nullptr, kDDFLIP_WAIT | kDDFLIP_NOVSYNC) == kDD_OK);
+                EXPECT(backend->GetLastPresentSyncInterval() == 0u);
+
+                EXPECT(backend->ReadbackSwapChainBackBuffer(rb, rw, rh));
+                EXPECT(PixelNear(&rb[(120 * rw + 160) * 4], 255, 20, 180, 255));
+
+                // TestCooperativeLevel / FlipToGDISurface / RestoreAllSurfaces device-loss recovery.
+                EXPECT(dd7->TestCooperativeLevel() == kDD_OK);
+                EXPECT(dd7->FlipToGDISurface() == kDD_OK);
+
+                Dx7Surface* primaryImpl = Dx7Surface::FromInterface(primary);
+                EXPECT(primaryImpl->HasGpuResources());
+
+                backend->SimulateDeviceLostForTest();
+                EXPECT(dd7->TestCooperativeLevel() == kDDERR_SURFACELOST);
+                EXPECT(primary->Flip(nullptr, kDDFLIP_WAIT) == kDDERR_SURFACELOST);
+
+                EXPECT(dd7->RestoreAllSurfaces() == kDD_OK);
+                EXPECT(dd7->TestCooperativeLevel() == kDD_OK);
+                EXPECT(!primaryImpl->HasGpuResources()); // GPU cache invalidated cleanly.
+
+                // Flip back to the cyan frame (stored intact in backbuf CPU pixels) without rewriting it.
+                EXPECT(primary->Flip(nullptr, kDDFLIP_WAIT) == kDD_OK);
+                D3D11Backend* recoveredBackend = ddImpl->GetD3D11Backend();
+                EXPECT(recoveredBackend != nullptr && recoveredBackend->IsInitialized());
+                if (recoveredBackend) {
+                    EXPECT(recoveredBackend->ReadbackSwapChainBackBuffer(rb, rw, rh));
+                    EXPECT(PixelNear(&rb[(120 * rw + 160) * 4], 0, 220, 255, 255));
+                }
+            }
+        }
+
+        if (backbuf) backbuf->Release();
+        if (primary) primary->Release();
+        dd7->Release();
+    }
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
+// ---------------------------------------------------------------------------
+// Headless D3D11 WARP Test: Background LoadThread + Render-Thread Lazy GPU Sync
+// ---------------------------------------------------------------------------
+
+void TestD3D11WarpConcurrentLoadThreadSafeSync() {
+    using namespace bw::dx7;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.debugLayer = false;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr);
+    if (!backend) {
+        dd7->Release();
+        return;
+    }
+
+    std::mutex queueMutex;
+    std::vector<IDirectDrawSurface7*> readyQueue;
+    std::atomic<bool> loaderDone{false};
+    std::atomic<int> loaderErrors{0};
+
+    // Background thread creates mipmapped textures, populates them, sets colorkey, and hands off.
+    // Never touches ID3D11DeviceContext.
+    std::thread loader([dd7, &queueMutex, &readyQueue, &loaderDone, &loaderErrors]() {
+        for (int i = 0; i < 24; ++i) {
+            DDSURFACEDESC2 td{};
+            td.dwSize = sizeof(td);
+            td.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            td.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_MIPMAP | kDDSCAPS_COMPLEX;
+            td.dwWidth = 16;
+            td.dwHeight = 16;
+            td.ddpfPixelFormat = MakePixelFormat((i & 1) ? PixelFormat::R5G6B5 : PixelFormat::A4R4G4B4);
+
+            IDirectDrawSurface7* surf = nullptr;
+            if (dd7->CreateSurface(&td, &surf, nullptr) != kDD_OK || !surf) {
+                loaderErrors.fetch_add(1);
+                continue;
+            }
+
+            DDSURFACEDESC2 ld{};
+            ld.dwSize = sizeof(ld);
+            if (surf->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK) {
+                std::memset(ld.lpSurface, static_cast<int>(0x40 + i), static_cast<size_t>(ld.lPitch) * ld.dwHeight);
+                if (surf->Unlock(nullptr) != kDD_OK) {
+                    loaderErrors.fetch_add(1);
+                }
+            } else {
+                loaderErrors.fetch_add(1);
+            }
+
+            DDCOLORKEY ck{0u, 0u};
+            if (surf->SetColorKey(kDDCKEY_SRCBLT, &ck) != kDD_OK) {
+                loaderErrors.fetch_add(1);
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                readyQueue.push_back(surf);
+            }
+        }
+        loaderDone.store(true, std::memory_order_release);
+    });
+
+    // Render thread drains queue, lazily uploads on D3D11 WARP, and releases surfaces.
+    int syncedCount = 0;
+    while (true) {
+        std::vector<IDirectDrawSurface7*> batch;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            batch.swap(readyQueue);
+        }
+        for (IDirectDrawSurface7* surf : batch) {
+            Dx7Surface* impl = Dx7Surface::FromInterface(surf);
+            EXPECT(backend->SyncSurfaceTexture(impl) != nullptr);
+            ++syncedCount;
+            surf->Release();
+        }
+        if (loaderDone.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            if (readyQueue.empty()) break;
+        } else if (batch.empty()) {
+            std::this_thread::yield();
+        }
+    }
+
+    loader.join();
+    EXPECT(loaderErrors.load() == 0);
+    EXPECT(syncedCount == 24);
+
+    dd7->Release();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -2076,6 +2772,10 @@ int main() {
     TestLegacySurfaceAndBinkCompat();
     TestSurfaceGdiDc();
     TestMultithreadedLoadThreadStress();
+    TestD3D11WarpInitShadersAndTeardown();
+    TestD3D11WarpLazyMipmapColorKeyRtvDsvUpload();
+    TestD3D11WarpSwapChainPresentResizeAndRecovery();
+    TestD3D11WarpConcurrentLoadThreadSafeSync();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

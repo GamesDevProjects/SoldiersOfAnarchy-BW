@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dx7/dx7_abi.h"
+#include "dx7/dx7_d3d11.h"
 #include "dx7/dx7_surface.h"
 
 #include <atomic>
@@ -32,6 +33,20 @@ public:
     DWORD GetDisplayHeight() const;
     DWORD GetDisplayBpp() const;
     DWORD GetDisplayRefresh() const;
+
+    // D3D11 backend lifecycle and render-thread presentation hooks.
+    void ConfigureD3D11Backend(const D3D11BackendOptions& options);
+    D3D11Backend* EnsureD3D11Backend();
+    D3D11Backend* GetD3D11Backend() const noexcept { return d3d11Backend_.get(); }
+    void ReleaseAllSurfaceGpuResources();
+    HWND ResolvePresentHwnd(Dx7Surface* primary) const;
+    HRESULT PresentFromFlip(Dx7Surface* primary);
+    HRESULT PresentFromPrimaryBlt(
+        Dx7Surface* primary,
+        Dx7Surface* src,
+        const RECT* rawDstScreenRect,
+        const RECT* rawSrcRect
+    );
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -157,6 +172,10 @@ private:
     DWORD displayRefresh_ = 60;
 
     std::shared_ptr<SurfaceRegistry> surfaceRegistry_;
+
+    D3D11BackendOptions d3d11Options_{};
+    bool d3d11OptionsConfigured_ = false;
+    std::unique_ptr<D3D11Backend> d3d11Backend_;
 
     LegacyDirectDraw1 legacy1_;
     LegacyDirectDraw2 legacy2_;

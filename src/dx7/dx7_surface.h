@@ -11,6 +11,12 @@
 #include <utility>
 #include <vector>
 
+struct ID3D11DepthStencilView;
+struct ID3D11Device;
+struct ID3D11RenderTargetView;
+struct ID3D11ShaderResourceView;
+struct ID3D11Texture2D;
+
 namespace bw::dx7 {
 
 // Additional DirectDraw 7 HRESULTs and flags for surface operations.
@@ -94,6 +100,26 @@ private:
 // RGBA8 snapshot conversion for render-thread GPU upload.
 class Dx7Surface final : public IDirectDrawSurface7 {
 public:
+    // Render-thread lazy GPU resource cache (owned by Dx7Surface, never touched by LoadThread
+    // except deterministic ReleaseAll() on destruction / RestoreAllSurfaces / backend teardown).
+    struct GpuCache {
+        ID3D11Device* deviceTag = nullptr;
+        ID3D11Texture2D* texture = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        ID3D11Texture2D* depthTexture = nullptr;
+        ID3D11DepthStencilView* dsv = nullptr;
+
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t mipCount = 0;
+        std::vector<uint64_t> uploadedMipGens;
+        bool uploadedHasRootColorKey = false;
+        DDCOLORKEY uploadedRootColorKey{};
+
+        void ReleaseAll() noexcept;
+    };
+
     // Legacy tear-off compatible with IDirectDrawSurface (DX1), IDirectDrawSurface2 (DX2),
     // and IDirectDrawSurface3 (DX5) vtable layouts (+0x00..+0x9C).
     class LegacySurface final : public IDirectDrawSurface {
@@ -195,6 +221,28 @@ public:
         uint32_t& outHeight,
         uint64_t& outDirtyGen
     ) const;
+
+    // Same as CopyPixelsAsRgba8, falling back to fallbackSrcColorKey when this surface has no
+    // separate DDCKEY_SRCBLT override (used for mipmap sublevels inheriting root colorkey).
+    bool CopyPixelsAsRgba8WithFallbackColorKey(
+        std::vector<uint8_t>& outRgba8,
+        uint32_t& outWidth,
+        uint32_t& outHeight,
+        uint64_t& outDirtyGen,
+        const DDCOLORKEY* fallbackSrcColorKey
+    ) const;
+
+    // Render-thread GPU cache accessors & deterministic release helpers.
+    std::mutex& GpuMutex() noexcept { return gpuMutex_; }
+    GpuCache& GpuCacheRef() noexcept { return gpuCache_; }
+    void ReleaseGpuResources() noexcept;
+    void ReleaseChainGpuResources() noexcept;
+    ID3D11Texture2D* GetGpuTexture() const;
+    ID3D11ShaderResourceView* GetGpuSrv() const;
+    ID3D11RenderTargetView* GetGpuRtv() const;
+    ID3D11DepthStencilView* GetGpuDsv() const;
+    bool HasGpuResources() const;
+    void SetLost(bool lost) noexcept { surfaceLost_.store(lost, std::memory_order_release); }
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -338,6 +386,11 @@ private:
     DWORD priority_ = 0;
     DWORD lod_ = 0;
     std::vector<PrivateDataEntry> privateData_;
+
+    // Lazy GPU resource cache (protected by gpuMutex_, never nested with SurfaceRegistry::mutex)
+    mutable std::mutex gpuMutex_;
+    GpuCache gpuCache_;
+    std::atomic<bool> surfaceLost_{false};
 
     LegacySurface legacy_;
 };

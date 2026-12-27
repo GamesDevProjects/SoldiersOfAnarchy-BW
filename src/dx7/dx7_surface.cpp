@@ -1,7 +1,10 @@
 #include "dx7/dx7_surface.h"
 
+#include "dx7/dx7_d3d11.h"
 #include "dx7/dx7_ddraw.h"
 #include "dx7/dx7_guids.h"
+
+#include <d3d11.h>
 
 #include <algorithm>
 #include <cmath>
@@ -434,7 +437,90 @@ Dx7Surface::~Dx7Surface() {
     g_liveSurfaceCount.fetch_sub(1, std::memory_order_release);
 }
 
+void Dx7Surface::GpuCache::ReleaseAll() noexcept {
+    if (rtv) {
+        rtv->Release();
+        rtv = nullptr;
+        D3D11Backend::TrackGpuResourceReleased(1);
+    }
+    if (srv) {
+        srv->Release();
+        srv = nullptr;
+        D3D11Backend::TrackGpuResourceReleased(1);
+    }
+    if (texture) {
+        texture->Release();
+        texture = nullptr;
+        D3D11Backend::TrackGpuResourceReleased(1);
+    }
+    if (dsv) {
+        dsv->Release();
+        dsv = nullptr;
+        D3D11Backend::TrackGpuResourceReleased(1);
+    }
+    if (depthTexture) {
+        depthTexture->Release();
+        depthTexture = nullptr;
+        D3D11Backend::TrackGpuResourceReleased(1);
+    }
+    deviceTag = nullptr;
+    width = 0u;
+    height = 0u;
+    mipCount = 0u;
+    uploadedMipGens.clear();
+    uploadedHasRootColorKey = false;
+    uploadedRootColorKey = DDCOLORKEY{};
+}
+
+void Dx7Surface::ReleaseGpuResources() noexcept {
+    std::lock_guard<std::mutex> lock(gpuMutex_);
+    gpuCache_.ReleaseAll();
+}
+
+void Dx7Surface::ReleaseChainGpuResources() noexcept {
+    if (chain_ != nullptr) {
+        for (Dx7Surface* member : chain_->members) {
+            if (member) {
+                member->ReleaseGpuResources();
+            }
+        }
+    } else {
+        ReleaseGpuResources();
+    }
+}
+
+ID3D11Texture2D* Dx7Surface::GetGpuTexture() const {
+    std::lock_guard<std::mutex> lock(gpuMutex_);
+    return gpuCache_.texture;
+}
+
+ID3D11ShaderResourceView* Dx7Surface::GetGpuSrv() const {
+    std::lock_guard<std::mutex> lock(gpuMutex_);
+    return gpuCache_.srv;
+}
+
+ID3D11RenderTargetView* Dx7Surface::GetGpuRtv() const {
+    std::lock_guard<std::mutex> lock(gpuMutex_);
+    return gpuCache_.rtv;
+}
+
+ID3D11DepthStencilView* Dx7Surface::GetGpuDsv() const {
+    std::lock_guard<std::mutex> lock(gpuMutex_);
+    return gpuCache_.dsv;
+}
+
+bool Dx7Surface::HasGpuResources() const {
+    std::lock_guard<std::mutex> lock(gpuMutex_);
+    return gpuCache_.texture != nullptr ||
+           gpuCache_.srv != nullptr ||
+           gpuCache_.rtv != nullptr ||
+           gpuCache_.depthTexture != nullptr ||
+           gpuCache_.dsv != nullptr;
+}
+
 void Dx7Surface::ReleaseExternalResources() {
+    ReleaseGpuResources();
+
     Dx7Surface* zbufToRelease = nullptr;
     std::vector<Dx7Surface*> extrasToRelease;
     IDirectDrawClipper* clipperToRelease = nullptr;
@@ -847,6 +933,16 @@ bool Dx7Surface::CopyPixelsAsRgba8(
     uint32_t& outHeight,
     uint64_t& outDirtyGen
 ) const {
+    return CopyPixelsAsRgba8WithFallbackColorKey(outRgba8, outWidth, outHeight, outDirtyGen, nullptr);
+}
+
+bool Dx7Surface::CopyPixelsAsRgba8WithFallbackColorKey(
+    std::vector<uint8_t>& outRgba8,
+    uint32_t& outWidth,
+    uint32_t& outHeight,
+    uint64_t& outDirtyGen,
+    const DDCOLORKEY* fallbackSrcColorKey
+) const {
     const DWORD tid = GetCurrentThreadId();
     std::unique_lock<std::mutex> lock(mutex_);
     lockCv_.wait(lock, [this, tid]() {
@@ -867,7 +963,7 @@ bool Dx7Surface::CopyPixelsAsRgba8(
     srcView.format = pixelFormat_;
     srcView.ddpf = ddpf_;
 
-    const DDCOLORKEY* ck = hasSrcBltColorKey_ ? &srcBltColorKey_ : nullptr;
+    const DDCOLORKEY* ck = hasSrcBltColorKey_ ? &srcBltColorKey_ : fallbackSrcColorKey;
     return ConvertToRgba8(srcView, outRgba8.data(), width_ * 4u, ck);
 }
 
@@ -975,32 +1071,57 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Blt(
     }
 
     const bool isPrimary = (caps_.dwCaps & kDDSCAPS_PRIMARYSURFACE) != 0;
+    const bool hasRawDst = (lpDestRect != nullptr);
+    const RECT rawDst = hasRawDst ? *lpDestRect : RECT{};
 
     if (isColorFill || isDepthFill) {
         if (!lpDDBltFx) return kDDERR_INVALIDPARAMS;
+        bool cpuClipValid = true;
         if (isPrimary) {
-            if (!ClipPrimaryBltRects(dstRect, nullptr, width_, height_)) {
-                return kDD_OK;
-            }
+            cpuClipValid = ClipPrimaryBltRects(dstRect, nullptr, width_, height_);
         } else if (!ValidateSurfaceRect(dstRect, width_, height_)) {
             return kDDERR_INVALIDRECT;
         }
 
         const uint32_t fillVal = isDepthFill ? lpDDBltFx->dwFillDepth : lpDDBltFx->dwFillColor;
 
-        std::unique_lock<std::mutex> lock(mutex_);
-        if (locked_ || activeDc_ != nullptr) {
-            if (!waitFlag || lockOwnerThreadId_ == tid || activeDc_ != nullptr) {
-                return kDDERR_SURFACEBUSY;
+        if (cpuClipValid) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (locked_ || activeDc_ != nullptr) {
+                if (!waitFlag || lockOwnerThreadId_ == tid || activeDc_ != nullptr) {
+                    return kDDERR_SURFACEBUSY;
+                }
+                lockCv_.wait(lock, [this]() { return !locked_ && activeDc_ == nullptr; });
             }
-            lockCv_.wait(lock, [this]() { return !locked_ && activeDc_ == nullptr; });
+
+            SurfaceBufferView dstView{pixels_.data(), width_, height_, pitch_, pixelFormat_, ddpf_};
+            if (!SoftwareColorFill(dstView, dstRect, fillVal)) {
+                return kDDERR_INVALIDPARAMS;
+            }
+            dirtyGen_.fetch_add(1, std::memory_order_release);
         }
 
-        SurfaceBufferView dstView{pixels_.data(), width_, height_, pitch_, pixelFormat_, ddpf_};
-        if (!SoftwareColorFill(dstView, dstRect, fillVal)) {
-            return kDDERR_INVALIDPARAMS;
+        if (isPrimary && !isDepthFill && cpuClipValid && registry_) {
+            Dx7DirectDraw* owner = nullptr;
+            {
+                std::lock_guard<std::mutex> regLock(registry_->mutex);
+                if (registry_->owner && registry_->owner->TryAddRef()) {
+                    owner = registry_->owner;
+                }
+            }
+            if (owner) {
+                const HRESULT presentHr = owner->PresentFromPrimaryBlt(
+                    this,
+                    this,
+                    hasRawDst ? &rawDst : nullptr,
+                    &dstRect
+                );
+                owner->Release();
+                if (FAILED(presentHr)) {
+                    return presentHr;
+                }
+            }
         }
-        dirtyGen_.fetch_add(1, std::memory_order_release);
         return kDD_OK;
     }
 
@@ -1012,11 +1133,11 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Blt(
     if (!ValidateSurfaceRect(srcRect, src->width_, src->height_)) {
         return kDDERR_INVALIDRECT;
     }
+    const RECT rawSrc = srcRect;
 
+    bool cpuClipValid = true;
     if (isPrimary) {
-        if (!ClipPrimaryBltRects(dstRect, &srcRect, width_, height_)) {
-            return kDD_OK;
-        }
+        cpuClipValid = ClipPrimaryBltRects(dstRect, &srcRect, width_, height_);
     } else if (!ValidateSurfaceRect(dstRect, width_, height_)) {
         return kDDERR_INVALIDRECT;
     }
@@ -1037,70 +1158,111 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Blt(
         bltParams.srcColorKey = lpDDBltFx->ddckSrcColorkey;
     }
 
-    const uint32_t srcRectW = static_cast<uint32_t>(srcRect.right - srcRect.left);
-    const uint32_t srcRectH = static_cast<uint32_t>(srcRect.bottom - srcRect.top);
-    const uint32_t srcBpp = PixelFormatBytesPerPixel(src->pixelFormat_);
-    const uint32_t snapPitch = ComputeAlignedPitch(srcRectW, src->pixelFormat_);
-    std::vector<uint8_t> srcSnapshot(static_cast<size_t>(snapPitch) * srcRectH);
+    if (cpuClipValid) {
+        const uint32_t srcRectW = static_cast<uint32_t>(srcRect.right - srcRect.left);
+        const uint32_t srcRectH = static_cast<uint32_t>(srcRect.bottom - srcRect.top);
+        const uint32_t srcBpp = PixelFormatBytesPerPixel(src->pixelFormat_);
+        const uint32_t snapPitch = ComputeAlignedPitch(srcRectW, src->pixelFormat_);
+        std::vector<uint8_t> srcSnapshot(static_cast<size_t>(snapPitch) * srcRectH);
 
-    // Step 1: Snapshot source rect under src->mutex_ only (never nest two surface mutexes).
-    {
-        std::unique_lock<std::mutex> srcLock(src->mutex_);
-        if (src->locked_ || src->activeDc_ != nullptr) {
-            if (!waitFlag || src->lockOwnerThreadId_ == tid || src->activeDc_ != nullptr) {
-                return kDDERR_SURFACEBUSY;
+        // Step 1: Snapshot source rect under src->mutex_ only (never nest two surface mutexes).
+        {
+            std::unique_lock<std::mutex> srcLock(src->mutex_);
+            if (src->locked_ || src->activeDc_ != nullptr) {
+                if (!waitFlag || src->lockOwnerThreadId_ == tid || src->activeDc_ != nullptr) {
+                    return kDDERR_SURFACEBUSY;
+                }
+                src->lockCv_.wait(srcLock, [src]() { return !src->locked_ && src->activeDc_ == nullptr; });
             }
-            src->lockCv_.wait(srcLock, [src]() { return !src->locked_ && src->activeDc_ == nullptr; });
+
+            if (keySrc && !keySrcOverride && src->hasSrcBltColorKey_) {
+                bltParams.useSrcColorKey = true;
+                bltParams.srcColorKey = src->srcBltColorKey_;
+            }
+
+            const size_t rowCopyBytes = static_cast<size_t>(srcRectW) * srcBpp;
+            for (uint32_t y = 0; y < srcRectH; ++y) {
+                const uint8_t* sRow = src->pixels_.data() +
+                                      static_cast<size_t>(srcRect.top + static_cast<LONG>(y)) * src->pitch_ +
+                                      static_cast<size_t>(srcRect.left) * srcBpp;
+                uint8_t* dRow = srcSnapshot.data() + static_cast<size_t>(y) * snapPitch;
+                std::memcpy(dRow, sRow, rowCopyBytes);
+            }
         }
 
-        if (keySrc && !keySrcOverride && src->hasSrcBltColorKey_) {
-            bltParams.useSrcColorKey = true;
-            bltParams.srcColorKey = src->srcBltColorKey_;
+        bltParams.srcRect = RECT{0, 0, static_cast<LONG>(srcRectW), static_cast<LONG>(srcRectH)};
+        const bool sameSize = (static_cast<uint32_t>(dstRect.right - dstRect.left) == srcRectW) &&
+                              (static_cast<uint32_t>(dstRect.bottom - dstRect.top) == srcRectH);
+        if (!sameSize && !bltParams.useSrcColorKey && !IsDepthFormat(src->pixelFormat_) && !IsDepthFormat(pixelFormat_)) {
+            bltParams.filter = BltFilter::Bilinear;
+        } else {
+            bltParams.filter = BltFilter::Nearest;
         }
 
-        const size_t rowCopyBytes = static_cast<size_t>(srcRectW) * srcBpp;
-        for (uint32_t y = 0; y < srcRectH; ++y) {
-            const uint8_t* sRow = src->pixels_.data() +
-                                  static_cast<size_t>(srcRect.top + static_cast<LONG>(y)) * src->pitch_ +
-                                  static_cast<size_t>(srcRect.left) * srcBpp;
-            uint8_t* dRow = srcSnapshot.data() + static_cast<size_t>(y) * snapPitch;
-            std::memcpy(dRow, sRow, rowCopyBytes);
+        ConstSurfaceBufferView srcView{
+            srcSnapshot.data(),
+            srcRectW,
+            srcRectH,
+            snapPitch,
+            src->pixelFormat_,
+            src->ddpf_,
+        };
+
+        // Step 2: Blit snapshot into destination under this->mutex_ only.
+        {
+            std::unique_lock<std::mutex> dstLock(mutex_);
+            if (locked_ || activeDc_ != nullptr) {
+                if (!waitFlag || lockOwnerThreadId_ == tid || activeDc_ != nullptr) {
+                    return kDDERR_SURFACEBUSY;
+                }
+                lockCv_.wait(dstLock, [this]() { return !locked_ && activeDc_ == nullptr; });
+            }
+
+            SurfaceBufferView dstView{pixels_.data(), width_, height_, pitch_, pixelFormat_, ddpf_};
+            if (!SoftwareBlt(dstView, srcView, bltParams)) {
+                return kDDERR_GENERIC;
+            }
+            dirtyGen_.fetch_add(1, std::memory_order_release);
         }
     }
 
-    bltParams.srcRect = RECT{0, 0, static_cast<LONG>(srcRectW), static_cast<LONG>(srcRectH)};
-    const bool sameSize = (static_cast<uint32_t>(dstRect.right - dstRect.left) == srcRectW) &&
-                          (static_cast<uint32_t>(dstRect.bottom - dstRect.top) == srcRectH);
-    if (!sameSize && !bltParams.useSrcColorKey && !IsDepthFormat(src->pixelFormat_) && !IsDepthFormat(pixelFormat_)) {
-        bltParams.filter = BltFilter::Bilinear;
-    } else {
-        bltParams.filter = BltFilter::Nearest;
-    }
-
-    ConstSurfaceBufferView srcView{
-        srcSnapshot.data(),
-        srcRectW,
-        srcRectH,
-        snapPitch,
-        src->pixelFormat_,
-        src->ddpf_,
-    };
-
-    // Step 2: Blit snapshot into destination under this->mutex_ only.
-    {
-        std::unique_lock<std::mutex> dstLock(mutex_);
-        if (locked_ || activeDc_ != nullptr) {
-            if (!waitFlag || lockOwnerThreadId_ == tid || activeDc_ != nullptr) {
-                return kDDERR_SURFACEBUSY;
+    // Step 3: Windowed/borderless primary Blt presentation (soa.exe 0x624CF2).
+    // Performed outside all surface mutexes; translates screen-space rawDst via ScreenToClient
+    // and presents src directly into the swapchain client viewport without desktop stretching.
+    if (isPrimary && registry_) {
+        Dx7DirectDraw* owner = nullptr;
+        {
+            std::lock_guard<std::mutex> regLock(registry_->mutex);
+            if (registry_->owner && registry_->owner->TryAddRef()) {
+                owner = registry_->owner;
             }
-            lockCv_.wait(dstLock, [this]() { return !locked_ && activeDc_ == nullptr; });
         }
-
-        SurfaceBufferView dstView{pixels_.data(), width_, height_, pitch_, pixelFormat_, ddpf_};
-        if (!SoftwareBlt(dstView, srcView, bltParams)) {
-            return kDDERR_GENERIC;
+        if (owner) {
+            HRESULT presentHr = kDD_OK;
+            const bool directSrcPresent =
+                !bltParams.useSrcColorKey &&
+                !bltParams.mirrorLeftRight &&
+                !bltParams.mirrorUpDown;
+            if (directSrcPresent) {
+                presentHr = owner->PresentFromPrimaryBlt(
+                    this,
+                    src,
+                    hasRawDst ? &rawDst : nullptr,
+                    &rawSrc
+                );
+            } else if (cpuClipValid) {
+                presentHr = owner->PresentFromPrimaryBlt(
+                    this,
+                    this,
+                    hasRawDst ? &rawDst : nullptr,
+                    &dstRect
+                );
+            }
+            owner->Release();
+            if (FAILED(presentHr)) {
+                return presentHr;
+            }
         }
-        dirtyGen_.fetch_add(1, std::memory_order_release);
     }
 
     return kDD_OK;
@@ -1248,33 +1410,60 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Flip(IDirectDrawSurface7* lpDDSurfaceTarge
         target = overrideSurf;
     }
 
-    // Lock all distinct surfaces in the flip ring in canonical pointer order.
-    std::vector<Dx7Surface*> ordered = flipRing_;
-    std::sort(ordered.begin(), ordered.end());
-    ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
+    Dx7DirectDraw* owner = nullptr;
+    if (registry_) {
+        std::lock_guard<std::mutex> regLock(registry_->mutex);
+        if (registry_->owner && registry_->owner->TryAddRef()) {
+            owner = registry_->owner;
+        }
+    }
+    struct OwnerGuard {
+        Dx7DirectDraw* ptr;
+        ~OwnerGuard() { if (ptr) ptr->Release(); }
+    } ownerGuard{owner};
 
-    std::vector<std::unique_lock<std::mutex>> locks;
-    locks.reserve(ordered.size());
-    for (Dx7Surface* s : ordered) {
-        locks.emplace_back(s->mutex_);
-        if (s->locked_ || s->activeDc_ != nullptr) {
-            return kDDERR_SURFACEBUSY;
+    if (owner && owner->TestCooperativeLevel() == kDDERR_SURFACELOST) {
+        return kDDERR_SURFACELOST;
+    }
+
+    {
+        // Lock all distinct surfaces in the flip ring in canonical pointer order.
+        std::vector<Dx7Surface*> ordered = flipRing_;
+        std::sort(ordered.begin(), ordered.end());
+        ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
+
+        std::vector<std::unique_lock<std::mutex>> locks;
+        locks.reserve(ordered.size());
+        for (Dx7Surface* s : ordered) {
+            locks.emplace_back(s->mutex_);
+            if (s->locked_ || s->activeDc_ != nullptr) {
+                return kDDERR_SURFACEBUSY;
+            }
+        }
+
+        if (lpDDSurfaceTargetOverride != nullptr || flipRing_.size() == 2u) {
+            pixels_.swap(target->pixels_);
+            dirtyGen_.fetch_add(1, std::memory_order_release);
+            target->dirtyGen_.fetch_add(1, std::memory_order_release);
+        } else {
+            // Rotate ring: front <- back0 <- back1 <- ... <- front.
+            std::vector<uint8_t> oldFront = std::move(flipRing_[0]->pixels_);
+            for (size_t i = 0; i + 1 < flipRing_.size(); ++i) {
+                flipRing_[i]->pixels_ = std::move(flipRing_[i + 1]->pixels_);
+                flipRing_[i]->dirtyGen_.fetch_add(1, std::memory_order_release);
+            }
+            flipRing_.back()->pixels_ = std::move(oldFront);
+            flipRing_.back()->dirtyGen_.fetch_add(1, std::memory_order_release);
         }
     }
 
-    if (lpDDSurfaceTargetOverride != nullptr || flipRing_.size() == 2u) {
-        pixels_.swap(target->pixels_);
-        dirtyGen_.fetch_add(1, std::memory_order_release);
-        target->dirtyGen_.fetch_add(1, std::memory_order_release);
-    } else {
-        // Rotate ring: front <- back0 <- back1 <- ... <- front.
-        std::vector<uint8_t> oldFront = std::move(flipRing_[0]->pixels_);
-        for (size_t i = 0; i + 1 < flipRing_.size(); ++i) {
-            flipRing_[i]->pixels_ = std::move(flipRing_[i + 1]->pixels_);
-            flipRing_[i]->dirtyGen_.fetch_add(1, std::memory_order_release);
+    // Present the newly flipped front surface on the D3D11 swapchain (soa.exe 0x624CC8).
+    // Executed outside all surface mutexes; VSync is driven by Dx7Config rather than DDFLIP_NOVSYNC.
+    if (owner) {
+        const HRESULT presentHr = owner->PresentFromFlip(this);
+        if (FAILED(presentHr)) {
+            return presentHr;
         }
-        flipRing_.back()->pixels_ = std::move(oldFront);
-        flipRing_.back()->dirtyGen_.fetch_add(1, std::memory_order_release);
     }
 
     return kDD_OK;
@@ -1471,7 +1660,7 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::Initialize(IDirectDraw*, DDSURFACEDESC2*) 
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Surface::IsLost() {
-    return kDD_OK;
+    return surfaceLost_.load(std::memory_order_acquire) ? kDDERR_SURFACELOST : kDD_OK;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Surface::Lock(
@@ -1562,6 +1751,8 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::ReleaseDC(HDC hDC) {
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Surface::Restore() {
+    surfaceLost_.store(false, std::memory_order_release);
+    ReleaseGpuResources();
     return kDD_OK;
 }
 
