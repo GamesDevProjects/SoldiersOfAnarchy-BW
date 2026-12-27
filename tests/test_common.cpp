@@ -12,6 +12,7 @@
 #include "hook/patch_missing_sounds.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_widescreen_core.h"
+#include "hook/patch_widescreen_layout.h"
 #include "hook/patch_widescreen_ui.h"
 #include "hook/patch_window_focus.h"
 
@@ -2163,6 +2164,415 @@ void TestWidescreenUiLogic() {
     EXPECT(!bw::InstallWidescreenUiPatch(disabledCfg));
 }
 
+void TestWidescreenLayoutLogic() {
+    // 1. Verify runtime LayoutRecord binary layout (0x30 bytes, L,R,T,B field order).
+    {
+        bw::LayoutRecord rec{};
+        rec.vtable = reinterpret_cast<void*>(0x007D0001u);
+        rec.left = 10.0f;
+        rec.right = 110.0f;
+        rec.top = 20.0f;
+        rec.bottom = 70.0f;
+        rec.stringData = 0x11111111u;
+        rec.name = "LAY_MISSION_MINIMAP";
+        rec.nameLength = 19u;
+        rec.stringAux = 31u;
+        rec.id = 21u;
+        rec.resource = 7u;
+        rec.auxiliary = 9u;
+
+        const auto* raw = reinterpret_cast<const uint8_t*>(&rec);
+        auto readF32 = [&](size_t off) -> float {
+            float v = 0.0f;
+            std::memcpy(&v, raw + off, sizeof(v));
+            return v;
+        };
+        auto readU32 = [&](size_t off) -> uint32_t {
+            uint32_t v = 0;
+            std::memcpy(&v, raw + off, sizeof(v));
+            return v;
+        };
+
+        EXPECT(sizeof(bw::LayoutRecord) == 0x30u);
+        EXPECT(std::fabs(readF32(0x04u) - 10.0f) < 1e-6f);  // left
+        EXPECT(std::fabs(readF32(0x08u) - 110.0f) < 1e-6f); // right (BEFORE top!)
+        EXPECT(std::fabs(readF32(0x0Cu) - 20.0f) < 1e-6f);  // top
+        EXPECT(std::fabs(readF32(0x10u) - 70.0f) < 1e-6f);  // bottom
+        EXPECT(readU32(0x1Cu) == 19u);                      // nameLength
+        EXPECT(readU32(0x24u) == 21u);                      // id
+    }
+
+    // 2. Verify complete 42-element rule table: exact names, uniqueness, and expected categories.
+    struct ExpectedRuleSpec {
+        const char* name;
+        bw::MissionLayoutRule rule;
+    };
+    static constexpr ExpectedRuleSpec kExpected42[] = {
+        // TL (5)
+        {"LAY_MISSION_MINIMAP", bw::MissionLayoutRule::TopLeft},
+        {"LAY_MISSION_TIMEBOMBPANEL", bw::MissionLayoutRule::TopLeft},
+        {"LAY_MISSION_RADIOBOMBPANEL", bw::MissionLayoutRule::TopLeft},
+        {"LAY_MISSION_KAMERAMODE", bw::MissionLayoutRule::TopLeft},
+        {"LAY_MISSION_TIMEPANEL", bw::MissionLayoutRule::TopLeft},
+        // TR (3)
+        {"LAY_MISSION_CHATEMPFANGEN", bw::MissionLayoutRule::TopRight},
+        {"LAY_MISSION_REPLAYTIME", bw::MissionLayoutRule::TopRight},
+        {"LAY_MISSION_DIALOG_POS1", bw::MissionLayoutRule::TopRight},
+        // TC (2)
+        {"LAY_MISSION_DIALOG_POS2", bw::MissionLayoutRule::TopCenter},
+        {"LAY_MISSION_PAUSEMODUS", bw::MissionLayoutRule::TopCenter},
+        // BL (9)
+        {"LAY_MISSION_INVENTORYPANEL", bw::MissionLayoutRule::BottomLeft},
+        {"LAY_MISSION_SELECTION_SOLDIER", bw::MissionLayoutRule::BottomLeft},
+        {"LAY_MISSION_SELECTION_UNIT", bw::MissionLayoutRule::BottomLeft},
+        {"LAY_MISSION_LUFTSCHLAGPANEL", bw::MissionLayoutRule::BottomLeft},
+        {"LAY_MISSION_LUFTSCHLAGBUTTONFELD", bw::MissionLayoutRule::BottomLeft},
+        {"LAY_MISSION_SELECTION_INFO_SOLDIER", bw::MissionLayoutRule::BottomLeft},
+        {"LAY_MISSION_SELECTION_UNBORNKNIGHT", bw::MissionLayoutRule::BottomLeft},
+        {"LAY_MISSION_INVENTORYPANEL_UNBORNKNIGHT", bw::MissionLayoutRule::BottomLeft},
+        {"LAY_MISSION_BOXINFO", bw::MissionLayoutRule::BottomLeft},
+        // BC (1)
+        {"LAY_MISSION_QUICKSELECTION", bw::MissionLayoutRule::BottomCenter},
+        // BR (1)
+        {"LAY_MISSION_MISSIONSNAME", bw::MissionLayoutRule::BottomRight},
+        // RC (1)
+        {"LAY_MISSION_VIDEOPANEL", bw::MissionLayoutRule::RightCenter},
+        // C (14, including exact retail spelling LAY_MISSION_MISSIONTARGEST)
+        {"LAY_MISSION_FILEDIALOG", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_OPTIONS", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_EXIT", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_SECURITY", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_KEYHELP", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_TRACKLIST", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_PAUSE", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_MISSIONTARGEST", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_OPTIONSKEYHELP", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_MISSIONCOMPLETE", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_MISSIONFAILED", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_DIALOGHISTORY", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_MULTIPLAYER_WAITING", bw::MissionLayoutRule::Center},
+        {"LAY_MISSION_ICONHELP", bw::MissionLayoutRule::Center},
+        // Untouched dynamic popups (2)
+        {"LAY_MISSION_KONTEXTMENUE", bw::MissionLayoutRule::Untouched},
+        {"LAY_MISSION_ATTACKCONTEXT", bw::MissionLayoutRule::Untouched},
+        // Special stretch rules (4)
+        {"LAY_MISSION_MOVIECUT1", bw::MissionLayoutRule::StretchTopBar},
+        {"LAY_MISSION_MOVIECUT2", bw::MissionLayoutRule::StretchBottomBar},
+        {"LAY_MISSION_CHATSENDEN", bw::MissionLayoutRule::StretchBottomBar},
+        {"LAY_MISSION_MULTIPLAYER_STATISTIK", bw::MissionLayoutRule::StretchRightColumn},
+    };
+    static_assert(sizeof(kExpected42) / sizeof(kExpected42[0]) == 42u, "Expected 42 mission layout rules");
+
+    const auto rules = bw::GetMissionLayoutRules();
+    EXPECT(rules.size() == 42u);
+    {
+        std::map<std::string_view, bw::MissionLayoutRule> seen;
+        for (const auto& entry : rules) {
+            EXPECT(!entry.name.empty());
+            EXPECT(seen.emplace(entry.name, entry.rule).second);
+        }
+        EXPECT(seen.size() == 42u);
+        for (const auto& exp : kExpected42) {
+            const auto found = bw::LookupMissionLayoutRule(exp.name);
+            EXPECT(found.has_value() && *found == exp.rule);
+        }
+        // Misspelled target or unknown names must NOT match.
+        EXPECT(!bw::LookupMissionLayoutRule("LAY_MISSION_MISSIONTARGETS").has_value());
+        EXPECT(!bw::LookupMissionLayoutRule("lay_mission_minimap").has_value());
+        EXPECT(!bw::LookupMissionLayoutRule("").has_value());
+        EXPECT(!bw::LookupMissionLayoutRule("LAY_OTHER_PANEL").has_value());
+    }
+
+    // 3. Verify all 42 elements across 4:3 (800x600), 16:9 (1067x600), 21:9 (1400x600), and Medium (1280x720).
+    bw::DesignSpace ds43{};
+    bw::UpdateDesignSpace(ds43, 1024, 768, bw::HudScale::Large, true);
+    EXPECT(std::fabs(ds43.w - 800.0f) < 1e-5f && std::fabs(ds43.h - 600.0f) < 1e-5f);
+
+    bw::DesignSpace ds169{};
+    bw::UpdateDesignSpace(ds169, 1920, 1080, bw::HudScale::Large, true);
+    EXPECT(std::fabs(ds169.w - 1067.0f) < 1e-5f && std::fabs(ds169.h - 600.0f) < 1e-5f);
+
+    bw::DesignSpace ds219{};
+    bw::UpdateDesignSpace(ds219, 2520, 1080, bw::HudScale::Large, true);
+    EXPECT(std::fabs(ds219.w - 1400.0f) < 1e-5f && std::fabs(ds219.h - 600.0f) < 1e-5f);
+
+    bw::DesignSpace dsMed{};
+    bw::UpdateDesignSpace(dsMed, 1920, 1080, bw::HudScale::Medium, true);
+    EXPECT(std::fabs(dsMed.w - 1280.0f) < 1e-5f && std::fabs(dsMed.h - 720.0f) < 1e-5f);
+
+    struct AspectCase {
+        float dw;
+        float dh;
+        size_t expectedModifiedCount;
+    };
+    const AspectCase cases[] = {
+        {ds43.w, ds43.h, 0u},      // 800x600: exact no-op on all 42
+        {ds169.w, ds169.h, 26u},   // 1067x600 (dy=0): TL(5)+Untouched(2)+BL(9)=16 unchanged -> 26 modified
+        {ds219.w, ds219.h, 26u},   // 1400x600 (dy=0): same 26 modified
+        {dsMed.w, dsMed.h, 35u},   // 1280x720 (dx=480,dy=120): TL(5)+Untouched(2)=7 unchanged -> 35 modified
+    };
+
+    for (const AspectCase& ac : cases) {
+        const float dx = ac.dw - 800.0f;
+        const float dy = ac.dh - 600.0f;
+        size_t modifiedCount = 0;
+
+        for (const auto& exp : kExpected42) {
+            bw::LayoutRecord rec{};
+            rec.left = 100.0f;
+            rec.right = 300.0f;
+            rec.top = 50.0f;
+            rec.bottom = 150.0f;
+            rec.name = exp.name;
+            rec.nameLength = static_cast<uint32_t>(std::strlen(exp.name));
+            rec.id = 21u; // intentionally identical ID across all records
+
+            const bool modified = bw::ReflowMissionLayoutRecord(rec, exp.name, ac.dw, ac.dh);
+            if (modified) {
+                ++modifiedCount;
+            }
+
+            float expL = 100.0f;
+            float expR = 300.0f;
+            float expT = 50.0f;
+            float expB = 150.0f;
+
+            if (ac.dw > 800.0f || ac.dh > 600.0f) {
+                switch (exp.rule) {
+                    case bw::MissionLayoutRule::TopLeft:
+                    case bw::MissionLayoutRule::Untouched:
+                        break;
+                    case bw::MissionLayoutRule::TopRight:
+                        expL += dx;
+                        expR += dx;
+                        break;
+                    case bw::MissionLayoutRule::TopCenter:
+                        expL += dx * 0.5f;
+                        expR += dx * 0.5f;
+                        break;
+                    case bw::MissionLayoutRule::BottomLeft:
+                        expT += dy;
+                        expB += dy;
+                        break;
+                    case bw::MissionLayoutRule::BottomCenter:
+                        expL += dx * 0.5f;
+                        expR += dx * 0.5f;
+                        expT += dy;
+                        expB += dy;
+                        break;
+                    case bw::MissionLayoutRule::BottomRight:
+                        expL += dx;
+                        expR += dx;
+                        expT += dy;
+                        expB += dy;
+                        break;
+                    case bw::MissionLayoutRule::RightCenter:
+                        expL += dx;
+                        expR += dx;
+                        expT += dy * 0.5f;
+                        expB += dy * 0.5f;
+                        break;
+                    case bw::MissionLayoutRule::Center:
+                        expL += dx * 0.5f;
+                        expR += dx * 0.5f;
+                        expT += dy * 0.5f;
+                        expB += dy * 0.5f;
+                        break;
+                    case bw::MissionLayoutRule::StretchTopBar:
+                        expR += dx;
+                        break;
+                    case bw::MissionLayoutRule::StretchBottomBar:
+                        expR += dx;
+                        expT += dy;
+                        expB += dy;
+                        break;
+                    case bw::MissionLayoutRule::StretchRightColumn:
+                        expL += dx;
+                        expR += dx;
+                        expB += dy;
+                        break;
+                }
+            }
+
+            EXPECT(std::fabs(rec.left - expL) < 1e-5f);
+            EXPECT(std::fabs(rec.right - expR) < 1e-5f);
+            EXPECT(std::fabs(rec.top - expT) < 1e-5f);
+            EXPECT(std::fabs(rec.bottom - expB) < 1e-5f);
+        }
+
+        EXPECT(modifiedCount == ac.expectedModifiedCount);
+    }
+
+    // 4. Synthetic Layout object test: duplicate numeric IDs (21, 28, 30, 31, 37, 41),
+    // non-null-terminated string buffers sliced strictly by +0x1C nameLength, and unknown/null names.
+    {
+        // Deliberately non-null-terminated packed buffer with trailing junk characters.
+        const char packed[] =
+            "LAY_MISSION_MINIMAPXXX"
+            "LAY_MISSION_MISSIONSNAMEYYY"
+            "LAY_MISSION_MISSIONTARGESTZZZ"
+            "LAY_MISSION_KONTEXTMENUEQQQ"
+            "LAY_MISSION_ATTACKCONTEXTRRR"
+            "LAY_MISSION_MOVIECUT1SSS"
+            "LAY_MISSION_MOVIECUT2TTT"
+            "LAY_MISSION_CHATSENDENUUU"
+            "LAY_MISSION_MULTIPLAYER_STATISTIKVVV";
+
+        std::vector<bw::LayoutRecord> records(11);
+        auto initRec = [&](size_t idx, const char* ptr, uint32_t len, uint32_t dupId) {
+            records[idx].left = 10.0f;
+            records[idx].right = 210.0f;
+            records[idx].top = 20.0f;
+            records[idx].bottom = 120.0f;
+            records[idx].name = ptr;
+            records[idx].nameLength = len;
+            records[idx].id = dupId;
+        };
+
+        size_t off = 0;
+        initRec(0, packed + off, 19u, 21u); off += 22u; // LAY_MISSION_MINIMAP (TL, id=21)
+        initRec(1, packed + off, 24u, 21u); off += 27u; // LAY_MISSION_MISSIONSNAME (BR, duplicate id=21!)
+        initRec(2, packed + off, 26u, 28u); off += 29u; // LAY_MISSION_MISSIONTARGEST (C, id=28)
+        initRec(3, packed + off, 24u, 28u); off += 27u; // LAY_MISSION_KONTEXTMENUE (Untouched, id=28)
+        initRec(4, packed + off, 25u, 30u); off += 28u; // LAY_MISSION_ATTACKCONTEXT (Untouched, id=30)
+        initRec(5, packed + off, 21u, 30u); off += 24u; // LAY_MISSION_MOVIECUT1 (StretchTopBar, id=30)
+        initRec(6, packed + off, 21u, 31u); off += 24u; // LAY_MISSION_MOVIECUT2 (StretchBottomBar, id=31)
+        initRec(7, packed + off, 22u, 37u); off += 25u; // LAY_MISSION_CHATSENDEN (StretchBottomBar, id=37)
+        initRec(8, packed + off, 33u, 41u);             // LAY_MISSION_MULTIPLAYER_STATISTIK (StretchRightColumn, id=41)
+        initRec(9, nullptr, 10u, 41u);                  // null name -> safely skipped
+        initRec(10, "LAY_UNKNOWN_PANEL", 17u, 41u);     // unknown name -> safely skipped
+
+        alignas(16) uint8_t fakeLayout[0x20]{};
+        bw::LayoutRecord* beginPtr = records.data();
+        bw::LayoutRecord* endPtr = records.data() + records.size();
+        std::memcpy(fakeLayout + bw::kLayoutRecordsBeginOffset, &beginPtr, sizeof(beginPtr));
+        std::memcpy(fakeLayout + bw::kLayoutRecordsEndOffset, &endPtr, sizeof(endPtr));
+
+        // At 800x600: exact no-op (zero records mutated, validSpan=true, totalRecords=11).
+        const auto noopStats = bw::ReflowMissionLayoutObject(fakeLayout, 800.0f, 600.0f);
+        EXPECT(noopStats.validSpan);
+        EXPECT(noopStats.totalRecords == 11u);
+        EXPECT(noopStats.matchedRecords == 0u);
+        EXPECT(noopStats.modifiedRecords == 0u);
+        for (const auto& r : records) {
+            EXPECT(std::fabs(r.left - 10.0f) < 1e-6f);
+            EXPECT(std::fabs(r.right - 210.0f) < 1e-6f);
+            EXPECT(std::fabs(r.top - 20.0f) < 1e-6f);
+            EXPECT(std::fabs(r.bottom - 120.0f) < 1e-6f);
+        }
+
+        // At 1280x720 (dx = 480, dy = 120):
+        const auto stats = bw::ReflowMissionLayoutObject(fakeLayout, 1280.0f, 720.0f);
+        EXPECT(stats.validSpan);
+        EXPECT(stats.totalRecords == 11u);
+        EXPECT(stats.matchedRecords == 9u);
+        EXPECT(stats.modifiedRecords == 6u); // MINIMAP, KONTEXTMENUE, ATTACKCONTEXT untouched
+        EXPECT(stats.unknownRecords == 2u);
+
+        // [0] MINIMAP (TL): unchanged
+        EXPECT(std::fabs(records[0].left - 10.0f) < 1e-5f && std::fabs(records[0].right - 210.0f) < 1e-5f);
+        EXPECT(std::fabs(records[0].top - 20.0f) < 1e-5f && std::fabs(records[0].bottom - 120.0f) < 1e-5f);
+        // [1] MISSIONSNAME (BR, same id=21): +480 X, +120 Y
+        EXPECT(std::fabs(records[1].left - 490.0f) < 1e-5f && std::fabs(records[1].right - 690.0f) < 1e-5f);
+        EXPECT(std::fabs(records[1].top - 140.0f) < 1e-5f && std::fabs(records[1].bottom - 240.0f) < 1e-5f);
+        // [2] MISSIONTARGEST (C): +240 X, +60 Y
+        EXPECT(std::fabs(records[2].left - 250.0f) < 1e-5f && std::fabs(records[2].right - 450.0f) < 1e-5f);
+        EXPECT(std::fabs(records[2].top - 80.0f) < 1e-5f && std::fabs(records[2].bottom - 180.0f) < 1e-5f);
+        // [3] KONTEXTMENUE & [4] ATTACKCONTEXT: untouched
+        for (size_t idx : {3u, 4u}) {
+            EXPECT(std::fabs(records[idx].left - 10.0f) < 1e-5f && std::fabs(records[idx].right - 210.0f) < 1e-5f);
+            EXPECT(std::fabs(records[idx].top - 20.0f) < 1e-5f && std::fabs(records[idx].bottom - 120.0f) < 1e-5f);
+        }
+        // [5] MOVIECUT1: right += 480 only
+        EXPECT(std::fabs(records[5].left - 10.0f) < 1e-5f && std::fabs(records[5].right - 690.0f) < 1e-5f);
+        EXPECT(std::fabs(records[5].top - 20.0f) < 1e-5f && std::fabs(records[5].bottom - 120.0f) < 1e-5f);
+        // [6] MOVIECUT2 & [7] CHATSENDEN: right += 480, top += 120, bottom += 120
+        for (size_t idx : {6u, 7u}) {
+            EXPECT(std::fabs(records[idx].left - 10.0f) < 1e-5f && std::fabs(records[idx].right - 690.0f) < 1e-5f);
+            EXPECT(std::fabs(records[idx].top - 140.0f) < 1e-5f && std::fabs(records[idx].bottom - 240.0f) < 1e-5f);
+        }
+        // [8] MULTIPLAYER_STATISTIK: left += 480, right += 480, bottom += 120 (top unchanged)
+        EXPECT(std::fabs(records[8].left - 490.0f) < 1e-5f && std::fabs(records[8].right - 690.0f) < 1e-5f);
+        EXPECT(std::fabs(records[8].top - 20.0f) < 1e-5f && std::fabs(records[8].bottom - 240.0f) < 1e-5f);
+        // [9] null name & [10] unknown name: unchanged
+        for (size_t idx : {9u, 10u}) {
+            EXPECT(std::fabs(records[idx].left - 10.0f) < 1e-5f && std::fabs(records[idx].right - 210.0f) < 1e-5f);
+            EXPECT(std::fabs(records[idx].top - 20.0f) < 1e-5f && std::fabs(records[idx].bottom - 120.0f) < 1e-5f);
+        }
+    }
+
+    // 5. Span validation, invalid dimensions, hook scoping predicate, and E8 target decoder.
+    {
+        bw::LayoutRecord arr[2]{};
+        size_t count = 99;
+        EXPECT(bw::ValidateLayoutRecordSpan(&arr[0], &arr[2], count) && count == 2u);
+        EXPECT(bw::ValidateLayoutRecordSpan(&arr[0], &arr[0], count) && count == 0u);
+        EXPECT(!bw::ValidateLayoutRecordSpan(nullptr, &arr[2], count));
+        EXPECT(!bw::ValidateLayoutRecordSpan(&arr[0], nullptr, count));
+        EXPECT(!bw::ValidateLayoutRecordSpan(&arr[2], &arr[0], count));
+
+        // Misaligned end pointer (not a multiple of 0x30 bytes).
+        const auto* misalignedEnd = reinterpret_cast<const bw::LayoutRecord*>(
+            reinterpret_cast<const uint8_t*>(&arr[0]) + 4u);
+        EXPECT(!bw::ValidateLayoutRecordSpan(&arr[0], misalignedEnd, count));
+
+        // Excessive count above defensive cap.
+        const auto* hugeEnd = reinterpret_cast<const bw::LayoutRecord*>(
+            reinterpret_cast<uintptr_t>(&arr[0]) + (bw::kMaxLayoutRecordCount + 1u) * sizeof(bw::LayoutRecord));
+        EXPECT(!bw::ValidateLayoutRecordSpan(&arr[0], hugeEnd, count));
+
+        // Null layout object fails safely.
+        EXPECT(!bw::ReflowMissionLayoutObject(nullptr, 1067.0f, 600.0f).validSpan);
+
+        // Non-finite / sub-stock dimensions are strict no-ops.
+        bw::LayoutRecord rec{};
+        rec.left = 10.0f;
+        rec.right = 50.0f;
+        rec.top = 20.0f;
+        rec.bottom = 60.0f;
+        EXPECT(!bw::ReflowMissionLayoutRecord(rec, "LAY_MISSION_MISSIONSNAME", 640.0f, 480.0f));
+        EXPECT(!bw::ReflowMissionLayoutRecord(rec, "LAY_MISSION_MISSIONSNAME", 800.0f, 599.0f));
+        EXPECT(!bw::ReflowMissionLayoutRecord(
+            rec, "LAY_MISSION_MISSIONSNAME", std::numeric_limits<float>::quiet_NaN(), 600.0f));
+        EXPECT(!bw::ReflowMissionLayoutRecord(
+            rec, "LAY_MISSION_MISSIONSNAME", 1067.0f, std::numeric_limits<float>::infinity()));
+        EXPECT(std::fabs(rec.left - 10.0f) < 1e-6f && std::fabs(rec.bottom - 60.0f) < 1e-6f);
+
+        // Hook return-address and HRESULT scoping.
+        int dummyLayout = 0;
+        constexpr uintptr_t kExpectedRet = 0x005FAE19u;
+        EXPECT(bw::ShouldReflowLayoutLoad(S_OK, kExpectedRet, kExpectedRet, &dummyLayout));
+        EXPECT(bw::ShouldReflowLayoutLoad(S_FALSE, kExpectedRet, kExpectedRet, &dummyLayout));
+        EXPECT(!bw::ShouldReflowLayoutLoad(E_FAIL, kExpectedRet, kExpectedRet, &dummyLayout));
+        EXPECT(!bw::ShouldReflowLayoutLoad(S_OK, kExpectedRet + 4u, kExpectedRet, &dummyLayout));
+        EXPECT(!bw::ShouldReflowLayoutLoad(S_OK, 0u, kExpectedRet, &dummyLayout));
+        EXPECT(!bw::ShouldReflowLayoutLoad(S_OK, kExpectedRet, 0u, &dummyLayout));
+        EXPECT(!bw::ShouldReflowLayoutLoad(S_OK, kExpectedRet, kExpectedRet, nullptr));
+
+        // E8 rel32 decoding at MISSION_LAYOUT_LOAD_CALL + 0x07 -> 0x006A0F60.
+        uint8_t fakeSite[16]{};
+        fakeSite[bw::sig::kMissionLayoutLoadCallOffset] = 0xE8u;
+        const int32_t rel = static_cast<int32_t>(0x006A0F60u - 0x005FAE19u);
+        std::memcpy(fakeSite + bw::sig::kMissionLayoutLoadCallOffset + 1u, &rel, sizeof(rel));
+
+        const auto decoded = bw::ResolveMissionLayoutLoadTargets(fakeSite, sizeof(fakeSite), 0x005FAE0Du);
+        EXPECT(decoded.has_value());
+        if (decoded) {
+            EXPECT(decoded->layoutLoadAddr == 0x006A0F60u);
+            EXPECT(decoded->returnAddr == 0x005FAE19u);
+        }
+        EXPECT(!bw::ResolveMissionLayoutLoadTargets(fakeSite, 11u, 0x005FAE0Du).has_value());
+        fakeSite[bw::sig::kMissionLayoutLoadCallOffset] = 0xE9u;
+        EXPECT(!bw::ResolveMissionLayoutLoadTargets(fakeSite, sizeof(fakeSite), 0x005FAE0Du).has_value());
+        EXPECT(!bw::ResolveMissionLayoutLoadTargets(nullptr, sizeof(fakeSite), 0x005FAE0Du).has_value());
+    }
+
+    // 6. Config toggle: WidescreenHud=0 installs nothing.
+    bw::Config disabledCfg{};
+    disabledCfg.widescreenHud = false;
+    EXPECT(!bw::InstallWidescreenLayoutPatch(disabledCfg));
+}
+
 void TestBuildClassifier() {
     EXPECT(bw::ClassifyBuild(0x0035CEBCu, false) == bw::GameBuild::Retail_112178_RU);
     EXPECT(bw::ClassifyBuild(0x0035CEFCu, true) == bw::GameBuild::Retail_112178_EN);
@@ -2894,6 +3304,48 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         );
     }
 
+    // Verify Slice 3B Part 3 (REQ-10c): MISSION_LAYOUT_LOAD_CALL 1:1 signature and
+    // E8 rel32 target resolution to LayoutLoad (0x006A0F60 in RU & EN) + prologue check.
+    {
+        const auto missionLayoutCallVa =
+            bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionLayoutLoadCall.pattern);
+        EXPECT(missionLayoutCallVa.has_value());
+        EXPECT(bw::sig::kMissionLayoutLoadReturnOffset == bw::sig::kMissionLayoutLoadCallOffset + 5u);
+        if (missionLayoutCallVa) {
+            EXPECT(*missionLayoutCallVa >= textBaseVa);
+            const size_t siteIdx = static_cast<size_t>(*missionLayoutCallVa - textBaseVa);
+            EXPECT(siteIdx + bw::sig::kMissionLayoutLoadReturnOffset <= textSec->bytes.size());
+            if (siteIdx + bw::sig::kMissionLayoutLoadReturnOffset <= textSec->bytes.size()) {
+                const auto targets = bw::ResolveMissionLayoutLoadTargets(
+                    textSec->bytes.data() + siteIdx,
+                    textSec->bytes.size() - siteIdx,
+                    static_cast<uintptr_t>(*missionLayoutCallVa)
+                );
+                EXPECT(targets.has_value());
+                if (targets) {
+                    EXPECT(targets->returnAddr ==
+                           static_cast<uintptr_t>(*missionLayoutCallVa + bw::sig::kMissionLayoutLoadReturnOffset));
+                    EXPECT(targets->layoutLoadAddr >= textBaseVa);
+                    const size_t loadIdx = static_cast<size_t>(targets->layoutLoadAddr - textBaseVa);
+                    EXPECT(loadIdx + 11 <= textSec->bytes.size());
+                    if (loadIdx + 11 <= textSec->bytes.size()) {
+                        // mov edx, [esp+4]; mov eax, [ecx]; push esi; push edx; call [eax+4]
+                        const uint8_t expectedPrologue[11] = {
+                            0x8B, 0x54, 0x24, 0x04,
+                            0x8B, 0x01,
+                            0x56, 0x52,
+                            0xFF, 0x50, 0x04
+                        };
+                        EXPECT(std::memcmp(
+                            textSec->bytes.data() + loadIdx,
+                            expectedPrologue,
+                            sizeof(expectedPrologue)) == 0);
+                    }
+                }
+            }
+        }
+    }
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -2924,6 +3376,7 @@ int main() {
     TestActivePauseLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();
+    TestWidescreenLayoutLogic();
     TestBuildClassifier();
     TestLiveLogHelpersAndHook();
     TestOfflinePeAoBVerification();

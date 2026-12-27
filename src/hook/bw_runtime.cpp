@@ -10,6 +10,7 @@
 #include "hook/patch_missing_sounds.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_widescreen_core.h"
+#include "hook/patch_widescreen_layout.h"
 #include "hook/patch_widescreen_ui.h"
 #include "hook/patch_window_focus.h"
 
@@ -291,6 +292,7 @@ void Runtime::Initialize() {
     InstallActivePausePatch(g_config);
     InstallWidescreenCorePatch(g_config);
     InstallWidescreenUiPatch(g_config);
+    InstallWidescreenLayoutPatch(g_config);
 
     BW_LOG_INFO("MinHook ready; runtime patch modules active.");
 }
@@ -299,6 +301,7 @@ void Runtime::Shutdown() {
     if (!g_initialized.exchange(false)) {
         return;
     }
+    UninstallWidescreenLayoutPatch();
     UninstallWidescreenUiPatch();
     UninstallWidescreenCorePatch();
     UninstallActivePausePatch();

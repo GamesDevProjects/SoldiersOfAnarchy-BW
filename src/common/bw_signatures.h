@@ -455,7 +455,17 @@ inline constexpr SignatureSpec kDragMoveSetPos{
 inline constexpr uintptr_t kDragMoveSetPosCallOffset = 0x24u;
 inline constexpr uintptr_t kDragMoveSetPosReturnOffset = 0x27u;
 
-inline constexpr std::array<SignatureSpec, 64> kAllSignatures{{
+// Stage 1 Slice 3B Part 3 (REQ-10c LAY_MISSION_MAIN.lay In-Memory Runtime Reflow)
+
+inline constexpr SignatureSpec kMissionLayoutLoadCall{
+    "MISSION_LAYOUT_LOAD_CALL",
+    ".text",
+    "57 8D 8D 00 01 00 00 E8 ?? ?? ?? ?? 8B F0 85 FF 74 ?? 8B 07 6A 01"
+};
+inline constexpr uintptr_t kMissionLayoutLoadCallOffset = 0x07u;
+inline constexpr uintptr_t kMissionLayoutLoadReturnOffset = 0x0Cu;
+
+inline constexpr std::array<SignatureSpec, 65> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -520,6 +530,7 @@ inline constexpr std::array<SignatureSpec, 64> kAllSignatures{{
     kDragLayerSize,
     kDragInitSetPos,
     kDragMoveSetPos,
+    kMissionLayoutLoadCall,
 }};
 
 } // namespace bw::sig
