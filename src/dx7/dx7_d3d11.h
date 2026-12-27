@@ -1,6 +1,8 @@
 #pragma once
 
 #include "dx7/dx7_abi.h"
+#include "dx7/dx7_shaders.h"
+#include "dx7/dx7_state.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -29,6 +31,56 @@ struct D3D11SurfaceSyncStats {
     uint64_t presentCalls = 0;
     uint64_t resizeCalls = 0;
     uint64_t gpuReadbacks = 0;
+};
+
+struct DynamicRingStats {
+    uint32_t capacity = 0;
+    uint32_t writeOffset = 0;
+    uint64_t uploads = 0;
+    uint64_t discards = 0;
+    uint64_t noOverwrites = 0;
+    uint64_t grows = 0;
+};
+
+// Dynamic D3D11 ring upload buffer using D3D11_USAGE_DYNAMIC with DISCARD on wrap/grow
+// and NO_OVERWRITE on append. Internal backend resource (does not touch g_liveGpuResourceCount).
+class DynamicUploadRing final {
+public:
+    DynamicUploadRing() = default;
+    ~DynamicUploadRing() { Release(); }
+
+    DynamicUploadRing(const DynamicUploadRing&) = delete;
+    DynamicUploadRing& operator=(const DynamicUploadRing&) = delete;
+
+    bool Initialize(ID3D11Device* device, UINT bindFlags, uint32_t initialCapacity);
+    void Release() noexcept;
+
+    bool IsValid() const noexcept { return buffer_ != nullptr && capacity_ > 0u; }
+    DynamicRingStats GetStats() const noexcept;
+
+    bool Upload(
+        ID3D11Device* device,
+        ID3D11DeviceContext* context,
+        const void* data,
+        uint32_t byteSize,
+        uint32_t alignment,
+        ID3D11Buffer*& outBuffer,
+        uint32_t& outByteOffset
+    );
+
+private:
+    bool AllocateBuffer(ID3D11Device* device, uint32_t byteCapacity);
+
+    ID3D11Buffer* buffer_ = nullptr;
+    UINT bindFlags_ = 0;
+    uint32_t capacity_ = 0;
+    uint32_t writeOffset_ = 0;
+    bool needsDiscard_ = true;
+
+    uint64_t uploads_ = 0;
+    uint64_t discards_ = 0;
+    uint64_t noOverwrites_ = 0;
+    uint64_t grows_ = 0;
 };
 
 // Manages the D3D11 device, immediate context, DXGI swapchain, fullscreen present quad
@@ -67,7 +119,70 @@ public:
     D3D_FEATURE_LEVEL GetFeatureLevel() const noexcept { return featureLevel_; }
     bool IsDebugLayerActive() const noexcept { return debugLayerActive_; }
     bool ArePresentShadersReady() const noexcept { return presentVs_ != nullptr && presentPs_ != nullptr; }
+    bool AreFfpShadersReady() const noexcept {
+        return ffpVs_ != nullptr && ffpPs_ != nullptr && ffpInputLayout_ != nullptr &&
+               ffpVsCb_ != nullptr && ffpPsCb_ != nullptr;
+    }
     const std::string& GetAdapterName() const noexcept { return adapterName_; }
+
+    ID3D11VertexShader* GetFfpVertexShader() const noexcept { return ffpVs_; }
+    ID3D11PixelShader* GetFfpPixelShader() const noexcept { return ffpPs_; }
+    ID3D11InputLayout* GetFfpInputLayout() const noexcept { return ffpInputLayout_; }
+    ID3D11Buffer* GetFfpVsConstantBuffer() const noexcept { return ffpVsCb_; }
+    ID3D11Buffer* GetFfpPsConstantBuffer() const noexcept { return ffpPsCb_; }
+
+    D3D11StateCache& GetStateCache() noexcept { return stateCache_; }
+    const D3D11StateCache& GetStateCache() const noexcept { return stateCache_; }
+    DynamicRingStats GetVertexRingStats() const noexcept { return vertexRing_.GetStats(); }
+    DynamicRingStats GetIndexRingStats() const noexcept { return indexRing_.GetStats(); }
+
+    // Dynamic vertex/index ring upload helpers (D3D11_USAGE_DYNAMIC DISCARD / NO_OVERWRITE).
+    bool UploadDynamicVertices(
+        const void* data,
+        uint32_t byteSize,
+        uint32_t alignment,
+        ID3D11Buffer*& outBuffer,
+        uint32_t& outByteOffset
+    );
+    bool UploadDynamicIndices(
+        const void* data,
+        uint32_t byteSize,
+        uint32_t alignment,
+        ID3D11Buffer*& outBuffer,
+        uint32_t& outByteOffset
+    );
+
+    // Updates FFP VS/PS constant buffers via Map(WRITE_DISCARD).
+    bool UpdateFfpConstants(const FfpVsConstants& vsCb, const FfpPsConstants& psCb);
+
+    // Binds the full FFP pipeline state (shaders, input layout, constant buffers, viewport,
+    // hashed Blend/DepthStencil/Rasterizer/Sampler states, SRVs, and RTV/DSV).
+    bool BindFfpPipeline(
+        const FfpState& state,
+        DWORD fvf,
+        ID3D11RenderTargetView* targetRtv,
+        ID3D11DepthStencilView* targetDsv,
+        ID3D11ShaderResourceView* tex0,
+        ID3D11ShaderResourceView* tex1,
+        uint32_t anisotropyOverride = 0u
+    );
+
+    // Uploads normalized FFP vertices (and optional 16-bit indices) through the dynamic ring
+    // buffers, binds FfpState via hashed state caches + FFP shaders, and submits one draw call.
+    bool DrawFfpPrimitives(
+        const FfpState& state,
+        DWORD fvf,
+        D3D11_PRIMITIVE_TOPOLOGY topology,
+        const NormalizedFfpVertex* vertices,
+        uint32_t vertexCount,
+        const uint16_t* indices,
+        uint32_t indexCount,
+        ID3D11RenderTargetView* targetRtv,
+        ID3D11DepthStencilView* targetDsv,
+        ID3D11ShaderResourceView* tex0 = nullptr,
+        ID3D11ShaderResourceView* tex1 = nullptr,
+        uint32_t anisotropyOverride = 0u
+    );
 
     HWND GetSwapChainHwnd() const noexcept { return swapChainHwnd_; }
     uint32_t GetSwapChainWidth() const noexcept { return swapChainWidth_; }
@@ -149,8 +264,10 @@ public:
 private:
     bool CreateDeviceAndContext(const D3D11BackendOptions& options);
     bool CreatePresentPipeline();
+    bool CreateFfpPipeline();
     void ReleaseSwapChain();
     void ReleasePresentPipeline();
+    void ReleaseFfpPipeline();
     bool CreateBackBufferRtv();
     void CheckDeviceRemoved(HRESULT hr) noexcept;
 
@@ -181,6 +298,16 @@ private:
     ID3D11RasterizerState* presentRs_ = nullptr;
     ID3D11DepthStencilState* presentDss_ = nullptr;
     ID3D11BlendState* presentBs_ = nullptr;
+
+    // FFP 3D/2D pipeline objects (internal; never touch g_liveGpuResourceCount).
+    ID3D11VertexShader* ffpVs_ = nullptr;
+    ID3D11PixelShader* ffpPs_ = nullptr;
+    ID3D11InputLayout* ffpInputLayout_ = nullptr;
+    ID3D11Buffer* ffpVsCb_ = nullptr;
+    ID3D11Buffer* ffpPsCb_ = nullptr;
+    DynamicUploadRing vertexRing_;
+    DynamicUploadRing indexRing_;
+    D3D11StateCache stateCache_;
 
     std::vector<uint8_t> uploadScratch_;
     std::vector<uint8_t> readbackScratch_;

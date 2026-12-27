@@ -6,6 +6,8 @@
 #include "dx7/dx7_ddraw.h"
 #include "dx7/dx7_formats.h"
 #include "dx7/dx7_guids.h"
+#include "dx7/dx7_shaders.h"
+#include "dx7/dx7_state.h"
 #include "dx7/dx7_surface.h"
 #include "dx7/dx7_vb.h"
 
@@ -3768,6 +3770,838 @@ void TestD3D11WarpGpuAuthoritativeCoherence() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// Slice 2 Task 2 (S2-05): FFP State, StateBlockManager, State Cache, FVF
+// Normalization, Dynamic Upload Rings, and Embedded HLSL Shaders (WARP)
+// ---------------------------------------------------------------------------
+
+void TestFfpStateDefaultsAndStateBlocks() {
+    using namespace bw::dx7;
+
+    static_assert(std::is_trivially_copyable_v<FfpState>, "FfpState must be trivially copyable POD");
+    static_assert(std::is_standard_layout_v<FfpState>, "FfpState must have standard layout");
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+
+    // 1. Verify D3D7 default state values.
+    FfpState live = MakeDefaultFfpState(1024u, 768u, true);
+    DWORD val = 0u;
+    EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_ZENABLE, &val) == kD3D_OK && val == kD3DZB_TRUE);
+    EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_ZWRITEENABLE, &val) == kD3D_OK && val == TRUE);
+    EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_CULLMODE, &val) == kD3D_OK && val == kD3DCULL_CCW);
+    EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_ZFUNC, &val) == kD3D_OK && val == kD3DCMP_LESSEQUAL);
+    EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_FILLMODE, &val) == kD3D_OK && val == kD3DFILL_SOLID);
+    EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_SHADEMODE, &val) == kD3D_OK && val == kD3DSHADE_GOURAUD);
+    EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_ALPHABLENDENABLE, &val) == kD3D_OK && val == FALSE);
+    EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_ALPHATESTENABLE, &val) == kD3D_OK && val == FALSE);
+    EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_FOGENABLE, &val) == kD3D_OK && val == FALSE);
+    EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_LIGHTING, &val) == kD3D_OK && val == TRUE);
+    EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_COLORVERTEX, &val) == kD3D_OK && val == TRUE);
+    EXPECT(GetLiveTextureStageState(live, 0u, kD3DTSS_COLOROP, &val) == kD3D_OK && val == kD3DTOP_MODULATE);
+    EXPECT(GetLiveTextureStageState(live, 0u, kD3DTSS_ALPHAOP, &val) == kD3D_OK && val == kD3DTOP_SELECTARG1);
+    EXPECT(GetLiveTextureStageState(live, 1u, kD3DTSS_COLOROP, &val) == kD3D_OK && val == kD3DTOP_DISABLE);
+    EXPECT(live.viewport.dwWidth == 1024u && live.viewport.dwHeight == 768u);
+
+    // 2. Verify kD3DTSS_ADDRESS updates both ADDRESSU and ADDRESSV.
+    EXPECT(SetLiveTextureStageState(live, 0u, kD3DTSS_ADDRESS, kD3DTADDRESS_CLAMP) == kD3D_OK);
+    EXPECT(GetLiveTextureStageState(live, 0u, kD3DTSS_ADDRESSU, &val) == kD3D_OK && val == kD3DTADDRESS_CLAMP);
+    EXPECT(GetLiveTextureStageState(live, 0u, kD3DTSS_ADDRESSV, &val) == kD3D_OK && val == kD3DTADDRESS_CLAMP);
+    EXPECT(GetLiveTextureStageState(live, 0u, kD3DTSS_ADDRESS, &val) == kD3D_OK && val == kD3DTADDRESS_CLAMP);
+
+    // 3. Verify MultiplyLiveTransform order (M_passed * M_current).
+    D3DMATRIX tA = MakeIdentityD3DMatrix();
+    tA.m[3][0] = 10.0f;
+    D3DMATRIX sB = MakeIdentityD3DMatrix();
+    sB.m[0][0] = 2.0f;
+    EXPECT(SetLiveTransform(live, kD3DTRANSFORMSTATE_WORLD, tA) == kD3D_OK);
+    EXPECT(MultiplyLiveTransform(live, kD3DTRANSFORMSTATE_WORLD, sB) == kD3D_OK);
+    D3DMATRIX combined{};
+    EXPECT(GetLiveTransform(live, kD3DTRANSFORMSTATE_WORLD, &combined) == kD3D_OK);
+    // (sB * tA) has row 0 = (2, 0, 0, 0), row 3 = (10, 0, 0, 1).
+    EXPECT(std::fabs(combined.m[0][0] - 2.0f) < 1e-5f);
+    EXPECT(std::fabs(combined.m[3][0] - 10.0f) < 1e-5f);
+
+    // 4. Verify ValidateFfpDevice.
+    DWORD numPasses = 0u;
+    EXPECT(ValidateFfpDevice(live, nullptr) == kDDERR_INVALIDPARAMS);
+    EXPECT(SetLiveTextureStageState(live, 0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE) == kD3D_OK);
+    EXPECT(SetLiveTextureStageState(live, 1u, kD3DTSS_COLOROP, kD3DTOP_MODULATE2X) == kD3D_OK);
+    EXPECT(ValidateFfpDevice(live, &numPasses) == kD3D_OK && numPasses == 1u);
+
+    EXPECT(SetLiveTextureStageState(live, 1u, kD3DTSS_COLOROP, kD3DTOP_BUMPENVMAP) == kD3D_OK);
+    EXPECT(ValidateFfpDevice(live, &numPasses) == kD3DERR_UNSUPPORTEDCOLOROPERATION && numPasses == 0u);
+    EXPECT(SetLiveTextureStageState(live, 1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+
+    // 5. Create real COM surfaces to verify StateBlock texture refcounting.
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    auto makeTex = [&](IDirectDrawSurface7** outSurf) {
+        DDSURFACEDESC2 d{};
+        d.dwSize = sizeof(d);
+        d.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        d.ddsCaps.dwCaps = kDDSCAPS_TEXTURE;
+        d.dwWidth = 8u;
+        d.dwHeight = 8u;
+        d.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        return dd7->CreateSurface(&d, outSurf, nullptr);
+    };
+
+    IDirectDrawSurface7* texA = nullptr;
+    IDirectDrawSurface7* texB = nullptr;
+    IDirectDrawSurface7* texC = nullptr;
+    EXPECT(makeTex(&texA) == kDD_OK && texA != nullptr);
+    EXPECT(makeTex(&texB) == kDD_OK && texB != nullptr);
+    EXPECT(makeTex(&texC) == kDD_OK && texC != nullptr);
+
+    if (texA && texB && texC) {
+        StateBlockManager sb;
+
+        // Invalid handle / transition error codes.
+        DWORD dummyHandle = 0u;
+        EXPECT(sb.EndStateBlock(&dummyHandle) == kD3DERR_NOTINBEGINSTATEBLOCK);
+        EXPECT(sb.ApplyStateBlock(0u, live) == kD3DERR_INVALIDSTATEBLOCK);
+        EXPECT(sb.CaptureStateBlock(0u, live) == kD3DERR_INVALIDSTATEBLOCK);
+        EXPECT(sb.DeleteStateBlock(0u) == kD3DERR_INVALIDSTATEBLOCK);
+        EXPECT(sb.ApplyStateBlock(999u, live) == kD3DERR_INVALIDSTATEBLOCK);
+
+        // Set initial live state before recording.
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_ZWRITEENABLE, TRUE) == kD3D_OK);
+        EXPECT(SetLiveTexture(live, 0u, texA) == kD3D_OK);
+        EXPECT(SetLiveTexture(live, 1u, nullptr) == kD3D_OK);
+
+        // Begin sparse delta recording: setters must NOT mutate live FfpState!
+        EXPECT(sb.BeginStateBlock() == kD3D_OK);
+        EXPECT(sb.BeginStateBlock() == kD3DERR_INBEGINSTATEBLOCK);
+        EXPECT(sb.CreateStateBlock(kD3DSBT_ALL, live, &dummyHandle) == kD3DERR_INBEGINSTATEBLOCK);
+        EXPECT(sb.ApplyStateBlock(1u, live) == kD3DERR_INBEGINSTATEBLOCK);
+        EXPECT(sb.CaptureStateBlock(1u, live) == kD3DERR_INBEGINSTATEBLOCK);
+        EXPECT(sb.DeleteStateBlock(1u) == kD3DERR_INBEGINSTATEBLOCK);
+
+        EXPECT(DispatchSetRenderState(live, sb, kD3DRENDERSTATE_ALPHABLENDENABLE, TRUE) == kD3D_OK);
+        EXPECT(DispatchSetRenderState(live, sb, kD3DRENDERSTATE_SRCBLEND, kD3DBLEND_SRCALPHA) == kD3D_OK);
+        EXPECT(DispatchSetTextureStageState(live, sb, 0u, kD3DTSS_ADDRESS, kD3DTADDRESS_MIRROR) == kD3D_OK);
+        // Overwrite recorded texture stage 0 from texB -> texC inside same block (texB must be released).
+        EXPECT(DispatchSetTexture(live, sb, 0u, texB) == kD3D_OK);
+        EXPECT(DispatchSetTexture(live, sb, 0u, texC) == kD3D_OK);
+
+        // Confirm live state was NOT mutated while recording!
+        EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_ALPHABLENDENABLE, &val) == kD3D_OK && val == FALSE);
+        EXPECT(live.textures[0] == texA);
+
+        DWORD sparseHandle = 0u;
+        EXPECT(sb.EndStateBlock(&sparseHandle) == kD3D_OK && sparseHandle != 0u);
+        EXPECT(!sb.IsRecording());
+
+        // Apply sparse block: recorded items update, unrecorded ZWRITEENABLE remains untouched!
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_ZWRITEENABLE, FALSE) == kD3D_OK);
+        EXPECT(sb.ApplyStateBlock(sparseHandle, live) == kD3D_OK);
+        EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_ALPHABLENDENABLE, &val) == kD3D_OK && val == TRUE);
+        EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_SRCBLEND, &val) == kD3D_OK && val == kD3DBLEND_SRCALPHA);
+        EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_ZWRITEENABLE, &val) == kD3D_OK && val == FALSE);
+        EXPECT(GetLiveTextureStageState(live, 0u, kD3DTSS_ADDRESSU, &val) == kD3D_OK && val == kD3DTADDRESS_MIRROR);
+        EXPECT(GetLiveTextureStageState(live, 0u, kD3DTSS_ADDRESSV, &val) == kD3D_OK && val == kD3DTADDRESS_MIRROR);
+        EXPECT(live.textures[0] == texC);
+
+        // CaptureStateBlock snapshots ONLY recorded items from live state (including new texture texB).
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_ZWRITEENABLE, TRUE) == kD3D_OK);
+        EXPECT(SetLiveTexture(live, 0u, texB) == kD3D_OK);
+        EXPECT(sb.CaptureStateBlock(sparseHandle, live) == kD3D_OK);
+
+        // Mutate live state again, then re-apply captured sparse block.
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_ALPHABLENDENABLE, TRUE) == kD3D_OK);
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_ZWRITEENABLE, FALSE) == kD3D_OK);
+        EXPECT(SetLiveTexture(live, 0u, texA) == kD3D_OK);
+        EXPECT(sb.ApplyStateBlock(sparseHandle, live) == kD3D_OK);
+        EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_ALPHABLENDENABLE, &val) == kD3D_OK && val == FALSE);
+        EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_ZWRITEENABLE, &val) == kD3D_OK && val == FALSE);
+        EXPECT(live.textures[0] == texB);
+
+        // CreateStateBlock: PIXELSTATE vs VERTEXSTATE vs ALL.
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_ALPHABLENDENABLE, TRUE) == kD3D_OK);
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_LIGHTING, FALSE) == kD3D_OK);
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+        EXPECT(SetLiveTextureStageState(live, 0u, kD3DTSS_COLOROP, kD3DTOP_SELECTARG1) == kD3D_OK);
+        EXPECT(SetLiveTextureStageState(live, 0u, kD3DTSS_TEXCOORDINDEX, 1u) == kD3D_OK);
+        EXPECT(SetLiveTexture(live, 0u, texA) == kD3D_OK);
+        EXPECT(SetLiveTexture(live, 1u, texC) == kD3D_OK);
+
+        DWORD hAll = 0u, hPixel = 0u, hVertex = 0u;
+        EXPECT(sb.CreateStateBlock(kD3DSBT_ALL, live, &hAll) == kD3D_OK && hAll != 0u);
+        EXPECT(sb.CreateStateBlock(kD3DSBT_PIXELSTATE, live, &hPixel) == kD3D_OK && hPixel != 0u);
+        EXPECT(sb.CreateStateBlock(kD3DSBT_VERTEXSTATE, live, &hVertex) == kD3D_OK && hVertex != 0u);
+
+        // Flip everything in live state.
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_LIGHTING, TRUE) == kD3D_OK);
+        EXPECT(SetLiveRenderState(live, kD3DRENDERSTATE_CULLMODE, kD3DCULL_CCW) == kD3D_OK);
+        EXPECT(SetLiveTextureStageState(live, 0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE) == kD3D_OK);
+        EXPECT(SetLiveTextureStageState(live, 0u, kD3DTSS_TEXCOORDINDEX, 0u) == kD3D_OK);
+        EXPECT(SetLiveTexture(live, 0u, nullptr) == kD3D_OK);
+        EXPECT(SetLiveTexture(live, 1u, nullptr) == kD3D_OK);
+
+        // Apply PIXELSTATE: restores ALPHABLENDENABLE & COLOROP, leaves LIGHTING/CULLMODE/TEXCOORDINDEX/textures intact.
+        EXPECT(sb.ApplyStateBlock(hPixel, live) == kD3D_OK);
+        EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_ALPHABLENDENABLE, &val) == kD3D_OK && val == TRUE);
+        EXPECT(GetLiveTextureStageState(live, 0u, kD3DTSS_COLOROP, &val) == kD3D_OK && val == kD3DTOP_SELECTARG1);
+        EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_LIGHTING, &val) == kD3D_OK && val == TRUE);
+        EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_CULLMODE, &val) == kD3D_OK && val == kD3DCULL_CCW);
+        EXPECT(GetLiveTextureStageState(live, 0u, kD3DTSS_TEXCOORDINDEX, &val) == kD3D_OK && val == 0u);
+        EXPECT(live.textures[0] == nullptr);
+
+        // Apply VERTEXSTATE: restores LIGHTING/CULLMODE/TEXCOORDINDEX without touching textures.
+        EXPECT(sb.ApplyStateBlock(hVertex, live) == kD3D_OK);
+        EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_LIGHTING, &val) == kD3D_OK && val == FALSE);
+        EXPECT(GetLiveRenderState(live, kD3DRENDERSTATE_CULLMODE, &val) == kD3D_OK && val == kD3DCULL_NONE);
+        EXPECT(GetLiveTextureStageState(live, 0u, kD3DTSS_TEXCOORDINDEX, &val) == kD3D_OK && val == 1u);
+        EXPECT(live.textures[0] == nullptr);
+
+        // Apply ALL: restores textures too.
+        EXPECT(sb.ApplyStateBlock(hAll, live) == kD3D_OK);
+        EXPECT(live.textures[0] == texA && live.textures[1] == texC);
+
+        // DeleteStateBlock releases refs; double-delete fails with INVALIDSTATEBLOCK.
+        EXPECT(sb.DeleteStateBlock(sparseHandle) == kD3D_OK);
+        EXPECT(sb.DeleteStateBlock(sparseHandle) == kD3DERR_INVALIDSTATEBLOCK);
+        EXPECT(sb.DeleteStateBlock(hPixel) == kD3D_OK);
+        EXPECT(sb.DeleteStateBlock(hVertex) == kD3D_OK);
+        EXPECT(sb.DeleteStateBlock(hAll) == kD3D_OK);
+        EXPECT(sb.GetBlockCount() == 0u);
+
+        // Mid-recording teardown must release any textures captured in recordingBlock_.
+        EXPECT(sb.BeginStateBlock() == kD3D_OK);
+        EXPECT(DispatchSetTexture(live, sb, 0u, texA) == kD3D_OK);
+        sb.Reset();
+        EXPECT(!sb.IsRecording());
+    }
+
+    ReleaseLiveTextures(live);
+    if (texC) texC->Release();
+    if (texB) texB->Release();
+    if (texA) texA->Release();
+    dd7->Release();
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+}
+
+void TestFvfNormalizationAll11Observed() {
+    using namespace bw::dx7;
+
+    // Verify embedded FFP HLSL contains zero em dashes.
+    EXPECT(!ContainsEmDash(std::string(kFfpHlslSource)));
+
+    const D3DVIEWPORT7 vp{0u, 0u, 800u, 600u, 0.0f, 1.0f};
+    std::vector<NormalizedFfpVertex> out;
+
+    // Invalid FVF must fail cleanly.
+    uint32_t dummyData[16]{};
+    EXPECT(!NormalizeFfpVertices(0u, dummyData, 1u, vp, out));
+
+    // All 11 observed FVFs from soa.exe with exact expected strides.
+    struct ObservedFvfCase {
+        DWORD fvf;
+        uint32_t stride;
+    };
+    static constexpr ObservedFvfCase kCases[] = {
+        {0x002u, 12u},
+        {0x042u, 16u},
+        {0x044u, 20u},
+        {0x052u, 28u},
+        {0x084u, 20u},
+        {0x112u, 32u},
+        {0x142u, 24u},
+        {0x144u, 28u},
+        {0x1C4u, 32u},
+        {0x252u, 44u},
+        {0x2C4u, 40u},
+    };
+
+    for (const auto& c : kCases) {
+        const FvfLayout layout = DescribeFvf(c.fvf);
+        EXPECT(layout.valid && layout.stride == c.stride);
+
+        std::vector<uint8_t> buf(layout.stride, 0u);
+        if (layout.isTransformed) {
+            // Screen center with D3D7 -0.5 half-pixel adjustment: (-0.5, -0.5) -> NDC (-1, +1),
+            // and rhw = 0.25 -> w = 4.0 for perspective-correct clip coordinates.
+            const float sx = -0.5f;
+            const float sy = -0.5f;
+            const float sz = 0.25f;
+            const float rhw = 0.25f;
+            std::memcpy(buf.data() + layout.positionOffset + 0u, &sx, 4u);
+            std::memcpy(buf.data() + layout.positionOffset + 4u, &sy, 4u);
+            std::memcpy(buf.data() + layout.positionOffset + 8u, &sz, 4u);
+            std::memcpy(buf.data() + layout.positionOffset + 12u, &rhw, 4u);
+        } else {
+            const float x = 1.5f, y = 2.5f, z = 3.5f;
+            std::memcpy(buf.data() + layout.positionOffset + 0u, &x, 4u);
+            std::memcpy(buf.data() + layout.positionOffset + 4u, &y, 4u);
+            std::memcpy(buf.data() + layout.positionOffset + 8u, &z, 4u);
+        }
+
+        if (layout.hasNormal) {
+            const float nx = 0.0f, ny = 1.0f, nz = 0.0f;
+            std::memcpy(buf.data() + layout.normalOffset + 0u, &nx, 4u);
+            std::memcpy(buf.data() + layout.normalOffset + 4u, &ny, 4u);
+            std::memcpy(buf.data() + layout.normalOffset + 8u, &nz, 4u);
+        }
+        if (layout.hasDiffuse) {
+            // D3DCOLOR ARGB = 0x80102030 (BGRA in memory: 30, 20, 10, 80)
+            const DWORD diff = 0x80102030u;
+            std::memcpy(buf.data() + layout.diffuseOffset, &diff, 4u);
+        }
+        if (layout.hasSpecular) {
+            const DWORD spec = 0x40AABBCCu;
+            std::memcpy(buf.data() + layout.specularOffset, &spec, 4u);
+        }
+        if (layout.texCoordCount >= 1u) {
+            const float u0 = 0.25f, v0 = 0.75f;
+            std::memcpy(buf.data() + layout.texCoordOffset[0] + 0u, &u0, 4u);
+            std::memcpy(buf.data() + layout.texCoordOffset[0] + 4u, &v0, 4u);
+        }
+        if (layout.texCoordCount >= 2u) {
+            const float u1 = 0.6f, v1 = 0.4f;
+            std::memcpy(buf.data() + layout.texCoordOffset[1] + 0u, &u1, 4u);
+            std::memcpy(buf.data() + layout.texCoordOffset[1] + 4u, &v1, 4u);
+        }
+
+        EXPECT(NormalizeFfpVertices(c.fvf, buf.data(), 1u, vp, out, 0.5f));
+        EXPECT(out.size() == 1u);
+        const NormalizedFfpVertex& v = out[0];
+
+        if (layout.isTransformed) {
+            // w = 4.0, ndcX = -1.0, ndcY = +1.0, ndcZ = 0.25 => clip = (-4, +4, +1, 4)
+            EXPECT(std::fabs(v.pos[0] - (-4.0f)) < 1e-4f);
+            EXPECT(std::fabs(v.pos[1] - 4.0f) < 1e-4f);
+            EXPECT(std::fabs(v.pos[2] - 1.0f) < 1e-4f);
+            EXPECT(std::fabs(v.pos[3] - 4.0f) < 1e-4f);
+        } else {
+            EXPECT(std::fabs(v.pos[0] - 1.5f) < 1e-4f);
+            EXPECT(std::fabs(v.pos[1] - 2.5f) < 1e-4f);
+            EXPECT(std::fabs(v.pos[2] - 3.5f) < 1e-4f);
+            EXPECT(std::fabs(v.pos[3] - 1.0f) < 1e-4f);
+            EXPECT(std::fabs(v.worldPos[0] - 1.5f) < 1e-4f);
+        }
+
+        if (layout.hasNormal) {
+            EXPECT(std::fabs(v.worldNormal[1] - 1.0f) < 1e-4f);
+        } else {
+            EXPECT(std::fabs(v.worldNormal[0]) < 1e-5f && std::fabs(v.worldNormal[1]) < 1e-5f && std::fabs(v.worldNormal[2]) < 1e-5f);
+        }
+
+        if (layout.hasDiffuse) {
+            EXPECT(std::fabs(v.diffuse[0] - (0x10 / 255.0f)) < 1e-4f);
+            EXPECT(std::fabs(v.diffuse[1] - (0x20 / 255.0f)) < 1e-4f);
+            EXPECT(std::fabs(v.diffuse[2] - (0x30 / 255.0f)) < 1e-4f);
+            EXPECT(std::fabs(v.diffuse[3] - (0x80 / 255.0f)) < 1e-4f);
+        } else {
+            EXPECT(std::fabs(v.diffuse[0] - 1.0f) < 1e-4f && std::fabs(v.diffuse[3] - 1.0f) < 1e-4f);
+        }
+
+        if (layout.hasSpecular) {
+            EXPECT(std::fabs(v.specular[0] - (0xAA / 255.0f)) < 1e-4f);
+            EXPECT(std::fabs(v.specular[1] - (0xBB / 255.0f)) < 1e-4f);
+            EXPECT(std::fabs(v.specular[2] - (0xCC / 255.0f)) < 1e-4f);
+            EXPECT(std::fabs(v.specular[3] - (0x40 / 255.0f)) < 1e-4f);
+        } else {
+            EXPECT(std::fabs(v.specular[0]) < 1e-5f && std::fabs(v.specular[3] - 1.0f) < 1e-4f);
+        }
+
+        if (layout.texCoordCount >= 1u) {
+            EXPECT(std::fabs(v.uv0[0] - 0.25f) < 1e-4f && std::fabs(v.uv0[1] - 0.75f) < 1e-4f);
+        }
+        if (layout.texCoordCount >= 2u) {
+            EXPECT(std::fabs(v.uv1[0] - 0.6f) < 1e-4f && std::fabs(v.uv1[1] - 0.4f) < 1e-4f);
+        }
+    }
+}
+
+void TestD3D11StateCacheAndSamplerDescriptors() {
+    using namespace bw::dx7;
+
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    // 1. Verify DX7 sampler descriptor mapping (mip NONE -> MaxLOD=0, linear+mip -> 16x Aniso).
+    FfpState state = MakeDefaultFfpState();
+    {
+        // Default: POINT / POINT / MIP_NONE -> MaxLOD == 0.0f, no anisotropy.
+        const SamplerStateKey kPt = BuildSamplerStateKey(state.stages[0], 16u);
+        const D3D11_SAMPLER_DESC dPt = BuildD3D11SamplerDesc(kPt);
+        EXPECT(dPt.Filter == D3D11_FILTER_MIN_MAG_MIP_POINT);
+        EXPECT(dPt.MaxAnisotropy == 1u);
+        EXPECT(dPt.MaxLOD == 0.0f);
+
+        // Linear min+mag + linear mip + default 16x config -> ANISOTROPIC 16x.
+        SetLiveTextureStageState(state, 0u, kD3DTSS_MAGFILTER, kD3DTFG_LINEAR);
+        SetLiveTextureStageState(state, 0u, kD3DTSS_MINFILTER, kD3DTFN_LINEAR);
+        SetLiveTextureStageState(state, 0u, kD3DTSS_MIPFILTER, kD3DTFP_LINEAR);
+        const SamplerStateKey kAniso = BuildSamplerStateKey(state.stages[0], 16u);
+        const D3D11_SAMPLER_DESC dAniso = BuildD3D11SamplerDesc(kAniso);
+        EXPECT(dAniso.Filter == D3D11_FILTER_ANISOTROPIC);
+        EXPECT(dAniso.MaxAnisotropy == 16u);
+        EXPECT(dAniso.MaxLOD == D3D11_FLOAT32_MAX);
+
+        // With config anisotropy == 1 -> standard trilinear (no ANISOTROPIC).
+        const SamplerStateKey kTri = BuildSamplerStateKey(state.stages[0], 1u);
+        const D3D11_SAMPLER_DESC dTri = BuildD3D11SamplerDesc(kTri);
+        EXPECT(dTri.Filter == D3D11_FILTER_MIN_MAG_MIP_LINEAR);
+        EXPECT(dTri.MaxAnisotropy == 1u);
+
+        // Explicit D3DTFN_ANISOTROPIC with MIP_NONE still uses ANISOTROPIC and clamps MaxLOD=0.
+        SetLiveTextureStageState(state, 0u, kD3DTSS_MINFILTER, kD3DTFN_ANISOTROPIC);
+        SetLiveTextureStageState(state, 0u, kD3DTSS_MIPFILTER, kD3DTFP_NONE);
+        const SamplerStateKey kAnisoNoMip = BuildSamplerStateKey(state.stages[0], 8u);
+        const D3D11_SAMPLER_DESC dAnisoNoMip = BuildD3D11SamplerDesc(kAnisoNoMip);
+        EXPECT(dAnisoNoMip.Filter == D3D11_FILTER_ANISOTROPIC);
+        EXPECT(dAnisoNoMip.MaxAnisotropy == 8u);
+        EXPECT(dAnisoNoMip.MaxLOD == 0.0f);
+    }
+
+    // 2. Verify D3D11 blend descriptor maps *_COLOR to *_ALPHA for alpha channel blend factors.
+    SetLiveRenderState(state, kD3DRENDERSTATE_ALPHABLENDENABLE, TRUE);
+    SetLiveRenderState(state, kD3DRENDERSTATE_SRCBLEND, kD3DBLEND_DESTCOLOR);
+    SetLiveRenderState(state, kD3DRENDERSTATE_DESTBLEND, kD3DBLEND_SRCCOLOR);
+    const BlendStateKey colorBlendKey = BuildBlendStateKey(state);
+    const D3D11_BLEND_DESC colorBlendDesc = BuildD3D11BlendDesc(colorBlendKey);
+    EXPECT(colorBlendDesc.RenderTarget[0].SrcBlend == D3D11_BLEND_DEST_COLOR);
+    EXPECT(colorBlendDesc.RenderTarget[0].DestBlend == D3D11_BLEND_SRC_COLOR);
+    EXPECT(colorBlendDesc.RenderTarget[0].SrcBlendAlpha == D3D11_BLEND_DEST_ALPHA);
+    EXPECT(colorBlendDesc.RenderTarget[0].DestBlendAlpha == D3D11_BLEND_SRC_ALPHA);
+
+    // 3. WARP cache deduplication & clean reset across device recreation.
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    D3D11Backend backend;
+    EXPECT(backend.Initialize(opts));
+    if (backend.IsInitialized()) {
+        ID3D11Device* dev1 = backend.GetDevice();
+        D3D11StateCache& cache = backend.GetStateCache();
+
+        ID3D11BlendState* bs1 = cache.GetBlendState(dev1, colorBlendKey);
+        ID3D11BlendState* bs2 = cache.GetBlendState(dev1, colorBlendKey);
+        EXPECT(bs1 != nullptr && bs1 == bs2);
+
+        const DepthStencilStateKey dssKey = BuildDepthStencilStateKey(state, true);
+        ID3D11DepthStencilState* dss1 = cache.GetDepthStencilState(dev1, dssKey);
+        ID3D11DepthStencilState* dss2 = cache.GetDepthStencilState(dev1, dssKey);
+        EXPECT(dss1 != nullptr && dss1 == dss2);
+
+        const RasterizerStateKey rsKey = BuildRasterizerStateKey(state, false);
+        ID3D11RasterizerState* rs1 = cache.GetRasterizerState(dev1, rsKey);
+        ID3D11RasterizerState* rs2 = cache.GetRasterizerState(dev1, rsKey);
+        EXPECT(rs1 != nullptr && rs1 == rs2);
+
+        const SamplerStateKey sKey = BuildSamplerStateKey(state.stages[0], 16u);
+        ID3D11SamplerState* samp1 = cache.GetSamplerState(dev1, sKey);
+        ID3D11SamplerState* samp2 = cache.GetSamplerState(dev1, sKey);
+        EXPECT(samp1 != nullptr && samp1 == samp2);
+
+        const D3D11StateCacheStats st = cache.GetStats();
+        EXPECT(st.blendCount == 1u && st.depthStencilCount == 1u && st.rasterizerCount == 1u && st.samplerCount == 1u);
+        EXPECT(st.misses == 4u && st.hits == 4u);
+
+        // Recreate D3D11 device: cache must reset cleanly with zero device ref leaks.
+        backend.Shutdown();
+        EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+        EXPECT(cache.GetStats().blendCount == 0u);
+        EXPECT(cache.GetStats().samplerCount == 0u);
+        EXPECT(cache.GetStats().resets >= 1u);
+
+        EXPECT(backend.Initialize(opts));
+        ID3D11BlendState* bsRecreated = cache.GetBlendState(backend.GetDevice(), colorBlendKey);
+        EXPECT(bsRecreated != nullptr);
+        backend.Shutdown();
+        EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+    }
+
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
+void TestD3D11WarpFfpShadersRingsAndRendering() {
+    using namespace bw::dx7;
+
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    D3D11Backend backend;
+    EXPECT(backend.Initialize(opts));
+    if (!backend.IsInitialized()) return;
+
+    EXPECT(backend.AreFfpShadersReady());
+    EXPECT(backend.GetFfpVertexShader() != nullptr);
+    EXPECT(backend.GetFfpPixelShader() != nullptr);
+    EXPECT(backend.GetFfpInputLayout() != nullptr);
+    EXPECT(backend.GetFfpVsConstantBuffer() != nullptr);
+    EXPECT(backend.GetFfpPsConstantBuffer() != nullptr);
+    // Internal FFP pipeline resources must NOT touch g_liveGpuResourceCount.
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+
+    // 1. Dynamic vertex/index ring upload buffer behavior (DISCARD, NO_OVERWRITE, wrap, grow).
+    {
+        std::vector<uint8_t> smallData(256u, 0x5Au);
+        ID3D11Buffer* buf1 = nullptr;
+        ID3D11Buffer* buf2 = nullptr;
+        uint32_t off1 = 999u, off2 = 0u;
+        EXPECT(backend.UploadDynamicVertices(smallData.data(), 256u, 88u, buf1, off1));
+        EXPECT(buf1 != nullptr && off1 == 0u);
+        EXPECT(backend.GetVertexRingStats().discards == 1u);
+        EXPECT(backend.GetVertexRingStats().noOverwrites == 0u);
+
+        EXPECT(backend.UploadDynamicVertices(smallData.data(), 256u, 88u, buf2, off2));
+        EXPECT(buf2 == buf1 && off2 == 264u); // 256 aligned up to multiple of 88 = 264
+        EXPECT(backend.GetVertexRingStats().noOverwrites == 1u);
+
+        // Force wrap on index ring (initial capacity 1 MB -> upload 600 KB twice).
+        std::vector<uint8_t> chunk600k(600u * 1024u, 0x11u);
+        ID3D11Buffer* ib1 = nullptr;
+        ID3D11Buffer* ib2 = nullptr;
+        uint32_t ibOff1 = 1u, ibOff2 = 1u;
+        EXPECT(backend.UploadDynamicIndices(chunk600k.data(), static_cast<uint32_t>(chunk600k.size()), 2u, ib1, ibOff1));
+        EXPECT(ib1 != nullptr && ibOff1 == 0u);
+        EXPECT(backend.UploadDynamicIndices(chunk600k.data(), static_cast<uint32_t>(chunk600k.size()), 2u, ib2, ibOff2));
+        EXPECT(ib2 == ib1 && ibOff2 == 0u); // Wrapped cleanly with DISCARD
+        EXPECT(backend.GetIndexRingStats().discards == 2u);
+
+        // Force growth on index ring (1.5 MB > 1 MB capacity).
+        std::vector<uint8_t> chunk1500k(1536u * 1024u, 0x22u);
+        ID3D11Buffer* ibGrown = nullptr;
+        uint32_t ibGrownOff = 1u;
+        EXPECT(backend.UploadDynamicIndices(chunk1500k.data(), static_cast<uint32_t>(chunk1500k.size()), 2u, ibGrown, ibGrownOff));
+        EXPECT(ibGrown != nullptr && ibGrownOff == 0u);
+        EXPECT(backend.GetIndexRingStats().grows >= 1u);
+        EXPECT(backend.GetIndexRingStats().capacity >= chunk1500k.size());
+    }
+
+    // Helper to create a 64x64 RGBA8 RTT + solid 4x4 RGBA8 textures directly on WARP device.
+    ID3D11Device* dev = backend.GetDevice();
+    ID3D11DeviceContext* ctx = backend.GetContext();
+
+    constexpr uint32_t kRtW = 64u;
+    constexpr uint32_t kRtH = 64u;
+    ID3D11Texture2D* rtTex = nullptr;
+    ID3D11RenderTargetView* rtRtv = nullptr;
+    {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = kRtW;
+        td.Height = kRtH;
+        td.MipLevels = 1u;
+        td.ArraySize = 1u;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1u;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        EXPECT(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &rtTex)));
+        if (rtTex) {
+            EXPECT(SUCCEEDED(dev->CreateRenderTargetView(rtTex, nullptr, &rtRtv)));
+        }
+    }
+
+    auto createSolidSrv = [&](uint8_t r, uint8_t g, uint8_t b, uint8_t a, ID3D11Texture2D*& outTex, ID3D11ShaderResourceView*& outSrv) {
+        outTex = nullptr;
+        outSrv = nullptr;
+        uint8_t pixels[4 * 4 * 4];
+        for (size_t i = 0; i < 16; ++i) {
+            pixels[i * 4 + 0] = r;
+            pixels[i * 4 + 1] = g;
+            pixels[i * 4 + 2] = b;
+            pixels[i * 4 + 3] = a;
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = 4u;
+        td.Height = 4u;
+        td.MipLevels = 1u;
+        td.ArraySize = 1u;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1u;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init{pixels, 4u * 4u, 0u};
+        if (SUCCEEDED(dev->CreateTexture2D(&td, &init, &outTex)) && outTex) {
+            dev->CreateShaderResourceView(outTex, nullptr, &outSrv);
+        }
+        return outTex != nullptr && outSrv != nullptr;
+    };
+
+    ID3D11Texture2D* texBase = nullptr;
+    ID3D11ShaderResourceView* srvBase = nullptr;
+    ID3D11Texture2D* texNeutral = nullptr;
+    ID3D11ShaderResourceView* srvNeutral = nullptr;
+    ID3D11Texture2D* texDark = nullptr;
+    ID3D11ShaderResourceView* srvDark = nullptr;
+    EXPECT(createSolidSrv(128u, 255u, 255u, 255u, texBase, srvBase));
+    EXPECT(createSolidSrv(128u, 128u, 128u, 255u, texNeutral, srvNeutral));
+    EXPECT(createSolidSrv(64u, 64u, 64u, 255u, texDark, srvDark));
+
+    if (rtTex && rtRtv && srvBase && srvNeutral && srvDark) {
+        const uint16_t quadIdx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+
+        auto readCenterPixel = [&](uint8_t outRgba[4]) {
+            std::vector<uint8_t> rb;
+            uint32_t rw = 0u, rh = 0u;
+            if (!backend.ReadbackTexture2D(rtTex, 0u, rb, rw, rh) || rw != kRtW || rh != kRtH) {
+                return false;
+            }
+            const size_t idx = (32u * rw + 32u) * 4u;
+            std::memcpy(outRgba, &rb[idx], 4u);
+            return true;
+        };
+
+        // 2. Transformed XYZRHW (0x144) + Stage 0 MODULATE + Stage 1 MODULATE2X (neutral & dark).
+        {
+            struct V144 { float x, y, z, rhw; DWORD diff; float u, v; };
+            static_assert(sizeof(V144) == 28);
+            // Diffuse: R=255, G=128, B=64, A=255 -> 0xFFFF8040
+            const DWORD diff = 0xFFFF8040u;
+            const V144 quad[4] = {
+                {-0.5f,          -0.5f,          0.5f, 1.0f, diff, 0.0f, 0.0f},
+                {kRtW - 0.5f,    -0.5f,          0.5f, 1.0f, diff, 1.0f, 0.0f},
+                {kRtW - 0.5f,    kRtH - 0.5f,    0.5f, 1.0f, diff, 1.0f, 1.0f},
+                {-0.5f,          kRtH - 0.5f,    0.5f, 1.0f, diff, 0.0f, 1.0f},
+            };
+
+            FfpState st = MakeDefaultFfpState(kRtW, kRtH, false);
+            SetLiveRenderState(st, kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            SetLiveRenderState(st, kD3DRENDERSTATE_LIGHTING, FALSE);
+            SetLiveTextureStageState(st, 0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE);
+            SetLiveTextureStageState(st, 0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE);
+            SetLiveTextureStageState(st, 0u, kD3DTSS_COLORARG2, kD3DTA_DIFFUSE);
+            SetLiveTextureStageState(st, 1u, kD3DTSS_COLOROP, kD3DTOP_MODULATE2X);
+            SetLiveTextureStageState(st, 1u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE);
+            SetLiveTextureStageState(st, 1u, kD3DTSS_COLORARG2, kD3DTA_CURRENT);
+            SetLiveTextureStageState(st, 1u, kD3DTSS_TEXCOORDINDEX, 0u);
+
+            std::vector<NormalizedFfpVertex> norm;
+            EXPECT(NormalizeFfpVertices(0x144u, quad, 4u, st.viewport, norm, 0.5f));
+
+            const float clearBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            ctx->ClearRenderTargetView(rtRtv, clearBlack);
+            EXPECT(backend.DrawFfpPrimitives(
+                st, 0x144u, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                norm.data(), 4u, quadIdx, 6u, rtRtv, nullptr, srvBase, srvNeutral
+            ));
+            uint8_t px[4]{};
+            EXPECT(readCenterPixel(px));
+            // Stage 0: (128/255 * 1.0, 1.0 * 128/255, 1.0 * 64/255) = (128, 128, 64); Stage 1: * (128/255 * 2) ~= 1.004
+            EXPECT(PixelNear(px, 128u, 128u, 64u, 255u, 4u));
+
+            // Now with dark Stage 1 (64/255 * 2 ~= 0.502) -> ~(64, 64, 32).
+            ctx->ClearRenderTargetView(rtRtv, clearBlack);
+            EXPECT(backend.DrawFfpPrimitives(
+                st, 0x144u, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                norm.data(), 4u, quadIdx, 6u, rtRtv, nullptr, srvBase, srvDark
+            ));
+            EXPECT(readCenterPixel(px));
+            EXPECT(PixelNear(px, 64u, 64u, 32u, 255u, 4u));
+        }
+
+        // 3. Untransformed XYZ (0x112) + World/View/Proj + Directional Sun Light + Ambient + Material.
+        {
+            struct V112 { float x, y, z, nx, ny, nz, u, v; };
+            static_assert(sizeof(V112) == 32);
+            // Local quad centered at (-2, 0, 0) shifted by WORLD(+2, 0, 0) into NDC [-1..+1].
+            const V112 quad[4] = {
+                {-3.0f,  1.0f, 0.5f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f},
+                {-1.0f,  1.0f, 0.5f, 0.0f, 0.0f, -1.0f, 1.0f, 0.0f},
+                {-1.0f, -1.0f, 0.5f, 0.0f, 0.0f, -1.0f, 1.0f, 1.0f},
+                {-3.0f, -1.0f, 0.5f, 0.0f, 0.0f, -1.0f, 0.0f, 1.0f},
+            };
+
+            FfpState st = MakeDefaultFfpState(kRtW, kRtH, false);
+            D3DMATRIX world = MakeIdentityD3DMatrix();
+            world.m[3][0] = 2.0f;
+            SetLiveTransform(st, kD3DTRANSFORMSTATE_WORLD, world);
+            SetLiveRenderState(st, kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            SetLiveRenderState(st, kD3DRENDERSTATE_LIGHTING, TRUE);
+            SetLiveRenderState(st, kD3DRENDERSTATE_AMBIENT, 0xFF333333u); // ~0.2, 0.2, 0.2
+            SetLiveTextureStageState(st, 0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+            D3DMATERIAL7 mat{};
+            mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+            SetLiveMaterial(st, mat);
+
+            D3DLIGHT7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.5f, 0.25f, 0.0f, 1.0f};
+            sun.dvDirection = {0.0f, 0.0f, 1.0f}; // Travels +Z, so L = -dir = (0,0,-1) -> NdotL = 1.0
+            SetLiveLight(st, 0u, sun);
+            SetLiveLightEnable(st, 0u, TRUE);
+
+            std::vector<NormalizedFfpVertex> norm;
+            EXPECT(NormalizeFfpVertices(0x112u, quad, 4u, st.viewport, norm));
+
+            const float clearBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            ctx->ClearRenderTargetView(rtRtv, clearBlack);
+            EXPECT(backend.DrawFfpPrimitives(
+                st, 0x112u, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                norm.data(), 4u, quadIdx, 6u, rtRtv, nullptr
+            ));
+            uint8_t px[4]{};
+            EXPECT(readCenterPixel(px));
+            // Expected RGB = (0.2 + 0.5, 0.2 + 0.25, 0.2 + 0.0) = (179, 115, 51)
+            EXPECT(PixelNear(px, 179u, 115u, 51u, 255u, 4u));
+        }
+
+        // 4. ALPHATESTENABLE / ALPHAREF / ALPHAFUNC across all 8 D3DCMP_* functions.
+        {
+            struct V044 { float x, y, z, rhw; DWORD diff; };
+            static_assert(sizeof(V044) == 20);
+            // Green with alpha = 128 (0x80)
+            const DWORD greenHalf = 0x8000FF00u;
+            const V044 quad[4] = {
+                {-0.5f,          -0.5f,          0.5f, 1.0f, greenHalf},
+                {kRtW - 0.5f,    -0.5f,          0.5f, 1.0f, greenHalf},
+                {kRtW - 0.5f,    kRtH - 0.5f,    0.5f, 1.0f, greenHalf},
+                {-0.5f,          kRtH - 0.5f,    0.5f, 1.0f, greenHalf},
+            };
+
+            FfpState st = MakeDefaultFfpState(kRtW, kRtH, false);
+            SetLiveRenderState(st, kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            SetLiveRenderState(st, kD3DRENDERSTATE_ALPHATESTENABLE, TRUE);
+            SetLiveRenderState(st, kD3DRENDERSTATE_ALPHAREF, 128u);
+            SetLiveTextureStageState(st, 0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+            std::vector<NormalizedFfpVertex> norm;
+            EXPECT(NormalizeFfpVertices(0x044u, quad, 4u, st.viewport, norm, 0.5f));
+
+            struct AlphaCmpExpect {
+                DWORD func;
+                bool expectPass;
+            };
+            static constexpr AlphaCmpExpect kAlphaCases[8] = {
+                {kD3DCMP_NEVER,        false},
+                {kD3DCMP_LESS,         false},
+                {kD3DCMP_EQUAL,        true},
+                {kD3DCMP_LESSEQUAL,    true},
+                {kD3DCMP_GREATER,      false},
+                {kD3DCMP_NOTEQUAL,     false},
+                {kD3DCMP_GREATEREQUAL, true},
+                {kD3DCMP_ALWAYS,       true},
+            };
+
+            const float clearMagenta[4] = {1.0f, 0.0f, 1.0f, 1.0f};
+            for (const auto& ac : kAlphaCases) {
+                ctx->ClearRenderTargetView(rtRtv, clearMagenta);
+                SetLiveRenderState(st, kD3DRENDERSTATE_ALPHAFUNC, ac.func);
+                EXPECT(backend.DrawFfpPrimitives(
+                    st, 0x044u, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                    norm.data(), 4u, quadIdx, 6u, rtRtv, nullptr
+                ));
+                uint8_t px[4]{};
+                EXPECT(readCenterPixel(px));
+                if (ac.expectPass) {
+                    EXPECT(PixelNear(px, 0u, 255u, 0u, 128u, 3u));
+                } else {
+                    EXPECT(PixelNear(px, 255u, 0u, 255u, 255u, 3u));
+                }
+            }
+        }
+
+        // 5. Fog equations: EXP2, EXP, LINEAR (vertex/table), plus XYZRHW SPECULAR.a fog.
+        {
+            struct V042 { float x, y, z; DWORD diff; };
+            static_assert(sizeof(V042) == 16);
+            // Place quad at view z = 10.0; projection maps z=10 to ndcZ=0.5 (z' = 0.05*z).
+            const V042 quad[4] = {
+                {-1.0f,  1.0f, 10.0f, 0xFFFFFFFFu},
+                { 1.0f,  1.0f, 10.0f, 0xFFFFFFFFu},
+                { 1.0f, -1.0f, 10.0f, 0xFFFFFFFFu},
+                {-1.0f, -1.0f, 10.0f, 0xFFFFFFFFu},
+            };
+
+            FfpState st = MakeDefaultFfpState(kRtW, kRtH, false);
+            D3DMATRIX proj = MakeIdentityD3DMatrix();
+            proj.m[2][2] = 0.05f; // z=10 -> ndcZ=0.5
+            SetLiveTransform(st, kD3DTRANSFORMSTATE_PROJECTION, proj);
+            SetLiveRenderState(st, kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            SetLiveRenderState(st, kD3DRENDERSTATE_LIGHTING, FALSE);
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGENABLE, TRUE);
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGCOLOR, 0xFF0000FFu); // Blue fog
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGDENSITY, FloatToDwordBits(0.1f));
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGSTART, FloatToDwordBits(0.0f));
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGEND, FloatToDwordBits(20.0f));
+            SetLiveTextureStageState(st, 0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+            std::vector<NormalizedFfpVertex> norm;
+            EXPECT(NormalizeFfpVertices(0x042u, quad, 4u, st.viewport, norm));
+
+            const float clearBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            uint8_t px[4]{};
+
+            // EXP2: fd = 0.1 * 10 = 1.0 -> exp(-1) = 0.3679 -> R=G=94, B=255.
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGVERTEXMODE, kD3DFOG_EXP2);
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGTABLEMODE, kD3DFOG_NONE);
+            ctx->ClearRenderTargetView(rtRtv, clearBlack);
+            EXPECT(backend.DrawFfpPrimitives(
+                st, 0x042u, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                norm.data(), 4u, quadIdx, 6u, rtRtv, nullptr
+            ));
+            EXPECT(readCenterPixel(px));
+            EXPECT(PixelNear(px, 94u, 94u, 255u, 255u, 4u));
+
+            // EXP: density = 0.05, d = 10 -> exp(-0.5) = 0.6065 -> R=G=155, B=255.
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGVERTEXMODE, kD3DFOG_EXP);
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGDENSITY, FloatToDwordBits(0.05f));
+            ctx->ClearRenderTargetView(rtRtv, clearBlack);
+            EXPECT(backend.DrawFfpPrimitives(
+                st, 0x042u, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                norm.data(), 4u, quadIdx, 6u, rtRtv, nullptr
+            ));
+            EXPECT(readCenterPixel(px));
+            EXPECT(PixelNear(px, 155u, 155u, 255u, 255u, 4u));
+
+            // Table LINEAR: start=0, end=20, d=10 -> f=0.5 -> R=G=128, B=255.
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGVERTEXMODE, kD3DFOG_NONE);
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGTABLEMODE, kD3DFOG_LINEAR);
+            ctx->ClearRenderTargetView(rtRtv, clearBlack);
+            EXPECT(backend.DrawFfpPrimitives(
+                st, 0x042u, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                norm.data(), 4u, quadIdx, 6u, rtRtv, nullptr
+            ));
+            EXPECT(readCenterPixel(px));
+            EXPECT(PixelNear(px, 128u, 128u, 255u, 255u, 4u));
+
+            // Transformed XYZRHW (0x1C4) SPECULAR.a vertex fog (0x80 -> f ~= 0.502) toward RED fog.
+            struct V1C4 { float x, y, z, rhw; DWORD diff; DWORD spec; float u, v; };
+            static_assert(sizeof(V1C4) == 32);
+            const V1C4 qFog[4] = {
+                {-0.5f,       -0.5f,       0.5f, 1.0f, 0xFFFFFFFFu, 0x80000000u, 0.0f, 0.0f},
+                {kRtW - 0.5f, -0.5f,       0.5f, 1.0f, 0xFFFFFFFFu, 0x80000000u, 1.0f, 0.0f},
+                {kRtW - 0.5f, kRtH - 0.5f, 0.5f, 1.0f, 0xFFFFFFFFu, 0x80000000u, 1.0f, 1.0f},
+                {-0.5f,       kRtH - 0.5f, 0.5f, 1.0f, 0xFFFFFFFFu, 0x80000000u, 0.0f, 1.0f},
+            };
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGCOLOR, 0xFFFF0000u); // Red fog
+            SetLiveRenderState(st, kD3DRENDERSTATE_FOGTABLEMODE, kD3DFOG_NONE);
+            std::vector<NormalizedFfpVertex> normFog;
+            EXPECT(NormalizeFfpVertices(0x1C4u, qFog, 4u, st.viewport, normFog, 0.5f));
+            ctx->ClearRenderTargetView(rtRtv, clearBlack);
+            EXPECT(backend.DrawFfpPrimitives(
+                st, 0x1C4u, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                normFog.data(), 4u, quadIdx, 6u, rtRtv, nullptr
+            ));
+            EXPECT(readCenterPixel(px));
+            EXPECT(PixelNear(px, 255u, 128u, 128u, 255u, 4u));
+        }
+    }
+
+    if (srvDark) srvDark->Release();
+    if (texDark) texDark->Release();
+    if (srvNeutral) srvNeutral->Release();
+    if (texNeutral) texNeutral->Release();
+    if (srvBase) srvBase->Release();
+    if (texBase) texBase->Release();
+    if (rtRtv) rtRtv->Release();
+    if (rtTex) rtTex->Release();
+
+    backend.Shutdown();
+    EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -3792,6 +4626,10 @@ int main() {
     TestDirect3D7Core();
     TestVertexBufferAndProcessVertices();
     TestD3D11WarpGpuAuthoritativeCoherence();
+    TestFfpStateDefaultsAndStateBlocks();
+    TestFvfNormalizationAll11Observed();
+    TestD3D11StateCacheAndSamplerDescriptors();
+    TestD3D11WarpFfpShadersRingsAndRendering();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

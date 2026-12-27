@@ -154,6 +154,9 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_config.cpp
     src/dx7/dx7_formats.h
     src/dx7/dx7_formats.cpp
+    src/dx7/dx7_state.h
+    src/dx7/dx7_state.cpp
+    src/dx7/dx7_shaders.h
     src/dx7/dx7_d3d11.h
     src/dx7/dx7_d3d11.cpp
     src/dx7/dx7_surface.h

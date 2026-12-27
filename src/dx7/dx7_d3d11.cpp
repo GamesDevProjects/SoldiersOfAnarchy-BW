@@ -100,11 +100,13 @@ std::string SanitizeAdapterName(const wchar_t* wideName) {
 }
 
 bool CompileShaderBlob(
+    const char* hlslSource,
+    const char* sourceName,
     const char* entryPoint,
     const char* profile,
     ID3DBlob** outBlob
 ) {
-    if (!outBlob) return false;
+    if (!outBlob || !hlslSource) return false;
     *outBlob = nullptr;
 
     ID3DBlob* codeBlob = nullptr;
@@ -112,9 +114,9 @@ bool CompileShaderBlob(
     const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
 
     const HRESULT hr = D3DCompile(
-        kPresentHlslSource,
-        std::strlen(kPresentHlslSource),
-        "bw_dx7_present.hlsl",
+        hlslSource,
+        std::strlen(hlslSource),
+        sourceName,
         nullptr,
         nullptr,
         entryPoint,
@@ -128,7 +130,8 @@ bool CompileShaderBlob(
     if (FAILED(hr) || !codeBlob) {
         if (errBlob && errBlob->GetBufferPointer()) {
             BW_LOG_ERROR(
-                "D3DCompile(%s, %s) failed (hr=0x%08X): %s",
+                "D3DCompile(%s:%s, %s) failed (hr=0x%08X): %s",
+                sourceName ? sourceName : "<mem>",
                 entryPoint,
                 profile,
                 static_cast<unsigned>(hr),
@@ -136,7 +139,8 @@ bool CompileShaderBlob(
             );
         } else {
             BW_LOG_ERROR(
-                "D3DCompile(%s, %s) failed (hr=0x%08X)",
+                "D3DCompile(%s:%s, %s) failed (hr=0x%08X)",
+                sourceName ? sourceName : "<mem>",
                 entryPoint,
                 profile,
                 static_cast<unsigned>(hr)
@@ -151,6 +155,15 @@ bool CompileShaderBlob(
     *outBlob = codeBlob;
     return true;
 }
+
+uint32_t AlignUpU32(uint32_t value, uint32_t alignment) noexcept {
+    if (alignment <= 1u) return value;
+    const uint32_t rem = value % alignment;
+    return (rem == 0u) ? value : (value + (alignment - rem));
+}
+
+constexpr uint32_t kDefaultVertexRingBytes = 4u * 1024u * 1024u;
+constexpr uint32_t kDefaultIndexRingBytes = 1u * 1024u * 1024u;
 
 bool IsDeviceRemovedHr(HRESULT hr) noexcept {
     return hr == DXGI_ERROR_DEVICE_REMOVED ||
@@ -175,6 +188,130 @@ void D3D11Backend::TrackGpuResourceCreated(int64_t count) noexcept {
 
 void D3D11Backend::TrackGpuResourceReleased(int64_t count) noexcept {
     g_liveGpuResourceCount.fetch_sub(count, std::memory_order_release);
+}
+
+// ---------------------------------------------------------------------------
+// DynamicUploadRing (D3D11_USAGE_DYNAMIC DISCARD / NO_OVERWRITE)
+// ---------------------------------------------------------------------------
+
+bool DynamicUploadRing::AllocateBuffer(ID3D11Device* device, uint32_t byteCapacity) {
+    if (!device || byteCapacity == 0u || bindFlags_ == 0u) {
+        return false;
+    }
+
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = byteCapacity;
+    desc.Usage = D3D11_USAGE_DYNAMIC;
+    desc.BindFlags = bindFlags_;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    ID3D11Buffer* newBuf = nullptr;
+    const HRESULT hr = device->CreateBuffer(&desc, nullptr, &newBuf);
+    if (FAILED(hr) || !newBuf) {
+        BW_LOG_ERROR(
+            "DynamicUploadRing::AllocateBuffer(%u bytes, bind=0x%X) failed (hr=0x%08X)",
+            static_cast<unsigned>(byteCapacity),
+            static_cast<unsigned>(bindFlags_),
+            static_cast<unsigned>(hr)
+        );
+        return false;
+    }
+
+    SafeRelease(buffer_);
+    buffer_ = newBuf;
+    capacity_ = byteCapacity;
+    writeOffset_ = 0u;
+    needsDiscard_ = true;
+    return true;
+}
+
+bool DynamicUploadRing::Initialize(ID3D11Device* device, UINT bindFlags, uint32_t initialCapacity) {
+    Release();
+    bindFlags_ = bindFlags;
+    const uint32_t cap = std::max<uint32_t>(initialCapacity, 4096u);
+    return AllocateBuffer(device, cap);
+}
+
+void DynamicUploadRing::Release() noexcept {
+    SafeRelease(buffer_);
+    bindFlags_ = 0u;
+    capacity_ = 0u;
+    writeOffset_ = 0u;
+    needsDiscard_ = true;
+    uploads_ = 0u;
+    discards_ = 0u;
+    noOverwrites_ = 0u;
+    grows_ = 0u;
+}
+
+DynamicRingStats DynamicUploadRing::GetStats() const noexcept {
+    DynamicRingStats s{};
+    s.capacity = capacity_;
+    s.writeOffset = writeOffset_;
+    s.uploads = uploads_;
+    s.discards = discards_;
+    s.noOverwrites = noOverwrites_;
+    s.grows = grows_;
+    return s;
+}
+
+bool DynamicUploadRing::Upload(
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    const void* data,
+    uint32_t byteSize,
+    uint32_t alignment,
+    ID3D11Buffer*& outBuffer,
+    uint32_t& outByteOffset
+) {
+    outBuffer = nullptr;
+    outByteOffset = 0u;
+    if (!device || !context || !data || byteSize == 0u || !buffer_) {
+        return false;
+    }
+
+    const uint32_t effectiveAlign = std::max<uint32_t>(alignment, 1u);
+    uint32_t offset = AlignUpU32(writeOffset_, effectiveAlign);
+    D3D11_MAP mapType = D3D11_MAP_WRITE_NO_OVERWRITE;
+
+    if (byteSize > capacity_) {
+        uint32_t grown = std::max<uint32_t>(capacity_ * 2u, AlignUpU32(byteSize, 65536u));
+        if (grown < byteSize) {
+            grown = byteSize;
+        }
+        if (!AllocateBuffer(device, grown)) {
+            return false;
+        }
+        ++grows_;
+        offset = 0u;
+        mapType = D3D11_MAP_WRITE_DISCARD;
+    } else if (needsDiscard_ || (offset > capacity_) || (byteSize > (capacity_ - offset))) {
+        offset = 0u;
+        mapType = D3D11_MAP_WRITE_DISCARD;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT hr = context->Map(buffer_, 0u, mapType, 0u, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        BW_LOG_ERROR("DynamicUploadRing::Map(type=%u) failed (hr=0x%08X)", static_cast<unsigned>(mapType), static_cast<unsigned>(hr));
+        return false;
+    }
+
+    std::memcpy(static_cast<uint8_t*>(mapped.pData) + offset, data, byteSize);
+    context->Unmap(buffer_, 0u);
+
+    writeOffset_ = offset + byteSize;
+    needsDiscard_ = false;
+    ++uploads_;
+    if (mapType == D3D11_MAP_WRITE_DISCARD) {
+        ++discards_;
+    } else {
+        ++noOverwrites_;
+    }
+
+    outBuffer = buffer_;
+    outByteOffset = offset;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -204,6 +341,11 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
         return false;
     }
 
+    if (!CreateFfpPipeline()) {
+        Shutdown();
+        return false;
+    }
+
     BW_LOG_INFO(
         "D3D11 backend ready: adapter='%s', driver=%s, featureLevel=%s, debugLayer=%d",
         adapterName_.c_str(),
@@ -216,6 +358,7 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
 
 void D3D11Backend::Shutdown() {
     ReleaseSwapChain();
+    ReleaseFfpPipeline();
     ReleasePresentPipeline();
 
     if (context_) {
@@ -399,10 +542,10 @@ bool D3D11Backend::CreatePresentPipeline() {
     ID3DBlob* vsBlob = nullptr;
     ID3DBlob* psBlob = nullptr;
 
-    if (!CompileShaderBlob("VSMain", "vs_4_0", &vsBlob)) {
+    if (!CompileShaderBlob(kPresentHlslSource, "bw_dx7_present.hlsl", "VSMain", "vs_4_0", &vsBlob)) {
         return false;
     }
-    if (!CompileShaderBlob("PSMain", "ps_4_0", &psBlob)) {
+    if (!CompileShaderBlob(kPresentHlslSource, "bw_dx7_present.hlsl", "PSMain", "ps_4_0", &psBlob)) {
         SafeRelease(vsBlob);
         return false;
     }
@@ -504,6 +647,290 @@ void D3D11Backend::ReleasePresentPipeline() {
     SafeRelease(presentCb_);
     SafeRelease(presentPs_);
     SafeRelease(presentVs_);
+}
+
+bool D3D11Backend::CreateFfpPipeline() {
+    ID3DBlob* vsBlob = nullptr;
+    ID3DBlob* psBlob = nullptr;
+
+    if (!CompileShaderBlob(kFfpHlslSource, "bw_dx7_ffp.hlsl", "FfpVSMain", "vs_4_0", &vsBlob)) {
+        return false;
+    }
+    if (!CompileShaderBlob(kFfpHlslSource, "bw_dx7_ffp.hlsl", "FfpPSMain", "ps_4_0", &psBlob)) {
+        SafeRelease(vsBlob);
+        return false;
+    }
+
+    HRESULT hr = device_->CreateVertexShader(
+        vsBlob->GetBufferPointer(),
+        vsBlob->GetBufferSize(),
+        nullptr,
+        &ffpVs_
+    );
+    if (FAILED(hr) || !ffpVs_) {
+        SafeRelease(vsBlob);
+        SafeRelease(psBlob);
+        BW_LOG_ERROR("CreateVertexShader(FFP) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreateInputLayout(
+        kNormalizedFfpInputElements,
+        kNormalizedFfpInputElementCount,
+        vsBlob->GetBufferPointer(),
+        vsBlob->GetBufferSize(),
+        &ffpInputLayout_
+    );
+    SafeRelease(vsBlob);
+    if (FAILED(hr) || !ffpInputLayout_) {
+        SafeRelease(psBlob);
+        BW_LOG_ERROR("CreateInputLayout(FFP) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(
+        psBlob->GetBufferPointer(),
+        psBlob->GetBufferSize(),
+        nullptr,
+        &ffpPs_
+    );
+    SafeRelease(psBlob);
+    if (FAILED(hr) || !ffpPs_) {
+        BW_LOG_ERROR("CreatePixelShader(FFP) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cbDesc{};
+    cbDesc.ByteWidth = sizeof(FfpVsConstants);
+    cbDesc.Usage = D3D11_USAGE_DYNAMIC;
+    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    hr = device_->CreateBuffer(&cbDesc, nullptr, &ffpVsCb_);
+    if (FAILED(hr) || !ffpVsCb_) {
+        BW_LOG_ERROR("CreateBuffer(FfpVsCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    cbDesc.ByteWidth = sizeof(FfpPsConstants);
+    hr = device_->CreateBuffer(&cbDesc, nullptr, &ffpPsCb_);
+    if (FAILED(hr) || !ffpPsCb_) {
+        BW_LOG_ERROR("CreateBuffer(FfpPsCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    if (!vertexRing_.Initialize(device_, D3D11_BIND_VERTEX_BUFFER, kDefaultVertexRingBytes)) {
+        return false;
+    }
+    if (!indexRing_.Initialize(device_, D3D11_BIND_INDEX_BUFFER, kDefaultIndexRingBytes)) {
+        return false;
+    }
+
+    return true;
+}
+
+void D3D11Backend::ReleaseFfpPipeline() {
+    stateCache_.Reset();
+    indexRing_.Release();
+    vertexRing_.Release();
+    SafeRelease(ffpPsCb_);
+    SafeRelease(ffpVsCb_);
+    SafeRelease(ffpInputLayout_);
+    SafeRelease(ffpPs_);
+    SafeRelease(ffpVs_);
+}
+
+bool D3D11Backend::UploadDynamicVertices(
+    const void* data,
+    uint32_t byteSize,
+    uint32_t alignment,
+    ID3D11Buffer*& outBuffer,
+    uint32_t& outByteOffset
+) {
+    if (!IsInitialized() || IsDeviceLost()) {
+        outBuffer = nullptr;
+        outByteOffset = 0u;
+        return false;
+    }
+    return vertexRing_.Upload(device_, context_, data, byteSize, alignment, outBuffer, outByteOffset);
+}
+
+bool D3D11Backend::UploadDynamicIndices(
+    const void* data,
+    uint32_t byteSize,
+    uint32_t alignment,
+    ID3D11Buffer*& outBuffer,
+    uint32_t& outByteOffset
+) {
+    if (!IsInitialized() || IsDeviceLost()) {
+        outBuffer = nullptr;
+        outByteOffset = 0u;
+        return false;
+    }
+    return indexRing_.Upload(device_, context_, data, byteSize, alignment, outBuffer, outByteOffset);
+}
+
+bool D3D11Backend::UpdateFfpConstants(const FfpVsConstants& vsCb, const FfpPsConstants& psCb) {
+    if (!IsInitialized() || IsDeviceLost() || !AreFfpShadersReady()) {
+        return false;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = context_->Map(ffpVsCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        CheckDeviceRemoved(hr);
+        return false;
+    }
+    std::memcpy(mapped.pData, &vsCb, sizeof(FfpVsConstants));
+    context_->Unmap(ffpVsCb_, 0u);
+
+    mapped = {};
+    hr = context_->Map(ffpPsCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        CheckDeviceRemoved(hr);
+        return false;
+    }
+    std::memcpy(mapped.pData, &psCb, sizeof(FfpPsConstants));
+    context_->Unmap(ffpPsCb_, 0u);
+
+    return true;
+}
+
+bool D3D11Backend::BindFfpPipeline(
+    const FfpState& state,
+    DWORD fvf,
+    ID3D11RenderTargetView* targetRtv,
+    ID3D11DepthStencilView* targetDsv,
+    ID3D11ShaderResourceView* tex0,
+    ID3D11ShaderResourceView* tex1,
+    uint32_t anisotropyOverride
+) {
+    if (!IsInitialized() || IsDeviceLost() || !AreFfpShadersReady() || !targetRtv) {
+        return false;
+    }
+
+    const FvfLayout layout = DescribeFvf(fvf);
+    if (!layout.valid) {
+        return false;
+    }
+
+    FfpVsConstants vsCb{};
+    FfpPsConstants psCb{};
+    PopulateFfpConstants(state, fvf, tex0 != nullptr, tex1 != nullptr, vsCb, psCb);
+    if (!UpdateFfpConstants(vsCb, psCb)) {
+        return false;
+    }
+
+    const uint32_t effectiveAniso = (anisotropyOverride > 0u)
+        ? anisotropyOverride
+        : GetDx7Config().renderer.anisotropy;
+
+    ID3D11BlendState* bs = stateCache_.GetBlendState(device_, BuildBlendStateKey(state));
+    ID3D11DepthStencilState* dss = stateCache_.GetDepthStencilState(
+        device_,
+        BuildDepthStencilStateKey(state, targetDsv != nullptr)
+    );
+    ID3D11RasterizerState* rs = stateCache_.GetRasterizerState(
+        device_,
+        BuildRasterizerStateKey(state, layout.isTransformed)
+    );
+    ID3D11SamplerState* samp0 = stateCache_.GetSamplerState(
+        device_,
+        BuildSamplerStateKey(state.stages[0], effectiveAniso)
+    );
+    ID3D11SamplerState* samp1 = stateCache_.GetSamplerState(
+        device_,
+        BuildSamplerStateKey(state.stages[1], effectiveAniso)
+    );
+    if (!bs || !dss || !rs || !samp0 || !samp1) {
+        return false;
+    }
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = static_cast<float>(state.viewport.dwX);
+    vp.TopLeftY = static_cast<float>(state.viewport.dwY);
+    vp.Width = static_cast<float>(state.viewport.dwWidth);
+    vp.Height = static_cast<float>(state.viewport.dwHeight);
+    vp.MinDepth = state.viewport.dvMinZ;
+    vp.MaxDepth = state.viewport.dvMaxZ;
+
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ID3D11SamplerState* samplers[2] = {samp0, samp1};
+    ID3D11ShaderResourceView* srvs[2] = {tex0, tex1};
+
+    context_->OMSetRenderTargets(1u, &targetRtv, targetDsv);
+    context_->RSSetViewports(1u, &vp);
+    context_->RSSetState(rs);
+    context_->OMSetDepthStencilState(dss, 0u);
+    context_->OMSetBlendState(bs, blendFactor, 0xFFFFFFFFu);
+
+    context_->IASetInputLayout(ffpInputLayout_);
+    context_->VSSetShader(ffpVs_, nullptr, 0u);
+    context_->VSSetConstantBuffers(0u, 1u, &ffpVsCb_);
+    context_->PSSetShader(ffpPs_, nullptr, 0u);
+    context_->PSSetConstantBuffers(1u, 1u, &ffpPsCb_);
+    context_->PSSetSamplers(0u, 2u, samplers);
+    context_->PSSetShaderResources(0u, 2u, srvs);
+    return true;
+}
+
+bool D3D11Backend::DrawFfpPrimitives(
+    const FfpState& state,
+    DWORD fvf,
+    D3D11_PRIMITIVE_TOPOLOGY topology,
+    const NormalizedFfpVertex* vertices,
+    uint32_t vertexCount,
+    const uint16_t* indices,
+    uint32_t indexCount,
+    ID3D11RenderTargetView* targetRtv,
+    ID3D11DepthStencilView* targetDsv,
+    ID3D11ShaderResourceView* tex0,
+    ID3D11ShaderResourceView* tex1,
+    uint32_t anisotropyOverride
+) {
+    if (!vertices || vertexCount == 0u) {
+        return false;
+    }
+    if (indices != nullptr && indexCount == 0u) {
+        return false;
+    }
+
+    ID3D11Buffer* vb = nullptr;
+    uint32_t vbOffset = 0u;
+    const uint32_t vbBytes = vertexCount * static_cast<uint32_t>(sizeof(NormalizedFfpVertex));
+    if (!UploadDynamicVertices(vertices, vbBytes, static_cast<uint32_t>(sizeof(NormalizedFfpVertex)), vb, vbOffset)) {
+        return false;
+    }
+
+    ID3D11Buffer* ib = nullptr;
+    uint32_t ibOffset = 0u;
+    if (indices != nullptr) {
+        const uint32_t ibBytes = indexCount * static_cast<uint32_t>(sizeof(uint16_t));
+        if (!UploadDynamicIndices(indices, ibBytes, static_cast<uint32_t>(sizeof(uint16_t)), ib, ibOffset)) {
+            return false;
+        }
+    }
+
+    if (!BindFfpPipeline(state, fvf, targetRtv, targetDsv, tex0, tex1, anisotropyOverride)) {
+        return false;
+    }
+
+    const UINT stride = static_cast<UINT>(sizeof(NormalizedFfpVertex));
+    const UINT offset = static_cast<UINT>(vbOffset);
+    context_->IASetPrimitiveTopology(topology);
+    context_->IASetVertexBuffers(0u, 1u, &vb, &stride, &offset);
+
+    if (indices != nullptr) {
+        context_->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, ibOffset);
+        context_->DrawIndexed(indexCount, 0u, 0);
+    } else {
+        context_->Draw(vertexCount, 0u);
+    }
+
+    // Unbind SRVs immediately so surfaces can safely transition to RTVs without hazards.
+    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
+    context_->PSSetShaderResources(0u, 2u, nullSrvs);
+    context_->OMSetRenderTargets(0u, nullptr, nullptr);
+    return true;
 }
 
 void D3D11Backend::ExitFullscreenIfActive() {

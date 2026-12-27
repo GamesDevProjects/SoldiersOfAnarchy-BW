@@ -1,0 +1,838 @@
+#pragma once
+
+#include "dx7/dx7_abi.h"
+#include "dx7/dx7_state.h"
+#include "dx7/dx7_vb.h"
+
+#include <d3d11.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+#include <vector>
+
+namespace bw::dx7 {
+
+// ---------------------------------------------------------------------------
+// Normalized Fixed-Function Pipeline Vertex Format (All 11 Observed FVFs)
+// ---------------------------------------------------------------------------
+
+struct NormalizedFfpVertex {
+    float pos[4];          // Untransformed: (x, y, z, 1); Transformed XYZRHW: clip (ndcX*w, ndcY*w, ndcZ*w, w)
+    float worldPos[3];     // Untransformed object-space seed (VS computes worldPos); Transformed: (sx, sy, sz)
+    float worldNormal[3];  // Untransformed object-space normal (VS computes worldNormal); Transformed: (0, 0, 0)
+    float diffuse[4];      // Unpacked RGBA float4 (defaults to 1,1,1,1)
+    float specular[4];     // Unpacked RGBA float4 (defaults to 0,0,0,1; .a carries XYZRHW vertex fog)
+    float uv0[2];          // Stage 0 texture coordinates
+    float uv1[2];          // Stage 1 texture coordinates
+};
+static_assert(sizeof(NormalizedFfpVertex) == 88, "NormalizedFfpVertex must be tightly packed 88 bytes");
+static_assert(std::is_trivially_copyable_v<NormalizedFfpVertex>, "NormalizedFfpVertex must be POD");
+
+inline constexpr D3D11_INPUT_ELEMENT_DESC kNormalizedFfpInputElements[] = {
+    {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(NormalizedFfpVertex, pos)),         D3D11_INPUT_PER_VERTEX_DATA, 0},
+    {"TEXCOORD", 2, DXGI_FORMAT_R32G32B32_FLOAT,    0, static_cast<UINT>(offsetof(NormalizedFfpVertex, worldPos)),    D3D11_INPUT_PER_VERTEX_DATA, 0},
+    {"NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, static_cast<UINT>(offsetof(NormalizedFfpVertex, worldNormal)), D3D11_INPUT_PER_VERTEX_DATA, 0},
+    {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(NormalizedFfpVertex, diffuse)),     D3D11_INPUT_PER_VERTEX_DATA, 0},
+    {"COLOR",    1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(NormalizedFfpVertex, specular)),    D3D11_INPUT_PER_VERTEX_DATA, 0},
+    {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, static_cast<UINT>(offsetof(NormalizedFfpVertex, uv0)),         D3D11_INPUT_PER_VERTEX_DATA, 0},
+    {"TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT,       0, static_cast<UINT>(offsetof(NormalizedFfpVertex, uv1)),         D3D11_INPUT_PER_VERTEX_DATA, 0},
+};
+inline constexpr UINT kNormalizedFfpInputElementCount =
+    static_cast<UINT>(sizeof(kNormalizedFfpInputElements) / sizeof(kNormalizedFfpInputElements[0]));
+
+// ---------------------------------------------------------------------------
+// FFP Shader Constant Buffer Layouts (strict 16-byte HLSL cbuffer alignment)
+// ---------------------------------------------------------------------------
+
+inline constexpr uint32_t kVsFlagTransformed      = 1u << 0;
+inline constexpr uint32_t kVsFlagLighting         = 1u << 1;
+inline constexpr uint32_t kVsFlagHasNormal        = 1u << 2;
+inline constexpr uint32_t kVsFlagHasDiffuse       = 1u << 3;
+inline constexpr uint32_t kVsFlagColorVertex      = 1u << 4;
+inline constexpr uint32_t kVsFlagNormalizeNormals = 1u << 5;
+inline constexpr uint32_t kVsFlagFogEnable        = 1u << 6;
+inline constexpr uint32_t kVsFlagRangeFog         = 1u << 7;
+inline constexpr uint32_t kVsFlagHasSpecular      = 1u << 8;
+
+struct alignas(16) FfpLightGpu {
+    float diffuse[4];   // rgb = diffuse, a = lightType (0=off, 1=point, 2=spot, 3=directional)
+    float ambient[4];   // rgb = ambient, a = range
+    float position[4];  // xyz = position, w = attenuation0
+    float direction[4]; // xyz = normalized travel direction, w = attenuation1
+    float extra[4];     // x = attenuation2, y = cos(theta/2), z = cos(phi/2), w = falloff
+};
+static_assert(sizeof(FfpLightGpu) == 80, "FfpLightGpu must be 80 bytes (5 float4s)");
+static_assert(sizeof(FfpLightGpu) % 16 == 0, "FfpLightGpu must be 16-byte aligned");
+
+struct alignas(16) FfpVsConstants {
+    D3DMATRIX world;
+    D3DMATRIX view;
+    D3DMATRIX proj;
+    D3DMATRIX worldInvTranspose;
+    float matDiffuse[4];
+    float matAmbient[4];
+    float matEmissive[4];
+    float matSpecular[4]; // w = specular power
+    float globalAmbient[4];
+    float fogParams[4];   // x = start, y = end, z = density, w = unused
+    uint32_t vsFlags[4];  // x = bitflags, y = fogVertexMode, z = activeLightCount, w = packed material sources
+    FfpLightGpu lights[kMaxLights];
+};
+static_assert(sizeof(FfpVsConstants) == 1008, "FfpVsConstants exact size check");
+static_assert(sizeof(FfpVsConstants) % 16 == 0, "FfpVsConstants must be 16-byte aligned");
+static_assert(offsetof(FfpVsConstants, worldInvTranspose) == 192, "FfpVsConstants::worldInvTranspose offset");
+static_assert(offsetof(FfpVsConstants, lights) == 368, "FfpVsConstants::lights offset");
+
+struct alignas(16) FfpPsConstants {
+    float textureFactor[4];
+    float fogColor[4];
+    float fogParams[4];     // x = start, y = end, z = density, w = alphaRef (0..255)
+    uint32_t stage0[4];     // x = colorOp, y = colorArg1, z = colorArg2, w = texCoordIndex
+    uint32_t stage0Alpha[4];// x = alphaOp, y = alphaArg1, z = alphaArg2, w = hasBoundTex0
+    uint32_t stage1[4];     // x = colorOp, y = colorArg1, z = colorArg2, w = texCoordIndex
+    uint32_t stage1Alpha[4];// x = alphaOp, y = alphaArg1, z = alphaArg2, w = hasBoundTex1
+    uint32_t psFlags[4];    // x = alphaTestEnable, y = alphaFunc, z = fogEnable, w = fogTableMode
+    uint32_t psExtra[4];    // x = specularEnable, y = fogVertexActive, z = reserved, w = reserved
+};
+static_assert(sizeof(FfpPsConstants) == 144, "FfpPsConstants exact size check");
+static_assert(sizeof(FfpPsConstants) % 16 == 0, "FfpPsConstants must be 16-byte aligned");
+
+// ---------------------------------------------------------------------------
+// D3DCOLOR Unpacking, Normal-Matrix & FVF Normalization Helpers
+// ---------------------------------------------------------------------------
+
+// Unpacks Direct3D 7 D3DCOLOR (0xAARRGGBB, stored as BGRA bytes on x86) into RGBA float4.
+inline void UnpackD3DColorRgba(DWORD argb, float outRgba[4]) noexcept {
+    outRgba[0] = static_cast<float>((argb >> 16) & 0xFFu) / 255.0f;
+    outRgba[1] = static_cast<float>((argb >> 8) & 0xFFu) / 255.0f;
+    outRgba[2] = static_cast<float>(argb & 0xFFu) / 255.0f;
+    outRgba[3] = static_cast<float>((argb >> 24) & 0xFFu) / 255.0f;
+}
+
+// Computes the inverse-transpose of the upper 3x3 of a row-vector world matrix so
+// mul(float4(normal, 0), worldInvTranspose) transforms normals accurately even under
+// non-uniform scale. Falls back to the upper 3x3 of world if singular.
+inline D3DMATRIX ComputeWorldInverseTranspose(const D3DMATRIX& w) noexcept {
+    const float a00 = w.m[0][0], a01 = w.m[0][1], a02 = w.m[0][2];
+    const float a10 = w.m[1][0], a11 = w.m[1][1], a12 = w.m[1][2];
+    const float a20 = w.m[2][0], a21 = w.m[2][1], a22 = w.m[2][2];
+
+    const float c00 =  (a11 * a22 - a12 * a21);
+    const float c01 = -(a10 * a22 - a12 * a20);
+    const float c02 =  (a10 * a21 - a11 * a20);
+
+    const float c10 = -(a01 * a22 - a02 * a21);
+    const float c11 =  (a00 * a22 - a02 * a20);
+    const float c12 = -(a00 * a21 - a01 * a20);
+
+    const float c20 =  (a01 * a12 - a02 * a11);
+    const float c21 = -(a00 * a12 - a02 * a10);
+    const float c22 =  (a00 * a11 - a01 * a10);
+
+    const float det = a00 * c00 + a01 * c01 + a02 * c02;
+    D3DMATRIX out = MakeIdentityD3DMatrix();
+    if (std::fabs(det) > 1.0e-12f) {
+        const float invDet = 1.0f / det;
+        // Inverse-transpose of M has entry (r, c) = cofactor(r, c) / det.
+        out.m[0][0] = c00 * invDet; out.m[0][1] = c01 * invDet; out.m[0][2] = c02 * invDet;
+        out.m[1][0] = c10 * invDet; out.m[1][1] = c11 * invDet; out.m[1][2] = c12 * invDet;
+        out.m[2][0] = c20 * invDet; out.m[2][1] = c21 * invDet; out.m[2][2] = c22 * invDet;
+    } else {
+        out.m[0][0] = a00; out.m[0][1] = a01; out.m[0][2] = a02;
+        out.m[1][0] = a10; out.m[1][1] = a11; out.m[1][2] = a12;
+        out.m[2][0] = a20; out.m[2][1] = a21; out.m[2][2] = a22;
+    }
+    return out;
+}
+
+// Normalizes raw Direct3D 7 vertices of any valid FVF (including all 11 observed FVFs:
+// 002, 042, 044, 052, 084, 112, 142, 144, 1C4, 252, 2C4) into NormalizedFfpVertex[].
+// For transformed XYZRHW vertices, converts screen-space (sx, sy, sz, rhw) into
+// perspective-correct clip coordinates (ndcX*w, ndcY*w, ndcZ*w, w) with D3D7
+// half-pixel offset awareness (default +0.5f aligns D3D7 integer pixel centers to D3D11).
+inline bool NormalizeFfpVertices(
+    DWORD fvf,
+    const void* srcVertices,
+    uint32_t vertexCount,
+    const D3DVIEWPORT7& viewport,
+    std::vector<NormalizedFfpVertex>& outVertices,
+    float halfPixelOffset = 0.5f
+) {
+    const FvfLayout layout = DescribeFvf(fvf);
+    if (!layout.valid) {
+        return false;
+    }
+    if (vertexCount == 0u) {
+        outVertices.clear();
+        return true;
+    }
+    if (!srcVertices) {
+        return false;
+    }
+
+    const float vpX = static_cast<float>(viewport.dwX);
+    const float vpY = static_cast<float>(viewport.dwY);
+    const float vpW = (viewport.dwWidth > 0u) ? static_cast<float>(viewport.dwWidth) : 1.0f;
+    const float vpH = (viewport.dwHeight > 0u) ? static_cast<float>(viewport.dwHeight) : 1.0f;
+    const float zSpan = viewport.dvMaxZ - viewport.dvMinZ;
+    const bool hasZSpan = (std::fabs(zSpan) > 1.0e-7f);
+
+    outVertices.resize(vertexCount);
+    const auto* srcBytes = static_cast<const uint8_t*>(srcVertices);
+
+    for (uint32_t i = 0u; i < vertexCount; ++i) {
+        const uint8_t* sv = srcBytes + static_cast<size_t>(i) * layout.stride;
+        NormalizedFfpVertex& dv = outVertices[i];
+
+        if (layout.isTransformed) {
+            float sx = 0.0f, sy = 0.0f, sz = 0.0f, rhw = 1.0f;
+            std::memcpy(&sx, sv + layout.positionOffset + 0u, sizeof(float));
+            std::memcpy(&sy, sv + layout.positionOffset + 4u, sizeof(float));
+            std::memcpy(&sz, sv + layout.positionOffset + 8u, sizeof(float));
+            std::memcpy(&rhw, sv + layout.positionOffset + 12u, sizeof(float));
+
+            const float w = (std::isfinite(rhw) && rhw > 1.0e-7f) ? (1.0f / rhw) : 1.0f;
+            const float ndcX = ((sx - vpX + halfPixelOffset) / vpW) * 2.0f - 1.0f;
+            const float ndcY = 1.0f - ((sy - vpY + halfPixelOffset) / vpH) * 2.0f;
+            const float ndcZ = hasZSpan ? ((sz - viewport.dvMinZ) / zSpan) : sz;
+
+            dv.pos[0] = ndcX * w;
+            dv.pos[1] = ndcY * w;
+            dv.pos[2] = ndcZ * w;
+            dv.pos[3] = w;
+
+            dv.worldPos[0] = sx;
+            dv.worldPos[1] = sy;
+            dv.worldPos[2] = sz;
+            dv.worldNormal[0] = 0.0f;
+            dv.worldNormal[1] = 0.0f;
+            dv.worldNormal[2] = 0.0f;
+        } else {
+            float x = 0.0f, y = 0.0f, z = 0.0f;
+            std::memcpy(&x, sv + layout.positionOffset + 0u, sizeof(float));
+            std::memcpy(&y, sv + layout.positionOffset + 4u, sizeof(float));
+            std::memcpy(&z, sv + layout.positionOffset + 8u, sizeof(float));
+
+            dv.pos[0] = x;
+            dv.pos[1] = y;
+            dv.pos[2] = z;
+            dv.pos[3] = 1.0f;
+
+            dv.worldPos[0] = x;
+            dv.worldPos[1] = y;
+            dv.worldPos[2] = z;
+
+            if (layout.hasNormal) {
+                std::memcpy(&dv.worldNormal[0], sv + layout.normalOffset + 0u, sizeof(float));
+                std::memcpy(&dv.worldNormal[1], sv + layout.normalOffset + 4u, sizeof(float));
+                std::memcpy(&dv.worldNormal[2], sv + layout.normalOffset + 8u, sizeof(float));
+            } else {
+                dv.worldNormal[0] = 0.0f;
+                dv.worldNormal[1] = 0.0f;
+                dv.worldNormal[2] = 0.0f;
+            }
+        }
+
+        if (layout.hasDiffuse) {
+            DWORD col = 0xFFFFFFFFu;
+            std::memcpy(&col, sv + layout.diffuseOffset, sizeof(DWORD));
+            UnpackD3DColorRgba(col, dv.diffuse);
+        } else {
+            dv.diffuse[0] = 1.0f;
+            dv.diffuse[1] = 1.0f;
+            dv.diffuse[2] = 1.0f;
+            dv.diffuse[3] = 1.0f;
+        }
+
+        if (layout.hasSpecular) {
+            DWORD spec = 0xFF000000u;
+            std::memcpy(&spec, sv + layout.specularOffset, sizeof(DWORD));
+            UnpackD3DColorRgba(spec, dv.specular);
+        } else {
+            dv.specular[0] = 0.0f;
+            dv.specular[1] = 0.0f;
+            dv.specular[2] = 0.0f;
+            dv.specular[3] = 1.0f;
+        }
+
+        if (layout.texCoordCount >= 1u) {
+            float u = 0.0f, v = 0.0f;
+            std::memcpy(&u, sv + layout.texCoordOffset[0] + 0u, sizeof(float));
+            if (layout.texCoordFloats[0] >= 2u) {
+                std::memcpy(&v, sv + layout.texCoordOffset[0] + 4u, sizeof(float));
+            }
+            dv.uv0[0] = u;
+            dv.uv0[1] = v;
+        } else {
+            dv.uv0[0] = 0.0f;
+            dv.uv0[1] = 0.0f;
+        }
+
+        if (layout.texCoordCount >= 2u) {
+            float u = 0.0f, v = 0.0f;
+            std::memcpy(&u, sv + layout.texCoordOffset[1] + 0u, sizeof(float));
+            if (layout.texCoordFloats[1] >= 2u) {
+                std::memcpy(&v, sv + layout.texCoordOffset[1] + 4u, sizeof(float));
+            }
+            dv.uv1[0] = u;
+            dv.uv1[1] = v;
+        } else {
+            dv.uv1[0] = 0.0f;
+            dv.uv1[1] = 0.0f;
+        }
+    }
+
+    return true;
+}
+
+// Populates FfpVsConstants and FfpPsConstants from live FfpState + active FVF.
+inline void PopulateFfpConstants(
+    const FfpState& state,
+    DWORD fvf,
+    bool hasBoundTex0,
+    bool hasBoundTex1,
+    FfpVsConstants& outVs,
+    FfpPsConstants& outPs
+) noexcept {
+    std::memset(&outVs, 0, sizeof(outVs));
+    std::memset(&outPs, 0, sizeof(outPs));
+
+    const FvfLayout layout = DescribeFvf(fvf);
+
+    outVs.world = state.world;
+    outVs.view = state.view;
+    outVs.proj = state.projection;
+    outVs.worldInvTranspose = ComputeWorldInverseTranspose(state.world);
+
+    outVs.matDiffuse[0] = state.material.diffuse.r;
+    outVs.matDiffuse[1] = state.material.diffuse.g;
+    outVs.matDiffuse[2] = state.material.diffuse.b;
+    outVs.matDiffuse[3] = state.material.diffuse.a;
+
+    outVs.matAmbient[0] = state.material.ambient.r;
+    outVs.matAmbient[1] = state.material.ambient.g;
+    outVs.matAmbient[2] = state.material.ambient.b;
+    outVs.matAmbient[3] = state.material.ambient.a;
+
+    outVs.matEmissive[0] = state.material.emissive.r;
+    outVs.matEmissive[1] = state.material.emissive.g;
+    outVs.matEmissive[2] = state.material.emissive.b;
+    outVs.matEmissive[3] = state.material.emissive.a;
+
+    outVs.matSpecular[0] = state.material.specular.r;
+    outVs.matSpecular[1] = state.material.specular.g;
+    outVs.matSpecular[2] = state.material.specular.b;
+    outVs.matSpecular[3] = state.material.power;
+
+    UnpackD3DColorRgba(state.renderStates[kD3DRENDERSTATE_AMBIENT], outVs.globalAmbient);
+
+    const float fogStart = DwordBitsToFloat(state.renderStates[kD3DRENDERSTATE_FOGSTART]);
+    const float fogEnd = DwordBitsToFloat(state.renderStates[kD3DRENDERSTATE_FOGEND]);
+    const float fogDensity = DwordBitsToFloat(state.renderStates[kD3DRENDERSTATE_FOGDENSITY]);
+    outVs.fogParams[0] = fogStart;
+    outVs.fogParams[1] = fogEnd;
+    outVs.fogParams[2] = fogDensity;
+    outVs.fogParams[3] = 0.0f;
+
+    uint32_t flags = 0u;
+    if (layout.isTransformed)                                               flags |= kVsFlagTransformed;
+    if (state.renderStates[kD3DRENDERSTATE_LIGHTING] != 0u)                 flags |= kVsFlagLighting;
+    if (layout.hasNormal)                                                   flags |= kVsFlagHasNormal;
+    if (layout.hasDiffuse)                                                  flags |= kVsFlagHasDiffuse;
+    if (state.renderStates[kD3DRENDERSTATE_COLORVERTEX] != 0u)              flags |= kVsFlagColorVertex;
+    if (state.renderStates[kD3DRENDERSTATE_NORMALIZENORMALS] != 0u)         flags |= kVsFlagNormalizeNormals;
+    if (state.renderStates[kD3DRENDERSTATE_FOGENABLE] != 0u)                flags |= kVsFlagFogEnable;
+    if (state.renderStates[kD3DRENDERSTATE_RANGEFOGENABLE] != 0u)           flags |= kVsFlagRangeFog;
+    if (layout.hasSpecular)                                                 flags |= kVsFlagHasSpecular;
+
+    const uint32_t fogVertexMode = state.renderStates[kD3DRENDERSTATE_FOGVERTEXMODE];
+    const uint32_t diffSrc = state.renderStates[kD3DRENDERSTATE_DIFFUSEMATERIALSOURCE] & 0x3u;
+    const uint32_t ambSrc  = state.renderStates[kD3DRENDERSTATE_AMBIENTMATERIALSOURCE] & 0x3u;
+    const uint32_t emisSrc = state.renderStates[kD3DRENDERSTATE_EMISSIVEMATERIALSOURCE] & 0x3u;
+    const uint32_t specSrc = state.renderStates[kD3DRENDERSTATE_SPECULARMATERIALSOURCE] & 0x3u;
+
+    uint32_t activeLights = 0u;
+    for (uint32_t i = 0u; i < kMaxLights; ++i) {
+        const uint8_t bit = static_cast<uint8_t>(1u << i);
+        if ((state.lightEnabledMask & bit) == 0u || (state.lightSetMask & bit) == 0u) {
+            continue;
+        }
+        const D3DLIGHT7& src = state.lights[i];
+        FfpLightGpu& dst = outVs.lights[activeLights++];
+
+        dst.diffuse[0] = src.dcvDiffuse.r;
+        dst.diffuse[1] = src.dcvDiffuse.g;
+        dst.diffuse[2] = src.dcvDiffuse.b;
+        dst.diffuse[3] = static_cast<float>(src.dltType);
+
+        dst.ambient[0] = src.dcvAmbient.r;
+        dst.ambient[1] = src.dcvAmbient.g;
+        dst.ambient[2] = src.dcvAmbient.b;
+        dst.ambient[3] = src.dvRange;
+
+        dst.position[0] = src.dvPosition.x;
+        dst.position[1] = src.dvPosition.y;
+        dst.position[2] = src.dvPosition.z;
+        dst.position[3] = src.dvAttenuation0;
+
+        float dx = src.dvDirection.x;
+        float dy = src.dvDirection.y;
+        float dz = src.dvDirection.z;
+        const float lenSq = dx * dx + dy * dy + dz * dz;
+        if (lenSq > 1.0e-12f) {
+            const float invLen = 1.0f / std::sqrt(lenSq);
+            dx *= invLen;
+            dy *= invLen;
+            dz *= invLen;
+        }
+        dst.direction[0] = dx;
+        dst.direction[1] = dy;
+        dst.direction[2] = dz;
+        dst.direction[3] = src.dvAttenuation1;
+
+        dst.extra[0] = src.dvAttenuation2;
+        dst.extra[1] = std::cos(src.dvTheta * 0.5f);
+        dst.extra[2] = std::cos(src.dvPhi * 0.5f);
+        dst.extra[3] = src.dvFalloff;
+    }
+
+    outVs.vsFlags[0] = flags;
+    outVs.vsFlags[1] = fogVertexMode;
+    outVs.vsFlags[2] = activeLights;
+    outVs.vsFlags[3] = diffSrc | (ambSrc << 2u) | (emisSrc << 4u) | (specSrc << 6u);
+
+    // Pixel shader constants.
+    UnpackD3DColorRgba(state.renderStates[kD3DRENDERSTATE_TEXTUREFACTOR], outPs.textureFactor);
+    UnpackD3DColorRgba(state.renderStates[kD3DRENDERSTATE_FOGCOLOR], outPs.fogColor);
+
+    outPs.fogParams[0] = fogStart;
+    outPs.fogParams[1] = fogEnd;
+    outPs.fogParams[2] = fogDensity;
+    outPs.fogParams[3] = static_cast<float>(state.renderStates[kD3DRENDERSTATE_ALPHAREF] & 0xFFu);
+
+    const TextureStageState& s0 = state.stages[0];
+    const TextureStageState& s1 = state.stages[1];
+
+    outPs.stage0[0] = s0.colorOp;
+    outPs.stage0[1] = s0.colorArg1;
+    outPs.stage0[2] = s0.colorArg2;
+    outPs.stage0[3] = s0.texCoordIndex & 0x7u;
+
+    outPs.stage0Alpha[0] = s0.alphaOp;
+    outPs.stage0Alpha[1] = s0.alphaArg1;
+    outPs.stage0Alpha[2] = s0.alphaArg2;
+    outPs.stage0Alpha[3] = hasBoundTex0 ? 1u : 0u;
+
+    outPs.stage1[0] = s1.colorOp;
+    outPs.stage1[1] = s1.colorArg1;
+    outPs.stage1[2] = s1.colorArg2;
+    outPs.stage1[3] = s1.texCoordIndex & 0x7u;
+
+    outPs.stage1Alpha[0] = s1.alphaOp;
+    outPs.stage1Alpha[1] = s1.alphaArg1;
+    outPs.stage1Alpha[2] = s1.alphaArg2;
+    outPs.stage1Alpha[3] = hasBoundTex1 ? 1u : 0u;
+
+    outPs.psFlags[0] = (state.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u) ? 1u : 0u;
+    outPs.psFlags[1] = state.renderStates[kD3DRENDERSTATE_ALPHAFUNC];
+    outPs.psFlags[2] = (state.renderStates[kD3DRENDERSTATE_FOGENABLE] != 0u) ? 1u : 0u;
+    outPs.psFlags[3] = state.renderStates[kD3DRENDERSTATE_FOGTABLEMODE];
+
+    outPs.psExtra[0] = (state.renderStates[kD3DRENDERSTATE_SPECULARENABLE] != 0u) ? 1u : 0u;
+    outPs.psExtra[1] = (fogVertexMode != kD3DFOG_NONE || (layout.isTransformed && layout.hasSpecular)) ? 1u : 0u;
+    outPs.psExtra[2] = 0u;
+    outPs.psExtra[3] = 0u;
+}
+
+// ---------------------------------------------------------------------------
+// Clean-Room Embedded HLSL Fixed-Function Shaders (SM 4.0: vs_4_0 / ps_4_0)
+// ---------------------------------------------------------------------------
+
+inline constexpr const char kFfpHlslSource[] = R"HLSL(
+// Soldiers of Anarchy: Basov Works - Clean-Room Direct3D 7 FFP HLSL Shaders
+
+struct FfpLight
+{
+    float4 diffuse;   // rgb = diffuse, a = type (1=point, 2=spot, 3=directional)
+    float4 ambient;   // rgb = ambient, a = range
+    float4 position;  // xyz = position, w = atten0
+    float4 direction; // xyz = normalized travel direction, w = atten1
+    float4 extra;     // x = atten2, y = cosHalfTheta, z = cosHalfPhi, w = falloff
+};
+
+cbuffer FfpVsCB : register(b0)
+{
+    row_major float4x4 gWorld;
+    row_major float4x4 gView;
+    row_major float4x4 gProj;
+    row_major float4x4 gWorldInvTranspose;
+    float4 gMatDiffuse;
+    float4 gMatAmbient;
+    float4 gMatEmissive;
+    float4 gMatSpecular;
+    float4 gGlobalAmbient;
+    float4 gVsFogParams; // x = start, y = end, z = density
+    uint4  gVsFlags;     // x = bitflags, y = fogVertexMode, z = activeLightCount, w = packed mat sources
+    FfpLight gLights[8];
+};
+
+cbuffer FfpPsCB : register(b1)
+{
+    float4 gTextureFactor;
+    float4 gFogColor;
+    float4 gPsFogParams; // x = start, y = end, z = density, w = alphaRef (0..255)
+    uint4  gStage0;      // x = colorOp, y = colorArg1, z = colorArg2, w = texCoordIndex
+    uint4  gStage0Alpha; // x = alphaOp, y = alphaArg1, z = alphaArg2, w = hasBoundTex0
+    uint4  gStage1;      // x = colorOp, y = colorArg1, z = colorArg2, w = texCoordIndex
+    uint4  gStage1Alpha; // x = alphaOp, y = alphaArg1, z = alphaArg2, w = hasBoundTex1
+    uint4  gPsFlags;     // x = alphaTestEnable, y = alphaFunc, z = fogEnable, w = fogTableMode
+    uint4  gPsExtra;     // x = specularEnable, y = fogVertexActive
+};
+
+struct VSIn
+{
+    float4 pos         : POSITION;
+    float3 worldPos    : TEXCOORD2;
+    float3 worldNormal : NORMAL;
+    float4 diffuse     : COLOR0;
+    float4 specular    : COLOR1;
+    float2 uv0         : TEXCOORD0;
+    float2 uv1         : TEXCOORD1;
+};
+
+struct VSOut
+{
+    float4 pos         : SV_Position;
+    float3 worldPos    : TEXCOORD0;
+    float3 worldNormal : TEXCOORD1;
+    float4 diffuse     : COLOR0;
+    float4 specular    : COLOR1;
+    float2 uv0         : TEXCOORD2;
+    float2 uv1         : TEXCOORD3;
+    float2 fogData     : TEXCOORD4; // x = vertex fog factor [0..1], y = fog distance for table fog
+};
+
+static const uint VS_FLAG_TRANSFORMED       = 1u << 0;
+static const uint VS_FLAG_LIGHTING          = 1u << 1;
+static const uint VS_FLAG_HAS_NORMAL        = 1u << 2;
+static const uint VS_FLAG_HAS_DIFFUSE       = 1u << 3;
+static const uint VS_FLAG_COLOR_VERTEX      = 1u << 4;
+static const uint VS_FLAG_NORMALIZE_NORMALS = 1u << 5;
+static const uint VS_FLAG_FOG_ENABLE        = 1u << 6;
+static const uint VS_FLAG_RANGE_FOG         = 1u << 7;
+static const uint VS_FLAG_HAS_SPECULAR      = 1u << 8;
+
+float ComputeFogEquation(uint mode, float dist, float fogStart, float fogEnd, float fogDensity)
+{
+    if (mode == 1u) // EXP
+    {
+        return saturate(exp(-fogDensity * dist));
+    }
+    if (mode == 2u) // EXP2
+    {
+        float fd = fogDensity * dist;
+        return saturate(exp(-(fd * fd)));
+    }
+    if (mode == 3u) // LINEAR
+    {
+        float span = fogEnd - fogStart;
+        float f = (abs(span) > 1.0e-6f) ? ((fogEnd - dist) / span) : 0.0f;
+        return saturate(f);
+    }
+    return 1.0f;
+}
+
+float4 SelectMaterialColor(uint srcCode, float4 matColor, float4 vtxDiffuse, float4 vtxSpecular, bool allowVtxDiff, bool allowVtxSpec)
+{
+    if (srcCode == 1u && allowVtxDiff) return vtxDiffuse;
+    if (srcCode == 2u && allowVtxSpec) return vtxSpecular;
+    return matColor;
+}
+
+VSOut FfpVSMain(VSIn input)
+{
+    VSOut o;
+    const uint flags = gVsFlags.x;
+    const bool isTransformed   = (flags & VS_FLAG_TRANSFORMED) != 0u;
+    const bool lighting        = (flags & VS_FLAG_LIGHTING) != 0u;
+    const bool hasNormal       = (flags & VS_FLAG_HAS_NORMAL) != 0u;
+    const bool hasDiffuse      = (flags & VS_FLAG_HAS_DIFFUSE) != 0u;
+    const bool colorVertex     = (flags & VS_FLAG_COLOR_VERTEX) != 0u;
+    const bool normNormals     = (flags & VS_FLAG_NORMALIZE_NORMALS) != 0u;
+    const bool fogEnable       = (flags & VS_FLAG_FOG_ENABLE) != 0u;
+    const bool rangeFog        = (flags & VS_FLAG_RANGE_FOG) != 0u;
+    const bool hasSpecular     = (flags & VS_FLAG_HAS_SPECULAR) != 0u;
+
+    o.uv0 = input.uv0;
+    o.uv1 = input.uv1;
+    o.specular = input.specular;
+
+    if (isTransformed)
+    {
+        o.pos = input.pos;
+        o.worldPos = input.worldPos;
+        o.worldNormal = input.worldNormal;
+        o.diffuse = input.diffuse;
+
+        float vtxFog = (fogEnable && hasSpecular) ? saturate(input.specular.a) : 1.0f;
+        float tableDist = abs(input.pos.w);
+        o.fogData = float2(vtxFog, tableDist);
+        return o;
+    }
+
+    float4 worldPos4 = mul(float4(input.pos.xyz, 1.0f), gWorld);
+    float4 viewPos4  = mul(worldPos4, gView);
+    o.pos = mul(viewPos4, gProj);
+    o.worldPos = worldPos4.xyz;
+
+    float3 rawWorldNormal = mul(float4(input.worldNormal, 0.0f), gWorldInvTranspose).xyz;
+    float wnLenSq = dot(rawWorldNormal, rawWorldNormal);
+    float3 unitWorldNormal = (hasNormal && wnLenSq > 1.0e-12f) ? (rawWorldNormal * rsqrt(wnLenSq)) : float3(0.0f, 0.0f, 0.0f);
+    o.worldNormal = unitWorldNormal;
+
+    if (lighting)
+    {
+        const bool allowVtxDiff = colorVertex && hasDiffuse;
+        const bool allowVtxSpec = colorVertex && hasSpecular;
+        const uint packedSrc = gVsFlags.w;
+        const uint diffSrc = (packedSrc >> 0u) & 3u;
+        const uint ambSrc  = (packedSrc >> 2u) & 3u;
+        const uint emisSrc = (packedSrc >> 4u) & 3u;
+
+        float4 matDiff = SelectMaterialColor(diffSrc, gMatDiffuse, input.diffuse, input.specular, allowVtxDiff, allowVtxSpec);
+        float4 matAmb  = SelectMaterialColor(ambSrc,  gMatAmbient, input.diffuse, input.specular, allowVtxDiff, allowVtxSpec);
+        float4 matEmis = SelectMaterialColor(emisSrc, gMatEmissive, input.diffuse, input.specular, allowVtxDiff, allowVtxSpec);
+
+        float3 lightN = normNormals ? unitWorldNormal : rawWorldNormal;
+        float3 accum = matEmis.rgb + matAmb.rgb * gGlobalAmbient.rgb;
+
+        const uint lightCount = min(gVsFlags.z, 8u);
+        [loop]
+        for (uint i = 0u; i < lightCount; ++i)
+        {
+            uint ltype = (uint)(gLights[i].diffuse.a + 0.5f);
+            if (ltype == 3u) // D3DLIGHT_DIRECTIONAL
+            {
+                float3 L = -gLights[i].direction.xyz;
+                float ndotl = hasNormal ? max(0.0f, dot(lightN, L)) : 0.0f;
+                accum += matAmb.rgb * gLights[i].ambient.rgb + matDiff.rgb * gLights[i].diffuse.rgb * ndotl;
+            }
+            else if (ltype == 1u || ltype == 2u) // D3DLIGHT_POINT / D3DLIGHT_SPOT
+            {
+                float3 toLight = gLights[i].position.xyz - worldPos4.xyz;
+                float dist = length(toLight);
+                float range = gLights[i].ambient.a;
+                if (dist > 1.0e-6f && (range <= 0.0f || dist <= range))
+                {
+                    float3 L = toLight / dist;
+                    float denom = gLights[i].position.w + gLights[i].direction.w * dist + gLights[i].extra.x * dist * dist;
+                    float atten = (denom > 1.0e-6f) ? (1.0f / denom) : 1.0f;
+                    if (ltype == 2u)
+                    {
+                        float rho = dot(-L, gLights[i].direction.xyz);
+                        float cosHalfTheta = gLights[i].extra.y;
+                        float cosHalfPhi = gLights[i].extra.z;
+                        if (rho <= cosHalfPhi)
+                        {
+                            atten = 0.0f;
+                        }
+                        else if (rho < cosHalfTheta)
+                        {
+                            float t = saturate((rho - cosHalfPhi) / max(1.0e-6f, cosHalfTheta - cosHalfPhi));
+                            atten *= pow(t, max(0.0f, gLights[i].extra.w));
+                        }
+                    }
+                    float ndotl = hasNormal ? max(0.0f, dot(lightN, L)) : 0.0f;
+                    accum += atten * (matAmb.rgb * gLights[i].ambient.rgb + matDiff.rgb * gLights[i].diffuse.rgb * ndotl);
+                }
+            }
+        }
+
+        o.diffuse = float4(saturate(accum), saturate(matDiff.a));
+    }
+    else
+    {
+        o.diffuse = input.diffuse;
+    }
+
+    float fogDist = rangeFog ? length(viewPos4.xyz) : abs(viewPos4.z);
+    float vtxFog = 1.0f;
+    if (fogEnable)
+    {
+        if (gVsFlags.y != 0u)
+        {
+            vtxFog = ComputeFogEquation(gVsFlags.y, fogDist, gVsFogParams.x, gVsFogParams.y, gVsFogParams.z);
+        }
+        else if (hasSpecular)
+        {
+            vtxFog = saturate(input.specular.a);
+        }
+    }
+    o.fogData = float2(vtxFog, fogDist);
+    return o;
+}
+
+Texture2D    gTex0  : register(t0);
+Texture2D    gTex1  : register(t1);
+SamplerState gSamp0 : register(s0);
+SamplerState gSamp1 : register(s1);
+
+float4 ResolveTexArg(uint arg, float4 current, float4 diffuse, float4 specular, float4 texSample, float4 tfactor)
+{
+    uint sel = arg & 0xFu;
+    float4 v = current;
+    if (sel == 0u)      v = diffuse;
+    else if (sel == 1u) v = current;
+    else if (sel == 2u) v = texSample;
+    else if (sel == 3u) v = tfactor;
+    else if (sel == 4u) v = specular;
+
+    if ((arg & 0x10u) != 0u) v = 1.0f - v;
+    if ((arg & 0x20u) != 0u) v = v.aaaa;
+    return v;
+}
+
+float4 ApplyTexOp(uint op, float4 a1, float4 a2, float4 current, float4 diffuse, float4 texSample, float4 tfactor)
+{
+    if (op == 2u)  return a1;                                                  // SELECTARG1
+    if (op == 3u)  return a2;                                                  // SELECTARG2
+    if (op == 4u)  return a1 * a2;                                             // MODULATE
+    if (op == 5u)  return saturate(a1 * a2 * 2.0f);                            // MODULATE2X
+    if (op == 6u)  return saturate(a1 * a2 * 4.0f);                            // MODULATE4X
+    if (op == 7u)  return saturate(a1 + a2);                                   // ADD
+    if (op == 8u)  return saturate(a1 + a2 - 0.5f);                            // ADDSIGNED
+    if (op == 9u)  return saturate((a1 + a2 - 0.5f) * 2.0f);                   // ADDSIGNED2X
+    if (op == 10u) return saturate(a1 - a2);                                   // SUBTRACT
+    if (op == 11u) return saturate(a1 + a2 - a1 * a2);                         // ADDSMOOTH
+    if (op == 12u) return lerp(a2, a1, diffuse.a);                             // BLENDDIFFUSEALPHA
+    if (op == 13u) return lerp(a2, a1, texSample.a);                           // BLENDTEXTUREALPHA
+    if (op == 14u) return lerp(a2, a1, tfactor.a);                             // BLENDFACTORALPHA
+    if (op == 15u) return saturate(a1 + a2 * (1.0f - texSample.a));            // BLENDTEXTUREALPHAPM
+    if (op == 16u) return lerp(a2, a1, current.a);                             // BLENDCURRENTALPHA
+    return current;
+}
+
+bool StageOpUsesTexture(uint op, uint arg1, uint arg2)
+{
+    if (op == 1u) return false;
+    bool a1Tex = ((arg1 & 0xFu) == 2u);
+    bool a2Tex = ((arg2 & 0xFu) == 2u);
+    if (op == 2u) return a1Tex;
+    if (op == 3u) return a2Tex;
+    if (op == 13u || op == 15u) return true;
+    return a1Tex || a2Tex;
+}
+
+bool EvaluateAlphaTest(float alpha, float refByte, uint func)
+{
+    int a8 = (int)floor(saturate(alpha) * 255.0f + 0.5f);
+    int r8 = (int)floor(clamp(refByte, 0.0f, 255.0f) + 0.5f);
+    if (func == 1u) return false;       // NEVER
+    if (func == 2u) return a8 < r8;     // LESS
+    if (func == 3u) return a8 == r8;    // EQUAL
+    if (func == 4u) return a8 <= r8;    // LESSEQUAL
+    if (func == 5u) return a8 > r8;     // GREATER
+    if (func == 6u) return a8 != r8;    // NOTEQUAL
+    if (func == 7u) return a8 >= r8;    // GREATEREQUAL
+    return true;                        // ALWAYS (8)
+}
+
+float4 FfpPSMain(VSOut i) : SV_Target
+{
+    float4 current = i.diffuse;
+
+    // Stage 0
+    if (gStage0.x != 1u) // != D3DTOP_DISABLE
+    {
+        float2 uvS0 = ((gStage0.w & 1u) != 0u) ? i.uv1 : i.uv0;
+        bool hasTex0 = (gStage0Alpha.w != 0u);
+        float4 tex0 = hasTex0 ? gTex0.Sample(gSamp0, uvS0) : float4(1.0f, 1.0f, 1.0f, 1.0f);
+
+        bool colorSkip = (!hasTex0) && StageOpUsesTexture(gStage0.x, gStage0.y, gStage0.z);
+        bool alphaSkip = (!hasTex0) && StageOpUsesTexture(gStage0Alpha.x, gStage0Alpha.y, gStage0Alpha.z);
+
+        float3 nextRgb = current.rgb;
+        float nextA = current.a;
+
+        if (!colorSkip)
+        {
+            float4 ca1 = ResolveTexArg(gStage0.y, current, i.diffuse, i.specular, tex0, gTextureFactor);
+            float4 ca2 = ResolveTexArg(gStage0.z, current, i.diffuse, i.specular, tex0, gTextureFactor);
+            nextRgb = ApplyTexOp(gStage0.x, ca1, ca2, current, i.diffuse, tex0, gTextureFactor).rgb;
+        }
+        if (gStage0Alpha.x != 1u && !alphaSkip)
+        {
+            float4 aa1 = ResolveTexArg(gStage0Alpha.y, current, i.diffuse, i.specular, tex0, gTextureFactor);
+            float4 aa2 = ResolveTexArg(gStage0Alpha.z, current, i.diffuse, i.specular, tex0, gTextureFactor);
+            nextA = ApplyTexOp(gStage0Alpha.x, aa1, aa2, current, i.diffuse, tex0, gTextureFactor).a;
+        }
+        current = float4(nextRgb, nextA);
+
+        // Stage 1 (only runs when Stage 0 COLOROP is active and not disabled by missing texture)
+        if (!colorSkip && gStage1.x != 1u)
+        {
+            float2 uvS1 = ((gStage1.w & 1u) != 0u) ? i.uv1 : i.uv0;
+            bool hasTex1 = (gStage1Alpha.w != 0u);
+            float4 tex1 = hasTex1 ? gTex1.Sample(gSamp1, uvS1) : float4(1.0f, 1.0f, 1.0f, 1.0f);
+
+            bool s1ColorSkip = (!hasTex1) && StageOpUsesTexture(gStage1.x, gStage1.y, gStage1.z);
+            bool s1AlphaSkip = (!hasTex1) && StageOpUsesTexture(gStage1Alpha.x, gStage1Alpha.y, gStage1Alpha.z);
+
+            float3 s1Rgb = current.rgb;
+            float s1A = current.a;
+
+            if (!s1ColorSkip)
+            {
+                float4 ca1 = ResolveTexArg(gStage1.y, current, i.diffuse, i.specular, tex1, gTextureFactor);
+                float4 ca2 = ResolveTexArg(gStage1.z, current, i.diffuse, i.specular, tex1, gTextureFactor);
+                s1Rgb = ApplyTexOp(gStage1.x, ca1, ca2, current, i.diffuse, tex1, gTextureFactor).rgb;
+            }
+            if (gStage1Alpha.x != 1u && !s1AlphaSkip)
+            {
+                float4 aa1 = ResolveTexArg(gStage1Alpha.y, current, i.diffuse, i.specular, tex1, gTextureFactor);
+                float4 aa2 = ResolveTexArg(gStage1Alpha.z, current, i.diffuse, i.specular, tex1, gTextureFactor);
+                s1A = ApplyTexOp(gStage1Alpha.x, aa1, aa2, current, i.diffuse, tex1, gTextureFactor).a;
+            }
+            current = float4(s1Rgb, s1A);
+        }
+    }
+
+    // Optional specular color add
+    if (gPsExtra.x != 0u)
+    {
+        current.rgb = saturate(current.rgb + i.specular.rgb);
+    }
+
+    // Alpha test discard
+    if (gPsFlags.x != 0u)
+    {
+        if (!EvaluateAlphaTest(current.a, gPsFogParams.w, gPsFlags.y))
+        {
+            discard;
+        }
+    }
+
+    // Fog blend (table fog takes precedence over vertex fog when active)
+    if (gPsFlags.z != 0u)
+    {
+        float fogFactor = 1.0f;
+        if (gPsFlags.w != 0u)
+        {
+            fogFactor = ComputeFogEquation(gPsFlags.w, i.fogData.y, gPsFogParams.x, gPsFogParams.y, gPsFogParams.z);
+        }
+        else if (gPsExtra.y != 0u)
+        {
+            fogFactor = saturate(i.fogData.x);
+        }
+        current.rgb = lerp(gFogColor.rgb, current.rgb, fogFactor);
+    }
+
+    return current;
+}
+)HLSL";
+
+} // namespace bw::dx7
