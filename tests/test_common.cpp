@@ -171,6 +171,19 @@ void TestConfigParser() {
     EXPECT(defaults.skipIntro == true);
     EXPECT(defaults.activePause == true);
     EXPECT(defaults.fixMissingSounds == true);
+    EXPECT(defaults.fixMission5bVoice == true);
+    EXPECT(defaults.graphics.maxFps == 0);
+    EXPECT(defaults.graphics.fxaa == true);
+    EXPECT(defaults.graphics.ssao == true);
+    EXPECT(std::fabs(defaults.graphics.ssaoStrength - 0.55f) < 1e-6f);
+    EXPECT(defaults.graphics.dynamicLights == true);
+    EXPECT(std::fabs(defaults.graphics.dynamicLightIntensity - 1.0f) < 1e-6f);
+    EXPECT(defaults.graphics.adaptiveFog == true);
+    EXPECT(defaults.controls.controlPreset == bw::ControlPreset::Modern);
+    EXPECT(defaults.controls.lootHighlight == true);
+    EXPECT(defaults.controls.lootHighlightKey == 18);
+    EXPECT(std::string(bw::ControlPresetName(bw::ControlPreset::Modern)) == "modern");
+    EXPECT(std::string(bw::ControlPresetName(bw::ControlPreset::Classic)) == "classic");
     EXPECT(defaults.cameraExpandLimits == true);
     EXPECT(std::fabs(defaults.cameraMinHeight - 1.5f) < 1e-6f);
     EXPECT(std::fabs(defaults.cameraMaxHeight - 150.0f) < 1e-6f);
@@ -462,6 +475,92 @@ void TestConfigParser() {
         EXPECT(pfBad.pathfinding.infantryYieldRetries == 2);
     }
 
+    // [Graphics], [Controls], and [QoL] FixMission5bVoice parsing, clamping, and fallbacks.
+    {
+        const bw::Config s4Custom = bw::ParseConfigText(
+            "[Graphics]\n"
+            "MaxFps = 120\n"
+            "Fxaa = 0\n"
+            "Ssao = false\n"
+            "SsaoStrength = 1.25\n"
+            "DynamicLights = off\n"
+            "DynamicLightIntensity = 2.15\n"
+            "AdaptiveFog = no\n"
+            "[Controls]\n"
+            "ControlPreset = CLASSIC \n"
+            "LootHighlight = 0\n"
+            "LootHighlightKey = 16\n"
+            "[QoL]\n"
+            "FixMission5bVoice = 0\n"
+        );
+        EXPECT(s4Custom.graphics.maxFps == 120);
+        EXPECT(s4Custom.graphics.fxaa == false);
+        EXPECT(s4Custom.graphics.ssao == false);
+        EXPECT(std::fabs(s4Custom.graphics.ssaoStrength - 1.25f) < 1e-6f);
+        EXPECT(s4Custom.graphics.dynamicLights == false);
+        EXPECT(std::fabs(s4Custom.graphics.dynamicLightIntensity - 2.15f) < 1e-6f);
+        EXPECT(s4Custom.graphics.adaptiveFog == false);
+        EXPECT(s4Custom.controls.controlPreset == bw::ControlPreset::Classic);
+        EXPECT(s4Custom.controls.lootHighlight == false);
+        EXPECT(s4Custom.controls.lootHighlightKey == 16);
+        EXPECT(s4Custom.fixMission5bVoice == false);
+
+        // Exact lower and upper bounds pass through unchanged.
+        const bw::Config s4Min = bw::ParseConfigText(
+            "[Graphics]\nMaxFps=0\nSsaoStrength=0.0\nDynamicLightIntensity=0.0\n"
+            "[Controls]\nControlPreset=modern\nLootHighlightKey=1\n"
+        );
+        EXPECT(s4Min.graphics.maxFps == 0);
+        EXPECT(std::fabs(s4Min.graphics.ssaoStrength - 0.0f) < 1e-6f);
+        EXPECT(std::fabs(s4Min.graphics.dynamicLightIntensity - 0.0f) < 1e-6f);
+        EXPECT(s4Min.controls.controlPreset == bw::ControlPreset::Modern);
+        EXPECT(s4Min.controls.lootHighlightKey == 1);
+
+        const bw::Config s4Max = bw::ParseConfigText(
+            "[Graphics]\nMaxFps=500\nSsaoStrength=1.5\nDynamicLightIntensity=2.5\n"
+            "[Controls]\nLootHighlightKey=254\n"
+        );
+        EXPECT(s4Max.graphics.maxFps == 500);
+        EXPECT(std::fabs(s4Max.graphics.ssaoStrength - 1.5f) < 1e-6f);
+        EXPECT(std::fabs(s4Max.graphics.dynamicLightIntensity - 2.5f) < 1e-6f);
+        EXPECT(s4Max.controls.lootHighlightKey == 254);
+
+        // Out-of-range clamping.
+        const bw::Config s4Low = bw::ParseConfigText(
+            "[Graphics]\nMaxFps=-60\nSsaoStrength=-0.5\nDynamicLightIntensity=-2.0\n"
+            "[Controls]\nLootHighlightKey=0\n"
+        );
+        EXPECT(s4Low.graphics.maxFps == 0);
+        EXPECT(std::fabs(s4Low.graphics.ssaoStrength - 0.0f) < 1e-6f);
+        EXPECT(std::fabs(s4Low.graphics.dynamicLightIntensity - 0.0f) < 1e-6f);
+        EXPECT(s4Low.controls.lootHighlightKey == 1);
+
+        const bw::Config s4High = bw::ParseConfigText(
+            "[Graphics]\nMaxFps=999\nSsaoStrength=9.0\nDynamicLightIntensity=10.0\n"
+            "[Controls]\nLootHighlightKey=512\n"
+        );
+        EXPECT(s4High.graphics.maxFps == 500);
+        EXPECT(std::fabs(s4High.graphics.ssaoStrength - 1.5f) < 1e-6f);
+        EXPECT(std::fabs(s4High.graphics.dynamicLightIntensity - 2.5f) < 1e-6f);
+        EXPECT(s4High.controls.lootHighlightKey == 254);
+
+        // Malformed / non-finite values fall back cleanly to defaults.
+        const bw::Config s4Bad = bw::ParseConfigText(
+            "[Graphics]\nMaxFps=60.5\nFxaa=maybe\nSsaoStrength=nan\nDynamicLightIntensity=inf\nAdaptiveFog=bogus\n"
+            "[Controls]\nControlPreset=retro\nLootHighlight=nope\nLootHighlightKey=alt\n"
+            "[QoL]\nFixMission5bVoice=invalid\n"
+        );
+        EXPECT(s4Bad.graphics.maxFps == 0);
+        EXPECT(s4Bad.graphics.fxaa == true);
+        EXPECT(std::fabs(s4Bad.graphics.ssaoStrength - 0.55f) < 1e-6f);
+        EXPECT(std::fabs(s4Bad.graphics.dynamicLightIntensity - 1.0f) < 1e-6f);
+        EXPECT(s4Bad.graphics.adaptiveFog == true);
+        EXPECT(s4Bad.controls.controlPreset == bw::ControlPreset::Modern);
+        EXPECT(s4Bad.controls.lootHighlight == true);
+        EXPECT(s4Bad.controls.lootHighlightKey == 18);
+        EXPECT(s4Bad.fixMission5bVoice == true);
+    }
+
     // Verify LoadConfig writes DisplayMode=borderless (without redundant BorderlessWindow),
     // FixRefusedFrames=1, SkipIntro=1, FixMissingSounds=1, LiveLog=1, and [Camera] defaults.
     const auto dir = MakeUniqueTempDir(L"cfg");
@@ -490,6 +589,19 @@ void TestConfigParser() {
     EXPECT(written.find("SkipIntro=1") != std::string::npos);
     EXPECT(written.find("ActivePause=1") != std::string::npos);
     EXPECT(written.find("FixMissingSounds=1") != std::string::npos);
+    EXPECT(written.find("FixMission5bVoice=1") != std::string::npos);
+    EXPECT(written.find("[Graphics]") != std::string::npos);
+    EXPECT(written.find("MaxFps=0") != std::string::npos);
+    EXPECT(written.find("Fxaa=1") != std::string::npos);
+    EXPECT(written.find("Ssao=1") != std::string::npos);
+    EXPECT(written.find("SsaoStrength=0.55") != std::string::npos);
+    EXPECT(written.find("DynamicLights=1") != std::string::npos);
+    EXPECT(written.find("DynamicLightIntensity=1.0") != std::string::npos);
+    EXPECT(written.find("AdaptiveFog=1") != std::string::npos);
+    EXPECT(written.find("[Controls]") != std::string::npos);
+    EXPECT(written.find("ControlPreset=modern") != std::string::npos);
+    EXPECT(written.find("LootHighlight=1") != std::string::npos);
+    EXPECT(written.find("LootHighlightKey=18") != std::string::npos);
     EXPECT(written.find("[Camera]") != std::string::npos);
     EXPECT(written.find("CameraExpandLimits=1") != std::string::npos);
     EXPECT(written.find("CameraMinHeight=1.5") != std::string::npos);
@@ -527,6 +639,17 @@ void TestConfigParser() {
     EXPECT(reloaded.pathfinding.deadlockStagger == true);
     EXPECT(reloaded.pathfinding.antiOscillation == true);
     EXPECT(reloaded.pathfinding.infantryYieldRetries == 2);
+    EXPECT(reloaded.fixMission5bVoice == true);
+    EXPECT(reloaded.graphics.maxFps == 0);
+    EXPECT(reloaded.graphics.fxaa == true);
+    EXPECT(reloaded.graphics.ssao == true);
+    EXPECT(std::fabs(reloaded.graphics.ssaoStrength - 0.55f) < 1e-6f);
+    EXPECT(reloaded.graphics.dynamicLights == true);
+    EXPECT(std::fabs(reloaded.graphics.dynamicLightIntensity - 1.0f) < 1e-6f);
+    EXPECT(reloaded.graphics.adaptiveFog == true);
+    EXPECT(reloaded.controls.controlPreset == bw::ControlPreset::Modern);
+    EXPECT(reloaded.controls.lootHighlight == true);
+    EXPECT(reloaded.controls.lootHighlightKey == 18);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -4341,6 +4464,103 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                 }
             }
         }
+
+        // Verify Stage 4 Slice 1 (REQ-1 / REQ-7): WorldGeometryEnd & WorldEnd boundary anchors
+        // and clean function detour targets resolve 1:1 uniquely on BOTH RU and EN with zero
+        // collisions against Stage 1-3 signatures/targets and verified call-site/ABI layout.
+        {
+            struct ExpectedStage4Sig {
+                const bw::sig::SignatureSpec* spec;
+                uint32_t expectedVa;
+            };
+            const ExpectedStage4Sig expectedStage4[7] = {
+                {&bw::sig::kMissionWorldGeometryEnd, 0x005E9577u},
+                {&bw::sig::kMissionWorldEnd,         0x005E95DAu},
+                {&bw::sig::kBunkerWorldGeometryEnd,  0x005177EAu},
+                {&bw::sig::kBunkerWorldEnd,          0x005177F3u},
+                {&bw::sig::kLandscapeRenderPass2,    0x00686130u},
+                {&bw::sig::kGuiRender,               0x006AC500u},
+                {&bw::sig::kMissionSelectorRender,   0x00606710u},
+            };
+
+            std::set<uint32_t> priorTargets = existingTargets;
+            priorTargets.insert(stage3Vas.begin(), stage3Vas.end());
+
+            std::set<uint32_t> stage4Vas;
+            for (const ExpectedStage4Sig& item : expectedStage4) {
+                const auto count = bw::CountPeFileSectionMatches(*textSec, item.spec->pattern);
+                const auto va = bw::ScanPeFileSectionUnique(*textSec, item.spec->pattern);
+                if (!count || *count != 1 || !va || *va != item.expectedVa) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL: [%s] Stage 4 signature %s expected unique VA 0x%08X, got count=%s VA=0x%08X\n",
+                        buildLabel,
+                        item.spec->name,
+                        static_cast<unsigned>(item.expectedVa),
+                        count ? std::to_string(*count).c_str() : "invalid",
+                        va ? static_cast<unsigned>(*va) : 0u
+                    );
+                    ++g_failures;
+                    continue;
+                }
+                EXPECT(priorTargets.find(*va) == priorTargets.end());
+                EXPECT(stage4Vas.insert(*va).second);
+            }
+            EXPECT(stage4Vas.size() == 7u);
+
+            // Verify exact call-site relationships inside CY2KMission::Render & CY2KBunker::Render.
+            const auto missionVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionRender.pattern);
+            const auto bunkerVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kBunkerRender.pattern);
+            const auto selectorVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionSelectorRender.pattern);
+            EXPECT(missionVa.has_value() && *missionVa == 0x005E9490u);
+            EXPECT(bunkerVa.has_value() && *bunkerVa == 0x00517770u);
+            EXPECT(selectorVa.has_value() && *selectorVa == 0x00606710u);
+
+            if (missionVa && bunkerVa && selectorVa &&
+                *missionVa >= textBaseVa && *bunkerVa >= textBaseVa) {
+                const size_t missionIdx = static_cast<size_t>(*missionVa - textBaseVa);
+                const size_t bunkerIdx = static_cast<size_t>(*bunkerVa - textBaseVa);
+
+                // Mission WorldGeometryEnd (0x5E9577 = mission + 0xE7): call [eax+0x1C]
+                EXPECT(missionIdx + 0x170u < textSec->bytes.size());
+                EXPECT(textSec->bytes[missionIdx + 0xE7u] == 0xFFu);
+                EXPECT(textSec->bytes[missionIdx + 0xE8u] == 0x50u);
+                EXPECT(textSec->bytes[missionIdx + 0xE9u] == 0x1Cu);
+
+                // Mission WorldEnd (0x5E95DA = mission + 0x14A): GUI visibility check + call [edx+0x14] + E8 selector
+                EXPECT(textSec->bytes[missionIdx + 0x14Au] == 0x8Au);
+                EXPECT(textSec->bytes[missionIdx + 0x14Bu] == 0x47u);
+                EXPECT(textSec->bytes[missionIdx + 0x14Cu] == 0x38u);
+                EXPECT(textSec->bytes[missionIdx + 0x159u] == 0xFFu);
+                EXPECT(textSec->bytes[missionIdx + 0x15Au] == 0x52u);
+                EXPECT(textSec->bytes[missionIdx + 0x15Bu] == 0x14u);
+                EXPECT(textSec->bytes[missionIdx + 0x168u] == 0xE8u);
+                int32_t selRel32 = 0;
+                std::memcpy(&selRel32, &textSec->bytes[missionIdx + 0x169u], sizeof(int32_t));
+                const uint32_t decodedSelectorTarget = static_cast<uint32_t>(
+                    static_cast<int64_t>(*missionVa + 0x168u + 5u) + static_cast<int64_t>(selRel32)
+                );
+                EXPECT(decodedSelectorTarget == *selectorVa);
+
+                // Bunker UI-only modes 4 and 2 jump directly from +0x0A/+0x0F to +0x83 (0x5177F3),
+                // skipping CLandscape::RenderPass2 at +0x7A (0x5177EA).
+                EXPECT(bunkerIdx + 0x90u < textSec->bytes.size());
+                EXPECT(textSec->bytes[bunkerIdx + 0x0Au] == 0x74u && textSec->bytes[bunkerIdx + 0x0Bu] == 0x77u);
+                EXPECT(textSec->bytes[bunkerIdx + 0x0Fu] == 0x74u && textSec->bytes[bunkerIdx + 0x10u] == 0x72u);
+                EXPECT(textSec->bytes[bunkerIdx + 0x7Au] == 0xFFu && textSec->bytes[bunkerIdx + 0x7Bu] == 0x50u &&
+                       textSec->bytes[bunkerIdx + 0x7Cu] == 0x1Cu);
+                EXPECT(textSec->bytes[bunkerIdx + 0x8Bu] == 0xFFu && textSec->bytes[bunkerIdx + 0x8Cu] == 0x52u &&
+                       textSec->bytes[bunkerIdx + 0x8Du] == 0x14u);
+
+                // Verify 0-stack-arg `ret` (0xC3) at CLandscape::RenderPass2, CY2KGUI::Render, MissionSelectorRender.
+                const size_t pass2RetIdx = static_cast<size_t>(0x006861E7u - textBaseVa);
+                const size_t guiRetIdx = static_cast<size_t>(0x006AC667u - textBaseVa);
+                const size_t selRetIdx = static_cast<size_t>(0x0060672Eu - textBaseVa);
+                EXPECT(pass2RetIdx < textSec->bytes.size() && textSec->bytes[pass2RetIdx] == 0xC3u);
+                EXPECT(guiRetIdx < textSec->bytes.size() && textSec->bytes[guiRetIdx] == 0xC3u);
+                EXPECT(selRetIdx < textSec->bytes.size() && textSec->bytes[selRetIdx] == 0xC3u);
+            }
+        }
     }
 
     // Sanity-check .data section scanning on real retail builds.
@@ -4504,6 +4724,164 @@ void TestRenderPassPatchLogic() {
     s_mock.currentMod = fakeBwDdrawMod;
     EXPECT(client.ShouldSkipStockShadowRtt());
     EXPECT(client.ResolveCountForTest() == 3u);
+
+    // 4. Stage 4 WorldGeometryEnd / WorldEnd / SubmitLight / SubmitLootMarkers ordering and guards.
+    {
+        struct Stage4Mock {
+            std::vector<std::string> events;
+            uint32_t lightCount = 0u;
+            uint32_t lootCount = 0u;
+            bool includeGui = true;
+            bool includeSelector = true;
+            bool includePass2 = true;
+            bw::RenderPassBridgeClient* clientPtr = nullptr;
+        };
+        static Stage4Mock s_s4;
+        s_s4 = Stage4Mock{};
+
+        struct S4Fns {
+            static HMODULE QueryMod() noexcept {
+                return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x3000u));
+            }
+            static void WINAPI OnScene(uint32_t) {}
+            static void WINAPI OnWorldGeoEnd() { s_s4.events.push_back("world_geo_end"); }
+            static void WINAPI OnWorldEnd() { s_s4.events.push_back("world_end"); }
+            static void WINAPI OnLight(const BwDx7DynamicLight* l) {
+                if (l) ++s_s4.lightCount;
+            }
+            static void WINAPI OnLoot(const BwDx7LootMarker* m, uint32_t count) {
+                s_s4.lootCount = (m ? count : 0u);
+            }
+            static bw::Dx7BridgeDispatch Resolve(HMODULE) noexcept {
+                bw::Dx7BridgeDispatch d{};
+                d.setSceneMode = &OnScene;
+                d.markWorldGeometryEnd = &OnWorldGeoEnd;
+                d.markWorldEnd = &OnWorldEnd;
+                d.submitLight = &OnLight;
+                d.submitLootMarkers = &OnLoot;
+                return d;
+            }
+
+            static HRESULT __fastcall FakePass2(void*, void*) {
+                s_s4.events.push_back("pass2");
+                return S_OK;
+            }
+            static HRESULT __fastcall FakeGui(void*, void*) {
+                s_s4.events.push_back("gui");
+                return S_OK;
+            }
+            static HRESULT __fastcall FakeSelector(void*, void*) {
+                s_s4.events.push_back("selector");
+                return S_OK;
+            }
+            static HRESULT __fastcall FakeMissionBody(void* self, void*) {
+                const auto p2 = reinterpret_cast<HRESULT(__thiscall*)(void*)>(&FakePass2);
+                const auto gui = reinterpret_cast<HRESULT(__thiscall*)(void*)>(&FakeGui);
+                const auto sel = reinterpret_cast<HRESULT(__thiscall*)(void*)>(&FakeSelector);
+                if (s_s4.includePass2) {
+                    bw::InvokeLandscapeRenderPass2WithBridge(*s_s4.clientPtr, self, p2);
+                }
+                s_s4.events.push_back("weather_fx");
+                if (s_s4.includeGui) {
+                    bw::InvokeGuiRenderWithBridge(*s_s4.clientPtr, self, gui);
+                }
+                if (s_s4.includeSelector) {
+                    bw::InvokeMissionSelectorRenderWithBridge(*s_s4.clientPtr, self, sel);
+                }
+                return S_OK;
+            }
+            static HRESULT __fastcall FakeBunkerBody(void* self, void*) {
+                const auto p2 = reinterpret_cast<HRESULT(__thiscall*)(void*)>(&FakePass2);
+                const auto gui = reinterpret_cast<HRESULT(__thiscall*)(void*)>(&FakeGui);
+                if (s_s4.includePass2) {
+                    bw::InvokeLandscapeRenderPass2WithBridge(*s_s4.clientPtr, self, p2);
+                }
+                if (s_s4.includeGui) {
+                    bw::InvokeGuiRenderWithBridge(*s_s4.clientPtr, self, gui);
+                }
+                return S_OK;
+            }
+        };
+
+        bw::RenderPassBridgeClient s4Client(&S4Fns::QueryMod, &S4Fns::Resolve);
+        s_s4.clientPtr = &s4Client;
+        int dummyObj = 0;
+        const auto missionBodyFn = reinterpret_cast<HRESULT(__thiscall*)(void*)>(&S4Fns::FakeMissionBody);
+        const auto bunkerBodyFn = reinterpret_cast<HRESULT(__thiscall*)(void*)>(&S4Fns::FakeBunkerBody);
+        const auto guiFn = reinterpret_cast<HRESULT(__thiscall*)(void*)>(&S4Fns::FakeGui);
+
+        // 4a. Mission with GUI visible: separate WorldGeometryEnd (before weather_fx) and WorldEnd (before gui).
+        s_s4.events.clear();
+        s_s4.includePass2 = true;
+        s_s4.includeGui = true;
+        s_s4.includeSelector = true;
+        EXPECT(bw::InvokeMissionRenderWithBridge(s4Client, &dummyObj, missionBodyFn) == S_OK);
+        EXPECT((s_s4.events == std::vector<std::string>{
+            "pass2", "world_geo_end", "weather_fx", "world_end", "gui", "selector"
+        }));
+
+        // 4b. Mission with hidden GUI ([mission+0x38] == 0): WorldEnd fires before SelectorUI.
+        s_s4.events.clear();
+        s_s4.includePass2 = true;
+        s_s4.includeGui = false;
+        s_s4.includeSelector = true;
+        EXPECT(bw::InvokeMissionRenderWithBridge(s4Client, &dummyObj, missionBodyFn) == S_OK);
+        EXPECT((s_s4.events == std::vector<std::string>{
+            "pass2", "world_geo_end", "weather_fx", "world_end", "selector"
+        }));
+
+        // 4c. Mission fallback if both GUI and Selector were skipped: WorldEnd fires at Mission exit.
+        s_s4.events.clear();
+        s_s4.includePass2 = true;
+        s_s4.includeGui = false;
+        s_s4.includeSelector = false;
+        EXPECT(bw::InvokeMissionRenderWithBridge(s4Client, &dummyObj, missionBodyFn) == S_OK);
+        EXPECT((s_s4.events == std::vector<std::string>{
+            "pass2", "world_geo_end", "weather_fx", "world_end"
+        }));
+
+        // 4d. Bunker 3D mode (mode != 2 && mode != 4): Pass2 -> WorldGeometryEnd -> WorldEnd -> GUI.
+        s_s4.events.clear();
+        s_s4.includePass2 = true;
+        s_s4.includeGui = true;
+        EXPECT(bw::InvokeBunkerRenderWithBridge(s4Client, &dummyObj, bunkerBodyFn) == S_OK);
+        EXPECT((s_s4.events == std::vector<std::string>{
+            "pass2", "world_geo_end", "world_end", "gui"
+        }));
+
+        // 4e. Bunker UI-only modes 2/4: Pass2 skipped -> ZERO WorldGeometryEnd and ZERO WorldEnd!
+        s_s4.events.clear();
+        s_s4.includePass2 = false;
+        s_s4.includeGui = true;
+        EXPECT(bw::InvokeBunkerRenderWithBridge(s4Client, &dummyObj, bunkerBodyFn) == S_OK);
+        EXPECT((s_s4.events == std::vector<std::string>{"gui"}));
+
+        // 4f. Start menu GUI call: ZERO WorldGeometryEnd and ZERO WorldEnd.
+        s_s4.events.clear();
+        {
+            bw::ScopedSceneMode startScope(s4Client, SceneMode::Start);
+            EXPECT(bw::InvokeGuiRenderWithBridge(s4Client, &dummyObj, guiFn) == S_OK);
+        }
+        EXPECT((s_s4.events == std::vector<std::string>{"gui"}));
+
+        // 4g. SubmitLight & SubmitLootMarkers forwarding.
+        BwDx7DynamicLight light{};
+        light.type = kDynamicLightTypePoint;
+        light.radius = 12.0f;
+        light.intensity = 1.0f;
+        s4Client.SubmitLight(&light);
+        s4Client.SubmitLight(nullptr); // safe no-op
+        EXPECT(s_s4.lightCount == 1u);
+
+        BwDx7LootMarker markers[2] = {
+            {{1.0f, 2.0f, 3.0f}, kLootMarkerKindItem},
+            {{4.0f, 5.0f, 6.0f}, kLootMarkerKindCrate},
+        };
+        s4Client.SubmitLootMarkers(markers, 2u);
+        EXPECT(s_s4.lootCount == 2u);
+        s4Client.SubmitLootMarkers(nullptr, 0u);
+        EXPECT(s_s4.lootCount == 0u);
+    }
 }
 
 void TestGameStateSinglePlayerGuard() {

@@ -10,6 +10,7 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -219,6 +220,63 @@ void D3D11Backend::TrackGpuResourceCreated(int64_t count) noexcept {
 
 void D3D11Backend::TrackGpuResourceReleased(int64_t count) noexcept {
     g_liveGpuResourceCount.fetch_sub(count, std::memory_order_release);
+}
+
+// ---------------------------------------------------------------------------
+// QPC MaxFPS Frame Pacer
+// ---------------------------------------------------------------------------
+
+FramePacerStep ComputeFramePacerStep(
+    int64_t nowTick,
+    int64_t lastTargetTick,
+    int64_t qpcFreq,
+    int maxFps,
+    int64_t coarseMarginMs
+) noexcept {
+    FramePacerStep step{};
+    if (maxFps <= 0 || qpcFreq <= 0) {
+        return step;
+    }
+
+    const int clampedFps = std::clamp(maxFps, 1, 500);
+    const int64_t frameTicks = std::max<int64_t>(
+        1,
+        (qpcFreq + static_cast<int64_t>(clampedFps / 2)) / static_cast<int64_t>(clampedFps)
+    );
+
+    if (lastTargetTick <= 0) {
+        step.nextTargetTick = nowTick;
+        return step;
+    }
+
+    const int64_t candidateTarget = lastTargetTick + frameTicks;
+    if (nowTick >= candidateTarget) {
+        // Frame already exceeded target interval; clamp drift after stalls/hitches
+        // so we never burst rapid catch-up frames.
+        const int64_t behind = nowTick - candidateTarget;
+        step.nextTargetTick = (behind > frameTicks) ? nowTick : candidateTarget;
+        return step;
+    }
+
+    const int64_t remaining = candidateTarget - nowTick;
+    if (remaining > frameTicks * 2) {
+        // Guard against clock anomalies or stale future targets.
+        step.nextTargetTick = nowTick;
+        return step;
+    }
+
+    step.nextTargetTick = candidateTarget;
+    step.remainingTicks = remaining;
+    step.shouldWait = true;
+
+    const int64_t safeMarginMs = std::max<int64_t>(0, coarseMarginMs);
+    const int64_t marginTicks = (qpcFreq * safeMarginMs) / 1000;
+    if (remaining > marginTicks) {
+        const int64_t sleepTicks = remaining - marginTicks;
+        const int64_t ms = (sleepTicks * 1000) / qpcFreq;
+        step.sleepMs = (ms > 0) ? static_cast<uint32_t>(std::min<int64_t>(ms, 1000)) : 0u;
+    }
+    return step;
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +490,10 @@ void D3D11Backend::Shutdown() {
     readbackScratch_.shrink_to_fit();
     deviceLost_.store(false, std::memory_order_release);
     renderThreadId_.store(0u, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> pacerLock(pacerMutex_);
+        pacerLastTargetTick_ = 0;
+    }
 }
 
 bool D3D11Backend::IsDeviceLost() const noexcept {
@@ -495,6 +557,74 @@ TerrainConfig D3D11Backend::GetEffectiveTerrainConfig() const noexcept {
         return terrainConfigOverride_;
     }
     return GetDx7Config().terrain;
+}
+
+void D3D11Backend::SetGraphicsConfigOverride(bool enabled, const GraphicsConfig& cfg) noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    overrideGraphicsConfig_ = enabled;
+    graphicsConfigOverride_ = cfg;
+}
+
+GraphicsConfig D3D11Backend::GetEffectiveGraphicsConfig() const noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (overrideGraphicsConfig_) {
+        return graphicsConfigOverride_;
+    }
+    return GetDx7Config().graphics;
+}
+
+void D3D11Backend::PacePresentFrame(int maxFps) noexcept {
+    std::lock_guard<std::mutex> lock(pacerMutex_);
+    if (maxFps <= 0) {
+        pacerLastTargetTick_ = 0;
+        return;
+    }
+
+    if (pacerQpcFreq_ <= 0) {
+        LARGE_INTEGER freq{};
+        if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+            return;
+        }
+        pacerQpcFreq_ = freq.QuadPart;
+    }
+
+    LARGE_INTEGER now{};
+    if (!QueryPerformanceCounter(&now)) {
+        return;
+    }
+
+    const FramePacerStep step = ComputeFramePacerStep(
+        now.QuadPart,
+        pacerLastTargetTick_,
+        pacerQpcFreq_,
+        maxFps,
+        2
+    );
+    pacerLastTargetTick_ = step.nextTargetTick;
+    if (!step.shouldWait) {
+        return;
+    }
+
+    if (step.sleepMs > 0u) {
+        Sleep(step.sleepMs);
+    }
+
+    const int64_t yieldThresholdTicks = std::max<int64_t>(1, pacerQpcFreq_ / 1000);
+    while (true) {
+        LARGE_INTEGER cur{};
+        if (!QueryPerformanceCounter(&cur)) {
+            break;
+        }
+        const int64_t left = step.nextTargetTick - cur.QuadPart;
+        if (left <= 0) {
+            break;
+        }
+        if (left > yieldThresholdTicks) {
+            SwitchToThread();
+        } else {
+            YieldProcessor();
+        }
+    }
 }
 
 void D3D11Backend::CheckDeviceRemoved(HRESULT hr) noexcept {
@@ -1322,7 +1452,8 @@ bool D3D11Backend::BindFfpPipeline(
     ID3D11ShaderResourceView* tex0,
     ID3D11ShaderResourceView* tex1,
     uint32_t anisotropyOverride,
-    const CsmTerrainConstants* csmCb
+    const CsmTerrainConstants* csmCb,
+    float fogDensityOverride
 ) {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !AreFfpShadersReady() || !targetRtv) {
@@ -1337,6 +1468,10 @@ bool D3D11Backend::BindFfpPipeline(
     FfpVsConstants vsCb{};
     FfpPsConstants psCb{};
     PopulateFfpConstants(state, fvf, tex0 != nullptr, tex1 != nullptr, vsCb, psCb);
+    if (fogDensityOverride >= 0.0f && std::isfinite(fogDensityOverride)) {
+        vsCb.fogParams[2] = fogDensityOverride;
+        psCb.fogParams[2] = fogDensityOverride;
+    }
     if (!UpdateFfpConstants(vsCb, psCb)) {
         return false;
     }
@@ -1417,7 +1552,8 @@ bool D3D11Backend::DrawFfpPrimitives(
     ID3D11ShaderResourceView* tex0,
     ID3D11ShaderResourceView* tex1,
     uint32_t anisotropyOverride,
-    const CsmTerrainConstants* csmCb
+    const CsmTerrainConstants* csmCb,
+    float fogDensityOverride
 ) {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!vertices || vertexCount == 0u) {
@@ -1443,7 +1579,7 @@ bool D3D11Backend::DrawFfpPrimitives(
         }
     }
 
-    if (!BindFfpPipeline(state, fvf, targetRtv, targetDsv, tex0, tex1, anisotropyOverride, csmCb)) {
+    if (!BindFfpPipeline(state, fvf, targetRtv, targetDsv, tex0, tex1, anisotropyOverride, csmCb, fogDensityOverride)) {
         return false;
     }
 
@@ -2201,31 +2337,38 @@ HRESULT D3D11Backend::PresentSurface(
     const RECT* srcRect,
     const RECT* dstRect
 ) {
-    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
-    if (!IsInitialized() || !swapChain_ || !backBufferRtv_) {
-        return kDDERR_GENERIC;
-    }
-    if (IsDeviceLost()) {
-        return kDDERR_SURFACELOST;
+    int maxFps = 0;
+    {
+        std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+        if (!IsInitialized() || !swapChain_ || !backBufferRtv_) {
+            return kDDERR_GENERIC;
+        }
+        if (IsDeviceLost()) {
+            return kDDERR_SURFACELOST;
+        }
+
+        if (!RenderSurfaceToTarget(srcSurface, backBufferRtv_, swapChainWidth_, swapChainHeight_, srcRect, dstRect)) {
+            return IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+        }
+
+        const UINT syncInterval = GetEffectiveVSync() ? 1u : 0u;
+        lastPresentSyncInterval_ = syncInterval;
+        maxFps = GetEffectiveGraphicsConfig().maxFps;
+
+        const HRESULT hr = swapChain_->Present(syncInterval, 0u);
+        ++stats_.presentCalls;
+
+        if (hr == DXGI_STATUS_OCCLUDED) {
+            return kDD_OK;
+        }
+        if (FAILED(hr)) {
+            CheckDeviceRemoved(hr);
+            return IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+        }
     }
 
-    if (!RenderSurfaceToTarget(srcSurface, backBufferRtv_, swapChainWidth_, swapChainHeight_, srcRect, dstRect)) {
-        return IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
-    }
-
-    const UINT syncInterval = GetEffectiveVSync() ? 1u : 0u;
-    lastPresentSyncInterval_ = syncInterval;
-
-    const HRESULT hr = swapChain_->Present(syncInterval, 0u);
-    ++stats_.presentCalls;
-
-    if (hr == DXGI_STATUS_OCCLUDED) {
-        return kDD_OK;
-    }
-    if (FAILED(hr)) {
-        CheckDeviceRemoved(hr);
-        return IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
-    }
+    // Pace outside contextMutex_ so background LoadThread operations are never stalled.
+    PacePresentFrame(maxFps);
     return kDD_OK;
 }
 

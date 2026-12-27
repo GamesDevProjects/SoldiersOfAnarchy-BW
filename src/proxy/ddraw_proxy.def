@@ -7,3 +7,7 @@ EXPORTS
     bw_dx7_set_pass_tag
     bw_dx7_is_csm_active
     bw_dx7_should_skip_stock_shadow_rtt
+    bw_dx7_mark_world_geometry_end
+    bw_dx7_mark_world_end
+    bw_dx7_submit_light
+    bw_dx7_submit_loot_markers

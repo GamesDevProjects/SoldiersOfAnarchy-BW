@@ -22,6 +22,29 @@ enum class HudScale {
 const char* HudScaleName(HudScale scale);
 float HudScaleDesignHeight(HudScale scale);
 
+enum class ControlPreset {
+    Modern,
+    Classic,
+};
+
+const char* ControlPresetName(ControlPreset preset);
+
+struct GraphicsConfig {
+    int maxFps = 0;                     // clamped 0..500 (0 = uncapped)
+    bool fxaa = true;
+    bool ssao = true;
+    float ssaoStrength = 0.55f;         // clamped 0.0..1.5
+    bool dynamicLights = true;
+    float dynamicLightIntensity = 1.0f; // clamped 0.0..2.5
+    bool adaptiveFog = true;
+};
+
+struct ControlsConfig {
+    ControlPreset controlPreset = ControlPreset::Modern;
+    bool lootHighlight = true;
+    int lootHighlightKey = 18;          // VK_MENU (Alt), clamped 1..254
+};
+
 struct PathfindingConfig {
     bool enabled = true;
     int routerStepsPerTick = 16;      // clamped 1..64
@@ -46,11 +69,14 @@ struct Config {
     HudScale hudScale = HudScale::Large;
     bool activePause = true;
     bool fixMissingSounds = true;
+    bool fixMission5bVoice = true;
     bool cameraExpandLimits = true;
     float cameraMinHeight = 1.5f;
     float cameraMaxHeight = 150.0f;
     bool cameraFixZoomDrift = true;
     float cameraFastMultiplier = 5.0f;
+    GraphicsConfig graphics{};
+    ControlsConfig controls{};
     PathfindingConfig pathfinding{};
     bool logVerbose = false;
 };

@@ -218,7 +218,67 @@ void ExtractCameraAndSunFromState(
     }
 }
 
+float ComputeDrawAdaptiveFogDensityOverride(
+    const FfpState& drawState,
+    bool hasCapturedSun,
+    const D3DVECTOR& capturedSunDir,
+    bool isMissionScene,
+    bool isMainBackbuffer,
+    bool isTransformed2D,
+    bool adaptiveFogEnabled
+) noexcept {
+    if (!adaptiveFogEnabled || !isMissionScene || !isMainBackbuffer || isTransformed2D) {
+        return -1.0f;
+    }
+    if (drawState.renderStates[kD3DRENDERSTATE_FOGENABLE] == 0u) {
+        return -1.0f;
+    }
+    const bool isExp2Fog =
+        (drawState.renderStates[kD3DRENDERSTATE_FOGVERTEXMODE] == kD3DFOG_EXP2) ||
+        (drawState.renderStates[kD3DRENDERSTATE_FOGTABLEMODE] == kD3DFOG_EXP2);
+    if (!isExp2Fog) {
+        return -1.0f;
+    }
+
+    const float rawDensity = DwordBitsToFloat(drawState.renderStates[kD3DRENDERSTATE_FOGDENSITY]);
+    if (!std::isfinite(rawDensity) || rawDensity <= 0.0f) {
+        return -1.0f;
+    }
+
+    float camPos[3]{};
+    float sunDir[3]{};
+    bool hasCamPos = false;
+    bool hasSunDir = false;
+    ExtractCameraAndSunFromState(
+        drawState,
+        hasCapturedSun,
+        capturedSunDir,
+        camPos,
+        hasCamPos,
+        sunDir,
+        hasSunDir
+    );
+    if (!hasCamPos) {
+        return -1.0f;
+    }
+
+    return ComputeAdaptiveFogDensity(rawDensity, camPos[2], true);
+}
+
 } // namespace
+
+float ComputeAdaptiveFogDensity(float rawDensity, float cameraZ, bool enabled) noexcept {
+    if (!enabled || !std::isfinite(rawDensity) || rawDensity <= 0.0f || !std::isfinite(cameraZ)) {
+        return rawDensity;
+    }
+    constexpr float kFogHeightStart = 45.0f;
+    constexpr float kFogHeightEnd = 145.0f;
+    constexpr float kFogHighAltitudeScale = 0.60f;
+    const float u = std::clamp((cameraZ - kFogHeightStart) / (kFogHeightEnd - kFogHeightStart), 0.0f, 1.0f);
+    const float t = u * u * (3.0f - 2.0f * u);
+    const float scale = 1.0f + (kFogHighAltitudeScale - 1.0f) * t;
+    return rawDensity * scale;
+}
 
 // ---------------------------------------------------------------------------
 // Lifecycle & Static Helpers
@@ -312,10 +372,12 @@ Dx7Direct3DDevice::Dx7Direct3DDevice(
     ddraw_->AddRef();
     renderTarget_->AddRef();
     mainBackbuffer_->AddRef();
+    SetBridgeBoundaryCallback(&Dx7Direct3DDevice::OnBridgeBoundaryEvent, this);
     g_liveDeviceCount.fetch_add(1, std::memory_order_relaxed);
 }
 
 Dx7Direct3DDevice::~Dx7Direct3DDevice() {
+    ClearBridgeBoundaryCallback(this);
     ClearRecordedFrame();
     missionPassLatched_ = false;
     csmRenderedThisScene_ = false;
@@ -455,6 +517,11 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
     sceneOwnerThreadId_ = curTid;
 
     if (renderTarget_ == mainBackbuffer_) {
+        worldGeometryEndCmdIndex_ = kInvalidRecordedCmdIndex;
+        worldEndCmdIndex_ = kInvalidRecordedCmdIndex;
+        worldGeometryEndSeenInScene_ = false;
+        worldEndSeenInScene_ = false;
+        BeginBridgeFrame();
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
         D3D11Backend* backend = ddraw_ ? ddraw_->GetD3D11Backend() : nullptr;
         const bool shadowsUnavailable =
@@ -1124,6 +1191,29 @@ uint32_t Dx7Direct3DDevice::AppendToRecordedArena(
     return static_cast<uint32_t>(aligned);
 }
 
+void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* userData) noexcept {
+    auto* self = static_cast<Dx7Direct3DDevice*>(userData);
+    if (!self) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(self->deviceMutex_);
+    if (!self->inScene_ || self->renderTarget_ != self->mainBackbuffer_) {
+        return;
+    }
+    const uint32_t curIdx = static_cast<uint32_t>(self->recordedCommands_.size());
+    if (evt == BridgeBoundaryEvent::WorldGeometryEnd) {
+        if (!self->worldGeometryEndSeenInScene_) {
+            self->worldGeometryEndSeenInScene_ = true;
+            self->worldGeometryEndCmdIndex_ = curIdx;
+        }
+    } else if (evt == BridgeBoundaryEvent::WorldEnd) {
+        if (!self->worldEndSeenInScene_) {
+            self->worldEndSeenInScene_ = true;
+            self->worldEndCmdIndex_ = curIdx;
+        }
+    }
+}
+
 void Dx7Direct3DDevice::ClearRecordedFrame() noexcept {
     for (RecordedDrawData& draw : recordedDraws_) {
         for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
@@ -1151,7 +1241,8 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
     uint32_t vertexCount,
     const uint16_t* indices,
     uint32_t indexCount,
-    const CsmTerrainConstants* csmCb
+    const CsmTerrainConstants* csmCb,
+    float fogDensityOverride
 ) {
     // Resolve Stage 0 / Stage 1 SRVs strictly from snapshotted drawTextures (f6),
     // while guarding against SRV/RTV feedback hazards.
@@ -1181,7 +1272,8 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
         srvs[0],
         srvs[1],
         0u,
-        csmCb
+        csmCb,
+        fogDensityOverride
     );
     if (!ok) {
         return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
@@ -1313,6 +1405,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
 
     // Pass 2: Replay every recorded Clear and Draw command in exact submission order.
     const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
+    const GraphicsConfig graphicsCfg = backend->GetEffectiveGraphicsConfig();
     HRESULT replayHr = kD3D_OK;
     for (const RecordedCommand& cmd : recordedCommands_) {
         if (cmd.kind == RecordedCmdKind::Clear) {
@@ -1389,6 +1482,16 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                 hasFallbackSun ? fallbackSunDir : nullptr
             );
 
+            const float fogDensityOverride = ComputeDrawAdaptiveFogDensityOverride(
+                draw.state,
+                hasCapturedSun_,
+                capturedSunDir_,
+                isMissionFlush,
+                renderTarget_ == mainBackbuffer_,
+                draw.isTransformed2D,
+                graphicsCfg.adaptiveFog
+            );
+
             replayHr = SubmitNormalizedDrawToBackend(
                 backend,
                 rtv,
@@ -1401,13 +1504,19 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                 draw.vertexCount,
                 idxs,
                 draw.indexCount,
-                &csmCb
+                &csmCb,
+                fogDensityOverride
             );
             if (FAILED(replayHr)) {
                 break;
             }
         }
     }
+
+    lastFlushedWorldGeometryEndCmdIndex_ = worldGeometryEndCmdIndex_;
+    lastFlushedWorldEndCmdIndex_ = worldEndCmdIndex_;
+    worldGeometryEndCmdIndex_ = kInvalidRecordedCmdIndex;
+    worldEndCmdIndex_ = kInvalidRecordedCmdIndex;
 
     ++recordedFrames_;
     ClearRecordedFrame();
@@ -1658,6 +1767,18 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         immediateCsmCb = &localCsmCb;
     }
 
+    const bool isMissionImmediate =
+        (GetBridgeSceneMode() == dx7_bridge::SceneMode::Mission);
+    const float fogDensityOverride = ComputeDrawAdaptiveFogDensityOverride(
+        drawState,
+        hasCapturedSun_,
+        capturedSunDir_,
+        isMissionImmediate,
+        renderTarget_ == mainBackbuffer_,
+        layout.isTransformed,
+        backend->GetEffectiveGraphicsConfig().adaptiveFog
+    );
+
     return SubmitNormalizedDrawToBackend(
         backend,
         rtv,
@@ -1670,7 +1791,8 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         submitVertCount,
         submitIndices,
         submitIndexCount,
-        immediateCsmCb
+        immediateCsmCb,
+        fogDensityOverride
     );
 }
 

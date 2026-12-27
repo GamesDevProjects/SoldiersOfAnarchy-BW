@@ -33,19 +33,30 @@ struct TerrainConfig {
     float microDetailFadeEnd = 95.0f;
 };
 
+struct GraphicsConfig {
+    int maxFps = 0;                     // clamped 0..500 (0 = uncapped)
+    bool fxaa = true;
+    bool ssao = true;
+    float ssaoStrength = 0.55f;         // clamped 0.0..1.5
+    bool dynamicLights = true;
+    float dynamicLightIntensity = 1.0f; // clamped 0.0..2.5
+    bool adaptiveFog = true;
+};
+
 struct Dx7Config {
     RendererConfig renderer{};
     ShadowsConfig shadows{};
     TerrainConfig terrain{};
+    GraphicsConfig graphics{};
 };
 
 // Resolves the directory containing the given module (or host executable if null).
 std::wstring ResolveDx7BaseDirectory(HMODULE moduleHandle);
 
-// Parses [Renderer], [Shadows], and [Terrain] sections from INI text.
+// Parses [Renderer], [Shadows], [Terrain], and [Graphics] sections from INI text.
 Dx7Config ParseDx7ConfigText(const std::string& text);
 
-// Reads [Renderer], [Shadows], and [Terrain] from soa_bw.ini without overwriting
+// Reads [Renderer], [Shadows], [Terrain], and [Graphics] from soa_bw.ini without overwriting
 // or creating a partial file if absent (returns safe defaults when missing).
 Dx7Config LoadDx7Config(const std::wstring& iniPath);
 

@@ -3,8 +3,23 @@
 #include "common/bw_dx7_bridge_abi.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace bw::dx7 {
+
+enum class BridgeBoundaryEvent : uint32_t {
+    WorldGeometryEnd = 0u,
+    WorldEnd         = 1u,
+};
+
+struct BridgeFrameMarkers {
+    bool worldGeometryEndMarked = false;
+    bool worldEndMarked = false;
+    uint64_t worldGeometryEndCount = 0u;
+    uint64_t worldEndCount = 0u;
+};
+
+using BridgeBoundaryCallback = void(*)(BridgeBoundaryEvent evt, void* userData) noexcept;
 
 // Lock-free atomic scene mode and pass tag state shared between ddraw.dll C ABI exports
 // and the D3D7/D3D11 renderer (Dx7Direct3DDevice / D3D11Backend).
@@ -25,7 +40,23 @@ bool IsBridgeCsmActive();
 // has both shadows.enabled and shadows.skipStockShadowRtt enabled.
 bool ShouldSkipStockShadowRtt();
 
-// Resets scene mode, pass tag, csmReady, and any test config override back to initial defaults.
+// Stage 4 per-frame boundary markers and dynamic light / loot marker queues.
+// BeginBridgeFrame clears per-frame marker flags and submitted lights/loot markers.
+void BeginBridgeFrame() noexcept;
+void MarkBridgeWorldGeometryEnd() noexcept;
+void MarkBridgeWorldEnd() noexcept;
+void SubmitBridgeLight(const BwDx7DynamicLight* light) noexcept;
+void SubmitBridgeLootMarkers(const BwDx7LootMarker* markers, uint32_t count) noexcept;
+
+BridgeFrameMarkers GetBridgeFrameMarkers() noexcept;
+std::vector<BwDx7DynamicLight> CopyBridgeSubmittedLights();
+std::vector<BwDx7LootMarker> CopyBridgeSubmittedLootMarkers();
+
+// Registers/unregisters the active renderer callback notified on WorldGeometryEnd / WorldEnd.
+void SetBridgeBoundaryCallback(BridgeBoundaryCallback cb, void* userData) noexcept;
+void ClearBridgeBoundaryCallback(void* expectedUserData) noexcept;
+
+// Resets scene mode, pass tag, csmReady, Stage 4 frame queues/markers, and any test config override.
 void ResetBridgeState() noexcept;
 
 // Test-only lightweight shadow-config override so unit tests can exercise all 4 gating

@@ -45,6 +45,24 @@ struct DynamicRingStats {
     uint64_t grows = 0;
 };
 
+// Pure QPC frame-pacing step computed for MaxFPS throttling (unit-testable).
+struct FramePacerStep {
+    int64_t nextTargetTick = 0;
+    int64_t remainingTicks = 0;
+    uint32_t sleepMs = 0u;
+    bool shouldWait = false;
+};
+
+// Computes the next QPC target tick and coarse Sleep duration for a MaxFPS frame cap.
+// Returns a no-op step when maxFps <= 0 or qpcFreq <= 0; clamps drift after stalls/hitches.
+FramePacerStep ComputeFramePacerStep(
+    int64_t nowTick,
+    int64_t lastTargetTick,
+    int64_t qpcFreq,
+    int maxFps,
+    int64_t coarseMarginMs = 2
+) noexcept;
+
 // Dynamic D3D11 ring upload buffer using D3D11_USAGE_DYNAMIC with DISCARD on wrap/grow
 // and NO_OVERWRITE on append. Internal backend resource (does not touch g_liveGpuResourceCount).
 class DynamicUploadRing final {
@@ -222,7 +240,8 @@ public:
         ID3D11ShaderResourceView* tex0,
         ID3D11ShaderResourceView* tex1,
         uint32_t anisotropyOverride = 0u,
-        const CsmTerrainConstants* csmCb = nullptr
+        const CsmTerrainConstants* csmCb = nullptr,
+        float fogDensityOverride = -1.0f
     );
 
     // Uploads normalized FFP vertices (and optional 16-bit indices) through the dynamic ring
@@ -240,7 +259,8 @@ public:
         ID3D11ShaderResourceView* tex0 = nullptr,
         ID3D11ShaderResourceView* tex1 = nullptr,
         uint32_t anisotropyOverride = 0u,
-        const CsmTerrainConstants* csmCb = nullptr
+        const CsmTerrainConstants* csmCb = nullptr,
+        float fogDensityOverride = -1.0f
     );
 
     HWND GetSwapChainHwnd() const noexcept { return swapChainHwnd_; }
@@ -266,6 +286,9 @@ public:
 
     void SetTerrainConfigOverride(bool enabled, const TerrainConfig& cfg) noexcept;
     TerrainConfig GetEffectiveTerrainConfig() const noexcept;
+
+    void SetGraphicsConfigOverride(bool enabled, const GraphicsConfig& cfg) noexcept;
+    GraphicsConfig GetEffectiveGraphicsConfig() const noexcept;
 
     // Creates or resizes the DXGI swapchain for the given HWND and target dimensions.
     bool EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, bool exclusiveFullscreen);
@@ -365,6 +388,7 @@ private:
     void ReleaseCsmResources() noexcept;
     bool CreateBackBufferRtv();
     void CheckDeviceRemoved(HRESULT hr) noexcept;
+    void PacePresentFrame(int maxFps) noexcept;
 
     D3D11BackendOptions options_{};
 
@@ -429,8 +453,13 @@ private:
     ShadowsConfig shadowsConfigOverride_{};
     bool overrideTerrainConfig_ = false;
     TerrainConfig terrainConfigOverride_{};
+    bool overrideGraphicsConfig_ = false;
+    GraphicsConfig graphicsConfigOverride_{};
 
     mutable std::recursive_mutex contextMutex_;
+    std::mutex pacerMutex_;
+    int64_t pacerQpcFreq_ = 0;
+    int64_t pacerLastTargetTick_ = 0;
 
     std::vector<uint8_t> uploadScratch_;
     std::vector<uint8_t> readbackScratch_;

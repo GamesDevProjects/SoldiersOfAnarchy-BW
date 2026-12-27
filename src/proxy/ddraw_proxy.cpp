@@ -66,6 +66,22 @@ extern "C" uint32_t WINAPI bw_dx7_should_skip_stock_shadow_rtt(void) {
     return bw::dx7::ShouldSkipStockShadowRtt() ? 1u : 0u;
 }
 
+extern "C" void WINAPI bw_dx7_mark_world_geometry_end(void) {
+    bw::dx7::MarkBridgeWorldGeometryEnd();
+}
+
+extern "C" void WINAPI bw_dx7_mark_world_end(void) {
+    bw::dx7::MarkBridgeWorldEnd();
+}
+
+extern "C" void WINAPI bw_dx7_submit_light(const BwDx7DynamicLight* light) {
+    bw::dx7::SubmitBridgeLight(light);
+}
+
+extern "C" void WINAPI bw_dx7_submit_loot_markers(const BwDx7LootMarker* markers, uint32_t count) {
+    bw::dx7::SubmitBridgeLootMarkers(markers, count);
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);

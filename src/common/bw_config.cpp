@@ -50,6 +50,13 @@ std::optional<HudScale> ParseHudScale(const std::string& v) {
     return std::nullopt;
 }
 
+std::optional<ControlPreset> ParseControlPreset(const std::string& v) {
+    const std::string low = ToLower(Trim(v));
+    if (low == "modern") return ControlPreset::Modern;
+    if (low == "classic") return ControlPreset::Classic;
+    return std::nullopt;
+}
+
 float ParseFloat(const std::string& v, float fallback) {
     std::string trimmed = Trim(v);
     if (trimmed.empty()) return fallback;
@@ -105,6 +112,31 @@ constexpr int kPathVehicleWaitMaxMs = 8000;
 constexpr int kPathInfantryYieldMin = 0;
 constexpr int kPathInfantryYieldMax = 8;
 
+constexpr int kGraphicsMaxFpsMin = 0;
+constexpr int kGraphicsMaxFpsMax = 500;
+constexpr float kGraphicsSsaoStrengthMin = 0.0f;
+constexpr float kGraphicsSsaoStrengthMax = 1.5f;
+constexpr float kGraphicsDynamicLightIntensityMin = 0.0f;
+constexpr float kGraphicsDynamicLightIntensityMax = 2.5f;
+constexpr int kControlsLootKeyMin = 1;
+constexpr int kControlsLootKeyMax = 254;
+
+void SanitizeGraphicsConfig(GraphicsConfig& g) {
+    g.maxFps = std::clamp(g.maxFps, kGraphicsMaxFpsMin, kGraphicsMaxFpsMax);
+    if (!std::isfinite(g.ssaoStrength)) g.ssaoStrength = 0.55f;
+    if (!std::isfinite(g.dynamicLightIntensity)) g.dynamicLightIntensity = 1.0f;
+    g.ssaoStrength = std::clamp(g.ssaoStrength, kGraphicsSsaoStrengthMin, kGraphicsSsaoStrengthMax);
+    g.dynamicLightIntensity = std::clamp(
+        g.dynamicLightIntensity,
+        kGraphicsDynamicLightIntensityMin,
+        kGraphicsDynamicLightIntensityMax
+    );
+}
+
+void SanitizeControlsConfig(ControlsConfig& c) {
+    c.lootHighlightKey = std::clamp(c.lootHighlightKey, kControlsLootKeyMin, kControlsLootKeyMax);
+}
+
 void SanitizePathfindingConfig(PathfindingConfig& pf) {
     pf.routerStepsPerTick = std::clamp(pf.routerStepsPerTick, kPathRouterStepsMin, kPathRouterStepsMax);
     pf.maxJobsPerTick = std::clamp(pf.maxJobsPerTick, kPathMaxJobsMin, kPathMaxJobsMax);
@@ -156,6 +188,21 @@ constexpr const char* kDefaultIni =
     "SkipIntro=1\n"
     "ActivePause=1\n"
     "FixMissingSounds=1\n"
+    "FixMission5bVoice=1\n"
+    "\n"
+    "[Graphics]\n"
+    "MaxFps=0\n"
+    "Fxaa=1\n"
+    "Ssao=1\n"
+    "SsaoStrength=0.55\n"
+    "DynamicLights=1\n"
+    "DynamicLightIntensity=1.0\n"
+    "AdaptiveFog=1\n"
+    "\n"
+    "[Controls]\n"
+    "ControlPreset=modern\n"
+    "LootHighlight=1\n"
+    "LootHighlightKey=18\n"
     "\n"
     "[Camera]\n"
     "CameraExpandLimits=1\n"
@@ -204,6 +251,14 @@ float HudScaleDesignHeight(HudScale scale) {
         case HudScale::Native: return 1080.0f;
     }
     return 600.0f;
+}
+
+const char* ControlPresetName(ControlPreset preset) {
+    switch (preset) {
+        case ControlPreset::Modern: return "modern";
+        case ControlPreset::Classic: return "classic";
+    }
+    return "modern";
 }
 
 Config ParseConfigText(const std::string& text) {
@@ -261,6 +316,33 @@ Config ParseConfigText(const std::string& text) {
             if (key == "skipintro") cfg.skipIntro = ParseBool(val, cfg.skipIntro);
             else if (key == "activepause") cfg.activePause = ParseBool(val, cfg.activePause);
             else if (key == "fixmissingsounds") cfg.fixMissingSounds = ParseBool(val, cfg.fixMissingSounds);
+            else if (key == "fixmission5bvoice") cfg.fixMission5bVoice = ParseBool(val, cfg.fixMission5bVoice);
+        } else if (section == "graphics") {
+            if (key == "maxfps") {
+                cfg.graphics.maxFps = ParseInt(val, cfg.graphics.maxFps);
+            } else if (key == "fxaa") {
+                cfg.graphics.fxaa = ParseBool(val, cfg.graphics.fxaa);
+            } else if (key == "ssao") {
+                cfg.graphics.ssao = ParseBool(val, cfg.graphics.ssao);
+            } else if (key == "ssaostrength") {
+                cfg.graphics.ssaoStrength = ParseFloat(val, cfg.graphics.ssaoStrength);
+            } else if (key == "dynamiclights") {
+                cfg.graphics.dynamicLights = ParseBool(val, cfg.graphics.dynamicLights);
+            } else if (key == "dynamiclightintensity") {
+                cfg.graphics.dynamicLightIntensity = ParseFloat(val, cfg.graphics.dynamicLightIntensity);
+            } else if (key == "adaptivefog") {
+                cfg.graphics.adaptiveFog = ParseBool(val, cfg.graphics.adaptiveFog);
+            }
+        } else if (section == "controls") {
+            if (key == "controlpreset") {
+                if (const auto parsed = ParseControlPreset(val)) {
+                    cfg.controls.controlPreset = *parsed;
+                }
+            } else if (key == "loothighlight") {
+                cfg.controls.lootHighlight = ParseBool(val, cfg.controls.lootHighlight);
+            } else if (key == "loothighlightkey") {
+                cfg.controls.lootHighlightKey = ParseInt(val, cfg.controls.lootHighlightKey);
+            }
         } else if (section == "camera") {
             if (key == "cameraexpandlimits") {
                 cfg.cameraExpandLimits = ParseBool(val, cfg.cameraExpandLimits);
@@ -301,6 +383,8 @@ Config ParseConfigText(const std::string& text) {
     }
     cfg.borderlessWindow = (cfg.displayMode == DisplayMode::Borderless);
     SanitizeCameraConfig(cfg);
+    SanitizeGraphicsConfig(cfg.graphics);
+    SanitizeControlsConfig(cfg.controls);
     SanitizePathfindingConfig(cfg.pathfinding);
     return cfg;
 }

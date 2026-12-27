@@ -54,6 +54,26 @@ uint32_t ParseUint32(const std::string& v, uint32_t fallback) {
     return parsed;
 }
 
+int ParseInt(const std::string& v, int fallback) {
+    std::string trimmed = Trim(v);
+    if (trimmed.empty()) return fallback;
+    if (trimmed.front() == '+') {
+        trimmed.erase(trimmed.begin());
+        if (trimmed.empty() || trimmed.front() == '+' || trimmed.front() == '-') {
+            return fallback;
+        }
+    }
+
+    int parsed = 0;
+    const char* const begin = trimmed.data();
+    const char* const end = begin + trimmed.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+    if (ec != std::errc{} || ptr != end) {
+        return fallback;
+    }
+    return parsed;
+}
+
 float ParseFloat(const std::string& v, float fallback) {
     std::string trimmed = Trim(v);
     if (trimmed.empty()) return fallback;
@@ -124,6 +144,12 @@ void SanitizeDx7Config(Dx7Config& cfg) {
     if (cfg.terrain.microDetailFadeEnd < cfg.terrain.microDetailFadeStart + 1.0f) {
         cfg.terrain.microDetailFadeEnd = std::min(1000.0f, cfg.terrain.microDetailFadeStart + 1.0f);
     }
+
+    cfg.graphics.maxFps = std::clamp(cfg.graphics.maxFps, 0, 500);
+    if (!std::isfinite(cfg.graphics.ssaoStrength)) cfg.graphics.ssaoStrength = 0.55f;
+    if (!std::isfinite(cfg.graphics.dynamicLightIntensity)) cfg.graphics.dynamicLightIntensity = 1.0f;
+    cfg.graphics.ssaoStrength = std::clamp(cfg.graphics.ssaoStrength, 0.0f, 1.5f);
+    cfg.graphics.dynamicLightIntensity = std::clamp(cfg.graphics.dynamicLightIntensity, 0.0f, 2.5f);
 }
 
 std::wstring ExtractDirectoryFromModule(HMODULE moduleHandle) {
@@ -226,6 +252,22 @@ Dx7Config ParseDx7ConfigText(const std::string& text) {
             } else if (key == "microdetailfadeend") {
                 cfg.terrain.microDetailFadeEnd = ParseFloat(val, cfg.terrain.microDetailFadeEnd);
             }
+        } else if (section == "graphics") {
+            if (key == "maxfps") {
+                cfg.graphics.maxFps = ParseInt(val, cfg.graphics.maxFps);
+            } else if (key == "fxaa") {
+                cfg.graphics.fxaa = ParseBool(val, cfg.graphics.fxaa);
+            } else if (key == "ssao") {
+                cfg.graphics.ssao = ParseBool(val, cfg.graphics.ssao);
+            } else if (key == "ssaostrength") {
+                cfg.graphics.ssaoStrength = ParseFloat(val, cfg.graphics.ssaoStrength);
+            } else if (key == "dynamiclights") {
+                cfg.graphics.dynamicLights = ParseBool(val, cfg.graphics.dynamicLights);
+            } else if (key == "dynamiclightintensity") {
+                cfg.graphics.dynamicLightIntensity = ParseFloat(val, cfg.graphics.dynamicLightIntensity);
+            } else if (key == "adaptivefog") {
+                cfg.graphics.adaptiveFog = ParseBool(val, cfg.graphics.adaptiveFog);
+            }
         }
     }
 
@@ -244,12 +286,13 @@ Dx7Config LoadDx7Config(const std::wstring& iniPath) {
 }
 
 std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
-    char buf[512];
+    char buf[768];
     std::snprintf(
         buf, sizeof(buf),
         "Renderer(Anisotropy=%u, VSync=%d, DebugLayer=%d) "
         "Shadows(Enabled=%d, Res=%u, C0=%.1f, C1=%.1f, C2=%.1f, Soft=%.2f, Str=%.2f, SkipRtt=%d) "
-        "Terrain(MicroDetail=%d, Str=%.2f, Norm=%.2f, Scale=%.2f, Fade=%.1f..%.1f)",
+        "Terrain(MicroDetail=%d, Str=%.2f, Norm=%.2f, Scale=%.2f, Fade=%.1f..%.1f) "
+        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d)",
         cfg.renderer.anisotropy,
         cfg.renderer.vsync ? 1 : 0,
         cfg.renderer.debugLayer ? 1 : 0,
@@ -266,7 +309,14 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         cfg.terrain.microNormalStrength,
         cfg.terrain.microDetailScale,
         cfg.terrain.microDetailFadeStart,
-        cfg.terrain.microDetailFadeEnd
+        cfg.terrain.microDetailFadeEnd,
+        cfg.graphics.maxFps,
+        cfg.graphics.fxaa ? 1 : 0,
+        cfg.graphics.ssao ? 1 : 0,
+        cfg.graphics.ssaoStrength,
+        cfg.graphics.dynamicLights ? 1 : 0,
+        cfg.graphics.dynamicLightIntensity,
+        cfg.graphics.adaptiveFog ? 1 : 0
     );
     return std::string(buf);
 }

@@ -685,6 +685,13 @@ void TestDx7ConfigAndLogging() {
     EXPECT(std::fabs(def.terrain.microDetailScale - 1.6f) < 0.001f);
     EXPECT(std::fabs(def.terrain.microDetailFadeStart - 35.0f) < 0.001f);
     EXPECT(std::fabs(def.terrain.microDetailFadeEnd - 95.0f) < 0.001f);
+    EXPECT(def.graphics.maxFps == 0);
+    EXPECT(def.graphics.fxaa == true);
+    EXPECT(def.graphics.ssao == true);
+    EXPECT(std::fabs(def.graphics.ssaoStrength - 0.55f) < 0.001f);
+    EXPECT(def.graphics.dynamicLights == true);
+    EXPECT(std::fabs(def.graphics.dynamicLightIntensity - 1.0f) < 0.001f);
+    EXPECT(def.graphics.adaptiveFog == true);
 
     // Custom values across [Renderer], [Shadows], [Terrain] alongside Stage 1 sections.
     const std::string iniText =
@@ -711,7 +718,15 @@ void TestDx7ConfigAndLogging() {
         "MicroNormalStrength = 0.25\n"
         "MicroDetailScale = 2.4\n"
         "MicroDetailFadeStart = 45.0\n"
-        "MicroDetailFadeEnd = 120.0\n";
+        "MicroDetailFadeEnd = 120.0\n"
+        "[Graphics]\n"
+        "MaxFps = 144\n"
+        "Fxaa = 0\n"
+        "Ssao = false\n"
+        "SsaoStrength = 1.15\n"
+        "DynamicLights = off\n"
+        "DynamicLightIntensity = 1.85\n"
+        "AdaptiveFog = 0\n";
 
     const bw::dx7::Dx7Config custom = bw::dx7::ParseDx7ConfigText(iniText);
     EXPECT(custom.renderer.anisotropy == 8u);
@@ -731,6 +746,13 @@ void TestDx7ConfigAndLogging() {
     EXPECT(std::fabs(custom.terrain.microDetailScale - 2.4f) < 0.001f);
     EXPECT(std::fabs(custom.terrain.microDetailFadeStart - 45.0f) < 0.001f);
     EXPECT(std::fabs(custom.terrain.microDetailFadeEnd - 120.0f) < 0.001f);
+    EXPECT(custom.graphics.maxFps == 144);
+    EXPECT(custom.graphics.fxaa == false);
+    EXPECT(custom.graphics.ssao == false);
+    EXPECT(std::fabs(custom.graphics.ssaoStrength - 1.15f) < 0.001f);
+    EXPECT(custom.graphics.dynamicLights == false);
+    EXPECT(std::fabs(custom.graphics.dynamicLightIntensity - 1.85f) < 0.001f);
+    EXPECT(custom.graphics.adaptiveFog == false);
 
     // Out-of-range clamping, snapping, and invalid token resilience.
     const std::string badText =
@@ -748,7 +770,12 @@ void TestDx7ConfigAndLogging() {
         "MicroDetailStrength=-5.0\n"
         "MicroDetailScale=inf\n"
         "MicroDetailFadeStart=100.0\n"
-        "MicroDetailFadeEnd=50.0\n";
+        "MicroDetailFadeEnd=50.0\n"
+        "[Graphics]\n"
+        "MaxFps=999\n"
+        "SsaoStrength=9.0\n"
+        "DynamicLightIntensity=-5.0\n"
+        "AdaptiveFog=maybe\n";
 
     const bw::dx7::Dx7Config clamped = bw::dx7::ParseDx7ConfigText(badText);
     EXPECT(clamped.renderer.anisotropy == 16u);
@@ -762,6 +789,16 @@ void TestDx7ConfigAndLogging() {
     EXPECT(std::fabs(clamped.terrain.microDetailStrength - 0.0f) < 0.001f);
     EXPECT(std::fabs(clamped.terrain.microDetailScale - 1.6f) < 0.001f);
     EXPECT(clamped.terrain.microDetailFadeEnd >= clamped.terrain.microDetailFadeStart + 1.0f);
+    EXPECT(clamped.graphics.maxFps == 500);
+    EXPECT(std::fabs(clamped.graphics.ssaoStrength - 1.5f) < 0.001f);
+    EXPECT(std::fabs(clamped.graphics.dynamicLightIntensity - 0.0f) < 0.001f);
+    EXPECT(clamped.graphics.adaptiveFog == true);
+
+    const bw::dx7::Dx7Config negFps = bw::dx7::ParseDx7ConfigText(
+        "[Graphics]\nMaxFps=-10\nSsaoStrength=nan\nDynamicLightIntensity=inf\n");
+    EXPECT(negFps.graphics.maxFps == 0);
+    EXPECT(std::fabs(negFps.graphics.ssaoStrength - 0.55f) < 0.001f);
+    EXPECT(std::fabs(negFps.graphics.dynamicLightIntensity - 1.0f) < 0.001f);
 
     // Legacy 2-cascade INI upgrade: Cascade1Distance > default Cascade2Distance without Cascade2Distance
     // must automatically push Cascade2Distance strictly above Cascade1Distance (c0 < c1 < c2).
@@ -814,6 +851,7 @@ void TestDx7ConfigAndLogging() {
     EXPECT(logContent.find("Anisotropy=8") != std::string::npos);
     EXPECT(logContent.find("Res=4096") != std::string::npos);
     EXPECT(logContent.find("C2=260.5") != std::string::npos);
+    EXPECT(logContent.find("Graphics(MaxFps=144") != std::string::npos);
     EXPECT(!ContainsEmDash(logContent));
     EXPECT(!ContainsEmDash(bw::dx7::FormatDx7ConfigSummary(diskCfg)));
 
@@ -849,6 +887,10 @@ void TestDdrawDllExports() {
     bool foundSetPassTag = false;
     bool foundIsCsmActive = false;
     bool foundShouldSkipShadowRtt = false;
+    bool foundMarkWorldGeoEnd = false;
+    bool foundMarkWorldEnd = false;
+    bool foundSubmitLight = false;
+    bool foundSubmitLootMarkers = false;
     if (expDir.VirtualAddress != 0) {
         const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + expDir.VirtualAddress);
         const auto* nameRvas = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
@@ -861,6 +903,10 @@ void TestDdrawDllExports() {
             if (std::strcmp(name, bw::dx7_bridge::kExportSetPassTag) == 0) foundSetPassTag = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportIsCsmActive) == 0) foundIsCsmActive = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportShouldSkipStockShadowRtt) == 0) foundShouldSkipShadowRtt = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportMarkWorldGeometryEnd) == 0) foundMarkWorldGeoEnd = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportMarkWorldEnd) == 0) foundMarkWorldEnd = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSubmitLight) == 0) foundSubmitLight = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSubmitLootMarkers) == 0) foundSubmitLootMarkers = true;
         }
     }
     EXPECT(foundCreate);
@@ -870,6 +916,10 @@ void TestDdrawDllExports() {
     EXPECT(foundSetPassTag);
     EXPECT(foundIsCsmActive);
     EXPECT(foundShouldSkipShadowRtt);
+    EXPECT(foundMarkWorldGeoEnd);
+    EXPECT(foundMarkWorldEnd);
+    EXPECT(foundSubmitLight);
+    EXPECT(foundSubmitLootMarkers);
 
     using DirectDrawCreateFn = HRESULT(WINAPI*)(GUID*, bw::dx7::IDirectDraw**, IUnknown*);
     using DirectDrawCreateExFn = HRESULT(WINAPI*)(GUID*, LPVOID*, REFIID, IUnknown*);
@@ -886,6 +936,14 @@ void TestDdrawDllExports() {
         GetProcAddress(mod, bw::dx7_bridge::kExportIsCsmActive));
     const auto pShouldSkipShadowRtt = reinterpret_cast<bw::dx7_bridge::ShouldSkipStockShadowRttFn>(
         GetProcAddress(mod, bw::dx7_bridge::kExportShouldSkipStockShadowRtt));
+    const auto pMarkWorldGeoEnd = reinterpret_cast<bw::dx7_bridge::MarkWorldGeometryEndFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportMarkWorldGeometryEnd));
+    const auto pMarkWorldEnd = reinterpret_cast<bw::dx7_bridge::MarkWorldEndFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportMarkWorldEnd));
+    const auto pSubmitLight = reinterpret_cast<bw::dx7_bridge::SubmitLightFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSubmitLight));
+    const auto pSubmitLootMarkers = reinterpret_cast<bw::dx7_bridge::SubmitLootMarkersFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSubmitLootMarkers));
     EXPECT(pCreate != nullptr);
     EXPECT(pCreateEx != nullptr);
     EXPECT(pEnumExA != nullptr);
@@ -893,13 +951,31 @@ void TestDdrawDllExports() {
     EXPECT(pSetPassTag != nullptr);
     EXPECT(pIsCsmActive != nullptr);
     EXPECT(pShouldSkipShadowRtt != nullptr);
+    EXPECT(pMarkWorldGeoEnd != nullptr);
+    EXPECT(pMarkWorldEnd != nullptr);
+    EXPECT(pSubmitLight != nullptr);
+    EXPECT(pSubmitLootMarkers != nullptr);
 
     // Bridge exports must operate lock-free before DirectDraw initialization and report 0 when CSM is not ready.
-    if (pSetSceneMode && pSetPassTag && pIsCsmActive && pShouldSkipShadowRtt) {
+    if (pSetSceneMode && pSetPassTag && pIsCsmActive && pShouldSkipShadowRtt &&
+        pMarkWorldGeoEnd && pMarkWorldEnd && pSubmitLight && pSubmitLootMarkers) {
         pSetSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
         pSetPassTag(static_cast<uint32_t>(bw::dx7_bridge::PassTag::LandscapeTerrain));
         EXPECT(pIsCsmActive() == 0u);
         EXPECT(pShouldSkipShadowRtt() == 0u);
+        pMarkWorldGeoEnd();
+        pMarkWorldEnd();
+        BwDx7DynamicLight testLight{};
+        testLight.type = bw::dx7_bridge::kDynamicLightTypePoint;
+        testLight.pos[0] = 10.0f;
+        testLight.radius = 8.0f;
+        testLight.color[0] = 1.0f;
+        testLight.intensity = 1.0f;
+        pSubmitLight(&testLight);
+        pSubmitLight(nullptr);
+        BwDx7LootMarker testMarker{{1.0f, 2.0f, 3.0f}, bw::dx7_bridge::kLootMarkerKindCrate};
+        pSubmitLootMarkers(&testMarker, 1u);
+        pSubmitLootMarkers(nullptr, 0u);
         pSetPassTag(static_cast<uint32_t>(bw::dx7_bridge::PassTag::Default));
         pSetSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Unknown));
     }
@@ -9663,6 +9739,324 @@ void TestS215Rgb24AndGenericBitmaskSurfaces() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestStage4AdaptiveFogMaxFpsAndBridge() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // 1. Pure ComputeAdaptiveFogDensity math tests.
+    {
+        const float base = 0.005f;
+        EXPECT(std::fabs(ComputeAdaptiveFogDensity(base, 150.0f, false) - base) < 1e-7f);
+        EXPECT(std::fabs(ComputeAdaptiveFogDensity(base, 0.0f, true) - base) < 1e-7f);
+        EXPECT(std::fabs(ComputeAdaptiveFogDensity(base, 45.0f, true) - base) < 1e-7f);
+        EXPECT(std::fabs(ComputeAdaptiveFogDensity(base, 95.0f, true) - base * 0.80f) < 1e-6f);
+        EXPECT(std::fabs(ComputeAdaptiveFogDensity(base, 145.0f, true) - base * 0.60f) < 1e-6f);
+        EXPECT(std::fabs(ComputeAdaptiveFogDensity(base, 250.0f, true) - base * 0.60f) < 1e-6f);
+        EXPECT(std::fabs(ComputeAdaptiveFogDensity(0.0f, 120.0f, true) - 0.0f) < 1e-7f);
+        EXPECT(std::fabs(ComputeAdaptiveFogDensity(-0.01f, 120.0f, true) - (-0.01f)) < 1e-7f);
+
+        const float nanVal = std::numeric_limits<float>::quiet_NaN();
+        EXPECT(std::isnan(ComputeAdaptiveFogDensity(nanVal, 120.0f, true)));
+        EXPECT(std::fabs(ComputeAdaptiveFogDensity(base, nanVal, true) - base) < 1e-7f);
+
+        // Strictly monotonically decreasing on [45, 145].
+        float prev = ComputeAdaptiveFogDensity(base, 45.0f, true);
+        for (float z = 55.0f; z <= 145.0f; z += 10.0f) {
+            const float cur = ComputeAdaptiveFogDensity(base, z, true);
+            EXPECT(cur < prev);
+            prev = cur;
+        }
+    }
+
+    // 2. Pure QPC MaxFPS FramePacerStep math tests.
+    {
+        const int64_t freq = 10'000'000; // 10 MHz QPC
+
+        // MaxFps = 0 -> complete no-op.
+        const FramePacerStep off = ComputeFramePacerStep(1'000'000, 900'000, freq, 0);
+        EXPECT(!off.shouldWait && off.nextTargetTick == 0 && off.sleepMs == 0u && off.remainingTicks == 0);
+
+        // Invalid frequency -> no-op.
+        const FramePacerStep badFreq = ComputeFramePacerStep(1'000'000, 900'000, 0, 60);
+        EXPECT(!badFreq.shouldWait && badFreq.nextTargetTick == 0);
+
+        // First paced frame anchors without waiting.
+        const FramePacerStep first = ComputeFramePacerStep(5'000'000, 0, freq, 60);
+        EXPECT(!first.shouldWait && first.nextTargetTick == 5'000'000 && first.sleepMs == 0u);
+
+        // Fast 60 FPS frame (2 ms elapsed out of 16.667 ms): coarse Sleep = 12 ms with 2 ms spin margin.
+        const int64_t frameTicks60 = (freq + 30) / 60; // 166,667 ticks
+        const FramePacerStep fast = ComputeFramePacerStep(5'000'000 + 20'000, 5'000'000, freq, 60, 2);
+        EXPECT(fast.shouldWait);
+        EXPECT(fast.nextTargetTick == 5'000'000 + frameTicks60);
+        EXPECT(fast.remainingTicks == frameTicks60 - 20'000);
+        EXPECT(fast.sleepMs == 12u);
+
+        // Within coarse margin (1.5 ms left): wait via yield/spin only (sleepMs == 0).
+        const FramePacerStep nearEnd = ComputeFramePacerStep(
+            5'000'000 + frameTicks60 - 15'000, 5'000'000, freq, 60, 2);
+        EXPECT(nearEnd.shouldWait);
+        EXPECT(nearEnd.sleepMs == 0u);
+        EXPECT(nearEnd.remainingTicks == 15'000);
+
+        // Slightly behind (0.5 frame late): no wait, keeps steady cadence.
+        const FramePacerStep slightLate = ComputeFramePacerStep(
+            5'000'000 + frameTicks60 + 50'000, 5'000'000, freq, 60, 2);
+        EXPECT(!slightLate.shouldWait);
+        EXPECT(slightLate.nextTargetTick == 5'000'000 + frameTicks60);
+
+        // Hitch / stall (> 1 frame late): drift clamps to nowTick to prevent burst catch-up.
+        const int64_t stalledNow = 5'000'000 + frameTicks60 * 5;
+        const FramePacerStep stalled = ComputeFramePacerStep(stalledNow, 5'000'000, freq, 60, 2);
+        EXPECT(!stalled.shouldWait);
+        EXPECT(stalled.nextTargetTick == stalledNow);
+
+        // High cap clamps cleanly to 500 FPS (2 ms = 20,000 ticks at 10 MHz).
+        const FramePacerStep clamped500 = ComputeFramePacerStep(1'000'000 + 5'000, 1'000'000, freq, 9999, 1);
+        EXPECT(clamped500.shouldWait);
+        EXPECT(clamped500.nextTargetTick == 1'000'000 + 20'000);
+    }
+
+    // 3. Stage 4 Bridge state: lights, loot markers, validation, caps, and frame reset.
+    {
+        ResetBridgeState();
+        EXPECT(!GetBridgeFrameMarkers().worldGeometryEndMarked);
+        EXPECT(!GetBridgeFrameMarkers().worldEndMarked);
+        EXPECT(CopyBridgeSubmittedLights().empty());
+        EXPECT(CopyBridgeSubmittedLootMarkers().empty());
+
+        MarkBridgeWorldGeometryEnd();
+        MarkBridgeWorldEnd();
+        const BridgeFrameMarkers m1 = GetBridgeFrameMarkers();
+        EXPECT(m1.worldGeometryEndMarked && m1.worldEndMarked);
+        EXPECT(m1.worldGeometryEndCount == 1u && m1.worldEndCount == 1u);
+
+        // Point + spot lights; invalid lights rejected; spot direction normalized.
+        BwDx7DynamicLight pt{};
+        pt.type = kDynamicLightTypePoint;
+        pt.sourceId = 1u;
+        pt.pos[0] = 10.0f; pt.pos[1] = 20.0f; pt.pos[2] = 5.0f;
+        pt.radius = 15.0f;
+        pt.color[0] = 1.0f; pt.color[1] = 0.8f; pt.color[2] = 0.4f;
+        pt.intensity = 1.2f;
+        SubmitBridgeLight(&pt);
+
+        BwDx7DynamicLight spot{};
+        spot.type = kDynamicLightTypeSpot;
+        spot.sourceId = 2u;
+        spot.pos[0] = 1.0f; spot.pos[1] = 2.0f; spot.pos[2] = 3.0f;
+        spot.radius = 25.0f;
+        spot.dir[0] = 0.0f; spot.dir[1] = 3.0f; spot.dir[2] = 4.0f; // len = 5 -> (0, 0.6, 0.8)
+        spot.coneCos = 2.0f; // clamped to 1.0
+        spot.color[0] = 1.0f; spot.color[1] = 1.0f; spot.color[2] = 0.9f;
+        spot.intensity = 0.9f;
+        SubmitBridgeLight(&spot);
+
+        BwDx7DynamicLight badLight = pt;
+        badLight.radius = 0.0f;
+        SubmitBridgeLight(&badLight);
+        badLight = pt;
+        badLight.type = 99u;
+        SubmitBridgeLight(&badLight);
+        SubmitBridgeLight(nullptr);
+
+        const auto lights = CopyBridgeSubmittedLights();
+        EXPECT(lights.size() == 2u);
+        if (lights.size() == 2u) {
+            EXPECT(lights[0].type == kDynamicLightTypePoint && lights[0].sourceId == 1u);
+            EXPECT(lights[1].type == kDynamicLightTypeSpot);
+            EXPECT(std::fabs(lights[1].dir[1] - 0.6f) < 1e-5f);
+            EXPECT(std::fabs(lights[1].dir[2] - 0.8f) < 1e-5f);
+            EXPECT(std::fabs(lights[1].coneCos - 1.0f) < 1e-5f);
+        }
+
+        // Loot markers replace list, filter bad kind/NaN, and clear on count==0.
+        BwDx7LootMarker rawMarkers[4] = {
+            {{1.0f, 2.0f, 3.0f}, kLootMarkerKindItem},
+            {{4.0f, 5.0f, 6.0f}, kLootMarkerKindCrate},
+            {{7.0f, 8.0f, 9.0f}, 99u}, // invalid kind -> filtered
+            {{std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f}, kLootMarkerKindItem}, // NaN -> filtered
+        };
+        SubmitBridgeLootMarkers(rawMarkers, 4u);
+        const auto markers = CopyBridgeSubmittedLootMarkers();
+        EXPECT(markers.size() == 2u);
+        if (markers.size() == 2u) {
+            EXPECT(markers[0].kind == kLootMarkerKindItem);
+            EXPECT(markers[1].kind == kLootMarkerKindCrate);
+        }
+
+        // BeginBridgeFrame clears per-frame lights, loot markers, and marked flags (preserving monotonic counts).
+        BeginBridgeFrame();
+        EXPECT(CopyBridgeSubmittedLights().empty());
+        EXPECT(CopyBridgeSubmittedLootMarkers().empty());
+        const BridgeFrameMarkers m2 = GetBridgeFrameMarkers();
+        EXPECT(!m2.worldGeometryEndMarked && !m2.worldEndMarked);
+        EXPECT(m2.worldGeometryEndCount == 1u && m2.worldEndCount == 1u);
+        ResetBridgeState();
+    }
+
+    // 4. Headless WARP end-to-end verification of Adaptive Fog (both Recorded Shadows=1 and Immediate Shadows=0)
+    //    plus non-mutation of FFP FOGDENSITY and WorldGeometryEnd/WorldEnd command index tracking.
+    {
+        const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+        const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+        ResetBridgeState();
+
+        IDirectDraw7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (!dd) return;
+        Dx7DirectDraw* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.overrideVSync = true;
+        opts.vsyncValue = false;
+        ddImpl->ConfigureD3D11Backend(opts);
+        D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+        EXPECT(backend != nullptr && backend->IsInitialized());
+
+        DDSURFACEDESC2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.dwWidth = 64u;
+        rtDesc.dwHeight = 64u;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+        IDirectDrawSurface7* rtSurfIface = nullptr;
+        EXPECT(dd->CreateSurface(&rtDesc, &rtSurfIface, nullptr) == kDD_OK);
+
+        DDSURFACEDESC2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.dwWidth = 64u;
+        zDesc.dwHeight = 64u;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+        IDirectDrawSurface7* zSurfIface = nullptr;
+        EXPECT(dd->CreateSurface(&zDesc, &zSurfIface, nullptr) == kDD_OK);
+        EXPECT(rtSurfIface->AddAttachedSurface(zSurfIface) == kDD_OK);
+
+        IDirect3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+        IDirect3DDevice7* devIface = nullptr;
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, rtSurfIface, &devIface) == kD3D_OK);
+        Dx7Direct3DDevice* dev = Dx7Direct3DDevice::FromInterface(devIface);
+        Dx7Surface* rtSurf = Dx7Surface::FromInterface(rtSurfIface);
+
+        if (dev && rtSurf && backend) {
+            struct PosDiffVert {
+                float x, y, z;
+                DWORD diffuse;
+            };
+            // Large black quad at world z = 0, camera at (0, 0, 150) looking toward -Z (distance = 150).
+            const PosDiffVert quad[6] = {
+                {-200.0f, -200.0f, 0.0f, 0xFF000000u},
+                {-200.0f,  200.0f, 0.0f, 0xFF000000u},
+                { 200.0f,  200.0f, 0.0f, 0xFF000000u},
+                {-200.0f, -200.0f, 0.0f, 0xFF000000u},
+                { 200.0f,  200.0f, 0.0f, 0xFF000000u},
+                { 200.0f, -200.0f, 0.0f, 0xFF000000u},
+            };
+
+            // View matrix with camera at (0, 0, 150) -> invView.m[3][2] == 150.0f.
+            D3DMATRIX identity = MakeIdentityD3DMatrix();
+            D3DMATRIX view = MakeIdentityD3DMatrix();
+            view.m[3][2] = -150.0f;
+
+            // Orthographic projection mapping x,y in [-100,100] and z in [-200,0] into clip space.
+            D3DMATRIX proj = MakeIdentityD3DMatrix();
+            proj.m[0][0] = 1.0f / 100.0f;
+            proj.m[1][1] = 1.0f / 100.0f;
+            proj.m[2][2] = -1.0f / 200.0f;
+            proj.m[3][2] = 0.0f;
+
+            const DWORD rawFogDensityBits = FloatToDwordBits(0.005f);
+
+            auto renderCenterChannel = [&](bool shadowsOn, bool adaptiveFogOn, SceneMode mode, bool emitBoundaries) -> uint8_t {
+                ShadowsConfig sc{};
+                sc.enabled = shadowsOn;
+                backend->SetShadowsConfigOverride(true, sc);
+
+                GraphicsConfig gc{};
+                gc.adaptiveFog = adaptiveFogOn;
+                backend->SetGraphicsConfigOverride(true, gc);
+
+                SetBridgeSceneMode(static_cast<uint32_t>(mode));
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &identity);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+                devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGVERTEXMODE, kD3DFOG_EXP2);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGTABLEMODE, kD3DFOG_NONE);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGCOLOR, 0xFFFFFFFFu);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGDENSITY, rawFogDensityBits);
+
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kD3DFVF_XYZ | kD3DFVF_DIFFUSE,
+                                               const_cast<PosDiffVert*>(quad), 6u, 0u) == kD3D_OK);
+                if (emitBoundaries) {
+                    MarkBridgeWorldGeometryEnd();
+                    EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kD3DFVF_XYZ | kD3DFVF_DIFFUSE,
+                                                   const_cast<PosDiffVert*>(quad), 6u, 0u) == kD3D_OK);
+                    MarkBridgeWorldEnd();
+                }
+                EXPECT(devIface->EndScene() == kD3D_OK);
+
+                // FFP FOGDENSITY must NEVER be mutated by adaptive fog!
+                DWORD storedBits = 0u;
+                EXPECT(devIface->GetRenderState(kD3DRENDERSTATE_FOGDENSITY, &storedBits) == kD3D_OK);
+                EXPECT(storedBits == rawFogDensityBits);
+
+                EXPECT(backend->ReadbackSurfaceMip0ToCpu(rtSurf));
+                DDSURFACEDESC2 lockDesc{};
+                lockDesc.dwSize = sizeof(lockDesc);
+                uint8_t pixelR = 0u;
+                if (rtSurfIface->Lock(nullptr, &lockDesc, kDDLOCK_WAIT | kDDLOCK_READONLY, nullptr) == kDD_OK) {
+                    const auto* row = static_cast<const uint8_t*>(lockDesc.lpSurface) + 32u * lockDesc.lPitch;
+                    pixelR = row[32u * 4u + 2u]; // X8R8G8B8 -> R at +2
+                    rtSurfIface->Unlock(nullptr);
+                }
+                return pixelR;
+            };
+
+            // Recorded path (Shadows=1) in Mission: AdaptiveFog=1 eases distant haze vs AdaptiveFog=0.
+            const uint8_t missionRecOff = renderCenterChannel(true, false, SceneMode::Mission, true);
+            EXPECT(dev->GetLastFlushedWorldGeometryEndCmdIndex() == 2u); // Clear(0) + Draw(1) -> idx 2
+            EXPECT(dev->GetLastFlushedWorldEndCmdIndex() == 3u);         // + Draw(2) -> idx 3
+            const uint8_t missionRecOn = renderCenterChannel(true, true, SceneMode::Mission, false);
+            EXPECT(missionRecOff >= 95u && missionRecOff <= 125u);
+            EXPECT(missionRecOn >= 35u && missionRecOn <= 60u);
+            EXPECT(missionRecOn + 40u < missionRecOff);
+
+            // Immediate path (Shadows=0) in Mission: identical adaptive fog easing!
+            const uint8_t missionImmOff = renderCenterChannel(false, false, SceneMode::Mission, false);
+            const uint8_t missionImmOn = renderCenterChannel(false, true, SceneMode::Mission, false);
+            EXPECT(missionImmOff >= 95u && missionImmOff <= 125u);
+            EXPECT(missionImmOn >= 35u && missionImmOn <= 60u);
+            EXPECT(missionImmOn + 40u < missionImmOff);
+
+            // Non-Mission (Bunker) must NOT apply Mission adaptive fog easing.
+            const uint8_t bunkerOn = renderCenterChannel(false, true, SceneMode::Bunker, false);
+            EXPECT(bunkerOn >= 95u && bunkerOn <= 125u);
+
+            backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+            backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+        }
+
+        if (devIface) devIface->Release();
+        if (d3d) d3d->Release();
+        if (zSurfIface) zSurfIface->Release();
+        if (rtSurfIface) rtSurfIface->Release();
+        dd->Release();
+        ResetBridgeState();
+        EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+        EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -9875,6 +10269,7 @@ int main() {
     TestS215ParticleDoubleUnlockAndCrossThreadVbContention();
     TestS215Rgb24AndGenericBitmaskSurfaces();
     TestWindowsSdkDx7AbiCrossCheck();
+    TestStage4AdaptiveFogMaxFpsAndBridge();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

@@ -612,9 +612,53 @@ inline constexpr SignatureSpec kVehMoveInitSeg{
     "83 EC 08 53 56 57 8B F1 E8 ?? AD F6 FF 33 DB 3B C3"
 };
 
+// Stage 4 Slice 1 (WorldGeometryEnd / WorldEnd render-pass boundaries & clean function detours)
+
+inline constexpr SignatureSpec kMissionWorldGeometryEnd{
+    "MISSION_WORLD_GEOMETRY_END",
+    ".text",
+    "FF 50 1C 8B F0 8A 47 3A 84 C0 75 11 85 F6 7C 7C 8B"
+};
+
+inline constexpr SignatureSpec kMissionWorldEnd{
+    "MISSION_WORLD_END",
+    ".text",
+    "8A 47 38 84 C0 74 0D 8B 8F 6C 02 00 00 8B 11 FF"
+};
+
+inline constexpr SignatureSpec kBunkerWorldGeometryEnd{
+    "BUNKER_WORLD_GEOMETRY_END",
+    ".text",
+    "FF 50 1C 8B F0 85 F6 7C 11 8B 8F F0 05 00 00 8B 11"
+};
+
+inline constexpr SignatureSpec kBunkerWorldEnd{
+    "BUNKER_WORLD_END",
+    ".text",
+    "8B 8F F0 05 00 00 8B 11 FF 52 14 8B F0 85 F6 7D"
+};
+
+inline constexpr SignatureSpec kLandscapeRenderPass2{
+    "LANDSCAPE_RENDER_PASS2",
+    ".text",
+    "A1 ?? ?? ?? ?? 56 8B F1 6A 01 8B 08 6A 1C 50 FF 51 50 A1 ?? ?? ?? ?? 6A 01 68 8F 00 00 00"
+};
+
+inline constexpr SignatureSpec kGuiRender{
+    "GUI_RENDER",
+    ".text",
+    "A1 ?? ?? ?? ?? 83 EC 10 8B 80 14 01 00 00 53 56 57 8B 40 08 8B F9 8B 48 1C"
+};
+
+inline constexpr SignatureSpec kMissionSelectorRender{
+    "MISSION_SELECTOR_RENDER",
+    ".text",
+    "56 8B F1 8B 8E B4 00 00 00 E8 ?? ?? ?? ?? 84 C0 74 0D 8B 8E B4 00 00 00 E8 ?? ?? ?? ?? 5E C3"
+};
+
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 88> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 95> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -703,6 +747,13 @@ inline constexpr std::array<SignatureSpec, 88> kAllSignatures{{
     kVehMoveAdvance,
     kVehMoveWait,
     kVehMoveInitSeg,
+    kMissionWorldGeometryEnd,
+    kMissionWorldEnd,
+    kBunkerWorldGeometryEnd,
+    kBunkerWorldEnd,
+    kLandscapeRenderPass2,
+    kGuiRender,
+    kMissionSelectorRender,
 }};
 
 } // namespace bw::sig

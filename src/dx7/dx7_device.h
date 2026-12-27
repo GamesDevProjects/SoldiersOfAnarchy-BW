@@ -1,16 +1,22 @@
 #pragma once
 
 #include "dx7/dx7_abi.h"
+#include "dx7/dx7_bridge.h"
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <vector>
 
 namespace bw::dx7 {
+
+// Pure camera-height-adaptive EXP2 fog density helper for Mission 3D world draws.
+// When enabled and rawDensity > 0, scales rawDensity by lerp(1.0f, 0.60f, smoothstep(45.0f, 145.0f, cameraZ)).
+float ComputeAdaptiveFogDensity(float rawDensity, float cameraZ, bool enabled) noexcept;
 
 class D3D11Backend;
 class Dx7DirectDraw;
@@ -40,6 +46,14 @@ public:
     uint64_t GetRecordedDrawCount() const noexcept { return recordedDrawCount_; }
     uint64_t GetMidSceneFlushCount() const noexcept { return midSceneFlushes_; }
     size_t GetRecordedArenaCapacity() const noexcept { return recordedArena_.capacity(); }
+
+    static constexpr uint32_t kInvalidRecordedCmdIndex = std::numeric_limits<uint32_t>::max();
+    uint32_t GetWorldGeometryEndCmdIndex() const noexcept { return worldGeometryEndCmdIndex_; }
+    uint32_t GetWorldEndCmdIndex() const noexcept { return worldEndCmdIndex_; }
+    uint32_t GetLastFlushedWorldGeometryEndCmdIndex() const noexcept { return lastFlushedWorldGeometryEndCmdIndex_; }
+    uint32_t GetLastFlushedWorldEndCmdIndex() const noexcept { return lastFlushedWorldEndCmdIndex_; }
+    bool WasWorldGeometryEndMarkedInScene() const noexcept { return worldGeometryEndSeenInScene_; }
+    bool WasWorldEndMarkedInScene() const noexcept { return worldEndSeenInScene_; }
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -138,6 +152,8 @@ private:
     );
     ~Dx7Direct3DDevice();
 
+    static void OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* userData) noexcept;
+
     bool CanProceedOnDeviceLocked(DWORD curTid) const noexcept;
     void WaitForDeviceTurnLocked(std::unique_lock<std::mutex>& lock, DWORD curTid);
 
@@ -160,7 +176,8 @@ private:
         uint32_t vertexCount,
         const uint16_t* indices,
         uint32_t indexCount,
-        const CsmTerrainConstants* csmCb
+        const CsmTerrainConstants* csmCb,
+        float fogDensityOverride = -1.0f
     );
 
     HRESULT SubmitRawDraw(
@@ -233,6 +250,14 @@ private:
     uint64_t recordedFrames_ = 0;
     uint64_t recordedDrawCount_ = 0;
     uint64_t midSceneFlushes_ = 0;
+
+    // Stage 4 render-pass boundary markers within recordedCommands_ (for S4-02 / S4-03).
+    uint32_t worldGeometryEndCmdIndex_ = kInvalidRecordedCmdIndex;
+    uint32_t worldEndCmdIndex_ = kInvalidRecordedCmdIndex;
+    uint32_t lastFlushedWorldGeometryEndCmdIndex_ = kInvalidRecordedCmdIndex;
+    uint32_t lastFlushedWorldEndCmdIndex_ = kInvalidRecordedCmdIndex;
+    bool worldGeometryEndSeenInScene_ = false;
+    bool worldEndSeenInScene_ = false;
 };
 
 } // namespace bw::dx7

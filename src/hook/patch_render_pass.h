@@ -16,11 +16,19 @@ struct Dx7BridgeDispatch {
     dx7_bridge::SetSceneModeFn setSceneMode = nullptr;
     dx7_bridge::SetPassTagFn setPassTag = nullptr;
     dx7_bridge::ShouldSkipStockShadowRttFn shouldSkipStockShadowRtt = nullptr;
+    dx7_bridge::MarkWorldGeometryEndFn markWorldGeometryEnd = nullptr;
+    dx7_bridge::MarkWorldEndFn markWorldEnd = nullptr;
+    dx7_bridge::SubmitLightFn submitLight = nullptr;
+    dx7_bridge::SubmitLootMarkersFn submitLootMarkers = nullptr;
 
     bool HasAnyExport() const noexcept {
         return setSceneMode != nullptr ||
                setPassTag != nullptr ||
-               shouldSkipStockShadowRtt != nullptr;
+               shouldSkipStockShadowRtt != nullptr ||
+               markWorldGeometryEnd != nullptr ||
+               markWorldEnd != nullptr ||
+               submitLight != nullptr ||
+               submitLootMarkers != nullptr;
     }
 };
 
@@ -45,7 +53,7 @@ public:
     // Refreshes cached exports if the active ddraw.dll HMODULE changed, then returns them.
     Dx7BridgeDispatch RefreshAndGet() noexcept;
 
-    // Resets cached module/dispatch pointers and tracked scene/pass state.
+    // Resets cached module/dispatch pointers and tracked scene/pass/boundary state.
     void Reset() noexcept;
 
     // Pushes a new scene mode (forwarding to ddraw.dll when available) and returns the previous mode.
@@ -59,8 +67,19 @@ public:
     // Queries ddraw.dll whether StockShadowRttGen should early-return S_OK.
     bool ShouldSkipStockShadowRtt() noexcept;
 
+    // Stage 4 render-pass boundaries (once-per-frame guards reset on Mission/Bunker entry).
+    void BeginWorldRenderFrame() noexcept;
+    bool NotifyWorldGeometryEndOnce() noexcept;
+    bool NotifyWorldEndOnce() noexcept;
+
+    // Stage 4 dynamic light & loot marker submission helpers.
+    void SubmitLight(const BwDx7DynamicLight* light) noexcept;
+    void SubmitLootMarkers(const BwDx7LootMarker* markers, uint32_t count) noexcept;
+
     dx7_bridge::SceneMode CurrentSceneMode() const noexcept;
     dx7_bridge::PassTag CurrentPassTag() const noexcept;
+    bool HasWorldGeometryEndFired() const noexcept;
+    bool HasWorldEndFired() const noexcept;
     uint32_t ResolveCountForTest() const noexcept;
 
 private:
@@ -72,10 +91,16 @@ private:
     std::atomic<dx7_bridge::SetSceneModeFn> fnSetSceneMode_{nullptr};
     std::atomic<dx7_bridge::SetPassTagFn> fnSetPassTag_{nullptr};
     std::atomic<dx7_bridge::ShouldSkipStockShadowRttFn> fnShouldSkipStockShadowRtt_{nullptr};
+    std::atomic<dx7_bridge::MarkWorldGeometryEndFn> fnMarkWorldGeometryEnd_{nullptr};
+    std::atomic<dx7_bridge::MarkWorldEndFn> fnMarkWorldEnd_{nullptr};
+    std::atomic<dx7_bridge::SubmitLightFn> fnSubmitLight_{nullptr};
+    std::atomic<dx7_bridge::SubmitLootMarkersFn> fnSubmitLootMarkers_{nullptr};
     std::atomic<uint32_t> resolveCount_{0u};
 
     std::atomic<uint32_t> currentSceneMode_{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};
     std::atomic<uint32_t> currentPassTag_{static_cast<uint32_t>(dx7_bridge::PassTag::Default)};
+    std::atomic<bool> worldGeometryEndFired_{false};
+    std::atomic<bool> worldEndFired_{false};
 };
 
 // RAII scope guards saving and restoring SceneMode / PassTag across hooked render calls.
@@ -113,10 +138,44 @@ private:
     dx7_bridge::PassTag previous_;
 };
 
+// Shared render-pass bridge client used by Stage 4 emitter/loot patches.
+RenderPassBridgeClient& GetRenderPassBridgeClient() noexcept;
+
 // Evaluates StockShadowRttGen detour behavior: early-returns S_OK when bridge requests skip,
 // otherwise scopes PassTag to Default while invoking orig(self) so internal 128x128 RTT
 // caster draws are never misclassified as LandscapeTerrain.
 HRESULT InvokeStockShadowRttGenWithBridge(
+    RenderPassBridgeClient& client,
+    void* self,
+    HRESULT(__thiscall* orig)(void*)
+) noexcept;
+
+// Clean testable detour invocation helpers for Stage 4 WorldGeometryEnd & WorldEnd boundaries.
+HRESULT InvokeMissionRenderWithBridge(
+    RenderPassBridgeClient& client,
+    void* self,
+    HRESULT(__thiscall* orig)(void*)
+) noexcept;
+
+HRESULT InvokeBunkerRenderWithBridge(
+    RenderPassBridgeClient& client,
+    void* self,
+    HRESULT(__thiscall* orig)(void*)
+) noexcept;
+
+HRESULT InvokeLandscapeRenderPass2WithBridge(
+    RenderPassBridgeClient& client,
+    void* self,
+    HRESULT(__thiscall* orig)(void*)
+) noexcept;
+
+HRESULT InvokeGuiRenderWithBridge(
+    RenderPassBridgeClient& client,
+    void* self,
+    HRESULT(__thiscall* orig)(void*)
+) noexcept;
+
+HRESULT InvokeMissionSelectorRenderWithBridge(
     RenderPassBridgeClient& client,
     void* self,
     HRESULT(__thiscall* orig)(void*)
