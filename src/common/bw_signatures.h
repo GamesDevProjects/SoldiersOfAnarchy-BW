@@ -80,6 +80,8 @@ inline constexpr SignatureSpec kIntroCheck{
     ".text",
     "6A 09 8B CE E8 ?? ?? ?? ?? 83 F8 01 0F 85 ?? ?? ?? ?? 6A 1C"
 };
+inline constexpr uintptr_t kIntroCheckCallOffset = 0x04;
+inline constexpr uintptr_t kIntroCheckReturnOffset = 0x09;
 
 inline constexpr SignatureSpec kArchiveOpen{
     "ARCHIVE_OPEN",

@@ -19,6 +19,7 @@ struct Config {
     DisplayMode displayMode = DisplayMode::Borderless;
     bool borderlessWindow = true;
     bool keepFocus = true;
+    bool fixRefusedFrames = true;
     bool widescreenHud = true;
     bool activePause = true;
     bool fixMissingSounds = true;

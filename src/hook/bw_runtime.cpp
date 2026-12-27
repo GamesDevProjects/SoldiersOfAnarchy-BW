@@ -1,7 +1,9 @@
 #include "hook/bw_runtime.h"
 
 #include "common/bw_logger.h"
+#include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
+#include "hook/patch_skip_intro.h"
 #include "hook/patch_window_focus.h"
 
 #include <MinHook.h>
@@ -68,6 +70,8 @@ void Runtime::Initialize() {
 
     InstallLiveLogPatch(g_config);
     InstallWindowFocusPatch(g_config);
+    InstallDdrawFramePatch(g_config);
+    InstallSkipIntroPatch(g_config);
 
     BW_LOG_INFO("MinHook ready; runtime patch modules active.");
 }
@@ -76,6 +80,8 @@ void Runtime::Shutdown() {
     if (!g_initialized.exchange(false)) {
         return;
     }
+    UninstallSkipIntroPatch();
+    UninstallDdrawFramePatch();
     UninstallWindowFocusPatch();
     UninstallLiveLogPatch();
     MH_DisableHook(MH_ALL_HOOKS);

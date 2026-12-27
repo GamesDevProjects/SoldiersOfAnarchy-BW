@@ -2,13 +2,16 @@
 #include "common/bw_config.h"
 #include "common/bw_signatures.h"
 #include "hook/bw_build_info.h"
+#include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
+#include "hook/patch_skip_intro.h"
 #include "hook/patch_window_focus.h"
 
 #include <windows.h>
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -90,6 +93,8 @@ void TestConfigParser() {
     EXPECT(defaults.displayMode == bw::DisplayMode::Borderless);
     EXPECT(defaults.borderlessWindow == true);
     EXPECT(defaults.keepFocus == true);
+    EXPECT(defaults.fixRefusedFrames == true);
+    EXPECT(defaults.skipIntro == true);
     EXPECT(defaults.logVerbose == false);
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Borderless)) == "borderless");
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Windowed)) == "windowed");
@@ -104,6 +109,7 @@ void TestConfigParser() {
         "[Display]\n"
         "BorderlessWindow = off\n"
         "KeepFocus = yes\n"
+        "FixRefusedFrames = 0\n"
         "WidescreenHud = 0\n"
         "[QoL]\n"
         "SkipIntro = false\n"
@@ -117,6 +123,7 @@ void TestConfigParser() {
     EXPECT(cfg.displayMode == bw::DisplayMode::Fullscreen);
     EXPECT(cfg.borderlessWindow == false);
     EXPECT(cfg.keepFocus == true);
+    EXPECT(cfg.fixRefusedFrames == false);
     EXPECT(cfg.widescreenHud == false);
     EXPECT(cfg.skipIntro == false);
     EXPECT(cfg.activePause == true);
@@ -162,17 +169,27 @@ void TestConfigParser() {
     const bw::Config liveDisabled = bw::ParseConfigText("[General]\nLiveLog = false\n");
     EXPECT(liveDisabled.liveLog == false);
 
-    // Verify LoadConfig writes DisplayMode=borderless and LiveLog=1 in default INI.
+    const bw::Config refusedOn = bw::ParseConfigText("[Display]\nFixRefusedFrames = true\n");
+    EXPECT(refusedOn.fixRefusedFrames == true);
+
+    const bw::Config refusedOff = bw::ParseConfigText("[Display]\nFixRefusedFrames = off\n");
+    EXPECT(refusedOff.fixRefusedFrames == false);
+
+    // Verify LoadConfig writes DisplayMode=borderless, FixRefusedFrames=1, SkipIntro=1, and LiveLog=1 in default INI.
     const auto dir = MakeUniqueTempDir(L"cfg");
     const auto iniPath = dir / L"soa_bw.ini";
     const bw::Config loaded = bw::LoadConfig(iniPath.wstring());
     EXPECT(loaded.liveLog == true);
     EXPECT(loaded.displayMode == bw::DisplayMode::Borderless);
     EXPECT(loaded.keepFocus == true);
+    EXPECT(loaded.fixRefusedFrames == true);
+    EXPECT(loaded.skipIntro == true);
     const std::string written = ReadTextFile(iniPath);
     EXPECT(written.find("LiveLog=1") != std::string::npos);
     EXPECT(written.find("DisplayMode=borderless") != std::string::npos);
     EXPECT(written.find("KeepFocus=1") != std::string::npos);
+    EXPECT(written.find("FixRefusedFrames=1") != std::string::npos);
+    EXPECT(written.find("SkipIntro=1") != std::string::npos);
     EXPECT(written.find("\xE2\x80\x94") == std::string::npos); // zero em dashes
 
     std::error_code ec;
@@ -327,6 +344,175 @@ void TestWindowFocusLogic() {
     stockCfg.displayMode = bw::DisplayMode::Fullscreen;
     stockCfg.keepFocus = false;
     EXPECT(!bw::InstallWindowFocusPatch(stockCfg));
+}
+
+void TestDdrawFrameLogic() {
+    // 1. HRESULT classification: only transient refusals are excused.
+    EXPECT(bw::IsTransientRefusedFrameError(bw::kDdErrWasStillDrawing));
+    EXPECT(bw::IsTransientRefusedFrameError(bw::kDdErrNoDriverSupport));
+    EXPECT(!bw::IsTransientRefusedFrameError(0)); // S_OK
+    EXPECT(!bw::IsTransientRefusedFrameError(1)); // S_FALSE
+    EXPECT(!bw::IsTransientRefusedFrameError(bw::kDdErrSurfaceLost));
+    EXPECT(!bw::IsTransientRefusedFrameError(bw::kDdErrSurfaceBusy));
+    EXPECT(!bw::IsTransientRefusedFrameError(static_cast<int32_t>(E_FAIL)));
+    EXPECT(!bw::IsTransientRefusedFrameError(static_cast<int32_t>(0x88760000u)));
+
+    // 2. Default cap sanity check.
+    bw::RefusedFrameTracker defaultTracker{};
+    EXPECT(defaultTracker.MaxConsecutive() == bw::kDefaultMaxConsecutiveRefusedFrames);
+    EXPECT(defaultTracker.MaxConsecutive() == 600u);
+
+    // 3. Suppression up to cap, preserving DDERR_SURFACELOST, and resetting on S_OK.
+    bw::RefusedFrameTracker tracker(3);
+
+    // S_OK passes through untouched.
+    {
+        const auto d = tracker.Evaluate(0);
+        EXPECT(d.resultHr == 0);
+        EXPECT(!d.suppressed);
+        EXPECT(!d.logFirstSuppressed);
+        EXPECT(!d.logCapExceeded);
+        EXPECT(d.consecutiveCount == 0);
+    }
+
+    // DDERR_SURFACELOST passes through untouched for native recovery.
+    {
+        const auto d = tracker.Evaluate(bw::kDdErrSurfaceLost);
+        EXPECT(d.resultHr == bw::kDdErrSurfaceLost);
+        EXPECT(!d.suppressed);
+        EXPECT(!d.logFirstSuppressed);
+        EXPECT(!d.logCapExceeded);
+        EXPECT(d.consecutiveCount == 0);
+    }
+
+    // First transient error: suppressed to S_OK, flags logFirstSuppressed.
+    {
+        const auto d = tracker.Evaluate(bw::kDdErrWasStillDrawing);
+        EXPECT(d.resultHr == 0);
+        EXPECT(d.suppressed);
+        EXPECT(d.logFirstSuppressed);
+        EXPECT(!d.logCapExceeded);
+        EXPECT(d.consecutiveCount == 1);
+    }
+
+    // DDERR_SURFACELOST mid-streak: passes through untouched, neither increments nor resets counter.
+    {
+        const auto d = tracker.Evaluate(bw::kDdErrSurfaceLost);
+        EXPECT(d.resultHr == bw::kDdErrSurfaceLost);
+        EXPECT(!d.suppressed);
+        EXPECT(!d.logFirstSuppressed);
+        EXPECT(!d.logCapExceeded);
+        EXPECT(d.consecutiveCount == 1);
+        EXPECT(tracker.ConsecutiveCount() == 1);
+    }
+
+    // Second & third transient errors (mixed): suppressed without re-logging first.
+    {
+        const auto d2 = tracker.Evaluate(bw::kDdErrNoDriverSupport);
+        EXPECT(d2.resultHr == 0);
+        EXPECT(d2.suppressed);
+        EXPECT(!d2.logFirstSuppressed);
+        EXPECT(!d2.logCapExceeded);
+        EXPECT(d2.consecutiveCount == 2);
+
+        const auto d3 = tracker.Evaluate(bw::kDdErrWasStillDrawing);
+        EXPECT(d3.resultHr == 0);
+        EXPECT(d3.suppressed);
+        EXPECT(!d3.logFirstSuppressed);
+        EXPECT(!d3.logCapExceeded);
+        EXPECT(d3.consecutiveCount == 3);
+        EXPECT(tracker.TotalSuppressed() == 3);
+    }
+
+    // Fourth consecutive transient error: cap exceeded, propagates original HRESULT and logs once.
+    {
+        const auto d4 = tracker.Evaluate(bw::kDdErrNoDriverSupport);
+        EXPECT(d4.resultHr == bw::kDdErrNoDriverSupport);
+        EXPECT(!d4.suppressed);
+        EXPECT(!d4.logFirstSuppressed);
+        EXPECT(d4.logCapExceeded);
+        EXPECT(d4.consecutiveCount == 4);
+
+        const auto d5 = tracker.Evaluate(bw::kDdErrWasStillDrawing);
+        EXPECT(d5.resultHr == bw::kDdErrWasStillDrawing);
+        EXPECT(!d5.suppressed);
+        EXPECT(!d5.logFirstSuppressed);
+        EXPECT(!d5.logCapExceeded);
+        EXPECT(d5.consecutiveCount == 5);
+        EXPECT(tracker.TotalSuppressed() == 3);
+    }
+
+    // Successful RenderFrame result resets consecutive counter and allows suppression again.
+    {
+        const auto ok = tracker.Evaluate(0);
+        EXPECT(ok.resultHr == 0);
+        EXPECT(!ok.suppressed);
+        EXPECT(ok.consecutiveCount == 0);
+        EXPECT(tracker.ConsecutiveCount() == 0);
+
+        const auto next = tracker.Evaluate(bw::kDdErrNoDriverSupport);
+        EXPECT(next.resultHr == 0);
+        EXPECT(next.suppressed);
+        EXPECT(!next.logFirstSuppressed); // already logged once
+        EXPECT(!next.logCapExceeded);
+        EXPECT(next.consecutiveCount == 1);
+        EXPECT(tracker.TotalSuppressed() == 4);
+    }
+
+    // Reset() clears all state including first-suppressed flag.
+    tracker.Reset();
+    EXPECT(tracker.ConsecutiveCount() == 0);
+    EXPECT(tracker.TotalSuppressed() == 0);
+    {
+        const auto d = tracker.Evaluate(bw::kDdErrWasStillDrawing);
+        EXPECT(d.resultHr == 0);
+        EXPECT(d.suppressed);
+        EXPECT(d.logFirstSuppressed);
+    }
+
+    // Zero-cap tracker immediately propagates the first transient error.
+    bw::RefusedFrameTracker zeroCap(0);
+    {
+        const auto d = zeroCap.Evaluate(bw::kDdErrWasStillDrawing);
+        EXPECT(d.resultHr == bw::kDdErrWasStillDrawing);
+        EXPECT(!d.suppressed);
+        EXPECT(d.logCapExceeded);
+    }
+
+    // Config toggle: FixRefusedFrames=0 installs nothing.
+    bw::Config disabledCfg{};
+    disabledCfg.fixRefusedFrames = false;
+    EXPECT(!bw::InstallDdrawFramePatch(disabledCfg));
+}
+
+void TestSkipIntroLogic() {
+    constexpr uintptr_t kExpectedIntroRet = 0x006D1D39u;
+
+    // Exact match: SkipIntro=1, optionId==9, and returnAddress == INTRO_CHECK + 0x09.
+    EXPECT(bw::ShouldSkipIntroOption(true, bw::kOptionIdIntro, kExpectedIntroRet, kExpectedIntroRet));
+
+    // Disabled config toggle must never override.
+    EXPECT(!bw::ShouldSkipIntroOption(false, bw::kOptionIdIntro, kExpectedIntroRet, kExpectedIntroRet));
+
+    // Wrong option IDs must never override.
+    EXPECT(!bw::ShouldSkipIntroOption(true, 0, kExpectedIntroRet, kExpectedIntroRet));
+    EXPECT(!bw::ShouldSkipIntroOption(true, 8, kExpectedIntroRet, kExpectedIntroRet));
+    EXPECT(!bw::ShouldSkipIntroOption(true, 10, kExpectedIntroRet, kExpectedIntroRet));
+    EXPECT(!bw::ShouldSkipIntroOption(true, -1, kExpectedIntroRet, kExpectedIntroRet));
+
+    // Wrong return addresses (other call sites or other Bink cutscenes) must never override.
+    EXPECT(!bw::ShouldSkipIntroOption(true, bw::kOptionIdIntro, kExpectedIntroRet + 4, kExpectedIntroRet));
+    EXPECT(!bw::ShouldSkipIntroOption(true, bw::kOptionIdIntro, kExpectedIntroRet - 1, kExpectedIntroRet));
+    EXPECT(!bw::ShouldSkipIntroOption(true, bw::kOptionIdIntro, 0, kExpectedIntroRet));
+
+    // Unresolved expected return address must never override.
+    EXPECT(!bw::ShouldSkipIntroOption(true, bw::kOptionIdIntro, 0, 0));
+    EXPECT(!bw::ShouldSkipIntroOption(true, bw::kOptionIdIntro, kExpectedIntroRet, 0));
+
+    // Config toggle: SkipIntro=0 installs nothing.
+    bw::Config disabledCfg{};
+    disabledCfg.skipIntro = false;
+    EXPECT(!bw::InstallSkipIntroPatch(disabledCfg));
 }
 
 void TestBuildClassifier() {
@@ -579,6 +765,33 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         bw::sig::kWmActivateAppStyleReturnOffset
     );
 
+    // Verify RenderFrame, OptionGetter, and IntroCheck signatures and that INTRO_CHECK+0x04
+    // is a rel32 E8 CALL directly targeting OPTION_GETTER (returning to INTRO_CHECK+0x09).
+    const auto renderFrameVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kRenderFrame.pattern);
+    const auto optionGetterVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kOptionGetter.pattern);
+    const auto introCheckVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kIntroCheck.pattern);
+    EXPECT(renderFrameVa.has_value());
+    EXPECT(optionGetterVa.has_value());
+    EXPECT(introCheckVa.has_value());
+    EXPECT(bw::sig::kIntroCheckReturnOffset == bw::sig::kIntroCheckCallOffset + 5);
+    if (optionGetterVa && introCheckVa) {
+        const uint64_t secBaseVa =
+            static_cast<uint64_t>(textSec->imageBase) + static_cast<uint64_t>(textSec->virtualAddress);
+        EXPECT(*introCheckVa >= secBaseVa);
+        const size_t callIdx = static_cast<size_t>((*introCheckVa - secBaseVa) + bw::sig::kIntroCheckCallOffset);
+        EXPECT(callIdx + 5 <= textSec->bytes.size());
+        if (callIdx + 5 <= textSec->bytes.size()) {
+            EXPECT(textSec->bytes[callIdx] == 0xE8);
+            int32_t rel32 = 0;
+            std::memcpy(&rel32, textSec->bytes.data() + callIdx + 1, sizeof(rel32));
+            const uint32_t nextVa =
+                *introCheckVa + static_cast<uint32_t>(bw::sig::kIntroCheckReturnOffset);
+            const uint32_t decodedTarget =
+                static_cast<uint32_t>(static_cast<int64_t>(nextVa) + static_cast<int64_t>(rel32));
+            EXPECT(decodedTarget == *optionGetterVa);
+        }
+    }
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -602,6 +815,8 @@ int main() {
     TestAoBScanner();
     TestConfigParser();
     TestWindowFocusLogic();
+    TestDdrawFrameLogic();
+    TestSkipIntroLogic();
     TestBuildClassifier();
     TestLiveLogHelpersAndHook();
     TestOfflinePeAoBVerification();

@@ -50,6 +50,7 @@ constexpr const char* kDefaultIni =
     "DisplayMode=borderless\n"
     "BorderlessWindow=1\n"
     "KeepFocus=1\n"
+    "FixRefusedFrames=1\n"
     "WidescreenHud=1\n"
     "\n"
     "[QoL]\n"
@@ -110,6 +111,8 @@ Config ParseConfigText(const std::string& text) {
                 hasBorderlessWindow = true;
             } else if (key == "keepfocus") {
                 cfg.keepFocus = ParseBool(val, cfg.keepFocus);
+            } else if (key == "fixrefusedframes") {
+                cfg.fixRefusedFrames = ParseBool(val, cfg.fixRefusedFrames);
             } else if (key == "widescreenhud") {
                 cfg.widescreenHud = ParseBool(val, cfg.widescreenHud);
             }
