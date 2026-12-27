@@ -6,6 +6,7 @@
 #include "hook/bw_build_info.h"
 #include "hook/bw_design_space.h"
 #include "hook/bw_game_state.h"
+#include "hook/bw_movescript_coop.h"
 #include "hook/bw_runtime.h"
 #include "hook/bw_smart_astar.h"
 #include "hook/patch_active_pause.h"
@@ -6070,6 +6071,467 @@ void TestSmartAStarRouterIntegration() {
     s_world = nullptr;
 }
 
+void TestMoveScriptCoopCore() {
+    // 1. Policy configuration & clamping from PathfindingConfig.
+    {
+        bw::PathfindingConfig lowCfg{};
+        lowCfg.vehicleWaitTimeoutMs = 100;
+        lowCfg.deadlockStagger = false;
+        lowCfg.antiOscillation = false;
+        const bw::VehicleCoopPolicy lowPolicy = bw::VehicleCoopPolicy::FromConfig(lowCfg);
+        EXPECT(lowPolicy.vehicleWaitTimeoutMs == bw::kVehicleWaitTimeoutMinMs);
+        EXPECT(!lowPolicy.deadlockStagger);
+        EXPECT(!lowPolicy.antiOscillation);
+
+        bw::PathfindingConfig highCfg{};
+        highCfg.vehicleWaitTimeoutMs = 25000;
+        highCfg.deadlockStagger = true;
+        highCfg.antiOscillation = true;
+        const bw::VehicleCoopPolicy highPolicy = bw::VehicleCoopPolicy::FromConfig(highCfg);
+        EXPECT(highPolicy.vehicleWaitTimeoutMs == bw::kVehicleWaitTimeoutMaxMs);
+        EXPECT(highPolicy.deadlockStagger);
+        EXPECT(highPolicy.antiOscillation);
+
+        bw::VehicleCoopTracker tracker(lowCfg);
+        EXPECT(tracker.Policy().vehicleWaitTimeoutMs == bw::kVehicleWaitTimeoutMinMs);
+        tracker.Configure(highCfg);
+        EXPECT(tracker.Policy().vehicleWaitTimeoutMs == bw::kVehicleWaitTimeoutMaxMs);
+        EXPECT(tracker.Policy().deadlockStagger);
+        EXPECT(tracker.Policy().antiOscillation);
+    }
+
+    // 2. Vehicle asymmetric priority tie-breaking (tick-order and eval-order independent):
+    //    Two opposing vehicles (id=10, id=20, dist=4.0):
+    //    - id=10 (lower priority): effectiveTimeout=1400ms, pollInterval=250ms
+    //    - id=20 (higher priority): effectiveTimeout=2800ms, pollInterval=500ms
+    {
+        auto runHeadOnScenario = [](bool reverseOrder) {
+            bw::VehicleCoopTracker tracker;
+            constexpr uintptr_t kScriptA = 0x10010000u;
+            constexpr uintptr_t kScriptB = 0x10020000u;
+            constexpr uint32_t kUnitA = 10u;
+            constexpr uint32_t kUnitB = 20u;
+
+            if (!reverseOrder) {
+                EXPECT(!tracker.OnTick(kScriptA, kUnitA, 10.0f, 10.0f, false, 20, true, false, false, false));
+                EXPECT(!tracker.OnTick(kScriptB, kUnitB, 14.0f, 10.0f, false, 20, true, false, false, false));
+            } else {
+                EXPECT(!tracker.OnTick(kScriptB, kUnitB, 14.0f, 10.0f, false, 20, true, false, false, false));
+                EXPECT(!tracker.OnTick(kScriptA, kUnitA, 10.0f, 10.0f, false, 20, true, false, false, false));
+            }
+
+            int32_t timerA = 1;
+            int32_t timerB = 1;
+            std::vector<int32_t> probesA;
+            std::vector<int32_t> probesB;
+            int32_t timeoutAtA = -1;
+            int32_t timeoutAtB = -1;
+
+            for (int step = 0; step < 200 && (timeoutAtA < 0 || timeoutAtB < 0); ++step) {
+                auto stepA = [&]() {
+                    if (timeoutAtA >= 0) {
+                        return;
+                    }
+                    EXPECT(!tracker.OnTick(kScriptA, kUnitA, 10.0f, 10.0f, false, 20, true, true, false, false));
+                    const auto dec = tracker.EvaluateWaitStep(kScriptA, kUnitA, timerA, 20, 2000, true, 0u);
+                    EXPECT(dec.effectiveTimeoutMs == 1400);
+                    EXPECT(dec.pollIntervalMs == 250);
+                    EXPECT(dec.newWaitTimerMs == timerA + 20);
+                    timerA = dec.newWaitTimerMs;
+                    if (dec.action == bw::WaitStepAction::ProbeNow) {
+                        probesA.push_back(timerA);
+                    } else if (dec.action == bw::WaitStepAction::TriggerTimeout) {
+                        timeoutAtA = timerA;
+                    }
+                };
+                auto stepB = [&]() {
+                    if (timeoutAtB >= 0) {
+                        return;
+                    }
+                    EXPECT(!tracker.OnTick(kScriptB, kUnitB, 14.0f, 10.0f, false, 20, true, true, false, false));
+                    const auto dec = tracker.EvaluateWaitStep(kScriptB, kUnitB, timerB, 20, 2000, true, 0u);
+                    EXPECT(dec.effectiveTimeoutMs == 2800);
+                    EXPECT(dec.pollIntervalMs == 500);
+                    EXPECT(dec.newWaitTimerMs == timerB + 20);
+                    timerB = dec.newWaitTimerMs;
+                    if (dec.action == bw::WaitStepAction::ProbeNow) {
+                        probesB.push_back(timerB);
+                    } else if (dec.action == bw::WaitStepAction::TriggerTimeout) {
+                        timeoutAtB = timerB;
+                    }
+                };
+
+                if (!reverseOrder) {
+                    stepA();
+                    stepB();
+                } else {
+                    stepB();
+                    stepA();
+                }
+            }
+
+            EXPECT(timeoutAtA == 1401);
+            EXPECT(timeoutAtB == 2801);
+            // A probes roughly every 250ms before 1400ms (at 261, 521, 781, 1041, 1301 -> 5 probes).
+            EXPECT(probesA.size() == 5u);
+            if (probesA.size() == 5u) {
+                EXPECT(probesA[0] == 261);
+                EXPECT(probesA[1] == 521);
+                EXPECT(probesA[4] == 1301);
+            }
+            // B probes roughly every 500ms before 2800ms (at 501, 1001, 1501, 2001, 2501 -> 5 probes).
+            EXPECT(probesB.size() == 5u);
+            if (probesB.size() == 5u) {
+                EXPECT(probesB[0] == 501);
+                EXPECT(probesB[1] == 1001);
+                EXPECT(probesB[4] == 2501);
+            }
+        };
+
+        runHeadOnScenario(false);
+        runHeadOnScenario(true);
+    }
+
+    // 3. Explicit optionalBlockerUnitId, solo blocker, radius boundary, stale peer, DeadlockStagger=0,
+    //    fresh wait episode reset, and recycled scriptKey with new unitId.
+    {
+        bw::VehicleCoopTracker tracker;
+        constexpr uintptr_t kScriptA = 0x20010000u;
+        constexpr uintptr_t kScriptFar = 0x20020000u;
+        constexpr uintptr_t kScriptEdge = 0x20030000u;
+
+        // Solo vehicle with no competing peers uses uniform base timeout (2000ms) and 350ms poll.
+        tracker.OnTick(kScriptA, 50u, 0.0f, 0.0f, false, 20, true, false, false, false);
+        const auto soloDec = tracker.EvaluateWaitStep(kScriptA, 50u, 1, 20, 2000, true, 0u);
+        EXPECT(soloDec.effectiveTimeoutMs == 2000);
+        EXPECT(soloDec.pollIntervalMs == 350);
+        EXPECT(soloDec.action == bw::WaitStepAction::SkipProbe);
+
+        // Explicit optionalBlockerUnitId overrides peer lookup even when solo.
+        const auto explicitLow = tracker.EvaluateWaitStep(kScriptA, 50u, 1, 20, 2000, true, 99u);
+        EXPECT(explicitLow.effectiveTimeoutMs == 1400);
+        EXPECT(explicitLow.pollIntervalMs == 250);
+
+        const auto explicitHigh = tracker.EvaluateWaitStep(kScriptA, 50u, 1, 20, 2000, true, 12u);
+        EXPECT(explicitHigh.effectiveTimeoutMs == 2800);
+        EXPECT(explicitHigh.pollIntervalMs == 500);
+
+        // Peer outside corridor radius (> 10.0f) is ignored -> solo behavior.
+        tracker.OnTick(kScriptFar, 99u, 10.1f, 0.0f, false, 20, true, false, false, false);
+        const auto farDec = tracker.EvaluateWaitStep(kScriptA, 50u, 1, 20, 2000, true, 0u);
+        EXPECT(farDec.effectiveTimeoutMs == 2000);
+        EXPECT(farDec.pollIntervalMs == 350);
+
+        // Peer at exact corridor radius boundary (dist == 10.0f) IS detected as competing peer.
+        tracker.OnTick(kScriptEdge, 99u, 10.0f, 0.0f, false, 20, true, false, false, false);
+        const auto edgeDec = tracker.EvaluateWaitStep(kScriptA, 50u, 1, 20, 2000, true, 0u);
+        EXPECT(edgeDec.effectiveTimeoutMs == 1400);
+        EXPECT(edgeDec.pollIntervalMs == 250);
+
+        // DeadlockStagger=0 disables asymmetric priority even with a nearby peer or explicit blocker.
+        const auto noStagger1 = tracker.EvaluateWaitStep(kScriptA, 50u, 1, 20, 2000, false, 0u);
+        EXPECT(noStagger1.effectiveTimeoutMs == 2000);
+        EXPECT(noStagger1.pollIntervalMs == 350);
+
+        const auto noStagger2 = tracker.EvaluateWaitStep(kScriptA, 50u, 1, 20, 2000, false, 99u);
+        EXPECT(noStagger2.effectiveTimeoutMs == 2000);
+        EXPECT(noStagger2.pollIntervalMs == 350);
+
+        // Convenience overload honors configured policy (DeadlockStagger=0 + custom base timeout).
+        bw::PathfindingConfig customCfg{};
+        customCfg.vehicleWaitTimeoutMs = 3000;
+        customCfg.deadlockStagger = false;
+        tracker.Configure(customCfg);
+        const auto policyDec = tracker.EvaluateWaitStep(kScriptA, 50u, 1, 20, 99u);
+        EXPECT(policyDec.effectiveTimeoutMs == 3000);
+        EXPECT(policyDec.pollIntervalMs == 350);
+
+        // Wait-episode reset when currentWaitTimerMs drops below lastWaitTimerMs.
+        const auto midWait = tracker.EvaluateWaitStep(kScriptA, 50u, 340, 20, 2000, false, 0u);
+        EXPECT(midWait.action == bw::WaitStepAction::ProbeNow); // 360 >= 350, nextProbeAtMs -> 710
+        const auto skipAfterProbe = tracker.EvaluateWaitStep(kScriptA, 50u, 360, 20, 2000, false, 0u);
+        EXPECT(skipAfterProbe.action == bw::WaitStepAction::SkipProbe); // 380 < 710
+        const auto restartedWait = tracker.EvaluateWaitStep(kScriptA, 50u, 100, 20, 2000, false, 0u);
+        EXPECT(restartedWait.action == bw::WaitStepAction::SkipProbe); // fresh episode: 120 < 350
+        const auto restartedProbe = tracker.EvaluateWaitStep(kScriptA, 50u, 340, 20, 2000, false, 0u);
+        EXPECT(restartedProbe.action == bw::WaitStepAction::ProbeNow); // 360 >= 350 again
+
+        // Peer untouched for > 2000ms is ignored for corridor priority.
+        for (int i = 0; i < 25; ++i) {
+            tracker.OnTick(kScriptA, 50u, 0.0f, 0.0f, false, 100, true, false, false, false);
+        }
+        const auto stalePeerDec = tracker.EvaluateWaitStep(kScriptA, 50u, 1, 20, 2000, true, 0u);
+        EXPECT(stalePeerDec.effectiveTimeoutMs == 2000);
+        EXPECT(stalePeerDec.pollIntervalMs == 350);
+
+        // Recycled scriptKey with new unitId resets wait & anti-oscillation state cleanly.
+        bw::PathfindingConfig antiCfg{};
+        antiCfg.antiOscillation = true;
+        tracker.Configure(antiCfg);
+        // Accumulate 2800ms of zero movement on unitId=50.
+        tracker.OnTick(kScriptA, 50u, 5.0f, 5.0f, false, 100, true, false, false, false);
+        for (int i = 0; i < 28; ++i) {
+            EXPECT(!tracker.OnTick(kScriptA, 50u, 5.0f, 5.0f, false, 100, true, false, false, false));
+        }
+        // Now heap address kScriptA is recycled for unitId=777: must NOT trigger on next 300ms!
+        EXPECT(!tracker.OnTick(kScriptA, 777u, 5.0f, 5.0f, false, 100, true, false, false, false));
+        EXPECT(!tracker.OnTick(kScriptA, 777u, 5.0f, 5.0f, false, 300, true, false, false, false));
+    }
+
+    // 4. Stale-entry eviction (> 15000ms) & multi-vehicle virtual clock stability.
+    {
+        bw::VehicleCoopTracker tracker;
+        // 20 active vehicles ticking 20ms together for 50 frames (1000ms) must NOT drift or evict.
+        for (int frame = 0; frame < 50; ++frame) {
+            for (uint32_t v = 1; v <= 20; ++v) {
+                const uintptr_t key = static_cast<uintptr_t>(0x30000000u + v * 0x100u);
+                tracker.OnTick(key, v, static_cast<float>(v) * 20.0f, 0.0f, false, 20, false, false, false, false);
+            }
+        }
+        EXPECT(tracker.TrackedCount() == 20u);
+        EXPECT(tracker.VirtualClockMs() == 980u); // 49 steps of 20ms after frame 0 registration
+
+        // Stop ticking vehicles 2..20 while vehicle 1 keeps ticking past 15000ms.
+        const uintptr_t kKeeper = 0x30000100u;
+        for (int i = 0; i < 160; ++i) {
+            tracker.OnTick(kKeeper, 1u, 20.0f, 0.0f, false, 100, false, false, false, false);
+        }
+        EXPECT(tracker.TrackedCount() == 1u);
+    }
+
+    // 5. Anti-oscillation & wedged-corner stuck detector:
+    //    - Normal moving vehicle (>= 0.5 units / 3s) never triggers.
+    //    - Wedged vehicle triggers with escalating backoff (3000 -> 5000 -> 8000 -> 8000).
+    //    - Real progress (>= 1.0 units, both smooth and single-step) resets backoff back to 3000ms.
+    //    - Rapid gear flips (>= 3 in < 3000ms with < 0.5 progress) via OnSegmentTransition and OnTick.
+    //    - Suppression during pendingPath / waiting / finished / !activelyMoving / antiOscillation=false.
+    {
+        bw::VehicleCoopTracker tracker;
+        constexpr uintptr_t kVehNormal = 0x40010000u;
+
+        // Normal moving vehicle advancing 0.05 units per 100ms (1.5 units / 3s) over 12s never triggers.
+        float x = 0.0f;
+        for (int i = 0; i < 120; ++i) {
+            x += 0.05f;
+            EXPECT(!tracker.OnTick(kVehNormal, 100u, x, 0.0f, false, 100, true, false, false, false));
+        }
+
+        // Wedged vehicle (< 0.5 units over 3000ms): triggers at 3000, +3000 (6000), +5000 (11000), +8000 (19000).
+        constexpr uintptr_t kVehWedged = 0x40020000u;
+        EXPECT(!tracker.OnTick(kVehWedged, 101u, 50.0f, 50.0f, false, 100, true, false, false, false));
+
+        std::vector<int32_t> triggerTimes;
+        int32_t elapsed = 0;
+        for (int i = 0; i < 200; ++i) {
+            elapsed += 100;
+            // Small jitter <= 0.2 units (well below 0.5 progress threshold).
+            const float jitter = (i % 2 == 0) ? 0.1f : -0.1f;
+            if (tracker.OnTick(kVehWedged, 101u, 50.0f + jitter, 50.0f, false, 100, true, false, false, false)) {
+                triggerTimes.push_back(elapsed);
+            }
+        }
+        EXPECT(triggerTimes.size() == 4u);
+        if (triggerTimes.size() == 4u) {
+            EXPECT(triggerTimes[0] == 3000);
+            EXPECT(triggerTimes[1] == 6000);  // +3000ms backoff tier 1
+            EXPECT(triggerTimes[2] == 11000); // +5000ms backoff tier 2
+            EXPECT(triggerTimes[3] == 19000); // +8000ms backoff tier 3
+        }
+
+        // Smooth real progress (>= 1.0 units across 4 x 0.26-unit increments) resets escalated
+        // 8000ms backoff back to 3000ms; step 3 lands cleanly on an anchor advance (windowElapsed=0).
+        float moveX = 49.9f;
+        for (int i = 0; i < 4; ++i) {
+            moveX += 0.26f; // +0.26, +0.52 (anchor), +0.78, +1.04 (anchor + backoff reset)
+            EXPECT(!tracker.OnTick(kVehWedged, 101u, moveX, 50.0f, false, 100, true, false, false, false));
+        }
+        // Now wedge again: first trigger at +3000ms, second trigger MUST be at +3000ms (reset backoff, not 8000ms!).
+        int32_t postResetFirst = -1;
+        int32_t postResetSecond = -1;
+        int32_t postElapsed = 0;
+        for (int i = 0; i < 70; ++i) {
+            postElapsed += 100;
+            if (tracker.OnTick(kVehWedged, 101u, moveX, 50.0f, false, 100, true, false, false, false)) {
+                if (postResetFirst < 0) {
+                    postResetFirst = postElapsed;
+                } else if (postResetSecond < 0) {
+                    postResetSecond = postElapsed;
+                }
+            }
+        }
+        EXPECT(postResetFirst == 3000);
+        EXPECT(postResetSecond == 6000);
+
+        // Rapid gear flips via OnSegmentTransition (must NOT double-count with subsequent OnTick).
+        constexpr uintptr_t kVehFlipSeg = 0x40030000u;
+        EXPECT(!tracker.OnTick(kVehFlipSeg, 102u, 20.0f, 20.0f, false, 100, true, false, false, false));
+        tracker.OnSegmentTransition(kVehFlipSeg, 102u, false, true, 0xA001u); // flip 1
+        EXPECT(!tracker.OnTick(kVehFlipSeg, 102u, 20.1f, 20.0f, true, 200, true, false, false, false));
+        tracker.OnSegmentTransition(kVehFlipSeg, 102u, true, false, 0xA002u); // flip 2
+        EXPECT(!tracker.OnTick(kVehFlipSeg, 102u, 20.0f, 20.0f, false, 200, true, false, false, false));
+        tracker.OnSegmentTransition(kVehFlipSeg, 102u, false, true, 0xA003u); // flip 3 in 600ms (< 3000ms)
+        EXPECT(tracker.OnTick(kVehFlipSeg, 102u, 20.1f, 20.0f, true, 200, true, false, false, false));
+
+        // While on 3000ms cooldown, another 3 rapid flips must be suppressed.
+        tracker.OnSegmentTransition(kVehFlipSeg, 102u, true, false, 0xA004u);
+        EXPECT(!tracker.OnTick(kVehFlipSeg, 102u, 20.0f, 20.0f, false, 100, true, false, false, false));
+        tracker.OnSegmentTransition(kVehFlipSeg, 102u, false, true, 0xA005u);
+        EXPECT(!tracker.OnTick(kVehFlipSeg, 102u, 20.1f, 20.0f, true, 100, true, false, false, false));
+        tracker.OnSegmentTransition(kVehFlipSeg, 102u, true, false, 0xA006u);
+        EXPECT(!tracker.OnTick(kVehFlipSeg, 102u, 20.0f, 20.0f, false, 100, true, false, false, false));
+
+        // Direct OnTick gear-flip detection without OnSegmentTransition.
+        constexpr uintptr_t kVehFlipTick = 0x40040000u;
+        EXPECT(!tracker.OnTick(kVehFlipTick, 103u, 30.0f, 30.0f, false, 100, true, false, false, false));
+        EXPECT(!tracker.OnTick(kVehFlipTick, 103u, 30.1f, 30.0f, true, 200, true, false, false, false));  // flip 1
+        EXPECT(!tracker.OnTick(kVehFlipTick, 103u, 30.0f, 30.0f, false, 200, true, false, false, false)); // flip 2
+        EXPECT(tracker.OnTick(kVehFlipTick, 103u, 30.1f, 30.0f, true, 200, true, false, false, false));   // flip 3 -> trigger!
+
+        // Suppression checks: isWaiting, isPendingPath, isFinished, !isActivelyMoving, antiOscillation=false.
+        constexpr uintptr_t kVehSup = 0x40050000u;
+        EXPECT(!tracker.OnTick(kVehSup, 104u, 40.0f, 40.0f, false, 100, true, false, false, false));
+        for (int i = 0; i < 40; ++i) {
+            EXPECT(!tracker.OnTick(kVehSup, 104u, 40.0f, 40.0f, false, 100, true, true, false, false)); // waiting
+            EXPECT(!tracker.OnTick(kVehSup, 104u, 40.0f, 40.0f, false, 100, true, false, true, false)); // pendingPath
+            EXPECT(!tracker.OnTick(kVehSup, 104u, 40.0f, 40.0f, false, 100, true, false, false, true)); // finished
+            EXPECT(!tracker.OnTick(kVehSup, 104u, 40.0f, 40.0f, false, 100, false, false, false, false)); // not moving
+        }
+
+        bw::PathfindingConfig noAntiCfg{};
+        noAntiCfg.antiOscillation = false;
+        tracker.Configure(noAntiCfg);
+        for (int i = 0; i < 40; ++i) {
+            EXPECT(!tracker.OnTick(kVehSup, 104u, 40.0f, 40.0f, (i % 2) != 0, 100, true, false, false, false));
+        }
+
+        // Clean mission teardown via Clear().
+        EXPECT(tracker.TrackedCount() > 0u);
+        tracker.Clear();
+        EXPECT(tracker.TrackedCount() == 0u);
+        EXPECT(tracker.VirtualClockMs() == 0u);
+    }
+
+    // 6. InfantryYieldTracker: retry counts (0/1/2), static-blocker immediate fallback,
+    //    path/segment/unitId change reset, OnSegmentSuccess reset, stale eviction, and Clear().
+    {
+        bw::InfantryYieldTracker infantry;
+        constexpr uintptr_t kInfScript = 0x50010000u;
+        constexpr uint32_t kInfUnit = 301u;
+        constexpr uintptr_t kPathA = 0x60010000u;
+        constexpr uintptr_t kPathB = 0x60020000u;
+        constexpr uintptr_t kSeg1 = 0x70010000u;
+        constexpr uintptr_t kSeg2 = 0x70020000u;
+
+        // maxYieldRetries = 2: initial H2 -> ShortYield150ms (#1), expiry #1 -> ShortYield150ms (#2), expiry #2 -> VanillaReroute.
+        {
+            const auto d0 = infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 2, false);
+            EXPECT(d0.action == bw::InfantryYieldAction::ShortYield150ms && d0.yieldDelayMs == 150);
+            EXPECT(infantry.TrackedCount() == 1u);
+
+            const auto d1 = infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 2, true);
+            EXPECT(d1.action == bw::InfantryYieldAction::ShortYield150ms && d1.yieldDelayMs == 150);
+            EXPECT(infantry.TrackedCount() == 1u);
+
+            const auto d2 = infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 2, true);
+            EXPECT(d2.action == bw::InfantryYieldAction::VanillaReroute && d2.yieldDelayMs == 0);
+            EXPECT(infantry.TrackedCount() == 0u);
+        }
+
+        // maxYieldRetries = 1: initial H2 -> ShortYield150ms (#1), expiry #1 -> VanillaReroute.
+        {
+            const auto d0 = infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 1, false);
+            EXPECT(d0.action == bw::InfantryYieldAction::ShortYield150ms && d0.yieldDelayMs == 150);
+
+            const auto d1 = infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 1, true);
+            EXPECT(d1.action == bw::InfantryYieldAction::VanillaReroute && d1.yieldDelayMs == 0);
+            EXPECT(infantry.TrackedCount() == 0u);
+        }
+
+        // maxYieldRetries = 0: always passes through on H2 / reroutes on expiry with zero stored state.
+        {
+            const auto d0 = infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 0, false);
+            EXPECT(d0.action == bw::InfantryYieldAction::VanillaPassThrough && d0.yieldDelayMs == 0);
+            EXPECT(infantry.TrackedCount() == 0u);
+
+            const auto d1 = infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 0, true);
+            EXPECT(d1.action == bw::InfantryYieldAction::VanillaReroute && d1.yieldDelayMs == 0);
+            EXPECT(infantry.TrackedCount() == 0u);
+        }
+
+        // Static blocker (isTransientMovingBlocker == false): immediate fallback without extra yields.
+        {
+            const auto dInit = infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, false, 2, false);
+            EXPECT(dInit.action == bw::InfantryYieldAction::VanillaPassThrough && dInit.yieldDelayMs == 0);
+            EXPECT(infantry.TrackedCount() == 0u);
+
+            // Moving blocker becomes static mid-yield: expiry probe immediately falls back to VanillaReroute.
+            const auto dStart = infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 2, false);
+            EXPECT(dStart.action == bw::InfantryYieldAction::ShortYield150ms && dStart.yieldDelayMs == 150);
+            const auto dStatic = infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, false, 2, true);
+            EXPECT(dStatic.action == bw::InfantryYieldAction::VanillaReroute && dStatic.yieldDelayMs == 0);
+            EXPECT(infantry.TrackedCount() == 0u);
+        }
+
+        // Segment change, path change, unitId change, and OnSegmentSuccess each reset yieldCount cleanly.
+        {
+            // Consume yield #1 on (kPathA, kSeg1).
+            EXPECT(infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 2, false).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+            // Switch to kSeg2 -> resets count, grants 2 full yields on kSeg2!
+            EXPECT(infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg2, true, 2, false).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+            EXPECT(infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg2, true, 2, true).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+            EXPECT(infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg2, true, 2, true).action ==
+                   bw::InfantryYieldAction::VanillaReroute);
+
+            // Switch pathPtr (kPathA -> kPathB) resets count.
+            EXPECT(infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 2, false).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+            EXPECT(infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathB, kSeg1, true, 2, false).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+            EXPECT(infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathB, kSeg1, true, 2, true).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+
+            // Recycled scriptKey with new unitId resets count.
+            EXPECT(infantry.EvaluateBlockedSegment(kInfScript, kInfUnit + 1u, kPathB, kSeg1, true, 2, false).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+            EXPECT(infantry.EvaluateBlockedSegment(kInfScript, kInfUnit + 1u, kPathB, kSeg1, true, 2, true).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+
+            // OnSegmentSuccess erases script state so next block starts fresh.
+            infantry.OnSegmentSuccess(kInfScript);
+            EXPECT(infantry.TrackedCount() == 0u);
+            EXPECT(infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 2, false).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+            EXPECT(infantry.EvaluateBlockedSegment(kInfScript, kInfUnit, kPathA, kSeg1, true, 2, true).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+        }
+
+        // Stale eviction (> 15000ms) and Clear() teardown.
+        {
+            infantry.Clear();
+            EXPECT(infantry.TrackedCount() == 0u);
+            EXPECT(infantry.VirtualClockMs() == 0u);
+
+            EXPECT(infantry.EvaluateBlockedSegment(0x50020000u, 401u, kPathA, kSeg1, true, 2, false).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+            infantry.AdvanceClock(10000);
+            EXPECT(infantry.TrackedCount() == 1u);
+            EXPECT(infantry.EvaluateBlockedSegment(0x50030000u, 402u, kPathA, kSeg1, true, 2, false).action ==
+                   bw::InfantryYieldAction::ShortYield150ms);
+            EXPECT(infantry.TrackedCount() == 2u);
+
+            infantry.AdvanceClock(6000); // First script age 16000 > 15000 -> evicted; second age 6000 -> kept.
+            EXPECT(infantry.TrackedCount() == 1u);
+
+            infantry.Clear();
+            EXPECT(infantry.TrackedCount() == 0u);
+            EXPECT(infantry.VirtualClockMs() == 0u);
+        }
+    }
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -6090,6 +6552,7 @@ int main() {
     TestPathfindingRouterLogic();
     TestSmartAStarCore();
     TestSmartAStarRouterIntegration();
+    TestMoveScriptCoopCore();
     TestRenderPassPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();
