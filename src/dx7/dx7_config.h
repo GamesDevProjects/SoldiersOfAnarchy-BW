@@ -1,0 +1,64 @@
+#pragma once
+
+#include <windows.h>
+
+#include <cstdint>
+#include <string>
+
+namespace bw::dx7 {
+
+struct RendererConfig {
+    uint32_t anisotropy = 16;   // 1, 2, 4, 8, 16
+    bool vsync = true;
+    bool debugLayer = false;
+};
+
+struct ShadowsConfig {
+    bool enabled = true;
+    uint32_t resolution = 2048; // 1024, 2048, 4096
+    float cascade0Distance = 40.0f;
+    float cascade1Distance = 140.0f;
+    float softness = 1.0f;
+    float strength = 0.65f;
+    bool skipStockShadowRtt = true;
+};
+
+struct TerrainConfig {
+    bool microDetail = true;
+    float microDetailStrength = 0.22f;
+    float microNormalStrength = 0.18f;
+    float microDetailScale = 1.6f;
+    float microDetailFadeStart = 35.0f;
+    float microDetailFadeEnd = 95.0f;
+};
+
+struct Dx7Config {
+    RendererConfig renderer{};
+    ShadowsConfig shadows{};
+    TerrainConfig terrain{};
+};
+
+// Resolves the directory containing the given module (or host executable if null).
+std::wstring ResolveDx7BaseDirectory(HMODULE moduleHandle);
+
+// Parses [Renderer], [Shadows], and [Terrain] sections from INI text.
+Dx7Config ParseDx7ConfigText(const std::string& text);
+
+// Reads [Renderer], [Shadows], and [Terrain] from soa_bw.ini without overwriting
+// or creating a partial file if absent (returns safe defaults when missing).
+Dx7Config LoadDx7Config(const std::wstring& iniPath);
+
+// Formats a single-line human-readable summary of active DX7 settings (no em dashes).
+std::string FormatDx7ConfigSummary(const Dx7Config& cfg);
+
+// Logs the config summary via bw::Logger.
+void LogDx7ConfigSummary(const Dx7Config& cfg);
+
+// Thread-safe one-time initialization for ddraw.dll (opens soa_bw_dx7.log and loads soa_bw.ini).
+void InitDx7Runtime(HMODULE dllModule);
+void ShutdownDx7Runtime();
+
+// Returns the active runtime configuration (defaults if InitDx7Runtime has not run).
+Dx7Config GetDx7Config();
+
+} // namespace bw::dx7

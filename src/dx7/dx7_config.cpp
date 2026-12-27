@@ -1,0 +1,301 @@
+#include "dx7/dx7_config.h"
+
+#include "common/bw_logger.h"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+
+namespace bw::dx7 {
+
+namespace {
+
+std::mutex g_runtimeMutex;
+bool g_runtimeInitialized = false;
+Dx7Config g_activeConfig{};
+
+std::string Trim(std::string s) {
+    auto notSpace = [](unsigned char c) { return !std::isspace(c); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), notSpace));
+    s.erase(std::find_if(s.rbegin(), s.rend(), notSpace).base(), s.end());
+    return s;
+}
+
+std::string ToLower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+bool ParseBool(const std::string& v, bool fallback) {
+    const std::string low = ToLower(Trim(v));
+    if (low == "1" || low == "true" || low == "yes" || low == "on") return true;
+    if (low == "0" || low == "false" || low == "no" || low == "off") return false;
+    return fallback;
+}
+
+uint32_t ParseUint32(const std::string& v, uint32_t fallback) {
+    const std::string trimmed = Trim(v);
+    if (trimmed.empty()) return fallback;
+
+    uint32_t parsed = 0;
+    const char* const begin = trimmed.data();
+    const char* const end = begin + trimmed.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+    if (ec != std::errc{} || ptr != end) {
+        return fallback;
+    }
+    return parsed;
+}
+
+float ParseFloat(const std::string& v, float fallback) {
+    std::string trimmed = Trim(v);
+    if (trimmed.empty()) return fallback;
+    if (trimmed.front() == '+') {
+        trimmed.erase(trimmed.begin());
+        if (trimmed.empty() || trimmed.front() == '+' || trimmed.front() == '-') {
+            return fallback;
+        }
+    }
+
+    float parsed = 0.0f;
+    const char* const begin = trimmed.data();
+    const char* const end = begin + trimmed.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+    if (ec != std::errc{} || ptr != end || !std::isfinite(parsed)) {
+        return fallback;
+    }
+    return parsed;
+}
+
+uint32_t SnapAnisotropy(uint32_t value) {
+    if (value <= 1u) return 1u;
+    if (value <= 2u) return 2u;
+    if (value <= 4u) return 4u;
+    if (value <= 8u) return 8u;
+    return 16u;
+}
+
+uint32_t SnapShadowResolution(uint32_t value) {
+    if (value <= 1024u) return 1024u;
+    if (value <= 2048u) return 2048u;
+    return 4096u;
+}
+
+void SanitizeDx7Config(Dx7Config& cfg) {
+    cfg.renderer.anisotropy = SnapAnisotropy(cfg.renderer.anisotropy);
+
+    cfg.shadows.resolution = SnapShadowResolution(cfg.shadows.resolution);
+    if (!std::isfinite(cfg.shadows.cascade0Distance)) cfg.shadows.cascade0Distance = 40.0f;
+    if (!std::isfinite(cfg.shadows.cascade1Distance)) cfg.shadows.cascade1Distance = 140.0f;
+    if (!std::isfinite(cfg.shadows.softness)) cfg.shadows.softness = 1.0f;
+    if (!std::isfinite(cfg.shadows.strength)) cfg.shadows.strength = 0.65f;
+
+    cfg.shadows.cascade0Distance = std::clamp(cfg.shadows.cascade0Distance, 5.0f, 500.0f);
+    cfg.shadows.cascade1Distance = std::clamp(cfg.shadows.cascade1Distance, 15.0f, 1000.0f);
+    if (cfg.shadows.cascade1Distance < cfg.shadows.cascade0Distance + 10.0f) {
+        cfg.shadows.cascade1Distance = std::min(1000.0f, cfg.shadows.cascade0Distance + 10.0f);
+    }
+    cfg.shadows.softness = std::clamp(cfg.shadows.softness, 0.25f, 4.0f);
+    cfg.shadows.strength = std::clamp(cfg.shadows.strength, 0.0f, 1.0f);
+
+    if (!std::isfinite(cfg.terrain.microDetailStrength)) cfg.terrain.microDetailStrength = 0.22f;
+    if (!std::isfinite(cfg.terrain.microNormalStrength)) cfg.terrain.microNormalStrength = 0.18f;
+    if (!std::isfinite(cfg.terrain.microDetailScale)) cfg.terrain.microDetailScale = 1.6f;
+    if (!std::isfinite(cfg.terrain.microDetailFadeStart)) cfg.terrain.microDetailFadeStart = 35.0f;
+    if (!std::isfinite(cfg.terrain.microDetailFadeEnd)) cfg.terrain.microDetailFadeEnd = 95.0f;
+
+    cfg.terrain.microDetailStrength = std::clamp(cfg.terrain.microDetailStrength, 0.0f, 1.0f);
+    cfg.terrain.microNormalStrength = std::clamp(cfg.terrain.microNormalStrength, 0.0f, 1.0f);
+    cfg.terrain.microDetailScale = std::clamp(cfg.terrain.microDetailScale, 0.1f, 16.0f);
+    cfg.terrain.microDetailFadeStart = std::clamp(cfg.terrain.microDetailFadeStart, 1.0f, 500.0f);
+    cfg.terrain.microDetailFadeEnd = std::clamp(cfg.terrain.microDetailFadeEnd, 2.0f, 1000.0f);
+    if (cfg.terrain.microDetailFadeEnd < cfg.terrain.microDetailFadeStart + 1.0f) {
+        cfg.terrain.microDetailFadeEnd = std::min(1000.0f, cfg.terrain.microDetailFadeStart + 1.0f);
+    }
+}
+
+std::wstring ExtractDirectoryFromModule(HMODULE moduleHandle) {
+    wchar_t path[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(moduleHandle, path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return L"";
+    }
+    std::wstring s(path, len);
+    const auto slash = s.find_last_of(L"\\/");
+    return (slash != std::wstring::npos) ? s.substr(0, slash) : L"";
+}
+
+} // namespace
+
+std::wstring ResolveDx7BaseDirectory(HMODULE moduleHandle) {
+    if (moduleHandle) {
+        std::wstring dir = ExtractDirectoryFromModule(moduleHandle);
+        if (!dir.empty()) {
+            return dir;
+        }
+    }
+    std::wstring exeDir = ExtractDirectoryFromModule(nullptr);
+    return exeDir.empty() ? L"." : exeDir;
+}
+
+Dx7Config ParseDx7ConfigText(const std::string& text) {
+    Dx7Config cfg{};
+    std::istringstream iss(text);
+    std::string line;
+    std::string section;
+    bool firstLine = true;
+
+    while (std::getline(iss, line)) {
+        if (firstLine) {
+            firstLine = false;
+            if (line.size() >= 3 &&
+                static_cast<unsigned char>(line[0]) == 0xEF &&
+                static_cast<unsigned char>(line[1]) == 0xBB &&
+                static_cast<unsigned char>(line[2]) == 0xBF) {
+                line.erase(0, 3);
+            }
+        }
+
+        const auto commentPos = line.find_first_of(";#");
+        if (commentPos != std::string::npos) {
+            line.erase(commentPos);
+        }
+        line = Trim(line);
+        if (line.empty()) continue;
+
+        if (line.front() == '[' && line.back() == ']') {
+            section = ToLower(Trim(line.substr(1, line.size() - 2)));
+            continue;
+        }
+
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+
+        const std::string key = ToLower(Trim(line.substr(0, eq)));
+        const std::string val = Trim(line.substr(eq + 1));
+
+        if (section == "renderer") {
+            if (key == "anisotropy") {
+                cfg.renderer.anisotropy = ParseUint32(val, cfg.renderer.anisotropy);
+            } else if (key == "vsync") {
+                cfg.renderer.vsync = ParseBool(val, cfg.renderer.vsync);
+            } else if (key == "debuglayer") {
+                cfg.renderer.debugLayer = ParseBool(val, cfg.renderer.debugLayer);
+            }
+        } else if (section == "shadows") {
+            if (key == "enabled") {
+                cfg.shadows.enabled = ParseBool(val, cfg.shadows.enabled);
+            } else if (key == "resolution") {
+                cfg.shadows.resolution = ParseUint32(val, cfg.shadows.resolution);
+            } else if (key == "cascade0distance") {
+                cfg.shadows.cascade0Distance = ParseFloat(val, cfg.shadows.cascade0Distance);
+            } else if (key == "cascade1distance") {
+                cfg.shadows.cascade1Distance = ParseFloat(val, cfg.shadows.cascade1Distance);
+            } else if (key == "softness") {
+                cfg.shadows.softness = ParseFloat(val, cfg.shadows.softness);
+            } else if (key == "strength") {
+                cfg.shadows.strength = ParseFloat(val, cfg.shadows.strength);
+            } else if (key == "skipstockshadowrtt") {
+                cfg.shadows.skipStockShadowRtt = ParseBool(val, cfg.shadows.skipStockShadowRtt);
+            }
+        } else if (section == "terrain") {
+            if (key == "microdetail") {
+                cfg.terrain.microDetail = ParseBool(val, cfg.terrain.microDetail);
+            } else if (key == "microdetailstrength") {
+                cfg.terrain.microDetailStrength = ParseFloat(val, cfg.terrain.microDetailStrength);
+            } else if (key == "micronormalstrength") {
+                cfg.terrain.microNormalStrength = ParseFloat(val, cfg.terrain.microNormalStrength);
+            } else if (key == "microdetailscale") {
+                cfg.terrain.microDetailScale = ParseFloat(val, cfg.terrain.microDetailScale);
+            } else if (key == "microdetailfadestart") {
+                cfg.terrain.microDetailFadeStart = ParseFloat(val, cfg.terrain.microDetailFadeStart);
+            } else if (key == "microdetailfadeend") {
+                cfg.terrain.microDetailFadeEnd = ParseFloat(val, cfg.terrain.microDetailFadeEnd);
+            }
+        }
+    }
+
+    SanitizeDx7Config(cfg);
+    return cfg;
+}
+
+Dx7Config LoadDx7Config(const std::wstring& iniPath) {
+    std::ifstream ifs(iniPath.c_str(), std::ios::binary);
+    if (!ifs.is_open()) {
+        return Dx7Config{};
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return ParseDx7ConfigText(oss.str());
+}
+
+std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
+    char buf[512];
+    std::snprintf(
+        buf, sizeof(buf),
+        "Renderer(Anisotropy=%u, VSync=%d, DebugLayer=%d) "
+        "Shadows(Enabled=%d, Res=%u, C0=%.1f, C1=%.1f, Soft=%.2f, Str=%.2f, SkipRtt=%d) "
+        "Terrain(MicroDetail=%d, Str=%.2f, Norm=%.2f, Scale=%.2f, Fade=%.1f..%.1f)",
+        cfg.renderer.anisotropy,
+        cfg.renderer.vsync ? 1 : 0,
+        cfg.renderer.debugLayer ? 1 : 0,
+        cfg.shadows.enabled ? 1 : 0,
+        cfg.shadows.resolution,
+        cfg.shadows.cascade0Distance,
+        cfg.shadows.cascade1Distance,
+        cfg.shadows.softness,
+        cfg.shadows.strength,
+        cfg.shadows.skipStockShadowRtt ? 1 : 0,
+        cfg.terrain.microDetail ? 1 : 0,
+        cfg.terrain.microDetailStrength,
+        cfg.terrain.microNormalStrength,
+        cfg.terrain.microDetailScale,
+        cfg.terrain.microDetailFadeStart,
+        cfg.terrain.microDetailFadeEnd
+    );
+    return std::string(buf);
+}
+
+void LogDx7ConfigSummary(const Dx7Config& cfg) {
+    const std::string summary = FormatDx7ConfigSummary(cfg);
+    BW_LOG_INFO("DX7 config: %s", summary.c_str());
+}
+
+void InitDx7Runtime(HMODULE dllModule) {
+    std::lock_guard<std::mutex> lock(g_runtimeMutex);
+    if (g_runtimeInitialized) {
+        return;
+    }
+
+    const std::wstring baseDir = ResolveDx7BaseDirectory(dllModule);
+    bw::Logger::Init(baseDir + L"\\soa_bw_dx7.log");
+    g_activeConfig = LoadDx7Config(baseDir + L"\\soa_bw.ini");
+    g_runtimeInitialized = true;
+
+    BW_LOG_INFO("Soldiers of Anarchy: Basov Works D3D11 Renderer (ddraw.dll) initialized");
+    LogDx7ConfigSummary(g_activeConfig);
+}
+
+void ShutdownDx7Runtime() {
+    std::lock_guard<std::mutex> lock(g_runtimeMutex);
+    if (!g_runtimeInitialized) {
+        return;
+    }
+    BW_LOG_INFO("Soldiers of Anarchy: Basov Works D3D11 Renderer (ddraw.dll) shutdown");
+    bw::Logger::Shutdown();
+    g_runtimeInitialized = false;
+}
+
+Dx7Config GetDx7Config() {
+    std::lock_guard<std::mutex> lock(g_runtimeMutex);
+    return g_activeConfig;
+}
+
+} // namespace bw::dx7

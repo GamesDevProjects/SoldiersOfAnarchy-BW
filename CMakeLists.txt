@@ -143,6 +143,38 @@ target_link_libraries(soa_bw_version PRIVATE bw_hook_core)
 bw_configure_target(soa_bw_version)
 
 # ---------------------------------------------------------------------------
+# bw_dx7_core: clean-room DirectDraw 7 / Direct3D 7 -> D3D11 renderer core
+# (kept strictly decoupled from bw_hook_core)
+# ---------------------------------------------------------------------------
+
+add_library(bw_dx7_core STATIC
+    src/dx7/dx7_abi.h
+    src/dx7/dx7_guids.h
+    src/dx7/dx7_config.h
+    src/dx7/dx7_config.cpp
+    src/dx7/dx7_ddraw.h
+    src/dx7/dx7_ddraw.cpp
+)
+target_include_directories(bw_dx7_core PUBLIC src)
+target_link_libraries(bw_dx7_core PUBLIC bw_common d3d11 dxgi d3dcompiler user32 gdi32)
+bw_configure_target(bw_dx7_core)
+
+# ---------------------------------------------------------------------------
+# ddraw.dll: clean-room DirectDraw 7 / Direct3D 7 -> D3D11 proxy DLL
+# ---------------------------------------------------------------------------
+
+add_library(soa_bw_ddraw SHARED
+    src/proxy/ddraw_proxy.cpp
+    src/proxy/ddraw_proxy.def
+)
+set_target_properties(soa_bw_ddraw PROPERTIES
+    OUTPUT_NAME "ddraw"
+    PREFIX ""
+)
+target_link_libraries(soa_bw_ddraw PRIVATE bw_dx7_core)
+bw_configure_target(soa_bw_ddraw)
+
+# ---------------------------------------------------------------------------
 # Unit tests (CTest)
 # ---------------------------------------------------------------------------
 
@@ -155,3 +187,11 @@ target_link_libraries(bw_tests PRIVATE bw_hook_core)
 bw_configure_target(bw_tests)
 
 add_test(NAME bw_common_tests COMMAND bw_tests)
+
+add_executable(bw_dx7_tests
+    tests/dx7_tests.cpp
+)
+target_link_libraries(bw_dx7_tests PRIVATE bw_dx7_core)
+bw_configure_target(bw_dx7_tests)
+
+add_test(NAME bw_dx7_tests COMMAND bw_dx7_tests)
