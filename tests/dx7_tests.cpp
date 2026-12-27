@@ -9978,6 +9978,9 @@ void TestStage4AdaptiveFogMaxFpsAndBridge() {
 
                 GraphicsConfig gc{};
                 gc.adaptiveFog = adaptiveFogOn;
+                gc.dynamicLights = false;
+                gc.ssao = false;
+                gc.fxaa = false;
                 backend->SetGraphicsConfigOverride(true, gc);
 
                 SetBridgeSceneMode(static_cast<uint32_t>(mode));
@@ -10023,9 +10026,10 @@ void TestStage4AdaptiveFogMaxFpsAndBridge() {
             };
 
             // Recorded path (Shadows=1) in Mission: AdaptiveFog=1 eases distant haze vs AdaptiveFog=0.
+            // Command stream: Clear(0), Draw1(1), WorldGeometryEnd(2), Draw2(3) -> WorldEnd at index 4.
             const uint8_t missionRecOff = renderCenterChannel(true, false, SceneMode::Mission, true);
-            EXPECT(dev->GetLastFlushedWorldGeometryEndCmdIndex() == 2u); // Clear(0) + Draw(1) -> idx 2
-            EXPECT(dev->GetLastFlushedWorldEndCmdIndex() == 3u);         // + Draw(2) -> idx 3
+            EXPECT(dev->GetLastFlushedWorldGeometryEndCmdIndex() == 2u);
+            EXPECT(dev->GetLastFlushedWorldEndCmdIndex() == 4u);
             const uint8_t missionRecOn = renderCenterChannel(true, true, SceneMode::Mission, false);
             EXPECT(missionRecOff >= 95u && missionRecOff <= 125u);
             EXPECT(missionRecOn >= 35u && missionRecOn <= 60u);
@@ -10050,6 +10054,363 @@ void TestStage4AdaptiveFogMaxFpsAndBridge() {
         if (d3d) d3d->Release();
         if (zSurfIface) zSurfIface->Release();
         if (rtSurfIface) rtSurfIface->Release();
+        dd->Release();
+        ResetBridgeState();
+        EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+        EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+    }
+}
+
+void TestStage4WorldRecorderAndDynamicLightsWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // 1. Pure SelectAndPopulateDynamicLights: deduplication by sourceId, top-32 cap & distance priority.
+    {
+        std::vector<BwDx7DynamicLight> lights;
+        // Two duplicate sourceId=101 lights -> must merge into 1 keeping stronger intensity & max radius.
+        BwDx7DynamicLight dupA{};
+        dupA.type = kDynamicLightTypePoint;
+        dupA.sourceId = 101u;
+        dupA.pos[0] = 0.0f; dupA.pos[1] = 0.0f; dupA.pos[2] = 2.0f;
+        dupA.radius = 12.0f;
+        dupA.color[0] = 1.0f; dupA.color[1] = 0.5f; dupA.color[2] = 0.2f;
+        dupA.intensity = 0.8f;
+        lights.push_back(dupA);
+
+        BwDx7DynamicLight dupB = dupA;
+        dupB.radius = 8.0f;
+        dupB.intensity = 2.0f;
+        lights.push_back(dupB);
+
+        // Add 40 distinct lights at increasing distances from camera focus (0,0,0), plus 1 spot light.
+        for (uint32_t i = 0u; i < 40u; ++i) {
+            BwDx7DynamicLight l{};
+            l.type = (i == 0u) ? kDynamicLightTypeSpot : kDynamicLightTypePoint;
+            l.sourceId = 200u + i;
+            l.pos[0] = static_cast<float>(i) * 4.0f;
+            l.pos[1] = 0.0f;
+            l.pos[2] = 2.0f;
+            l.radius = 10.0f;
+            l.dir[0] = 0.0f; l.dir[1] = 0.0f; l.dir[2] = -2.0f; // normalized to (0,0,-1)
+            l.coneCos = 0.8f;
+            l.color[0] = 1.0f; l.color[1] = 0.9f; l.color[2] = 0.7f;
+            l.intensity = 1.0f;
+            lights.push_back(l);
+        }
+
+        const float focus[3] = {0.0f, 0.0f, 0.0f};
+        DynamicLightsConstants cb{};
+        const uint32_t selected = SelectAndPopulateDynamicLights(lights, focus, 1.0f, true, cb);
+        EXPECT(selected == kMaxDynamicLights);
+        EXPECT(cb.lightInfo[0] == kMaxDynamicLights);
+        EXPECT((cb.lightInfo[1] & kDynLightFlagEnabled) != 0u);
+
+        // Merged sourceId=101 must retain intensity 2.0 and max radius 12.0 and rank first!
+        EXPECT(std::fabs(cb.posRadius[0][3] - 12.0f) < 1e-4f);
+        EXPECT(std::fabs(cb.colorIntensity[0][3] - 2.0f) < 1e-4f);
+        EXPECT(cb.dirConeCos[0][3] <= -1.5f); // point light sentinel
+
+        // Spot light (i==0 at origin) must be normalized and retain coneCos == 0.8.
+        bool foundSpot = false;
+        for (uint32_t i = 0u; i < selected; ++i) {
+            if (cb.dirConeCos[i][3] > -1.5f) {
+                foundSpot = true;
+                EXPECT(std::fabs(cb.dirConeCos[i][2] - (-1.0f)) < 1e-4f);
+                EXPECT(std::fabs(cb.dirConeCos[i][3] - 0.8f) < 1e-4f);
+            }
+        }
+        EXPECT(foundSpot);
+
+        // Disabled -> count 0.
+        EXPECT(SelectAndPopulateDynamicLights(lights, focus, 1.0f, false, cb) == 0u);
+        EXPECT(cb.lightInfo[0] == 0u);
+    }
+
+    // 2. Headless WARP tests:
+    //    - Generalized world record-replay in Mission & Bunker with Shadows=0, DynamicLights=1
+    //    - Late light submission illuminates earlier dark terrain via WorldEnd flush
+    //    - Point light distance attenuation + Spot light cone falloff
+    //    - Post-WorldEnd 2D GUI quad, Minimap RTT, and additive sprite are 100% excluded
+    //    - Duplicate boundaries ignored & diagnostic indices preserved across post-WorldEnd RTT/GUI draws
+    {
+        const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+        const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+        ResetBridgeState();
+
+        IDirectDraw7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (!dd) return;
+        Dx7DirectDraw* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.overrideVSync = true;
+        opts.vsyncValue = false;
+        ddImpl->ConfigureD3D11Backend(opts);
+        D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+        EXPECT(backend != nullptr && backend->IsInitialized());
+
+        constexpr uint32_t kW = 128u;
+        constexpr uint32_t kH = 128u;
+        auto createSurf = [&](uint32_t w, uint32_t h, DWORD caps, PixelFormat fmt) -> IDirectDrawSurface7* {
+            DDSURFACEDESC2 d{};
+            d.dwSize = sizeof(d);
+            d.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            d.dwWidth = w;
+            d.dwHeight = h;
+            d.ddsCaps.dwCaps = caps;
+            d.ddpfPixelFormat = MakePixelFormat(fmt);
+            IDirectDrawSurface7* s = nullptr;
+            EXPECT(dd->CreateSurface(&d, &s, nullptr) == kDD_OK);
+            return s;
+        };
+
+        IDirectDrawSurface7* mainRt = createSurf(kW, kH, kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE, PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* mainZ = createSurf(kW, kH, kDDSCAPS_ZBUFFER, PixelFormat::Z24X8);
+        IDirectDrawSurface7* minimapRtt = createSurf(32u, 32u, kDDSCAPS_TEXTURE | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY, PixelFormat::A8R8G8B8);
+        EXPECT(mainRt && mainZ && minimapRtt);
+        EXPECT(mainRt->AddAttachedSurface(mainZ) == kDD_OK);
+
+        IDirect3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+        IDirect3DDevice7* devIface = nullptr;
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &devIface) == kD3D_OK);
+        Dx7Direct3DDevice* dev = Dx7Direct3DDevice::FromInterface(devIface);
+
+        if (dev && backend && mainRt && minimapRtt) {
+            ShadowsConfig sc{};
+            sc.enabled = false; // Explicitly decoupled from CSM!
+            backend->SetShadowsConfigOverride(true, sc);
+
+            GraphicsConfig gc{};
+            gc.dynamicLights = true;
+            gc.dynamicLightIntensity = 1.0f;
+            gc.ssao = false;
+            gc.fxaa = false;
+            gc.adaptiveFog = false;
+            backend->SetGraphicsConfigOverride(true, gc);
+
+            struct WorldVert {
+                float x, y, z;
+                float nx, ny, nz;
+                DWORD diffuse;
+            };
+            constexpr DWORD kWorldFvf = kD3DFVF_XYZ | kD3DFVF_NORMAL | kD3DFVF_DIFFUSE;
+
+            // Dark ground plane covering x,y in [-32, +32] at z = 0, normal +Z, dark gray (24,24,24).
+            const WorldVert groundQuad[6] = {
+                {-32.0f, -32.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF181818u},
+                {-32.0f,  32.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF181818u},
+                { 32.0f,  32.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF181818u},
+                {-32.0f, -32.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF181818u},
+                { 32.0f,  32.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF181818u},
+                { 32.0f, -32.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF181818u},
+            };
+
+            // Additive sprite quad in bottom-right corner world [16..28, -28..-16] (dark gray 0xFF101010).
+            const WorldVert addSprite[6] = {
+                {16.0f, -28.0f, 0.2f, 0.0f, 0.0f, 1.0f, 0xFF101010u},
+                {16.0f, -16.0f, 0.2f, 0.0f, 0.0f, 1.0f, 0xFF101010u},
+                {28.0f, -16.0f, 0.2f, 0.0f, 0.0f, 1.0f, 0xFF101010u},
+                {16.0f, -28.0f, 0.2f, 0.0f, 0.0f, 1.0f, 0xFF101010u},
+                {28.0f, -16.0f, 0.2f, 0.0f, 0.0f, 1.0f, 0xFF101010u},
+                {28.0f, -28.0f, 0.2f, 0.0f, 0.0f, 1.0f, 0xFF101010u},
+            };
+
+            // Post-WorldEnd 2D GUI quad in top-left pixels [0..24, 0..24], exact dark gray (32,32,32).
+            struct GuiVert {
+                float sx, sy, sz, rhw;
+                DWORD diffuse;
+            };
+            const GuiVert guiQuad[6] = {
+                { 0.0f,  0.0f, 0.1f, 1.0f, 0xFF202020u},
+                {24.0f,  0.0f, 0.1f, 1.0f, 0xFF202020u},
+                {24.0f, 24.0f, 0.1f, 1.0f, 0xFF202020u},
+                { 0.0f,  0.0f, 0.1f, 1.0f, 0xFF202020u},
+                {24.0f, 24.0f, 0.1f, 1.0f, 0xFF202020u},
+                { 0.0f, 24.0f, 0.1f, 1.0f, 0xFF202020u},
+            };
+
+            // Ortho top-down camera: world x in [-32..+32] -> px [0..128], world y in [-32..+32] -> py [128..0].
+            D3DMATRIX idMat = MakeIdentityD3DMatrix();
+            D3DMATRIX view = MakeIdentityD3DMatrix();
+            view.m[3][2] = -20.0f;
+            D3DMATRIX proj = MakeIdentityD3DMatrix();
+            proj.m[0][0] = 1.0f / 32.0f;
+            proj.m[1][1] = 1.0f / 32.0f;
+            proj.m[2][2] = -1.0f / 40.0f;
+
+            auto worldToPx = [](float wx, float wy, uint32_t& px, uint32_t& py) {
+                px = static_cast<uint32_t>(std::clamp((wx / 32.0f * 0.5f + 0.5f) * static_cast<float>(kW), 0.0f, static_cast<float>(kW - 1u)));
+                py = static_cast<uint32_t>(std::clamp((0.5f - wy / 32.0f * 0.5f) * static_cast<float>(kH), 0.0f, static_cast<float>(kH - 1u)));
+            };
+
+            auto readPx = [&](IDirectDrawSurface7* surf, uint32_t px, uint32_t py, uint8_t rgba[4]) -> bool {
+                Dx7Surface* impl = Dx7Surface::FromInterface(surf);
+                std::vector<uint8_t> rb;
+                uint32_t rw = 0u, rh = 0u;
+                if (!impl || !impl->GetGpuTexture()) return false;
+                if (!backend->ReadbackTexture2D(impl->GetGpuTexture(), 0u, rb, rw, rh)) return false;
+                if (px >= rw || py >= rh) return false;
+                std::memcpy(rgba, &rb[(py * rw + px) * 4u], 4u);
+                return true;
+            };
+
+            auto renderWorldWithOptionalLight = [&](SceneMode mode, const BwDx7DynamicLight* lateLight, bool runMinimapRtt) {
+                SetBridgeSceneMode(static_cast<uint32_t>(mode));
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+                devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+                devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                // 1. Draw dark 3D ground BEFORE any dynamic light is submitted!
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kWorldFvf, const_cast<WorldVert*>(groundQuad), 6u, 0u) == kD3D_OK);
+                MarkBridgeWorldGeometryEnd();
+                // Duplicate WorldGeometryEnd must be ignored!
+                MarkBridgeWorldGeometryEnd();
+
+                // 2. Draw an additive unlit sprite in the world pass (must be excluded from dynamic lights!).
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_SRCBLEND, kD3DBLEND_ONE);
+                devIface->SetRenderState(kD3DRENDERSTATE_DESTBLEND, kD3DBLEND_ONE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, FALSE);
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kWorldFvf, const_cast<WorldVert*>(addSprite), 6u, 0u) == kD3D_OK);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+
+                // 3. Submit late dynamic light AFTER terrain draw (like LightFX / particles)!
+                if (lateLight) {
+                    SubmitBridgeLight(lateLight);
+                }
+
+                // 4. Signal WorldEnd -> flushes 3D world BEFORE minimap RTT & 2D GUI!
+                MarkBridgeWorldEnd();
+                EXPECT(dev->WasWorldEndFlushedInScene());
+                // Duplicate WorldEnd must be ignored!
+                MarkBridgeWorldEnd();
+
+                // 5. Optional Minimap RTT pass after WorldEnd (must not get lit & must not clobber diagnostic indices!).
+                if (runMinimapRtt) {
+                    EXPECT(devIface->SetRenderTarget(minimapRtt, 0u) == kD3D_OK);
+                    EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                    EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kWorldFvf, const_cast<WorldVert*>(groundQuad), 6u, 0u) == kD3D_OK);
+                    EXPECT(devIface->SetRenderTarget(mainRt, 0u) == kD3D_OK);
+                }
+
+                // 6. Post-WorldEnd 2D GUI quad in top-left corner [0..24, 0..24] (even with a light near top-left!).
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kD3DFVF_XYZRHW | kD3DFVF_DIFFUSE,
+                                               const_cast<GuiVert*>(guiQuad), 6u, 0u) == kD3D_OK);
+                EXPECT(devIface->EndScene() == kD3D_OK);
+            };
+
+            uint32_t cx = 0u, cy = 0u, farX = 0u, farY = 0u, addX = 0u, addY = 0u;
+            worldToPx(0.0f, 0.0f, cx, cy);
+            worldToPx(-26.0f, -26.0f, farX, farY);
+            worldToPx(22.0f, -22.0f, addX, addY);
+
+            // (a) No dynamic lights baseline.
+            renderWorldWithOptionalLight(SceneMode::Mission, nullptr, true);
+            EXPECT(dev->GetLastFlushedWorldGeometryEndCmdIndex() == 2u);
+            EXPECT(dev->GetLastFlushedWorldEndCmdIndex() == 4u);
+            EXPECT(dev->GetLastFlushedDynamicLightCount() == 0u);
+            uint8_t baseCenter[4]{}, baseGui[4]{}, baseAdd[4]{};
+            EXPECT(readPx(mainRt, cx, cy, baseCenter));
+            EXPECT(readPx(mainRt, 12u, 12u, baseGui));
+            EXPECT(readPx(mainRt, addX, addY, baseAdd));
+            EXPECT(PixelNear(baseCenter, 24u, 24u, 24u, 255u, 2u));
+            EXPECT(PixelNear(baseGui, 32u, 32u, 32u, 255u, 2u));
+
+            // (b) Nearby warm point light at (0, 0, 3), radius 16, PLUS check additive sprite at (22,-22) & GUI at top-left!
+            BwDx7DynamicLight ptLight{};
+            ptLight.type = kDynamicLightTypePoint;
+            ptLight.sourceId = 501u;
+            ptLight.pos[0] = 0.0f; ptLight.pos[1] = 0.0f; ptLight.pos[2] = 3.0f;
+            ptLight.radius = 16.0f;
+            ptLight.color[0] = 1.0f; ptLight.color[1] = 0.65f; ptLight.color[2] = 0.25f;
+            ptLight.intensity = 1.6f;
+
+            renderWorldWithOptionalLight(SceneMode::Mission, &ptLight, true);
+            EXPECT(dev->GetLastFlushedWorldGeometryEndCmdIndex() == 2u);
+            EXPECT(dev->GetLastFlushedWorldEndCmdIndex() == 4u);
+            EXPECT(dev->GetLastFlushedDynamicLightCount() == 1u);
+
+            uint8_t ptCenter[4]{}, ptFar[4]{}, ptGui[4]{}, ptMinimap[4]{};
+            EXPECT(readPx(mainRt, cx, cy, ptCenter));
+            EXPECT(readPx(mainRt, farX, farY, ptFar));
+            EXPECT(readPx(mainRt, 12u, 12u, ptGui));
+            EXPECT(readPx(minimapRtt, 16u, 16u, ptMinimap));
+
+            // Lit center brightens strongly with warm R > G > B tint!
+            EXPECT(ptCenter[0] > baseCenter[0] + 50u);
+            EXPECT(ptCenter[0] > ptCenter[1] && ptCenter[1] > ptCenter[2]);
+            // Outside radius stays exact dark baseline!
+            EXPECT(PixelNear(ptFar, 24u, 24u, 24u, 255u, 2u));
+            // Post-WorldEnd GUI quad & Minimap RTT are completely untouched!
+            EXPECT(PixelNear(ptGui, 32u, 32u, 32u, 255u, 2u));
+            EXPECT(PixelNear(ptMinimap, 24u, 24u, 24u, 255u, 2u));
+
+            // Also verify point light right over the GUI region (-26, +26) still leaves GUI quad untouched!
+            BwDx7DynamicLight guiAreaLight = ptLight;
+            guiAreaLight.pos[0] = -26.0f; guiAreaLight.pos[1] = 26.0f; guiAreaLight.pos[2] = 2.0f;
+            renderWorldWithOptionalLight(SceneMode::Bunker, &guiAreaLight, false); // Also verifies Bunker recording!
+            EXPECT(dev->GetLastFlushedDynamicLightCount() == 1u);
+            EXPECT(readPx(mainRt, 12u, 12u, ptGui));
+            EXPECT(PixelNear(ptGui, 32u, 32u, 32u, 255u, 2u));
+
+            // Verify additive sprite excluded: place point light on the sprite's left edge x=16.0
+            // and sample exact symmetric pixel centers (px=94 -> x=15.25 bare ground, px=97 -> x=16.75 sprite),
+            // both 0.75 world units from the light so ground illumination is identical and delta equals unlit +16.
+            BwDx7DynamicLight spriteLight = ptLight;
+            spriteLight.pos[0] = 16.0f; spriteLight.pos[1] = -22.0f; spriteLight.pos[2] = 2.5f;
+            spriteLight.radius = 12.0f;
+            renderWorldWithOptionalLight(SceneMode::Mission, &spriteLight, false);
+            uint8_t addPx[4]{}, nearGroundPx[4]{};
+            uint32_t symY = 0u, dummyX = 0u;
+            worldToPx(16.0f, -22.0f, dummyX, symY);
+            EXPECT(readPx(mainRt, 94u, symY, nearGroundPx));
+            EXPECT(readPx(mainRt, 97u, symY, addPx));
+            const int deltaSpriteR = static_cast<int>(addPx[0]) - static_cast<int>(nearGroundPx[0]);
+            EXPECT(deltaSpriteR >= 14 && deltaSpriteR <= 18);
+
+            // (c) Directional spot light at (-6, 0, 4) aiming toward (+2, 0, 0), coneCos = 0.85.
+            // Compare equidistant points 7 units in front (+1, 0, 0) vs 7 units behind (-13, 0, 0)!
+            BwDx7DynamicLight spotLight{};
+            spotLight.type = kDynamicLightTypeSpot;
+            spotLight.sourceId = 601u;
+            spotLight.pos[0] = -6.0f; spotLight.pos[1] = 0.0f; spotLight.pos[2] = 4.0f;
+            spotLight.radius = 28.0f;
+            spotLight.dir[0] = 8.0f; spotLight.dir[1] = 0.0f; spotLight.dir[2] = -4.0f; // aims toward +X, -Z
+            spotLight.coneCos = 0.85f;
+            spotLight.color[0] = 0.95f; spotLight.color[1] = 0.95f; spotLight.color[2] = 1.0f;
+            spotLight.intensity = 1.8f;
+
+            renderWorldWithOptionalLight(SceneMode::Mission, &spotLight, false);
+            uint32_t inConeX = 0u, inConeY = 0u, outConeX = 0u, outConeY = 0u;
+            worldToPx(1.0f, 0.0f, inConeX, inConeY);       // 7u in front, directly inside spot beam
+            worldToPx(-13.0f, 0.0f, outConeX, outConeY);   // 7u behind (same distance, outside cone!)
+            uint8_t pxInCone[4]{}, pxOutCone[4]{};
+            EXPECT(readPx(mainRt, inConeX, inConeY, pxInCone));
+            EXPECT(readPx(mainRt, outConeX, outConeY, pxOutCone));
+            EXPECT(pxInCone[0] > baseCenter[0] + 40u);
+            EXPECT(PixelNear(pxOutCone, 24u, 24u, 24u, 255u, 2u));
+
+            backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+            backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+        }
+
+        if (devIface) devIface->Release();
+        if (d3d) d3d->Release();
+        if (minimapRtt) minimapRtt->Release();
+        if (mainZ) mainZ->Release();
+        if (mainRt) mainRt->Release();
         dd->Release();
         ResetBridgeState();
         EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
@@ -10270,6 +10631,7 @@ int main() {
     TestS215Rgb24AndGenericBitmaskSurfaces();
     TestWindowsSdkDx7AbiCrossCheck();
     TestStage4AdaptiveFogMaxFpsAndBridge();
+    TestStage4WorldRecorderAndDynamicLightsWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

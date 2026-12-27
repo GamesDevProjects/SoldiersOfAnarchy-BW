@@ -141,6 +141,11 @@ private:
 // Shared render-pass bridge client used by Stage 4 emitter/loot patches.
 RenderPassBridgeClient& GetRenderPassBridgeClient() noexcept;
 
+// Optional callback invoked right before WorldEnd notifies ddraw.dll (used by Stage 4
+// tick-originated emitters such as weapon muzzle flashes).
+using PreWorldEndCallback = void(*)() noexcept;
+void SetPreWorldEndCallback(PreWorldEndCallback cb) noexcept;
+
 // Evaluates StockShadowRttGen detour behavior: early-returns S_OK when bridge requests skip,
 // otherwise scopes PassTag to Default while invoking orig(self) so internal 128x128 RTT
 // caster draws are never misclassified as LandscapeTerrain.

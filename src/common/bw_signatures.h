@@ -656,9 +656,59 @@ inline constexpr SignatureSpec kMissionSelectorRender{
     "56 8B F1 8B 8E B4 00 00 00 E8 ?? ?? ?? ?? 84 C0 74 0D 8B 8E B4 00 00 00 E8 ?? ?? ?? ?? 5E C3"
 };
 
+// Stage 4 Slice 1 Task 2 (Dynamic Light FX Harvesters: ID27, ID29, ParticleWrapper, FireShape01, Ex01, WeaponFlash)
+
+inline constexpr SignatureSpec kFxLight27Render{
+    "FX_LIGHT27_RENDER",
+    ".text",
+    "81 EC F0 00 00 00 56 8B F1 57 8B 46 2C 8B 4E 28"
+};
+
+inline constexpr SignatureSpec kFxLight27Load{
+    "FX_LIGHT27_LOAD",
+    ".text",
+    "81 EC 0C 01 00 00 53 8B 9C 24 14 01 00 00 56 57 8B F1 53 E8 ?? ?? ?? ??"
+};
+
+inline constexpr SignatureSpec kFxLight29Render{
+    "FX_LIGHT29_RENDER",
+    ".text",
+    "81 EC D0 00 00 00 56 8B F1 8B 46 2C 8B 4E 28 3B"
+};
+
+inline constexpr SignatureSpec kFxParticleWrapperRender{
+    "FX_PARTICLE_WRAPPER_RENDER",
+    ".text",
+    "83 EC 44 53 56 57 8B F9 8B 47 2C 8B 4F 28 3B C8"
+};
+
+inline constexpr SignatureSpec kFxParticleRenderCallSite{
+    "FX_PARTICLE_RENDER_CALLSITE",
+    ".text",
+    "8D 4F 48 E8 ?? ?? ?? ?? 8B F0 A1 ?? ?? ?? ?? 53 6A 0E"
+};
+
+inline constexpr SignatureSpec kFxFireShape01Render{
+    "FX_FIRESHAPE01_RENDER",
+    ".text",
+    "81 EC 90 00 00 00 53 56 8B F1 57 8B 46 2C 8B 4E"
+};
+
+inline constexpr SignatureSpec kFxEx01Render{
+    "FX_EX01_RENDER",
+    ".text",
+    "83 EC 40 53 56 57 8B F9 8B 47 2C 8B 4F 28 3B C8 74 0E 8B 17 50 8B CF FF 52 64 8B 47 2C 89 47 28 A1"
+};
+
+inline constexpr SignatureSpec kWeaponFlashToggle{
+    "WEAPON_FLASH_TOGGLE",
+    ".text",
+    "56 8B F1 57 8B 86 E8 00 00 00 85 C0 0F 84 C0 00"
+};
+
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 95> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 103> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -754,6 +804,14 @@ inline constexpr std::array<SignatureSpec, 95> kAllSignatures{{
     kLandscapeRenderPass2,
     kGuiRender,
     kMissionSelectorRender,
+    kFxLight27Render,
+    kFxLight27Load,
+    kFxLight29Render,
+    kFxParticleWrapperRender,
+    kFxParticleRenderCallSite,
+    kFxFireShape01Render,
+    kFxEx01Render,
+    kWeaponFlashToggle,
 }};
 
 } // namespace bw::sig

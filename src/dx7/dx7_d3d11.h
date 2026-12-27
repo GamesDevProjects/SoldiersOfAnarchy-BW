@@ -161,7 +161,7 @@ public:
     bool ArePresentShadersReady() const noexcept { return presentVs_ != nullptr && presentPs_ != nullptr; }
     bool AreFfpShadersReady() const noexcept {
         return ffpVs_ != nullptr && ffpPs_ != nullptr && ffpInputLayout_ != nullptr &&
-               ffpVsCb_ != nullptr && ffpPsCb_ != nullptr;
+               ffpVsCb_ != nullptr && ffpPsCb_ != nullptr && dynamicLightsCb_ != nullptr;
     }
     bool AreShadowShadersReady() const noexcept {
         return featureLevel_ >= D3D_FEATURE_LEVEL_10_1 &&
@@ -211,6 +211,9 @@ public:
 
     // Updates CsmTerrainCB (b2) via Map(WRITE_DISCARD).
     bool UpdateCsmTerrainConstants(const CsmTerrainConstants& csmCb);
+
+    // Updates DynamicLightsCB (b3) via Map(WRITE_DISCARD).
+    bool UpdateDynamicLightsConstants(const DynamicLightsConstants& dynCb);
 
     // Lazily allocates (or reallocates on resolution change) the 3-slice D32_FLOAT CSM
     // Texture2DArray, per-cascade DSVs, and R32_FLOAT Texture2DArray SRV.
@@ -431,6 +434,7 @@ private:
     ID3D11InputLayout* ffpInputLayout_ = nullptr;
     ID3D11Buffer* ffpVsCb_ = nullptr;
     ID3D11Buffer* ffpPsCb_ = nullptr;
+    ID3D11Buffer* dynamicLightsCb_ = nullptr;
     DynamicUploadRing vertexRing_;
     DynamicUploadRing indexRing_;
     D3D11StateCache stateCache_;

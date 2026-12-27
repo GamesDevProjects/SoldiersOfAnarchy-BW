@@ -12,6 +12,7 @@
 #include "hook/patch_active_pause.h"
 #include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
+#include "hook/patch_dynamic_lights.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
 #include "hook/patch_pathfinding_movescript.h"
@@ -1667,6 +1668,7 @@ void TestActivePauseLogic() {
         none.cameraFixZoomDrift = false;
         none.cameraFastMultiplier = 1.0f;
         none.pathfinding.enabled = false;
+        none.graphics.dynamicLights = false;
         EXPECT(!bw::NeedsMissionTracker(none));
 
         auto onlyPause = none;
@@ -4507,6 +4509,80 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                 EXPECT(stage4Vas.insert(*va).second);
             }
             EXPECT(stage4Vas.size() == 7u);
+
+            // Stage 4 Slice 1 Task 2 (REQ-2 / REQ-7): Dynamic light FX harvesters resolve 1:1
+            // uniquely on BOTH RU and EN with zero collisions against prior signatures.
+            const ExpectedStage4Sig expectedStage4Lights[8] = {
+                {&bw::sig::kFxLight27Render,         0x00691600u},
+                {&bw::sig::kFxLight27Load,           0x00691B80u},
+                {&bw::sig::kFxLight29Render,         0x00691F90u},
+                {&bw::sig::kFxParticleWrapperRender, 0x00689D60u},
+                {&bw::sig::kFxParticleRenderCallSite,0x0068A05Cu},
+                {&bw::sig::kFxFireShape01Render,     0x0068F3A0u},
+                {&bw::sig::kFxEx01Render,            0x0068C310u},
+                {&bw::sig::kWeaponFlashToggle,       0x005E4B70u},
+            };
+
+            std::set<uint32_t> stage4LightVas;
+            for (const ExpectedStage4Sig& item : expectedStage4Lights) {
+                const auto count = bw::CountPeFileSectionMatches(*textSec, item.spec->pattern);
+                const auto va = bw::ScanPeFileSectionUnique(*textSec, item.spec->pattern);
+                if (!count || *count != 1 || !va || *va != item.expectedVa) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL: [%s] Stage 4 FX signature %s expected unique VA 0x%08X, got count=%s VA=0x%08X\n",
+                        buildLabel,
+                        item.spec->name,
+                        static_cast<unsigned>(item.expectedVa),
+                        count ? std::to_string(*count).c_str() : "invalid",
+                        va ? static_cast<unsigned>(*va) : 0u
+                    );
+                    ++g_failures;
+                    continue;
+                }
+                EXPECT(priorTargets.find(*va) == priorTargets.end());
+                EXPECT(stage4Vas.find(*va) == stage4Vas.end());
+                EXPECT(stage4LightVas.insert(*va).second);
+            }
+            EXPECT(stage4LightVas.size() == 8u);
+
+            // Verify particle wrapper call-site 0x68A05C decodes E8 target -> CDXFXParticleSystem::Render (0x650130).
+            {
+                const size_t callIdx = static_cast<size_t>(0x0068A05Cu - textBaseVa);
+                EXPECT(callIdx + 10u < textSec->bytes.size());
+                EXPECT(textSec->bytes[callIdx + 3u] == 0xE8u);
+                int32_t psRel32 = 0;
+                std::memcpy(&psRel32, &textSec->bytes[callIdx + 4u], sizeof(int32_t));
+                const uint32_t psTarget = static_cast<uint32_t>(
+                    static_cast<int64_t>(0x0068A05Cu + 8u) + static_cast<int64_t>(psRel32)
+                );
+                EXPECT(psTarget == 0x00650130u);
+            }
+
+            // Verify RU==EN particle FX vtable RVAs in .rdata all dispatch slot +0x14 to 0x689D60.
+            if (rdataSec) {
+                const uint32_t rdataBaseVa = rdataSec->imageBase + rdataSec->virtualAddress;
+                const uint32_t rvasToCheck[7] = {
+                    bw::kVtableRvaExpPart01,
+                    bw::kVtableRvaFire01,
+                    bw::kVtableRvaFlameThrower,
+                    bw::kVtableRvaExpSmoke01,
+                    bw::kVtableRvaExplosionJunk,
+                    bw::kVtableRvaShellHit,
+                    bw::kVtableRvaBloodSplash,
+                };
+                for (uint32_t rva : rvasToCheck) {
+                    const uint32_t vtVa = rdataSec->imageBase + rva;
+                    EXPECT(vtVa >= rdataBaseVa);
+                    const size_t off = static_cast<size_t>(vtVa - rdataBaseVa);
+                    EXPECT(off + 0x18u <= rdataSec->bytes.size());
+                    uint32_t slot14 = 0u;
+                    std::memcpy(&slot14, &rdataSec->bytes[off + 0x14u], sizeof(slot14));
+                    EXPECT(slot14 == 0x00689D60u);
+                }
+            } else {
+                EXPECT(false);
+            }
 
             // Verify exact call-site relationships inside CY2KMission::Render & CY2KBunker::Render.
             const auto missionVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionRender.pattern);
@@ -8541,6 +8617,240 @@ void TestPathfindingMoveScriptHooks() {
     }
 }
 
+void TestDynamicLightsHarvestersLogic() {
+    // 1. Strict particle vtable RVA whitelist classification.
+    EXPECT(bw::ClassifyParticleVtableRva(bw::kVtableRvaExpPart01) == bw::ParticleLightKind::ExpPart01);
+    EXPECT(bw::ClassifyParticleVtableRva(bw::kVtableRvaFire01) == bw::ParticleLightKind::Fire01);
+    EXPECT(bw::ClassifyParticleVtableRva(bw::kVtableRvaFlameThrower) == bw::ParticleLightKind::FlameThrower);
+
+    EXPECT(bw::ClassifyParticleVtableRva(bw::kVtableRvaExpSmoke01) == bw::ParticleLightKind::None);
+    EXPECT(bw::ClassifyParticleVtableRva(bw::kVtableRvaExplosionJunk) == bw::ParticleLightKind::None);
+    EXPECT(bw::ClassifyParticleVtableRva(bw::kVtableRvaShellHit) == bw::ParticleLightKind::None);
+    EXPECT(bw::ClassifyParticleVtableRva(bw::kVtableRvaBloodSplash) == bw::ParticleLightKind::None);
+    EXPECT(bw::ClassifyParticleVtableRva(0u) == bw::ParticleLightKind::None);
+    EXPECT(bw::ClassifyParticleVtableRva(0x123456u) == bw::ParticleLightKind::None);
+
+    // 2. Y2KFX_Light ID 27 (projected headlight / lamp / floodlight).
+    {
+        bw::Light27HarvestInput in{};
+        in.fxPtr = reinterpret_cast<const void*>(0x10002700u);
+        in.pos[0] = 10.0f; in.pos[1] = 20.0f; in.pos[2] = 3.0f;
+        in.dir[0] = 0.0f; in.dir[1] = 3.0f; in.dir[2] = -4.0f; // downward beam
+        in.groundCenter[0] = 10.0f; in.groundCenter[1] = 26.0f;
+        in.groundHalfExtent = 4.0f;
+        in.spotSize = 1.0f;
+        in.renderedDiffuse = 0xFF646464u; // rendered (alpha == 0xFF)
+        in.cachedDescriptorRgb = 0x004080FFu; // cool blue floodlight tint
+        in.hasCachedDescriptorRgb = true;
+
+        BwDx7DynamicLight light{};
+        EXPECT(bw::BuildLight27DynamicLight(in, light));
+        EXPECT(light.type == bw::dx7_bridge::kDynamicLightTypeSpot);
+        EXPECT(light.sourceId != 0u);
+        EXPECT(std::fabs(light.dir[1] - 0.6f) < 1e-4f && std::fabs(light.dir[2] - (-0.8f)) < 1e-4f);
+        EXPECT(light.coneCos >= 0.45f && light.coneCos <= 0.94f);
+        EXPECT(light.radius >= 7.0f && light.radius <= 36.0f);
+        EXPECT(light.color[2] > light.color[0]); // blue floodlight tint preserved
+
+        // Upward beam (dz > 0) rejected.
+        bw::Light27HarvestInput upIn = in;
+        upIn.dir[2] = 1.0f;
+        EXPECT(!bw::BuildLight27DynamicLight(upIn, light));
+
+        // Unrendered (alpha == 0) rejected.
+        bw::Light27HarvestInput skipIn = in;
+        skipIn.renderedDiffuse = 0x00808080u;
+        EXPECT(!bw::BuildLight27DynamicLight(skipIn, light));
+    }
+
+    // 3. Y2KFX_Light ID 29 (omni light).
+    {
+        bw::Light29HarvestInput in{};
+        in.fxPtr = reinterpret_cast<const void*>(0x10002900u);
+        in.pos[0] = 5.0f; in.pos[1] = -3.0f; in.pos[2] = 2.0f;
+        in.effectSize = 4.0f;
+        in.rawColorRgb = 0x00FF8020u;
+
+        BwDx7DynamicLight light{};
+        EXPECT(bw::BuildLight29DynamicLight(in, light));
+        EXPECT(light.type == bw::dx7_bridge::kDynamicLightTypePoint);
+        EXPECT(light.sourceId != 0u);
+        EXPECT(std::fabs(light.radius - 10.0f) < 1e-4f);
+        EXPECT(light.color[0] > light.color[1] && light.color[1] > light.color[2]);
+
+        in.effectSize = 0.0f;
+        EXPECT(!bw::BuildLight29DynamicLight(in, light));
+    }
+
+    // 4. Particle FX wrapper (0x689D60 / CDXFXParticleSystem Bezier centroid).
+    {
+        // Two particles at t=0.5 along straight segments:
+        // Particle 0: (0,0,0) -> (10,0,0) => (5,0,0)
+        // Particle 1: (0,10,4) -> (10,10,4) => (5,10,4)
+        // Centroid = (5, 5, 2)
+        alignas(16) uint8_t particles[2 * 0x54]{};
+        auto writeParticle = [&](size_t idx, const float p0[3], const float p3[3], uint32_t age, uint32_t life) {
+            uint8_t* p = particles + idx * 0x54u;
+            const float p1[3] = {
+                p0[0] + (p3[0] - p0[0]) / 3.0f,
+                p0[1] + (p3[1] - p0[1]) / 3.0f,
+                p0[2] + (p3[2] - p0[2]) / 3.0f,
+            };
+            const float p2[3] = {
+                p0[0] + 2.0f * (p3[0] - p0[0]) / 3.0f,
+                p0[1] + 2.0f * (p3[1] - p0[1]) / 3.0f,
+                p0[2] + 2.0f * (p3[2] - p0[2]) / 3.0f,
+            };
+            std::memcpy(p + 0x00u, p0, 12u);
+            std::memcpy(p + 0x0Cu, p1, 12u);
+            std::memcpy(p + 0x18u, p3, 12u); // P3 at +0x18 (verified in 0x6501CF)
+            std::memcpy(p + 0x24u, p2, 12u); // P2 at +0x24 (verified in 0x6501D6)
+            std::memcpy(p + 0x30u, &age, 4u);
+            std::memcpy(p + 0x34u, &life, 4u);
+        };
+        const float a0[3] = {0.0f, 0.0f, 0.0f}, a3[3] = {10.0f, 0.0f, 0.0f};
+        const float b0[3] = {0.0f, 10.0f, 4.0f}, b3[3] = {10.0f, 10.0f, 4.0f};
+        writeParticle(0, a0, a3, 500u, 1000u);
+        writeParticle(1, b0, b3, 500u, 1000u);
+
+        alignas(16) uint8_t fakePs[0x30]{};
+        const uint8_t* ptr = particles;
+        uint32_t count = 2u;
+        std::memcpy(fakePs + 0x0Cu, &ptr, sizeof(ptr));
+        std::memcpy(fakePs + 0x24u, &count, sizeof(count));
+
+        BwDx7DynamicLight expLight{};
+        EXPECT(bw::BuildParticleSystemDynamicLight(bw::ParticleLightKind::ExpPart01, fakePs, fakePs, 1000u, expLight));
+        EXPECT(expLight.type == bw::dx7_bridge::kDynamicLightTypePoint);
+        EXPECT(std::fabs(expLight.pos[0] - 5.0f) < 1e-3f);
+        EXPECT(std::fabs(expLight.pos[1] - 5.0f) < 1e-3f);
+        EXPECT(std::fabs(expLight.pos[2] - 2.0f) < 1e-3f);
+
+        BwDx7DynamicLight fireLight{};
+        EXPECT(bw::BuildParticleSystemDynamicLight(bw::ParticleLightKind::Fire01, fakePs, fakePs, 1000u, fireLight));
+        EXPECT(fireLight.sourceId != expLight.sourceId);
+
+        BwDx7DynamicLight flameLight{};
+        EXPECT(bw::BuildParticleSystemDynamicLight(bw::ParticleLightKind::FlameThrower, fakePs, fakePs, 1000u, flameLight));
+        EXPECT(flameLight.sourceId != fireLight.sourceId);
+
+        // Non-whitelisted kind or zero count rejected.
+        EXPECT(!bw::BuildParticleSystemDynamicLight(bw::ParticleLightKind::None, fakePs, fakePs, 1000u, expLight));
+        count = 0u;
+        std::memcpy(fakePs + 0x24u, &count, sizeof(count));
+        EXPECT(!bw::BuildParticleSystemDynamicLight(bw::ParticleLightKind::ExpPart01, fakePs, fakePs, 1000u, expLight));
+    }
+
+    // 5. FireShape01 & Ex01 quad harvesting + lifetime filtering.
+    {
+        alignas(16) uint8_t fx[0xE0]{};
+        auto setU32 = [&](size_t off, uint32_t v) { std::memcpy(fx + off, &v, 4u); };
+        auto setF32 = [&](size_t off, float v) { std::memcpy(fx + off, &v, 4u); };
+        auto setVert = [&](size_t idx, float x, float y, float z) {
+            const float v[3] = {x, y, z};
+            std::memcpy(fx + 0x50u + idx * 0x18u, v, 12u);
+        };
+        setU32(0x38u, 500u);  // curTime
+        setU32(0x3Cu, 100u);  // startTime
+        setU32(0x40u, 2000u); // endTime
+        setF32(0xD8u, 2.0f);  // scale
+        setVert(0, 18.0f, 28.0f, 1.0f);
+        setVert(1, 22.0f, 28.0f, 1.0f);
+        setVert(2, 22.0f, 32.0f, 3.0f);
+        setVert(3, 18.0f, 32.0f, 3.0f);
+
+        BwDx7DynamicLight fireL{};
+        EXPECT(bw::BuildFireShape01DynamicLight(fx, 1000u, fireL));
+        EXPECT(std::fabs(fireL.pos[0] - 20.0f) < 1e-4f);
+        EXPECT(std::fabs(fireL.pos[1] - 30.0f) < 1e-4f);
+        EXPECT(std::fabs(fireL.pos[2] - 2.0f) < 1e-4f);
+
+        BwDx7DynamicLight exL{};
+        EXPECT(bw::BuildEx01DynamicLight(fx, exL));
+        EXPECT(std::fabs(exL.pos[0] - 20.0f) < 1e-4f);
+        EXPECT(exL.intensity > fireL.intensity);
+
+        // Expired lifetime rejected on both FireShape01 and Ex01.
+        setU32(0x38u, 2500u);
+        EXPECT(!bw::BuildFireShape01DynamicLight(fx, 1000u, fireL));
+        EXPECT(!bw::BuildEx01DynamicLight(fx, exL));
+    }
+
+    // 6. Weapon flash attachment hierarchy extraction & PreWorldEndCallback.
+    {
+        struct FakeSceneNode {
+            void* const* vtable = nullptr;
+            uint8_t pad[0x30]{};
+            void* parent = nullptr; // +0x34
+            float offset[3]{};
+
+            static void __thiscall TransformPoint(void* self, float* pt) {
+                const auto* n = static_cast<const FakeSceneNode*>(self);
+                pt[0] += n->offset[0];
+                pt[1] += n->offset[1];
+                pt[2] += n->offset[2];
+            }
+        };
+        static_assert(offsetof(FakeSceneNode, parent) == 0x34u, "FakeSceneNode parent offset");
+
+        void* fakeNodeVt[0x60 / sizeof(void*)]{};
+        fakeNodeVt[0x58 / sizeof(void*)] = reinterpret_cast<void*>(&FakeSceneNode::TransformPoint);
+
+        FakeSceneNode rootNode{};
+        rootNode.vtable = fakeNodeVt;
+        rootNode.parent = nullptr;
+        rootNode.offset[0] = 10.0f; rootNode.offset[1] = 20.0f; rootNode.offset[2] = 1.5f;
+
+        FakeSceneNode flashNode{};
+        flashNode.vtable = fakeNodeVt;
+        flashNode.parent = &rootNode; // attached!
+        flashNode.offset[0] = 2.0f; flashNode.offset[1] = 14.0f; flashNode.offset[2] = 3.5f;
+
+        struct FakeFlashEntry {
+            uint32_t unused = 0u;
+            void* childNode = nullptr;  // +0x04
+            void* parentNode = nullptr; // +0x08
+        };
+        FakeFlashEntry entry{0u, &flashNode, &rootNode};
+        void* entryPtrs[1] = {&entry};
+
+        alignas(16) uint8_t fakeWeapon[0xF8]{};
+        void** beginPtr = &entryPtrs[0];
+        void** endPtr = &entryPtrs[1];
+        std::memcpy(fakeWeapon + 0xE8u, &beginPtr, sizeof(beginPtr));
+        std::memcpy(fakeWeapon + 0xECu, &endPtr, sizeof(endPtr));
+
+        float worldPos[3]{};
+        EXPECT(bw::ExtractWeaponFlashActivePosition(fakeWeapon, worldPos));
+        EXPECT(std::fabs(worldPos[0] - 12.0f) < 1e-4f);
+        EXPECT(std::fabs(worldPos[1] - 34.0f) < 1e-4f);
+        EXPECT(std::fabs(worldPos[2] - 5.0f) < 1e-4f);
+
+        BwDx7DynamicLight muzzleL{};
+        EXPECT(bw::BuildWeaponFlashDynamicLight(fakeWeapon, worldPos, muzzleL));
+        EXPECT(muzzleL.type == bw::dx7_bridge::kDynamicLightTypePoint);
+        EXPECT(muzzleL.radius > 5.0f && muzzleL.intensity > 1.0f);
+
+        // Detached flash (parent == nullptr) must NOT emit a light.
+        flashNode.parent = nullptr;
+        EXPECT(!bw::ExtractWeaponFlashActivePosition(fakeWeapon, worldPos));
+
+        // Config guards & MissionTracker requirement.
+        bw::Config onlyDyn{};
+        onlyDyn.cameraExpandLimits = false;
+        onlyDyn.cameraFixZoomDrift = false;
+        onlyDyn.cameraFastMultiplier = 1.0f;
+        onlyDyn.activePause = false;
+        onlyDyn.pathfinding.enabled = false;
+        onlyDyn.graphics.dynamicLights = true;
+        EXPECT(bw::NeedsMissionTracker(onlyDyn));
+
+        onlyDyn.graphics.dynamicLights = false;
+        EXPECT(!bw::NeedsMissionTracker(onlyDyn));
+        EXPECT(!bw::InstallDynamicLightsPatch(onlyDyn));
+    }
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -8564,6 +8874,7 @@ int main() {
     TestMoveScriptCoopCore();
     TestPathfindingMoveScriptHooks();
     TestRenderPassPatchLogic();
+    TestDynamicLightsHarvestersLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();
     TestWidescreenLayoutLogic();

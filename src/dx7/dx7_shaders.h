@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/bw_dx7_bridge_abi.h"
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_csm.h"
 #include "dx7/dx7_state.h"
@@ -106,10 +107,24 @@ static_assert(sizeof(FfpPsConstants) % 16 == 0, "FfpPsConstants must be 16-byte 
 // CSM & Terrain Constant Buffer (register b2) + Shadow Pass CB (register b3)
 // ---------------------------------------------------------------------------
 
-inline constexpr uint32_t kCsmFlagActive            = 1u << 0;
-inline constexpr uint32_t kCsmFlagIsTerrainDraw     = 1u << 1;
-inline constexpr uint32_t kCsmFlagIsTransformed2D   = 1u << 2;
-inline constexpr uint32_t kCsmFlagMicroDetailEnable = 1u << 3;
+inline constexpr uint32_t kCsmFlagActive                = 1u << 0;
+inline constexpr uint32_t kCsmFlagIsTerrainDraw         = 1u << 1;
+inline constexpr uint32_t kCsmFlagIsTransformed2D       = 1u << 2;
+inline constexpr uint32_t kCsmFlagMicroDetailEnable     = 1u << 3;
+inline constexpr uint32_t kCsmFlagDynamicLightsEligible = 1u << 4;
+
+inline constexpr uint32_t kMaxDynamicLights             = 32u;
+inline constexpr uint32_t kDynLightFlagEnabled          = 1u << 0;
+
+struct alignas(16) DynamicLightsConstants {
+    float posRadius[kMaxDynamicLights][4];      // 512 bytes: xyz = world pos, w = radius
+    float dirConeCos[kMaxDynamicLights][4];     // 512 bytes: xyz = normalized spot dir, w = outer coneCos (<= -1.5f => point)
+    float colorIntensity[kMaxDynamicLights][4]; // 512 bytes: rgb = tint, w = intensity
+    float lightParams[4];                       //  16 bytes: x = globalIntensity, y/z/w = reserved
+    uint32_t lightInfo[4];                      //  16 bytes: x = activeCount (0..32), y = kDynLightFlag* mask, z/w = reserved
+};
+static_assert(sizeof(DynamicLightsConstants) == 1568, "DynamicLightsConstants exact size check");
+static_assert(sizeof(DynamicLightsConstants) % 16 == 0, "DynamicLightsConstants must be 16-byte aligned");
 
 struct alignas(16) CsmTerrainConstants {
     D3DMATRIX lightViewProj[kCsmCascadeCount]; // 192 bytes: Cascades 0, 1, 2 world -> light clip
@@ -495,12 +510,14 @@ inline void PopulateCsmTerrainConstants(
     CsmTerrainConstants& outCb,
     const TerrainConfig* terrainCfg = nullptr,
     const float* fallbackCameraWorldPos = nullptr,
-    const float* fallbackSunDirWorld = nullptr
+    const float* fallbackSunDirWorld = nullptr,
+    bool dynamicLightsEligible = false
 ) noexcept {
     std::memset(&outCb, 0, sizeof(outCb));
     uint32_t flags = 0u;
     if (isTerrainDraw)   flags |= kCsmFlagIsTerrainDraw;
     if (isTransformed2D) flags |= kCsmFlagIsTransformed2D;
+    if (dynamicLightsEligible && !isTransformed2D) flags |= kCsmFlagDynamicLightsEligible;
 
     if (csm != nullptr && csm->valid) {
         for (uint32_t c = 0u; c < kCsmCascadeCount; ++c) {
@@ -631,6 +648,157 @@ inline void PopulateShadowPassConstants(
     UnpackD3DColorRgba(state.renderStates[kD3DRENDERSTATE_TEXTUREFACTOR], outCb.textureFactor);
 }
 
+// Deduplicates submitted lights by sourceId, prioritizes by intensity/radius/distance
+// to camera focus, and populates up to 32 lights into DynamicLightsConstants (b3).
+inline uint32_t SelectAndPopulateDynamicLights(
+    const std::vector<BwDx7DynamicLight>& submittedLights,
+    const float* cameraFocusWorldPos,
+    float globalIntensity,
+    bool enabled,
+    DynamicLightsConstants& outCb
+) noexcept {
+    std::memset(&outCb, 0, sizeof(outCb));
+    if (!enabled || !std::isfinite(globalIntensity) || globalIntensity <= 0.0f || submittedLights.empty()) {
+        return 0u;
+    }
+
+    const float clampedGlobal = std::clamp(globalIntensity, 0.0f, 2.5f);
+    const bool hasFocus =
+        (cameraFocusWorldPos != nullptr) &&
+        std::isfinite(cameraFocusWorldPos[0]) &&
+        std::isfinite(cameraFocusWorldPos[1]) &&
+        std::isfinite(cameraFocusWorldPos[2]);
+
+    struct Candidate {
+        BwDx7DynamicLight light;
+        float score = 0.0f;
+    };
+
+    auto computeStrength = [](const BwDx7DynamicLight& l) noexcept -> float {
+        return l.intensity * l.radius * l.radius;
+    };
+
+    std::vector<Candidate> deduped;
+    deduped.reserve(std::min<size_t>(submittedLights.size(), dx7_bridge::kMaxSubmittedDynamicLights));
+
+    for (const BwDx7DynamicLight& src : submittedLights) {
+        if (src.type != dx7_bridge::kDynamicLightTypePoint &&
+            src.type != dx7_bridge::kDynamicLightTypeSpot) {
+            continue;
+        }
+        if (!std::isfinite(src.pos[0]) || !std::isfinite(src.pos[1]) || !std::isfinite(src.pos[2]) ||
+            !std::isfinite(src.color[0]) || !std::isfinite(src.color[1]) || !std::isfinite(src.color[2]) ||
+            !std::isfinite(src.radius) || src.radius <= 1.0e-4f ||
+            !std::isfinite(src.intensity) || src.intensity <= 1.0e-4f) {
+            continue;
+        }
+
+        BwDx7DynamicLight clean = src;
+        clean.color[0] = std::max(0.0f, clean.color[0]);
+        clean.color[1] = std::max(0.0f, clean.color[1]);
+        clean.color[2] = std::max(0.0f, clean.color[2]);
+
+        if (clean.type == dx7_bridge::kDynamicLightTypeSpot) {
+            if (!std::isfinite(clean.dir[0]) || !std::isfinite(clean.dir[1]) || !std::isfinite(clean.dir[2]) ||
+                !std::isfinite(clean.coneCos)) {
+                continue;
+            }
+            const float lenSq =
+                clean.dir[0] * clean.dir[0] +
+                clean.dir[1] * clean.dir[1] +
+                clean.dir[2] * clean.dir[2];
+            if (!std::isfinite(lenSq) || lenSq <= 1.0e-8f) {
+                continue;
+            }
+            const float invLen = 1.0f / std::sqrt(lenSq);
+            clean.dir[0] *= invLen;
+            clean.dir[1] *= invLen;
+            clean.dir[2] *= invLen;
+            clean.coneCos = std::clamp(clean.coneCos, -0.99f, 0.995f);
+        }
+
+        bool merged = false;
+        if (clean.sourceId != 0u) {
+            for (Candidate& existing : deduped) {
+                if (existing.light.sourceId == clean.sourceId) {
+                    // Merge duplicate sourceId submissions: preserve the stronger emission
+                    // while retaining the max effective radius.
+                    const float newStr = computeStrength(clean);
+                    const float oldStr = computeStrength(existing.light);
+                    const float maxRad = std::max(existing.light.radius, clean.radius);
+                    if (newStr >= oldStr) {
+                        existing.light = clean;
+                    }
+                    existing.light.radius = maxRad;
+                    merged = true;
+                    break;
+                }
+            }
+        }
+        if (!merged) {
+            deduped.push_back(Candidate{clean, 0.0f});
+        }
+    }
+
+    if (deduped.empty()) {
+        return 0u;
+    }
+
+    for (Candidate& c : deduped) {
+        const float str = computeStrength(c.light);
+        if (hasFocus) {
+            const float dx = c.light.pos[0] - cameraFocusWorldPos[0];
+            const float dy = c.light.pos[1] - cameraFocusWorldPos[1];
+            const float dz = c.light.pos[2] - cameraFocusWorldPos[2];
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            c.score = str / (distSq + 25.0f);
+        } else {
+            c.score = str;
+        }
+    }
+
+    std::stable_sort(deduped.begin(), deduped.end(), [](const Candidate& a, const Candidate& b) noexcept {
+        if (a.score != b.score) {
+            return a.score > b.score;
+        }
+        return a.light.sourceId < b.light.sourceId;
+    });
+
+    const uint32_t count = static_cast<uint32_t>(
+        std::min<size_t>(deduped.size(), static_cast<size_t>(kMaxDynamicLights))
+    );
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        const BwDx7DynamicLight& l = deduped[i].light;
+        outCb.posRadius[i][0] = l.pos[0];
+        outCb.posRadius[i][1] = l.pos[1];
+        outCb.posRadius[i][2] = l.pos[2];
+        outCb.posRadius[i][3] = l.radius;
+
+        if (l.type == dx7_bridge::kDynamicLightTypeSpot) {
+            outCb.dirConeCos[i][0] = l.dir[0];
+            outCb.dirConeCos[i][1] = l.dir[1];
+            outCb.dirConeCos[i][2] = l.dir[2];
+            outCb.dirConeCos[i][3] = l.coneCos;
+        } else {
+            outCb.dirConeCos[i][0] = 0.0f;
+            outCb.dirConeCos[i][1] = 0.0f;
+            outCb.dirConeCos[i][2] = -1.0f;
+            outCb.dirConeCos[i][3] = -2.0f; // <= -1.5f indicates omnidirectional point light
+        }
+
+        outCb.colorIntensity[i][0] = l.color[0];
+        outCb.colorIntensity[i][1] = l.color[1];
+        outCb.colorIntensity[i][2] = l.color[2];
+        outCb.colorIntensity[i][3] = l.intensity;
+    }
+
+    outCb.lightParams[0] = clampedGlobal;
+    outCb.lightInfo[0] = count;
+    outCb.lightInfo[1] = kDynLightFlagEnabled;
+    return count;
+}
+
 // ---------------------------------------------------------------------------
 // Clean-Room Embedded HLSL Fixed-Function Shaders (SM 4.0: vs_4_0 / ps_4_0)
 // ---------------------------------------------------------------------------
@@ -689,6 +857,7 @@ cbuffer CsmTerrainCB : register(b2)
     uint4  gCsmFlags;          // x = CSM_FLAG_* mask, y = hasNormal
 };
 
+#ifdef BW_SHADOW_PASS_SHADER
 cbuffer ShadowPassCB : register(b3)
 {
     row_major float4x4 gShadowWorldLightViewProj;
@@ -696,6 +865,16 @@ cbuffer ShadowPassCB : register(b3)
     uint4  gShadowStage0Alpha; // x = alphaOp, y = alphaArg1, z = alphaArg2, w = texCoordIndex
     float4 gShadowTexFactor;
 };
+#else
+cbuffer DynamicLightsCB : register(b3)
+{
+    float4 gDynLightPosRadius[32];      // xyz = world pos, w = radius
+    float4 gDynLightDirConeCos[32];     // xyz = normalized spot dir, w = outer coneCos (<= -1.5f => point light)
+    float4 gDynLightColorIntensity[32]; // rgb = tint, w = intensity
+    float4 gDynLightParams;             // x = globalIntensity
+    uint4  gDynLightInfo;               // x = activeCount (0..32), y = flags
+};
+#endif
 
 struct VSIn
 {
@@ -730,10 +909,13 @@ struct ShadowVSOut
     float2 uv1     : TEXCOORD1;
 };
 
-static const uint CSM_FLAG_ACTIVE              = 1u << 0;
-static const uint CSM_FLAG_IS_TERRAIN_DRAW     = 1u << 1;
-static const uint CSM_FLAG_IS_TRANSFORMED_2D   = 1u << 2;
-static const uint CSM_FLAG_MICRO_DETAIL_ENABLE = 1u << 3;
+static const uint CSM_FLAG_ACTIVE                  = 1u << 0;
+static const uint CSM_FLAG_IS_TERRAIN_DRAW         = 1u << 1;
+static const uint CSM_FLAG_IS_TRANSFORMED_2D       = 1u << 2;
+static const uint CSM_FLAG_MICRO_DETAIL_ENABLE     = 1u << 3;
+static const uint CSM_FLAG_DYNAMIC_LIGHTS_ELIGIBLE = 1u << 4;
+
+static const uint DYN_LIGHT_FLAG_ENABLED           = 1u << 0;
 
 static const uint VS_FLAG_TRANSFORMED       = 1u << 0;
 static const uint VS_FLAG_LIGHTING          = 1u << 1;
@@ -905,6 +1087,7 @@ VSOut FfpVSMain(VSIn input)
     return o;
 }
 
+#ifdef BW_SHADOW_PASS_SHADER
 ShadowVSOut ShadowVSMain(VSIn input)
 {
     ShadowVSOut o;
@@ -914,6 +1097,7 @@ ShadowVSOut ShadowVSMain(VSIn input)
     o.uv1 = input.uv1;
     return o;
 }
+#endif
 
 Texture2D              gTex0          : register(t0);
 Texture2D              gTex1          : register(t1);
@@ -982,6 +1166,7 @@ bool EvaluateAlphaTest(float alpha, float refByte, uint func)
     return true;                        // ALWAYS (8)
 }
 
+#ifdef BW_SHADOW_PASS_SHADER
 void ShadowPSMain(ShadowVSOut i)
 {
     if (gShadowAlphaParams.x < 0.5f)
@@ -1010,6 +1195,7 @@ void ShadowPSMain(ShadowVSOut i)
         discard;
     }
 }
+#endif
 
 float SampleCascadePcf9(uint cascadeIdx, float3 worldPos, float3 unitNormal, float sinTheta)
 {
@@ -1235,14 +1421,65 @@ float3 ApplyTerrainMicroDetail(float3 colorRgb, float3 worldPos, float3 worldNor
     return saturate(colorRgb * max(0.0f, albedoMod * normalMod));
 }
 
+#ifndef BW_SHADOW_PASS_SHADER
+float3 ComputeDynamicLightsContribution(float3 worldPos, float3 worldNormal, bool hasNormal)
+{
+    uint count = min(gDynLightInfo.x, 32u);
+    if (count == 0u || (gDynLightInfo.y & DYN_LIGHT_FLAG_ENABLED) == 0u)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    float nLenSq = dot(worldNormal, worldNormal);
+    float3 N = (hasNormal && nLenSq > 1.0e-6f) ? (worldNormal * rsqrt(nLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    float3 accum = float3(0.0f, 0.0f, 0.0f);
+
+    [loop]
+    for (uint li = 0u; li < count; ++li)
+    {
+        float4 pr = gDynLightPosRadius[li];
+        float3 toLight = pr.xyz - worldPos;
+        float distSq = dot(toLight, toLight);
+        float radius = max(pr.w, 1.0e-4f);
+        if (distSq >= radius * radius)
+        {
+            continue;
+        }
+
+        float dist = sqrt(max(distSq, 1.0e-8f));
+        float falloff = 1.0f - saturate(dist / radius);
+        float atten = falloff * falloff;
+
+        float3 L = toLight / dist;
+        // Gentle wrapped Lambert so grazing vehicle/building faces still catch nearby lights.
+        float ndotl = 0.35f + 0.65f * saturate(dot(N, L));
+
+        float4 dc = gDynLightDirConeCos[li];
+        if (dc.w > -1.5f)
+        {
+            float cosAngle = dot(-L, dc.xyz);
+            float innerCos = lerp(dc.w, 1.0f, 0.35f);
+            float spotAtten = smoothstep(dc.w, max(dc.w + 0.02f, innerCos), cosAngle);
+            atten *= spotAtten;
+        }
+
+        float4 ci = gDynLightColorIntensity[li];
+        accum += ci.rgb * (ci.w * atten * ndotl);
+    }
+
+    return accum;
+}
+#endif
+
 float4 FfpPSMain(VSOut i) : SV_Target
 {
     float4 current = i.diffuse;
-    bool csmActive          = (gCsmFlags.x & CSM_FLAG_ACTIVE) != 0u;
-    bool isTerrainDraw      = (gCsmFlags.x & CSM_FLAG_IS_TERRAIN_DRAW) != 0u;
-    bool isTransformed2D    = (gCsmFlags.x & CSM_FLAG_IS_TRANSFORMED_2D) != 0u;
-    bool microDetailEnable  = (gCsmFlags.x & CSM_FLAG_MICRO_DETAIL_ENABLE) != 0u;
-    bool hasNormal          = (gCsmFlags.y != 0u);
+    bool csmActive             = (gCsmFlags.x & CSM_FLAG_ACTIVE) != 0u;
+    bool isTerrainDraw         = (gCsmFlags.x & CSM_FLAG_IS_TERRAIN_DRAW) != 0u;
+    bool isTransformed2D       = (gCsmFlags.x & CSM_FLAG_IS_TRANSFORMED_2D) != 0u;
+    bool microDetailEnable     = (gCsmFlags.x & CSM_FLAG_MICRO_DETAIL_ENABLE) != 0u;
+    bool dynamicLightsEligible = (gCsmFlags.x & CSM_FLAG_DYNAMIC_LIGHTS_ELIGIBLE) != 0u;
+    bool hasNormal             = (gCsmFlags.y != 0u);
     bool stage1IsModulate2X = (gStage1.x == 5u);
     bool bypassStage1Blob   = csmActive && isTerrainDraw && stage1IsModulate2X;
 
@@ -1348,6 +1585,28 @@ float4 FfpPSMain(VSOut i) : SV_Target
     {
         current.rgb = ApplyTerrainMicroDetail(current.rgb, i.worldPos, i.worldNormal, hasNormal, csmVis);
     }
+
+#ifndef BW_SHADOW_PASS_SHADER
+    // Stage 4 dynamic point & spot lights (3D world draws only, excluded on HUD/RTT/unlit sprites,
+    // applied before fog blend with ambient-aware night boost)
+    if (dynamicLightsEligible && !isTransformed2D && gDynLightInfo.x > 0u)
+    {
+        float3 dynLight = ComputeDynamicLightsContribution(i.worldPos, i.worldNormal, hasNormal);
+        float baseLum = dot(current.rgb, float3(0.299f, 0.587f, 0.114f));
+        float3 surfaceAlbedo;
+        if (i.ambientLight.w > 0.5f)
+        {
+            float3 hwLit = max(saturate(i.ambientLight.rgb + i.directLight), float3(0.25f, 0.25f, 0.25f));
+            surfaceAlbedo = saturate(current.rgb / hwLit);
+        }
+        else
+        {
+            surfaceAlbedo = max(current.rgb, float3(0.35f, 0.35f, 0.35f) * (0.5f + 0.5f * saturate(current.rgb * 3.0f)));
+        }
+        float ambientBoost = lerp(1.35f, 0.55f, smoothstep(0.15f, 0.75f, baseLum));
+        current.rgb = saturate(current.rgb + surfaceAlbedo * dynLight * (gDynLightParams.x * ambientBoost));
+    }
+#endif
 
     // Optional specular color add
     if (gPsExtra.x != 0u)

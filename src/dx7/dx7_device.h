@@ -52,8 +52,10 @@ public:
     uint32_t GetWorldEndCmdIndex() const noexcept { return worldEndCmdIndex_; }
     uint32_t GetLastFlushedWorldGeometryEndCmdIndex() const noexcept { return lastFlushedWorldGeometryEndCmdIndex_; }
     uint32_t GetLastFlushedWorldEndCmdIndex() const noexcept { return lastFlushedWorldEndCmdIndex_; }
+    uint32_t GetLastFlushedDynamicLightCount() const noexcept { return lastFlushedDynamicLightCount_; }
     bool WasWorldGeometryEndMarkedInScene() const noexcept { return worldGeometryEndSeenInScene_; }
     bool WasWorldEndMarkedInScene() const noexcept { return worldEndSeenInScene_; }
+    bool WasWorldEndFlushedInScene() const noexcept { return worldEndFlushedInScene_; }
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -112,6 +114,7 @@ private:
     enum class RecordedCmdKind : uint8_t {
         Clear = 0,
         Draw = 1,
+        WorldGeometryEnd = 2,
     };
 
     struct RecordedClearData {
@@ -220,6 +223,9 @@ private:
     bool inScene_ = false;
     bool csmRenderedThisScene_ = false;
     bool missionPassLatched_ = false;
+    bool worldPassLatched_ = false;
+    bool worldEndFlushedInScene_ = false;
+    bool hasFlushedThisScene_ = false;
     FfpState liveState_{};
     StateBlockManager stateBlocks_;
 
@@ -256,6 +262,7 @@ private:
     uint32_t worldEndCmdIndex_ = kInvalidRecordedCmdIndex;
     uint32_t lastFlushedWorldGeometryEndCmdIndex_ = kInvalidRecordedCmdIndex;
     uint32_t lastFlushedWorldEndCmdIndex_ = kInvalidRecordedCmdIndex;
+    uint32_t lastFlushedDynamicLightCount_ = 0u;
     bool worldGeometryEndSeenInScene_ = false;
     bool worldEndSeenInScene_ = false;
 };

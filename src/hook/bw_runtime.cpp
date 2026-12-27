@@ -6,6 +6,7 @@
 #include "hook/patch_active_pause.h"
 #include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
+#include "hook/patch_dynamic_lights.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
 #include "hook/patch_pathfinding_movescript.h"
@@ -162,7 +163,7 @@ bool NeedsMissionTracker(const Config& cfg) {
         cfg.cameraExpandLimits ||
         cfg.cameraFixZoomDrift ||
         (std::isfinite(cfg.cameraFastMultiplier) && cfg.cameraFastMultiplier > 1.0f);
-    return cameraNeeds || cfg.activePause || cfg.pathfinding.enabled;
+    return cameraNeeds || cfg.activePause || cfg.pathfinding.enabled || cfg.graphics.dynamicLights;
 }
 
 bool ShouldInstallWidescreenDependents(const Config& cfg, bool coreInstalled) {
@@ -298,6 +299,7 @@ void Runtime::Initialize() {
     InstallCameraPatch(g_config);
     InstallActivePausePatch(g_config);
     InstallRenderPassPatch(g_config);
+    InstallDynamicLightsPatch(g_config);
     InstallPathfindingRouterPatch(g_config);
     InstallPathfindingMoveScriptPatch(g_config);
     const bool widescreenCoreInstalled = InstallWidescreenCorePatch(g_config);
@@ -326,6 +328,7 @@ void Runtime::Shutdown() {
     UninstallWidescreenCorePatch();
     UninstallPathfindingMoveScriptPatch();
     UninstallPathfindingRouterPatch();
+    UninstallDynamicLightsPatch();
     UninstallRenderPassPatch();
     UninstallActivePausePatch();
     UninstallCameraPatch();

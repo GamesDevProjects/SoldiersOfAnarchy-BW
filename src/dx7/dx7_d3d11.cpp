@@ -1027,6 +1027,21 @@ bool D3D11Backend::CreateFfpPipeline() {
         return false;
     }
 
+    cbDesc.ByteWidth = sizeof(DynamicLightsConstants);
+    hr = device_->CreateBuffer(&cbDesc, nullptr, &dynamicLightsCb_);
+    if (FAILED(hr) || !dynamicLightsCb_) {
+        BW_LOG_ERROR("CreateBuffer(DynamicLightsCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+    {
+        DynamicLightsConstants zeroDyn{};
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context_->Map(dynamicLightsCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped)) && mapped.pData) {
+            std::memcpy(mapped.pData, &zeroDyn, sizeof(zeroDyn));
+            context_->Unmap(dynamicLightsCb_, 0u);
+        }
+    }
+
     if (!vertexRing_.Initialize(device_, D3D11_BIND_VERTEX_BUFFER, kDefaultVertexRingBytes)) {
         return false;
     }
@@ -1035,12 +1050,16 @@ bool D3D11Backend::CreateFfpPipeline() {
     }
 
     // Shadow pass shaders (opaque + alpha-tested foliage casters) and CSM pipeline objects.
+    static constexpr D3D_SHADER_MACRO kShadowPassDefines[] = {
+        {"BW_SHADOW_PASS_SHADER", "1"},
+        {nullptr, nullptr},
+    };
     ID3DBlob* shadowVsBlob = nullptr;
     ID3DBlob* shadowPsBlob = nullptr;
-    if (!CompileShaderBlob(kFfpHlslSource, "bw_dx7_ffp.hlsl", "ShadowVSMain", "vs_4_0", &shadowVsBlob)) {
+    if (!CompileShaderBlob(kFfpHlslSource, "bw_dx7_ffp.hlsl", "ShadowVSMain", "vs_4_0", &shadowVsBlob, kShadowPassDefines)) {
         return false;
     }
-    if (!CompileShaderBlob(kFfpHlslSource, "bw_dx7_ffp.hlsl", "ShadowPSMain", "ps_4_0", &shadowPsBlob)) {
+    if (!CompileShaderBlob(kFfpHlslSource, "bw_dx7_ffp.hlsl", "ShadowPSMain", "ps_4_0", &shadowPsBlob, kShadowPassDefines)) {
         SafeRelease(shadowVsBlob);
         return false;
     }
@@ -1154,6 +1173,7 @@ void D3D11Backend::ReleaseFfpPipeline() {
     stateCache_.Reset();
     indexRing_.Release();
     vertexRing_.Release();
+    SafeRelease(dynamicLightsCb_);
     SafeRelease(ffpPsCb_);
     SafeRelease(ffpVsCb_);
     SafeRelease(ffpInputLayout_);
@@ -1233,6 +1253,22 @@ bool D3D11Backend::UpdateCsmTerrainConstants(const CsmTerrainConstants& csmCb) {
     }
     std::memcpy(mapped.pData, &csmCb, sizeof(CsmTerrainConstants));
     context_->Unmap(csmTerrainCb_, 0u);
+    return true;
+}
+
+bool D3D11Backend::UpdateDynamicLightsConstants(const DynamicLightsConstants& dynCb) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !dynamicLightsCb_) {
+        return false;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT hr = context_->Map(dynamicLightsCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        CheckDeviceRemoved(hr);
+        return false;
+    }
+    std::memcpy(mapped.pData, &dynCb, sizeof(DynamicLightsConstants));
+    context_->Unmap(dynamicLightsCb_, 0u);
     return true;
 }
 
@@ -1521,7 +1557,7 @@ bool D3D11Backend::BindFfpPipeline(
     const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     ID3D11SamplerState* samplers[3] = {samp0, samp1, csmCmpSampler_};
     ID3D11ShaderResourceView* srvs[3] = {tex0, tex1, bindCsmSrv ? csmSrv_ : nullptr};
-    ID3D11Buffer* psCbs[2] = {ffpPsCb_, csmTerrainCb_};
+    ID3D11Buffer* psCbs[3] = {ffpPsCb_, csmTerrainCb_, dynamicLightsCb_};
 
     context_->OMSetRenderTargets(1u, &targetRtv, targetDsv);
     context_->RSSetViewports(1u, &vp);
@@ -1533,7 +1569,7 @@ bool D3D11Backend::BindFfpPipeline(
     context_->VSSetShader(ffpVs_, nullptr, 0u);
     context_->VSSetConstantBuffers(0u, 1u, &ffpVsCb_);
     context_->PSSetShader(ffpPs_, nullptr, 0u);
-    context_->PSSetConstantBuffers(1u, 2u, psCbs);
+    context_->PSSetConstantBuffers(1u, 3u, psCbs);
     context_->PSSetSamplers(0u, 3u, samplers);
     context_->PSSetShaderResources(0u, 3u, srvs);
     return true;

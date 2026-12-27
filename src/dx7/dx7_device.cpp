@@ -380,6 +380,9 @@ Dx7Direct3DDevice::~Dx7Direct3DDevice() {
     ClearBridgeBoundaryCallback(this);
     ClearRecordedFrame();
     missionPassLatched_ = false;
+    worldPassLatched_ = false;
+    worldEndFlushedInScene_ = false;
+    hasFlushedThisScene_ = false;
     csmRenderedThisScene_ = false;
     SetBridgeCsmReady(false);
     stateBlocks_.Reset();
@@ -512,6 +515,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
     ClearRecordedFrame();
     csmRenderedThisScene_ = false;
     missionPassLatched_ = false;
+    worldPassLatched_ = false;
+    worldEndFlushedInScene_ = false;
+    hasFlushedThisScene_ = false;
     capturedCameraPriority_ = 0u;
     inScene_ = true;
     sceneOwnerThreadId_ = curTid;
@@ -563,6 +569,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
             sceneOwnerThreadId_ = 0u;
             csmRenderedThisScene_ = false;
             missionPassLatched_ = false;
+            worldPassLatched_ = false;
+            worldEndFlushedInScene_ = false;
+            hasFlushedThisScene_ = false;
             devLock.unlock();
             deviceTurnCv_.notify_all();
             return kDDERR_GENERIC;
@@ -574,6 +583,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
             sceneOwnerThreadId_ = 0u;
             csmRenderedThisScene_ = false;
             missionPassLatched_ = false;
+            worldPassLatched_ = false;
+            worldEndFlushedInScene_ = false;
+            hasFlushedThisScene_ = false;
             devLock.unlock();
             deviceTurnCv_.notify_all();
             return kDDERR_SURFACELOST;
@@ -589,6 +601,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
     sceneOwnerThreadId_ = 0u;
     csmRenderedThisScene_ = false;
     missionPassLatched_ = false;
+    worldPassLatched_ = false;
+    worldEndFlushedInScene_ = false;
+    hasFlushedThisScene_ = false;
     devLock.unlock();
     deviceTurnCv_.notify_all();
     return result;
@@ -831,8 +846,12 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Clear(
     UnpackD3DColorRgba(dwColor, colorRgba);
 
     if (ShouldRecordCurrentPass(backend)) {
-        if (GetBridgeSceneMode() == dx7_bridge::SceneMode::Mission) {
+        const dx7_bridge::SceneMode recMode = GetBridgeSceneMode();
+        if (recMode == dx7_bridge::SceneMode::Mission) {
             missionPassLatched_ = true;
+            worldPassLatched_ = true;
+        } else if (recMode == dx7_bridge::SceneMode::Bunker) {
+            worldPassLatched_ = true;
         }
         const uint32_t rectCount = static_cast<uint32_t>(clearRectScratch_.size());
         const uint32_t rectBytes = rectCount * static_cast<uint32_t>(sizeof(RECT));
@@ -1125,20 +1144,33 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::PreLoad(IDirectDrawSurface7* lpddsT
 // ---------------------------------------------------------------------------
 
 bool Dx7Direct3DDevice::ShouldRecordCurrentPass(D3D11Backend* backend) const noexcept {
-    if (!inScene_ || !renderTarget_ || renderTarget_ != mainBackbuffer_) {
+    if (!inScene_ || !renderTarget_ || renderTarget_ != mainBackbuffer_ || worldEndFlushedInScene_) {
         return false;
     }
     const dx7_bridge::SceneMode mode = GetBridgeSceneMode();
-    const bool isMissionOrPostMission =
+    const bool isMissionMode =
         (mode == dx7_bridge::SceneMode::Mission) ||
         (missionPassLatched_ && mode == dx7_bridge::SceneMode::Unknown);
-    if (!isMissionOrPostMission) {
+    const bool isWorldMode =
+        isMissionMode ||
+        (mode == dx7_bridge::SceneMode::Bunker) ||
+        (worldPassLatched_ && mode == dx7_bridge::SceneMode::Unknown);
+    if (!isWorldMode) {
         return false;
     }
-    if (!backend || backend->IsDeviceLost() || !backend->AreShadowShadersReady()) {
+    if (!backend || backend->IsDeviceLost() || !backend->AreFfpShadersReady()) {
         return false;
     }
-    return backend->GetEffectiveShadowsConfig().enabled;
+    const bool csmWanted =
+        isMissionMode &&
+        backend->AreShadowShadersReady() &&
+        backend->GetEffectiveShadowsConfig().enabled;
+    const GraphicsConfig gfxCfg = backend->GetEffectiveGraphicsConfig();
+    const bool stage4Wanted =
+        gfxCfg.dynamicLights ||
+        gfxCfg.ssao ||
+        gfxCfg.fxaa;
+    return csmWanted || stage4Wanted;
 }
 
 void Dx7Direct3DDevice::RefreshCapturedSunFromLiveState(bool clearIfDisabled) noexcept {
@@ -1197,20 +1229,36 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
         return;
     }
     std::lock_guard<std::mutex> lock(self->deviceMutex_);
-    if (!self->inScene_ || self->renderTarget_ != self->mainBackbuffer_) {
+    if (!self->inScene_) {
         return;
     }
-    const uint32_t curIdx = static_cast<uint32_t>(self->recordedCommands_.size());
     if (evt == BridgeBoundaryEvent::WorldGeometryEnd) {
-        if (!self->worldGeometryEndSeenInScene_) {
-            self->worldGeometryEndSeenInScene_ = true;
-            self->worldGeometryEndCmdIndex_ = curIdx;
+        if (self->renderTarget_ != self->mainBackbuffer_ ||
+            self->worldGeometryEndSeenInScene_ ||
+            self->worldEndSeenInScene_) {
+            return;
+        }
+        self->worldGeometryEndSeenInScene_ = true;
+        self->worldGeometryEndCmdIndex_ = static_cast<uint32_t>(self->recordedCommands_.size());
+        D3D11Backend* backend = self->ddraw_ ? self->ddraw_->GetD3D11Backend() : nullptr;
+        if (!self->recordedCommands_.empty() || self->ShouldRecordCurrentPass(backend)) {
+            self->recordedCommands_.push_back(RecordedCommand{RecordedCmdKind::WorldGeometryEnd, 0u});
         }
     } else if (evt == BridgeBoundaryEvent::WorldEnd) {
-        if (!self->worldEndSeenInScene_) {
-            self->worldEndSeenInScene_ = true;
-            self->worldEndCmdIndex_ = curIdx;
+        if (self->worldEndSeenInScene_) {
+            return;
         }
+        self->worldEndSeenInScene_ = true;
+        if (self->renderTarget_ == self->mainBackbuffer_) {
+            self->worldEndCmdIndex_ = static_cast<uint32_t>(self->recordedCommands_.size());
+            if (!self->recordedCommands_.empty()) {
+                D3D11Backend* backend = self->ddraw_ ? self->ddraw_->EnsureD3D11Backend() : nullptr;
+                if (backend && !backend->IsDeviceLost()) {
+                    (void)self->FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+                }
+            }
+        }
+        self->worldEndFlushedInScene_ = true;
     }
 }
 
@@ -1328,8 +1376,13 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     const bool isMissionFlush =
         (curMode == dx7_bridge::SceneMode::Mission) ||
         (missionPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
+    const bool isWorldFlush =
+        isMissionFlush ||
+        (curMode == dx7_bridge::SceneMode::Bunker) ||
+        (worldPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
     const bool canRunCsm =
         shadowsCfg.enabled &&
+        backend->AreShadowShadersReady() &&
         isMissionFlush &&
         (renderTarget_ == mainBackbuffer_) &&
         hasCapturedSun_ &&
@@ -1403,11 +1456,52 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         }
     }
 
-    // Pass 2: Replay every recorded Clear and Draw command in exact submission order.
+    // Pass 2: Upload active Stage 4 dynamic lights (up to 32) once for this world flush,
+    // then replay every recorded Clear, WorldGeometryEnd, and Draw command in exact order.
     const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
     const GraphicsConfig graphicsCfg = backend->GetEffectiveGraphicsConfig();
+
+    DynamicLightsConstants dynLightsCb{};
+    uint32_t activeDynamicLightCount = 0u;
+    const bool allowDynamicLights =
+        graphicsCfg.dynamicLights &&
+        (graphicsCfg.dynamicLightIntensity > 0.0f) &&
+        isWorldFlush &&
+        (renderTarget_ == mainBackbuffer_);
+    if (allowDynamicLights) {
+        const std::vector<BwDx7DynamicLight> submittedLights = CopyBridgeSubmittedLights();
+        if (!submittedLights.empty()) {
+            float camFocus[3]{};
+            bool hasCamFocus = false;
+            D3DMATRIX invCamView{};
+            const D3DMATRIX& refView = (capturedCameraPriority_ > 0u) ? capturedCameraView_ : liveState_.view;
+            if (InvertD3DMatrix(refView, invCamView)) {
+                if (std::isfinite(invCamView.m[3][0]) &&
+                    std::isfinite(invCamView.m[3][1]) &&
+                    std::isfinite(invCamView.m[3][2])) {
+                    camFocus[0] = invCamView.m[3][0];
+                    camFocus[1] = invCamView.m[3][1];
+                    camFocus[2] = invCamView.m[3][2];
+                    hasCamFocus = true;
+                }
+            }
+            activeDynamicLightCount = SelectAndPopulateDynamicLights(
+                submittedLights,
+                hasCamFocus ? camFocus : nullptr,
+                graphicsCfg.dynamicLightIntensity,
+                true,
+                dynLightsCb
+            );
+        }
+    }
+    (void)backend->UpdateDynamicLightsConstants(dynLightsCb);
+
     HRESULT replayHr = kD3D_OK;
     for (const RecordedCommand& cmd : recordedCommands_) {
+        if (cmd.kind == RecordedCmdKind::WorldGeometryEnd) {
+            // Explicit world-geometry boundary marker (S4-03 SSAO trigger point).
+            continue;
+        }
         if (cmd.kind == RecordedCmdKind::Clear) {
             const RecordedClearData& clr = recordedClears_[cmd.payloadIndex];
             const RECT* rects = (clr.rectCount > 0u)
@@ -1453,6 +1547,20 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                   (draw.state.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] == 0u ||
                    draw.state.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u)));
 
+            // Exclude 2D HUD, additive glow/fire/explosion sprites, skybox, and unlit Z-write-off sprites.
+            const bool isAdditiveSprite =
+                (draw.state.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] != 0u) &&
+                (draw.state.renderStates[kD3DRENDERSTATE_DESTBLEND] == kD3DBLEND_ONE);
+            const bool isUnlitNoZWriteSprite =
+                (draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] == 0u) &&
+                (draw.state.renderStates[kD3DRENDERSTATE_LIGHTING] == 0u) &&
+                !draw.isTerrainDraw;
+            const bool dynamicLightEligible =
+                (activeDynamicLightCount > 0u) &&
+                !draw.isTransformed2D &&
+                !isAdditiveSprite &&
+                !isUnlitNoZWriteSprite;
+
             float fallbackCamPos[3]{};
             float fallbackSunDir[3]{};
             bool hasFallbackCam = false;
@@ -1479,7 +1587,8 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                 csmCb,
                 &terrainCfg,
                 hasFallbackCam ? fallbackCamPos : nullptr,
-                hasFallbackSun ? fallbackSunDir : nullptr
+                hasFallbackSun ? fallbackSunDir : nullptr,
+                dynamicLightEligible
             );
 
             const float fogDensityOverride = ComputeDrawAdaptiveFogDensityOverride(
@@ -1513,8 +1622,29 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         }
     }
 
-    lastFlushedWorldGeometryEndCmdIndex_ = worldGeometryEndCmdIndex_;
-    lastFlushedWorldEndCmdIndex_ = worldEndCmdIndex_;
+    // Defense-in-depth: clear DynamicLightsCB after world flush so post-WorldEnd GUI/HUD
+    // and subsequent RTT draws can never observe stale dynamic lights.
+    if (activeDynamicLightCount > 0u) {
+        DynamicLightsConstants zeroDyn{};
+        (void)backend->UpdateDynamicLightsConstants(zeroDyn);
+    }
+
+    if (!hasFlushedThisScene_) {
+        lastFlushedWorldGeometryEndCmdIndex_ = worldGeometryEndCmdIndex_;
+        lastFlushedWorldEndCmdIndex_ = worldEndCmdIndex_;
+        lastFlushedDynamicLightCount_ = activeDynamicLightCount;
+        hasFlushedThisScene_ = true;
+    } else {
+        if (worldGeometryEndCmdIndex_ != kInvalidRecordedCmdIndex) {
+            lastFlushedWorldGeometryEndCmdIndex_ = worldGeometryEndCmdIndex_;
+        }
+        if (worldEndCmdIndex_ != kInvalidRecordedCmdIndex) {
+            lastFlushedWorldEndCmdIndex_ = worldEndCmdIndex_;
+        }
+        if (activeDynamicLightCount > 0u) {
+            lastFlushedDynamicLightCount_ = activeDynamicLightCount;
+        }
+    }
     worldGeometryEndCmdIndex_ = kInvalidRecordedCmdIndex;
     worldEndCmdIndex_ = kInvalidRecordedCmdIndex;
 
@@ -1631,11 +1761,15 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         }
     }
 
-    // Record Mission main-backbuffer draws into the reusable per-frame arena so EndScene()
-    // can render 3-cascade shadow maps before replaying the main color pass in exact order.
+    // Record Mission / Bunker main-backbuffer world draws into the reusable per-frame arena
+    // so WorldEnd (or EndScene fallback) can run CSM and DynamicLights before 2D GUI draws.
     if (ShouldRecordCurrentPass(backend)) {
-        if (GetBridgeSceneMode() == dx7_bridge::SceneMode::Mission) {
+        const dx7_bridge::SceneMode recMode = GetBridgeSceneMode();
+        if (recMode == dx7_bridge::SceneMode::Mission) {
             missionPassLatched_ = true;
+            worldPassLatched_ = true;
+        } else if (recMode == dx7_bridge::SceneMode::Bunker) {
+            worldPassLatched_ = true;
         }
         const bool isTerrainDraw = ClassifyTerrainDraw(
             renderTarget_, mainBackbuffer_, layout, fvf, fromProcessVerticesLink
