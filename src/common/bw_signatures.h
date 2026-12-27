@@ -381,7 +381,81 @@ inline constexpr SignatureSpec kRenderClearCall{
 inline constexpr uintptr_t kRenderClearPushOpcodeOffset = 0x11u;
 inline constexpr uintptr_t kRenderClearFlagsByteOffset = 0x12u;
 
-inline constexpr std::array<SignatureSpec, 54> kAllSignatures{{
+// Stage 1 Slice 3B Parts 1 & 2 (REQ-10b 4:3 Menu Centering, Root Clipping, Overlays & Drag-and-Drop)
+
+inline constexpr SignatureSpec kContainerInit{
+    "CONTAINER_INIT",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 51 53 55 56 8B F1 83 CD FF 39 AE 50 01 00 00"
+};
+
+inline constexpr SignatureSpec kRootRender{
+    "ROOT_RENDER",
+    ".text",
+    "83 EC 10 57 8B F9 8B 4C 24 ?? 8B C1 8B 10 89 54 24 04 D9 44 24 04 D8 47 5C"
+};
+
+inline constexpr SignatureSpec kHardcodedRootClip{
+    "HARDCODED_ROOT_CLIP",
+    ".text",
+    "C7 44 24 0C 00 00 00 00 C7 44 24 14 00 00 48 44 C7 44 24 10 00 00 00 00 C7 44 24 18 00 00 16 44 ?? ?? 8B 4F 10 8D 44 24 0C 50 8B 11 FF 52 78"
+};
+inline constexpr uintptr_t kHardcodedRootClipCallOffset = 0x2Cu;
+inline constexpr uintptr_t kHardcodedRootClipReturnOffset = 0x2Fu;
+
+inline constexpr SignatureSpec kUiSetPos{
+    "UI_SET_POS",
+    ".text",
+    "D9 44 24 ?? 56 8B F1 51 D8 66 60 8B 06 D9 1C 24 D9 44 24 0C D8 66 5C"
+};
+
+inline constexpr SignatureSpec kUiSetSize{
+    "UI_SET_SIZE",
+    ".text",
+    "8B 44 24 ?? 56 8B F1 8B 4C 24 0C 89 46 6C 8A 86 F6 00 00 00 84 C0 89 4E 70"
+};
+
+inline constexpr SignatureSpec kMissionOverlay264{
+    "MISSION_OVERLAY_264",
+    ".text",
+    "68 00 00 16 44 68 00 00 48 44 8B ?? FF 50 10 8B 8E 64 02 00 00"
+};
+inline constexpr uintptr_t kMissionOverlay264CallOffset = 0x0Cu;
+inline constexpr uintptr_t kMissionOverlay264ReturnOffset = 0x0Fu;
+
+inline constexpr SignatureSpec kMissionOverlay268{
+    "MISSION_OVERLAY_268",
+    ".text",
+    "68 00 00 16 44 68 00 00 48 44 8B ?? FF 50 10 8B 8E 68 02 00 00"
+};
+inline constexpr uintptr_t kMissionOverlay268CallOffset = 0x0Cu;
+inline constexpr uintptr_t kMissionOverlay268ReturnOffset = 0x0Fu;
+
+inline constexpr SignatureSpec kDragLayerSize{
+    "DRAG_LAYER_SIZE",
+    ".text",
+    "68 00 00 16 44 68 00 00 48 44 8B ?? FF 52 10 8B 8E 40 01 00 00"
+};
+inline constexpr uintptr_t kDragLayerSizeCallOffset = 0x0Cu;
+inline constexpr uintptr_t kDragLayerSizeReturnOffset = 0x0Fu;
+
+inline constexpr SignatureSpec kDragInitSetPos{
+    "DRAG_INIT_SETPOS",
+    ".text",
+    "D9 44 24 10 8B 8E 1C 01 00 00 D8 A6 2C 01 00 00 51 8B 11 D9 1C 24 D9 44 24 ?? D8 A6 28 01 00 00 51 D9 1C 24 FF 52 0C"
+};
+inline constexpr uintptr_t kDragInitSetPosCallOffset = 0x24u;
+inline constexpr uintptr_t kDragInitSetPosReturnOffset = 0x27u;
+
+inline constexpr SignatureSpec kDragMoveSetPos{
+    "DRAG_MOVE_SETPOS",
+    ".text",
+    "D9 44 24 18 8B 8E 1C 01 00 00 D8 A6 2C 01 00 00 51 8B 11 D9 1C 24 D9 44 24 ?? D8 A6 28 01 00 00 51 D9 1C 24 FF 52 0C"
+};
+inline constexpr uintptr_t kDragMoveSetPosCallOffset = 0x24u;
+inline constexpr uintptr_t kDragMoveSetPosReturnOffset = 0x27u;
+
+inline constexpr std::array<SignatureSpec, 64> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -436,6 +510,16 @@ inline constexpr std::array<SignatureSpec, 54> kAllSignatures{{
     kObjectUiProject,
     kInitializeFonts,
     kRenderClearCall,
+    kContainerInit,
+    kRootRender,
+    kHardcodedRootClip,
+    kUiSetPos,
+    kUiSetSize,
+    kMissionOverlay264,
+    kMissionOverlay268,
+    kDragLayerSize,
+    kDragInitSetPos,
+    kDragMoveSetPos,
 }};
 
 } // namespace bw::sig

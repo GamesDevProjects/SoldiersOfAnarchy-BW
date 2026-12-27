@@ -12,6 +12,7 @@
 #include "hook/patch_missing_sounds.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_widescreen_core.h"
+#include "hook/patch_widescreen_ui.h"
 #include "hook/patch_window_focus.h"
 
 #include <windows.h>
@@ -1751,6 +1752,417 @@ void TestWidescreenCoreLogic() {
     EXPECT(!bw::InstallWidescreenCorePatch(disabledCfg));
 }
 
+struct FakeUiNode {
+    void* const* vtable = nullptr;
+    uint8_t raw[0x150]{};
+    int setSizeCalls = 0;
+    int setPosCalls = 0;
+    int lastOpOrder = 0;
+    int setSizeOrder = 0;
+    int setPosOrder = 0;
+    float lastW = 0.0f;
+    float lastH = 0.0f;
+    float lastX = 0.0f;
+    float lastY = 0.0f;
+    FakeUiNode* child = nullptr;
+};
+static_assert(offsetof(FakeUiNode, raw) == sizeof(void*), "FakeUiNode vtable offset must be 0");
+
+template <typename T>
+void WriteFakeUiField(FakeUiNode& node, size_t offset, const T& value) {
+    std::memcpy(reinterpret_cast<uint8_t*>(&node) + offset, &value, sizeof(value));
+}
+
+template <typename T>
+T ReadFakeUiField(const FakeUiNode& node, size_t offset) {
+    T value{};
+    std::memcpy(&value, reinterpret_cast<const uint8_t*>(&node) + offset, sizeof(value));
+    return value;
+}
+
+void __fastcall FakeUiSetPos(FakeUiNode* self, void* /*edx*/, float x, float y) {
+    ++self->setPosCalls;
+    self->setPosOrder = ++self->lastOpOrder;
+    const float dx = x - self->lastX;
+    const float dy = y - self->lastY;
+    self->lastX = x;
+    self->lastY = y;
+    WriteFakeUiField<float>(*self, bw::kUiLocalXOffset, x);
+    WriteFakeUiField<float>(*self, bw::kUiLocalYOffset, y);
+    WriteFakeUiField<float>(*self, bw::kUiAbsXOffset, ReadFakeUiField<float>(*self, bw::kUiAbsXOffset) + dx);
+    WriteFakeUiField<float>(*self, bw::kUiAbsYOffset, ReadFakeUiField<float>(*self, bw::kUiAbsYOffset) + dy);
+    // Simulate engine MoveBy propagating parent offset to child (e.g. Start -> Credits).
+    if (self->child) {
+        WriteFakeUiField<float>(
+            *self->child, bw::kUiAbsXOffset, ReadFakeUiField<float>(*self->child, bw::kUiAbsXOffset) + dx);
+        WriteFakeUiField<float>(
+            *self->child, bw::kUiAbsYOffset, ReadFakeUiField<float>(*self->child, bw::kUiAbsYOffset) + dy);
+    }
+}
+
+void __fastcall FakeUiSetSize(FakeUiNode* self, void* /*edx*/, float w, float h) {
+    ++self->setSizeCalls;
+    self->setSizeOrder = ++self->lastOpOrder;
+    self->lastW = w;
+    self->lastH = h;
+    WriteFakeUiField<float>(*self, bw::kUiWidthOffset, w);
+    WriteFakeUiField<float>(*self, bw::kUiHeightOffset, h);
+}
+
+void TestWidescreenUiLogic() {
+    static void* const kFakeVtable[6] = {
+        nullptr,
+        nullptr,
+        nullptr,
+        reinterpret_cast<void*>(&FakeUiSetPos),  // slot 3 (+0x0C)
+        reinterpret_cast<void*>(&FakeUiSetSize), // slot 4 (+0x10)
+        nullptr,
+    };
+
+    // 1. IsWidescreenDesignSpace checks.
+    {
+        bw::DesignSpace dsStock{};
+        bw::ResetDesignSpace(dsStock);
+        EXPECT(!bw::IsWidescreenDesignSpace(dsStock));
+
+        bw::DesignSpace dsWide{};
+        bw::UpdateDesignSpace(dsWide, 1920, 1080, bw::HudScale::Large, true);
+        EXPECT(bw::IsWidescreenDesignSpace(dsWide));
+
+        bw::DesignSpace dsTaller = dsStock;
+        dsTaller.h = 720.0f;
+        EXPECT(bw::IsWidescreenDesignSpace(dsTaller));
+
+        bw::DesignSpace dsTooSmall = dsStock;
+        dsTooSmall.w = 640.0f;
+        dsTooSmall.h = 720.0f;
+        EXPECT(!bw::IsWidescreenDesignSpace(dsTooSmall));
+
+        bw::DesignSpace dsNan = dsWide;
+        dsNan.w = std::numeric_limits<float>::quiet_NaN();
+        EXPECT(!bw::IsWidescreenDesignSpace(dsNan));
+    }
+
+    // 2. VerifyRootInitCallSite checks (positive rel32, negative rel32, bad opcode, bad target).
+    {
+        // Forward call: retVa = 0x005E8840, target = 0x006AA680 -> rel32 = +0x000C1E40
+        const uint8_t forwardCall[5] = {0xE8u, 0x40u, 0x1Eu, 0x0Cu, 0x00u};
+        EXPECT(bw::VerifyRootInitCallSite(forwardCall, sizeof(forwardCall), 0x005E8840u, 0x006AA680u));
+        EXPECT(!bw::VerifyRootInitCallSite(forwardCall, sizeof(forwardCall), 0x005E8840u, 0x006AA684u));
+        EXPECT(!bw::VerifyRootInitCallSite(forwardCall, 4, 0x005E8840u, 0x006AA680u));
+        EXPECT(!bw::VerifyRootInitCallSite(nullptr, 5, 0x005E8840u, 0x006AA680u));
+
+        // Backward call: retVa = 0x006AA700, target = 0x006AA680 -> rel32 = -0x80 (0xFFFFFF80)
+        const uint8_t backwardCall[5] = {0xE8u, 0x80u, 0xFFu, 0xFFu, 0xFFu};
+        EXPECT(bw::VerifyRootInitCallSite(backwardCall, sizeof(backwardCall), 0x006AA700u, 0x006AA680u));
+
+        // Wrong opcode (JMP E9 instead of CALL E8).
+        const uint8_t jmpNotCall[5] = {0xE9u, 0x40u, 0x1Eu, 0x0Cu, 0x00u};
+        EXPECT(!bw::VerifyRootInitCallSite(jmpNotCall, sizeof(jmpNotCall), 0x005E8840u, 0x006AA680u));
+    }
+
+    // 3. ClassifyRootInitReturn classifies all 5 screens and rejects unknown/zero return addresses.
+    {
+        const bw::ResolvedRootInitSites sites{
+            0x005E8840u,
+            0x006091D7u,
+            0x00516162u,
+            0x005FB7C3u,
+            0x0053921Fu,
+        };
+        EXPECT(bw::ClassifyRootInitReturn(0x005E8840u, sites) == bw::RootScreenKind::Mission);
+        EXPECT(bw::ClassifyRootInitReturn(0x006091D7u, sites) == bw::RootScreenKind::Start);
+        EXPECT(bw::ClassifyRootInitReturn(0x00516162u, sites) == bw::RootScreenKind::Bunker);
+        EXPECT(bw::ClassifyRootInitReturn(0x005FB7C3u, sites) == bw::RootScreenKind::Loading);
+        EXPECT(bw::ClassifyRootInitReturn(0x0053921Fu, sites) == bw::RootScreenKind::Editor);
+        EXPECT(bw::ClassifyRootInitReturn(0x00600000u, sites) == bw::RootScreenKind::Unknown);
+        EXPECT(bw::ClassifyRootInitReturn(0u, sites) == bw::RootScreenKind::Unknown);
+    }
+
+    // 4. ComputeRootContainerLayout: 4:3 centering & Mission full-width across aspect ratios & scales.
+    {
+        bw::DesignSpace ds1080Large{};
+        bw::UpdateDesignSpace(ds1080Large, 1920, 1080, bw::HudScale::Large, true); // 1067x600
+
+        const auto missionLayout = bw::ComputeRootContainerLayout(bw::RootScreenKind::Mission, ds1080Large);
+        EXPECT(missionLayout.apply);
+        EXPECT(std::fabs(missionLayout.x - 0.0f) < 1e-6f);
+        EXPECT(std::fabs(missionLayout.y - 0.0f) < 1e-6f);
+        EXPECT(std::fabs(missionLayout.width - 1067.0f) < 1e-5f);
+        EXPECT(std::fabs(missionLayout.height - 600.0f) < 1e-5f);
+        EXPECT(missionLayout.resizeFadeLayer);
+
+        for (bw::RootScreenKind kind : {
+                 bw::RootScreenKind::Start,
+                 bw::RootScreenKind::Bunker,
+                 bw::RootScreenKind::Loading,
+                 bw::RootScreenKind::Editor}) {
+            const auto centered = bw::ComputeRootContainerLayout(kind, ds1080Large);
+            EXPECT(centered.apply);
+            EXPECT(std::fabs(centered.x - 133.5f) < 1e-5f);
+            EXPECT(std::fabs(centered.y - 0.0f) < 1e-5f);
+            EXPECT(std::fabs(centered.width - 800.0f) < 1e-5f);
+            EXPECT(std::fabs(centered.height - 600.0f) < 1e-5f);
+            EXPECT(!centered.resizeFadeLayer);
+        }
+
+        // 2560x1440 Medium -> 1280x720: centered at ((1280-800)/2, (720-600)/2) = (240, 60).
+        bw::DesignSpace ds1440Med{};
+        bw::UpdateDesignSpace(ds1440Med, 2560, 1440, bw::HudScale::Medium, true);
+        const auto bunkerMed = bw::ComputeRootContainerLayout(bw::RootScreenKind::Bunker, ds1440Med);
+        EXPECT(bunkerMed.apply);
+        EXPECT(std::fabs(bunkerMed.x - 240.0f) < 1e-5f);
+        EXPECT(std::fabs(bunkerMed.y - 60.0f) < 1e-5f);
+        EXPECT(std::fabs(bunkerMed.width - 800.0f) < 1e-5f);
+        EXPECT(std::fabs(bunkerMed.height - 600.0f) < 1e-5f);
+
+        // 21:9 3440x1440 Large -> 1433x600: centered at (316.5, 0).
+        bw::DesignSpace dsUltrawide{};
+        bw::UpdateDesignSpace(dsUltrawide, 3440, 1440, bw::HudScale::Large, true);
+        const auto startUw = bw::ComputeRootContainerLayout(bw::RootScreenKind::Start, dsUltrawide);
+        EXPECT(startUw.apply);
+        EXPECT(std::fabs(startUw.x - 316.5f) < 1e-5f);
+        EXPECT(std::fabs(startUw.y - 0.0f) < 1e-5f);
+
+        // 4:3 1024x768 -> 800x600: never mutates any root container.
+        bw::DesignSpace ds43{};
+        bw::UpdateDesignSpace(ds43, 1024, 768, bw::HudScale::Large, true);
+        EXPECT(!bw::ComputeRootContainerLayout(bw::RootScreenKind::Mission, ds43).apply);
+        EXPECT(!bw::ComputeRootContainerLayout(bw::RootScreenKind::Start, ds43).apply);
+        EXPECT(!bw::ComputeRootContainerLayout(bw::RootScreenKind::Unknown, ds1440Med).apply);
+    }
+
+    // 5. ApplyRootContainerLayout virtual dispatch (+0x10 SetSize, +0x0C SetPos, +0x138 fade layer,
+    //    and Start child Credits inheriting offset without double-offsetting).
+    {
+        bw::DesignSpace ds1440Med{};
+        bw::UpdateDesignSpace(ds1440Med, 2560, 1440, bw::HudScale::Medium, true); // 1280x720
+
+        // Mission with non-null fade layer at +0x138.
+        FakeUiNode missionRoot{};
+        missionRoot.vtable = kFakeVtable;
+        FakeUiNode fadeLayer{};
+        fadeLayer.vtable = kFakeVtable;
+        WriteFakeUiField<void*>(missionRoot, bw::kRootFadeLayerOffset, &fadeLayer);
+
+        const auto missionLayout = bw::ComputeRootContainerLayout(bw::RootScreenKind::Mission, ds1440Med);
+        bw::ApplyRootContainerLayout(&missionRoot, missionLayout);
+        EXPECT(missionRoot.setSizeCalls == 1);
+        EXPECT(missionRoot.setPosCalls == 1);
+        EXPECT(missionRoot.setSizeOrder < missionRoot.setPosOrder);
+        EXPECT(std::fabs(missionRoot.lastW - 1280.0f) < 1e-5f);
+        EXPECT(std::fabs(missionRoot.lastH - 720.0f) < 1e-5f);
+        EXPECT(std::fabs(missionRoot.lastX - 0.0f) < 1e-5f);
+        EXPECT(std::fabs(missionRoot.lastY - 0.0f) < 1e-5f);
+        EXPECT(fadeLayer.setSizeCalls == 1);
+        EXPECT(fadeLayer.setPosCalls == 0);
+        EXPECT(std::fabs(fadeLayer.lastW - 1280.0f) < 1e-5f);
+        EXPECT(std::fabs(fadeLayer.lastH - 720.0f) < 1e-5f);
+
+        // Mission with null fade layer at +0x138 succeeds safely.
+        FakeUiNode missionNoFade{};
+        missionNoFade.vtable = kFakeVtable;
+        bw::ApplyRootContainerLayout(&missionNoFade, missionLayout);
+        EXPECT(missionNoFade.setSizeCalls == 1 && missionNoFade.setPosCalls == 1);
+
+        // Start screen with Credits child: Start is centered once, child inherits offset once (no double offset).
+        FakeUiNode startRoot{};
+        startRoot.vtable = kFakeVtable;
+        FakeUiNode creditsChild{};
+        creditsChild.vtable = kFakeVtable;
+        FakeUiNode startFade{};
+        startFade.vtable = kFakeVtable;
+        startRoot.child = &creditsChild;
+        WriteFakeUiField<void*>(startRoot, bw::kRootFadeLayerOffset, &startFade);
+
+        const auto startLayout = bw::ComputeRootContainerLayout(bw::RootScreenKind::Start, ds1440Med);
+        bw::ApplyRootContainerLayout(&startRoot, startLayout);
+        EXPECT(startRoot.setSizeCalls == 1 && startRoot.setPosCalls == 1);
+        EXPECT(std::fabs(startRoot.lastW - 800.0f) < 1e-5f);
+        EXPECT(std::fabs(startRoot.lastH - 600.0f) < 1e-5f);
+        EXPECT(std::fabs(startRoot.lastX - 240.0f) < 1e-5f);
+        EXPECT(std::fabs(startRoot.lastY - 60.0f) < 1e-5f);
+        EXPECT(startFade.setSizeCalls == 0);
+        EXPECT(creditsChild.setPosCalls == 0);
+        EXPECT(std::fabs(ReadFakeUiField<float>(creditsChild, bw::kUiAbsXOffset) - 240.0f) < 1e-5f);
+        EXPECT(std::fabs(ReadFakeUiField<float>(creditsChild, bw::kUiAbsYOffset) - 60.0f) < 1e-5f);
+    }
+
+    // 6. PrepareRootClipRect: expands HARDCODED_ROOT_CLIP+0x2F to (0, 0, dw, dh).
+    {
+        bw::DesignSpace dsWide{};
+        bw::UpdateDesignSpace(dsWide, 1920, 1080, bw::HudScale::Large, true); // 1067x600
+        bw::DesignSpace dsStock{};
+        bw::ResetDesignSpace(dsStock);
+
+        bw::UiRectF stockClip{0.0f, 0.0f, 800.0f, 600.0f};
+        bw::UiRectF expanded{};
+        constexpr uintptr_t kClipRet = 0x006AC61Du;
+
+        bw::UiRectF* outMatch = bw::PrepareRootClipRect(&stockClip, kClipRet, kClipRet, dsWide, expanded);
+        EXPECT(outMatch == &expanded);
+        EXPECT(std::fabs(outMatch->left - 0.0f) < 1e-6f);
+        EXPECT(std::fabs(outMatch->top - 0.0f) < 1e-6f);
+        EXPECT(std::fabs(outMatch->right - 1067.0f) < 1e-5f);
+        EXPECT(std::fabs(outMatch->bottom - 600.0f) < 1e-5f);
+        // Original caller stack buffer must remain untouched.
+        EXPECT(std::fabs(stockClip.right - 800.0f) < 1e-5f);
+
+        // Wrong caller or 4:3 or null clip must pass through untouched.
+        EXPECT(bw::PrepareRootClipRect(&stockClip, kClipRet + 4, kClipRet, dsWide, expanded) == &stockClip);
+        EXPECT(bw::PrepareRootClipRect(&stockClip, kClipRet, kClipRet, dsStock, expanded) == &stockClip);
+        EXPECT(bw::PrepareRootClipRect(nullptr, kClipRet, kClipRet, dsWide, expanded) == nullptr);
+    }
+
+    // 7. ResolveUiSetSizeArgs: Mission overlays (+0x264/+0x268) & DragLayer (+0x140).
+    {
+        bw::DesignSpace dsMed{};
+        bw::UpdateDesignSpace(dsMed, 2560, 1440, bw::HudScale::Medium, true); // 1280x720
+        bw::DesignSpace dsStock{};
+        bw::ResetDesignSpace(dsStock);
+
+        constexpr uintptr_t kRetO264 = 0x005EE812u;
+        constexpr uintptr_t kRetO268 = 0x005EE859u;
+        constexpr uintptr_t kRetDrag = 0x006AADFBu;
+
+        // Both Mission overlays expand to (dw, dh).
+        const auto o264 = bw::ResolveUiSetSizeArgs(nullptr, 800.0f, 600.0f, kRetO264, kRetO264, kRetO268, kRetDrag, dsMed);
+        EXPECT(std::fabs(o264.x - 1280.0f) < 1e-5f && std::fabs(o264.y - 720.0f) < 1e-5f);
+
+        const auto o268 = bw::ResolveUiSetSizeArgs(nullptr, 800.0f, 600.0f, kRetO268, kRetO264, kRetO268, kRetDrag, dsMed);
+        EXPECT(std::fabs(o268.x - 1280.0f) < 1e-5f && std::fabs(o268.y - 720.0f) < 1e-5f);
+
+        // DragLayer owned by Bunker root (800x600) takes root's +0x6C/+0x70 = (800, 600).
+        FakeUiNode bunkerRoot{};
+        FakeUiNode bunkerDragLayer{};
+        WriteFakeUiField<float>(bunkerRoot, bw::kUiWidthOffset, 800.0f);
+        WriteFakeUiField<float>(bunkerRoot, bw::kUiHeightOffset, 600.0f);
+        WriteFakeUiField<void*>(bunkerRoot, bw::kRootDragLayerOffset, &bunkerDragLayer);
+        WriteFakeUiField<void*>(bunkerDragLayer, bw::kUiParentOffset, &bunkerRoot);
+
+        const auto dlBunker = bw::ResolveUiSetSizeArgs(
+            &bunkerDragLayer, 800.0f, 600.0f, kRetDrag, kRetO264, kRetO268, kRetDrag, dsMed);
+        EXPECT(std::fabs(dlBunker.x - 800.0f) < 1e-5f && std::fabs(dlBunker.y - 600.0f) < 1e-5f);
+
+        // DragLayer owned by Mission root (1280x720) takes root's +0x6C/+0x70 = (1280, 720).
+        FakeUiNode missionRoot{};
+        FakeUiNode missionDragLayer{};
+        WriteFakeUiField<float>(missionRoot, bw::kUiWidthOffset, 1280.0f);
+        WriteFakeUiField<float>(missionRoot, bw::kUiHeightOffset, 720.0f);
+        WriteFakeUiField<void*>(missionRoot, bw::kRootDragLayerOffset, &missionDragLayer);
+        WriteFakeUiField<void*>(missionDragLayer, bw::kUiParentOffset, &missionRoot);
+
+        const auto dlMission = bw::ResolveUiSetSizeArgs(
+            &missionDragLayer, 800.0f, 600.0f, kRetDrag, kRetO264, kRetO268, kRetDrag, dsMed);
+        EXPECT(std::fabs(dlMission.x - 1280.0f) < 1e-5f && std::fabs(dlMission.y - 720.0f) < 1e-5f);
+
+        // DragLayer fallback to (dw, dh) when parent is null or root dimensions are unset (0x0).
+        FakeUiNode orphanDragLayer{};
+        const auto dlOrphan = bw::ResolveUiSetSizeArgs(
+            &orphanDragLayer, 800.0f, 600.0f, kRetDrag, kRetO264, kRetO268, kRetDrag, dsMed);
+        EXPECT(std::fabs(dlOrphan.x - 1280.0f) < 1e-5f && std::fabs(dlOrphan.y - 720.0f) < 1e-5f);
+
+        WriteFakeUiField<float>(missionRoot, bw::kUiWidthOffset, 0.0f);
+        const auto dlZeroRoot = bw::ResolveUiSetSizeArgs(
+            &missionDragLayer, 800.0f, 600.0f, kRetDrag, kRetO264, kRetO268, kRetDrag, dsMed);
+        EXPECT(std::fabs(dlZeroRoot.x - 1280.0f) < 1e-5f && std::fabs(dlZeroRoot.y - 720.0f) < 1e-5f);
+
+        // Non-matching caller or 4:3 leaves original (w, h) untouched.
+        const auto other = bw::ResolveUiSetSizeArgs(
+            &missionDragLayer, 320.0f, 240.0f, 0x00601234u, kRetO264, kRetO268, kRetDrag, dsMed);
+        EXPECT(std::fabs(other.x - 320.0f) < 1e-5f && std::fabs(other.y - 240.0f) < 1e-5f);
+
+        const auto stockRes = bw::ResolveUiSetSizeArgs(
+            &missionDragLayer, 800.0f, 600.0f, kRetO264, kRetO264, kRetO268, kRetDrag, dsStock);
+        EXPECT(std::fabs(stockRes.x - 800.0f) < 1e-5f && std::fabs(stockRes.y - 600.0f) < 1e-5f);
+    }
+
+    // 8. AdjustDragItemSetPos: both DRAG_INIT_SETPOS+0x27 and DRAG_MOVE_SETPOS+0x27 paths.
+    {
+        bw::DesignSpace dsMed{};
+        bw::UpdateDesignSpace(dsMed, 2560, 1440, bw::HudScale::Medium, true); // 1280x720
+        bw::DesignSpace dsStock{};
+        bw::ResetDesignSpace(dsStock);
+
+        constexpr uintptr_t kRetDragInit = 0x006AAED4u;
+        constexpr uintptr_t kRetDragMove = 0x006AAC41u;
+
+        FakeUiNode root{};
+        FakeUiNode dragLayer{};
+        FakeUiNode item{};
+        FakeUiNode otherItem{};
+
+        WriteFakeUiField<void*>(item, bw::kUiParentOffset, &dragLayer);
+        WriteFakeUiField<void*>(dragLayer, bw::kUiParentOffset, &root);
+        WriteFakeUiField<void*>(root, bw::kRootDragLayerOffset, &dragLayer);
+        WriteFakeUiField<void*>(root, bw::kRootDraggedItemOffset, &item);
+        WriteFakeUiField<float>(dragLayer, bw::kUiAbsXOffset, 240.0f);
+        WriteFakeUiField<float>(dragLayer, bw::kUiAbsYOffset, 60.0f);
+
+        // BeginDrag path subtracts (240, 60).
+        float x1 = 500.0f;
+        float y1 = 310.0f;
+        EXPECT(bw::AdjustDragItemSetPos(&item, x1, y1, kRetDragInit, kRetDragInit, kRetDragMove, dsMed));
+        EXPECT(std::fabs(x1 - 260.0f) < 1e-5f);
+        EXPECT(std::fabs(y1 - 250.0f) < 1e-5f);
+
+        // MouseMove path subtracts (240, 60).
+        float x2 = 415.5f;
+        float y2 = 180.25f;
+        EXPECT(bw::AdjustDragItemSetPos(&item, x2, y2, kRetDragMove, kRetDragInit, kRetDragMove, dsMed));
+        EXPECT(std::fabs(x2 - 175.5f) < 1e-5f);
+        EXPECT(std::fabs(y2 - 120.25f) < 1e-5f);
+
+        // Mission drag layer at origin (0, 0): returns true and subtracts 0.
+        WriteFakeUiField<float>(dragLayer, bw::kUiAbsXOffset, 0.0f);
+        WriteFakeUiField<float>(dragLayer, bw::kUiAbsYOffset, 0.0f);
+        float mx = 300.0f;
+        float my = 200.0f;
+        EXPECT(bw::AdjustDragItemSetPos(&item, mx, my, kRetDragMove, kRetDragInit, kRetDragMove, dsMed));
+        EXPECT(std::fabs(mx - 300.0f) < 1e-5f && std::fabs(my - 200.0f) < 1e-5f);
+
+        // Restore non-zero origin and verify every link-validation guard rejects mismatches.
+        WriteFakeUiField<float>(dragLayer, bw::kUiAbsXOffset, 133.5f);
+        WriteFakeUiField<float>(dragLayer, bw::kUiAbsYOffset, 12.0f);
+
+        // Wrong return address.
+        float gx = 400.0f, gy = 300.0f;
+        EXPECT(!bw::AdjustDragItemSetPos(&item, gx, gy, 0x006A9999u, kRetDragInit, kRetDragMove, dsMed));
+        EXPECT(std::fabs(gx - 400.0f) < 1e-5f && std::fabs(gy - 300.0f) < 1e-5f);
+
+        // 4:3 DesignSpace.
+        EXPECT(!bw::AdjustDragItemSetPos(&item, gx, gy, kRetDragInit, kRetDragInit, kRetDragMove, dsStock));
+        EXPECT(std::fabs(gx - 400.0f) < 1e-5f && std::fabs(gy - 300.0f) < 1e-5f);
+
+        // root+0x11C != item.
+        WriteFakeUiField<void*>(root, bw::kRootDraggedItemOffset, &otherItem);
+        EXPECT(!bw::AdjustDragItemSetPos(&item, gx, gy, kRetDragInit, kRetDragInit, kRetDragMove, dsMed));
+        EXPECT(std::fabs(gx - 400.0f) < 1e-5f && std::fabs(gy - 300.0f) < 1e-5f);
+        WriteFakeUiField<void*>(root, bw::kRootDraggedItemOffset, &item);
+
+        // root+0x140 != layer.
+        WriteFakeUiField<void*>(root, bw::kRootDragLayerOffset, &otherItem);
+        EXPECT(!bw::AdjustDragItemSetPos(&item, gx, gy, kRetDragMove, kRetDragInit, kRetDragMove, dsMed));
+        EXPECT(std::fabs(gx - 400.0f) < 1e-5f && std::fabs(gy - 300.0f) < 1e-5f);
+        WriteFakeUiField<void*>(root, bw::kRootDragLayerOffset, &dragLayer);
+
+        // Null root (layer+0x40 == nullptr).
+        WriteFakeUiField<void*>(dragLayer, bw::kUiParentOffset, nullptr);
+        EXPECT(!bw::AdjustDragItemSetPos(&item, gx, gy, kRetDragMove, kRetDragInit, kRetDragMove, dsMed));
+        WriteFakeUiField<void*>(dragLayer, bw::kUiParentOffset, &root);
+
+        // Null layer (item+0x40 == nullptr) or null item.
+        WriteFakeUiField<void*>(item, bw::kUiParentOffset, nullptr);
+        EXPECT(!bw::AdjustDragItemSetPos(&item, gx, gy, kRetDragInit, kRetDragInit, kRetDragMove, dsMed));
+        EXPECT(!bw::AdjustDragItemSetPos(nullptr, gx, gy, kRetDragInit, kRetDragInit, kRetDragMove, dsMed));
+    }
+
+    // 9. Config toggle: WidescreenHud=0 installs nothing.
+    bw::Config disabledCfg{};
+    disabledCfg.widescreenHud = false;
+    EXPECT(!bw::InstallWidescreenUiPatch(disabledCfg));
+}
+
 void TestBuildClassifier() {
     EXPECT(bw::ClassifyBuild(0x0035CEBCu, false) == bw::GameBuild::Retail_112178_RU);
     EXPECT(bw::ClassifyBuild(0x0035CEFCu, true) == bw::GameBuild::Retail_112178_EN);
@@ -2370,6 +2782,118 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         }
     }
 
+    // Verify Slice 3B Parts 1 & 2 (REQ-10b): all 10 signatures, all 5 root CUIContainer::Init
+    // E8 call-site RVAs resolving directly to CONTAINER_INIT, and indirect vtable call offsets.
+    {
+        const auto containerInitVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kContainerInit.pattern);
+        const auto rootRenderVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kRootRender.pattern);
+        const auto hardcodedClipVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kHardcodedRootClip.pattern);
+        const auto uiSetPosVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kUiSetPos.pattern);
+        const auto uiSetSizeVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kUiSetSize.pattern);
+        const auto overlay264Va = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionOverlay264.pattern);
+        const auto overlay268Va = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMissionOverlay268.pattern);
+        const auto dragLayerSizeVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kDragLayerSize.pattern);
+        const auto dragInitSetPosVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kDragInitSetPos.pattern);
+        const auto dragMoveSetPosVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kDragMoveSetPos.pattern);
+
+        EXPECT(containerInitVa.has_value());
+        EXPECT(rootRenderVa.has_value());
+        EXPECT(hardcodedClipVa.has_value());
+        EXPECT(uiSetPosVa.has_value());
+        EXPECT(uiSetSizeVa.has_value());
+        EXPECT(overlay264Va.has_value());
+        EXPECT(overlay268Va.has_value());
+        EXPECT(dragLayerSizeVa.has_value());
+        EXPECT(dragInitSetPosVa.has_value());
+        EXPECT(dragMoveSetPosVa.has_value());
+
+        // 1. All 5 root CUIContainer::Init call sites: byte at (RVA - 5) is 0xE8 targeting CONTAINER_INIT.
+        if (containerInitVa) {
+            for (const bw::RootInitSiteSpec& spec : bw::kRootInitSiteSpecs) {
+                const uint32_t retVa = textSec->imageBase + spec.returnRva;
+                const uint32_t callVa = retVa - 5u;
+                EXPECT(callVa >= textBaseVa);
+                const size_t callIdx = static_cast<size_t>(callVa - textBaseVa);
+                EXPECT(callIdx + 5 <= textSec->bytes.size());
+                if (callIdx + 5 <= textSec->bytes.size()) {
+                    const bool ok = bw::VerifyRootInitCallSite(
+                        textSec->bytes.data() + callIdx,
+                        textSec->bytes.size() - callIdx,
+                        static_cast<uintptr_t>(retVa),
+                        static_cast<uintptr_t>(*containerInitVa)
+                    );
+                    if (!ok) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL: [%s] root init site %s (RVA=0x%08X) did not target CONTAINER_INIT (0x%08X)\n",
+                            buildLabel,
+                            spec.name,
+                            static_cast<unsigned>(spec.returnRva),
+                            static_cast<unsigned>(*containerInitVa)
+                        );
+                        ++g_failures;
+                    }
+                }
+            }
+        }
+
+        // 2. Verify all 6 return-address-scoped 3-byte vtable calls (FF 5x slot).
+        auto verifyVtableCall3 = [&](std::optional<uint32_t> siteVa,
+                                     uintptr_t callOff,
+                                     uintptr_t retOff,
+                                     uint8_t b0,
+                                     uint8_t b1,
+                                     uint8_t b2) {
+            EXPECT(siteVa.has_value());
+            EXPECT(retOff == callOff + 3u);
+            if (!siteVa) return;
+            const size_t idx = static_cast<size_t>((*siteVa - textBaseVa) + callOff);
+            EXPECT(idx + 3 <= textSec->bytes.size());
+            if (idx + 3 <= textSec->bytes.size()) {
+                EXPECT(textSec->bytes[idx] == b0 &&
+                       textSec->bytes[idx + 1] == b1 &&
+                       textSec->bytes[idx + 2] == b2);
+            }
+        };
+
+        verifyVtableCall3(
+            hardcodedClipVa,
+            bw::sig::kHardcodedRootClipCallOffset,
+            bw::sig::kHardcodedRootClipReturnOffset,
+            0xFFu, 0x52u, 0x78u
+        );
+        verifyVtableCall3(
+            overlay264Va,
+            bw::sig::kMissionOverlay264CallOffset,
+            bw::sig::kMissionOverlay264ReturnOffset,
+            0xFFu, 0x50u, 0x10u
+        );
+        verifyVtableCall3(
+            overlay268Va,
+            bw::sig::kMissionOverlay268CallOffset,
+            bw::sig::kMissionOverlay268ReturnOffset,
+            0xFFu, 0x50u, 0x10u
+        );
+        verifyVtableCall3(
+            dragLayerSizeVa,
+            bw::sig::kDragLayerSizeCallOffset,
+            bw::sig::kDragLayerSizeReturnOffset,
+            0xFFu, 0x52u, 0x10u
+        );
+        verifyVtableCall3(
+            dragInitSetPosVa,
+            bw::sig::kDragInitSetPosCallOffset,
+            bw::sig::kDragInitSetPosReturnOffset,
+            0xFFu, 0x52u, 0x0Cu
+        );
+        verifyVtableCall3(
+            dragMoveSetPosVa,
+            bw::sig::kDragMoveSetPosCallOffset,
+            bw::sig::kDragMoveSetPosReturnOffset,
+            0xFFu, 0x52u, 0x0Cu
+        );
+    }
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -2399,6 +2923,7 @@ int main() {
     TestCameraLogic();
     TestActivePauseLogic();
     TestWidescreenCoreLogic();
+    TestWidescreenUiLogic();
     TestBuildClassifier();
     TestLiveLogHelpersAndHook();
     TestOfflinePeAoBVerification();

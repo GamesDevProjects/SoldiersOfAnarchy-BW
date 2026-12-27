@@ -118,6 +118,8 @@ add_library(bw_hook_core STATIC
     src/hook/bw_design_space.cpp
     src/hook/patch_widescreen_core.h
     src/hook/patch_widescreen_core.cpp
+    src/hook/patch_widescreen_ui.h
+    src/hook/patch_widescreen_ui.cpp
 )
 target_include_directories(bw_hook_core PUBLIC src)
 target_link_libraries(bw_hook_core PUBLIC bw_common user32 advapi32)
