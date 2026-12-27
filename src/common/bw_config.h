@@ -4,10 +4,19 @@
 
 namespace bw {
 
+enum class DisplayMode {
+    Borderless,
+    Windowed,
+    Fullscreen,
+};
+
+const char* DisplayModeName(DisplayMode mode);
+
 struct Config {
     bool enabled = true;
     bool liveLog = true;
     bool skipIntro = true;
+    DisplayMode displayMode = DisplayMode::Borderless;
     bool borderlessWindow = true;
     bool keepFocus = true;
     bool widescreenHud = true;

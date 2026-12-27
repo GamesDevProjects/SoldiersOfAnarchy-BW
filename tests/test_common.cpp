@@ -3,6 +3,7 @@
 #include "common/bw_signatures.h"
 #include "hook/bw_build_info.h"
 #include "hook/patch_live_log.h"
+#include "hook/patch_window_focus.h"
 
 #include <windows.h>
 
@@ -86,7 +87,13 @@ void TestConfigParser() {
     const bw::Config defaults = bw::ParseConfigText("");
     EXPECT(defaults.enabled == true);
     EXPECT(defaults.liveLog == true);
+    EXPECT(defaults.displayMode == bw::DisplayMode::Borderless);
+    EXPECT(defaults.borderlessWindow == true);
+    EXPECT(defaults.keepFocus == true);
     EXPECT(defaults.logVerbose == false);
+    EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Borderless)) == "borderless");
+    EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Windowed)) == "windowed");
+    EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Fullscreen)) == "fullscreen");
 
     const char* sample =
         "; comment\n"
@@ -107,6 +114,7 @@ void TestConfigParser() {
     EXPECT(cfg.enabled == true);
     EXPECT(cfg.liveLog == false);
     EXPECT(cfg.logVerbose == true);
+    EXPECT(cfg.displayMode == bw::DisplayMode::Fullscreen);
     EXPECT(cfg.borderlessWindow == false);
     EXPECT(cfg.keepFocus == true);
     EXPECT(cfg.widescreenHud == false);
@@ -114,22 +122,211 @@ void TestConfigParser() {
     EXPECT(cfg.activePause == true);
     EXPECT(cfg.fixMissingSounds == true);
 
+    // Explicit DisplayMode values (case-insensitive, trimmed).
+    const bw::Config windowed = bw::ParseConfigText("[Display]\nDisplayMode = WINDOWED \n");
+    EXPECT(windowed.displayMode == bw::DisplayMode::Windowed);
+    EXPECT(windowed.borderlessWindow == false);
+
+    const bw::Config fullscreen = bw::ParseConfigText("[Display]\nDisplayMode = Fullscreen\nKeepFocus = 0\n");
+    EXPECT(fullscreen.displayMode == bw::DisplayMode::Fullscreen);
+    EXPECT(fullscreen.borderlessWindow == false);
+    EXPECT(fullscreen.keepFocus == false);
+
+    const bw::Config borderless = bw::ParseConfigText("[Display]\nDisplayMode = borderless\n");
+    EXPECT(borderless.displayMode == bw::DisplayMode::Borderless);
+    EXPECT(borderless.borderlessWindow == true);
+
+    // Explicit DisplayMode takes precedence over legacy BorderlessWindow in either order.
+    const bw::Config modeWins1 = bw::ParseConfigText(
+        "[Display]\nBorderlessWindow = 1\nDisplayMode = windowed\n");
+    EXPECT(modeWins1.displayMode == bw::DisplayMode::Windowed);
+    EXPECT(modeWins1.borderlessWindow == false);
+
+    const bw::Config modeWins2 = bw::ParseConfigText(
+        "[Display]\nDisplayMode = borderless\nBorderlessWindow = 0\n");
+    EXPECT(modeWins2.displayMode == bw::DisplayMode::Borderless);
+    EXPECT(modeWins2.borderlessWindow == true);
+
+    // Legacy BorderlessWindow fallback when DisplayMode is omitted or invalid.
+    const bw::Config legacyOn = bw::ParseConfigText("[Display]\nBorderlessWindow = 1\n");
+    EXPECT(legacyOn.displayMode == bw::DisplayMode::Borderless);
+    EXPECT(legacyOn.borderlessWindow == true);
+
+    const bw::Config invalidMode = bw::ParseConfigText("[Display]\nDisplayMode = invalid_mode\n");
+    EXPECT(invalidMode.displayMode == bw::DisplayMode::Borderless);
+    EXPECT(invalidMode.borderlessWindow == true);
+
     const bw::Config liveEnabled = bw::ParseConfigText("[General]\nLiveLog = 1\n");
     EXPECT(liveEnabled.liveLog == true);
 
     const bw::Config liveDisabled = bw::ParseConfigText("[General]\nLiveLog = false\n");
     EXPECT(liveDisabled.liveLog == false);
 
-    // Verify LoadConfig writes LiveLog=1 in default INI.
+    // Verify LoadConfig writes DisplayMode=borderless and LiveLog=1 in default INI.
     const auto dir = MakeUniqueTempDir(L"cfg");
     const auto iniPath = dir / L"soa_bw.ini";
     const bw::Config loaded = bw::LoadConfig(iniPath.wstring());
     EXPECT(loaded.liveLog == true);
+    EXPECT(loaded.displayMode == bw::DisplayMode::Borderless);
+    EXPECT(loaded.keepFocus == true);
     const std::string written = ReadTextFile(iniPath);
     EXPECT(written.find("LiveLog=1") != std::string::npos);
+    EXPECT(written.find("DisplayMode=borderless") != std::string::npos);
+    EXPECT(written.find("KeepFocus=1") != std::string::npos);
+    EXPECT(written.find("\xE2\x80\x94") == std::string::npos); // zero em dashes
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+void TestWindowFocusLogic() {
+    const bw::WindowRect workArea{0, 40, 1920, 1080}; // 1920x1040 work area (e.g. top taskbar)
+
+    // 1. Borderless mode: WS_POPUP | WS_VISIBLE, strip WS_EX_TOPMOST, (0, 0), desktop size.
+    {
+        bw::WindowCreateParams in{};
+        in.exStyle = WS_EX_APPWINDOW | WS_EX_TOPMOST;
+        in.style = WS_OVERLAPPEDWINDOW;
+        in.x = 100;
+        in.y = 50;
+        in.width = 800;
+        in.height = 600;
+
+        const bw::WindowCreateParams out = bw::ComputeWindowCreateParams(
+            bw::DisplayMode::Borderless, in, 2560, 1440, workArea, 1920, 1080, false);
+        EXPECT(out.style == static_cast<uint32_t>(WS_POPUP | WS_VISIBLE));
+        EXPECT((out.exStyle & WS_EX_TOPMOST) == 0);
+        EXPECT((out.exStyle & WS_EX_APPWINDOW) != 0);
+        EXPECT(out.x == 0);
+        EXPECT(out.y == 0);
+        EXPECT(out.width == 2560);
+        EXPECT(out.height == 1440);
+
+        // Fallback to registry resolution if desktop metrics are unavailable.
+        const bw::WindowCreateParams regFallback = bw::ComputeWindowCreateParams(
+            bw::DisplayMode::Borderless, in, 0, 0, workArea, 1600, 900, false);
+        EXPECT(regFallback.width == 1600);
+        EXPECT(regFallback.height == 900);
+
+        // Fallback to passed dimensions if both desktop and registry are unavailable.
+        const bw::WindowCreateParams passFallback = bw::ComputeWindowCreateParams(
+            bw::DisplayMode::Borderless, in, 0, 0, workArea, 0, 0, false);
+        EXPECT(passFallback.width == 800);
+        EXPECT(passFallback.height == 600);
+    }
+
+    // 2. Windowed mode: WS_OVERLAPPEDWINDOW, AdjustWindowRectEx exact client size, centered in work area.
+    {
+        bw::WindowCreateParams in{};
+        in.exStyle = WS_EX_APPWINDOW | WS_EX_TOPMOST;
+        in.style = WS_OVERLAPPEDWINDOW;
+        in.x = 0;
+        in.y = 0;
+        in.width = 800;
+        in.height = 600;
+
+        const bw::WindowCreateParams out = bw::ComputeWindowCreateParams(
+            bw::DisplayMode::Windowed, in, 1920, 1080, workArea, 1280, 720, false);
+        EXPECT((out.style & WS_OVERLAPPEDWINDOW) == WS_OVERLAPPEDWINDOW);
+        EXPECT((out.style & WS_POPUP) == 0);
+        EXPECT((out.exStyle & WS_EX_TOPMOST) == 0);
+
+        RECT expectedRc{0, 0, 1280, 720};
+        EXPECT(AdjustWindowRectEx(&expectedRc, out.style, FALSE, out.exStyle) != FALSE);
+        const int32_t expectedW = static_cast<int32_t>(expectedRc.right - expectedRc.left);
+        const int32_t expectedH = static_cast<int32_t>(expectedRc.bottom - expectedRc.top);
+        EXPECT(expectedW > 1280);
+        EXPECT(expectedH > 720);
+        EXPECT(out.width == expectedW);
+        EXPECT(out.height == expectedH);
+        EXPECT(out.x == workArea.left + ((workArea.right - workArea.left) - expectedW) / 2);
+        EXPECT(out.y == workArea.top + ((workArea.bottom - workArea.top) - expectedH) / 2);
+
+        // When registry resolution is absent, falls back to passed width/height (still adjusted).
+        const bw::WindowCreateParams fallbackOut = bw::ComputeWindowCreateParams(
+            bw::DisplayMode::Windowed, in, 1920, 1080, workArea, 0, 0, false);
+        RECT expectedFallback{0, 0, 800, 600};
+        EXPECT(AdjustWindowRectEx(&expectedFallback, fallbackOut.style, FALSE, fallbackOut.exStyle) != FALSE);
+        EXPECT(fallbackOut.width == expectedFallback.right - expectedFallback.left);
+        EXPECT(fallbackOut.height == expectedFallback.bottom - expectedFallback.top);
+
+        // Oversized client area must clamp top-left to workArea so the title bar stays reachable.
+        const bw::WindowCreateParams oversized = bw::ComputeWindowCreateParams(
+            bw::DisplayMode::Windowed, in, 1920, 1080, workArea, 1920, 1080, false);
+        EXPECT(oversized.x == workArea.left);
+        EXPECT(oversized.y == workArea.top);
+    }
+
+    // 3. Fullscreen mode: parameters pass through completely untouched.
+    {
+        bw::WindowCreateParams in{};
+        in.exStyle = WS_EX_APPWINDOW | WS_EX_TOPMOST;
+        in.style = WS_POPUP;
+        in.x = 12;
+        in.y = 34;
+        in.width = 800;
+        in.height = 600;
+
+        const bw::WindowCreateParams out = bw::ComputeWindowCreateParams(
+            bw::DisplayMode::Fullscreen, in, 1920, 1080, workArea, 1280, 720, false);
+        EXPECT(out.exStyle == in.exStyle);
+        EXPECT(out.style == in.style);
+        EXPECT(out.x == in.x);
+        EXPECT(out.y == in.y);
+        EXPECT(out.width == in.width);
+        EXPECT(out.height == in.height);
+    }
+
+    // 4. CreateWindowExA scoping predicate (zero collateral on child windows or -o dialog).
+    constexpr uintptr_t kCreateRet = 0x00628257u;
+    const void* const fakeParent = reinterpret_cast<const void*>(0x1234);
+    EXPECT(bw::ShouldInterceptMainWindowCreate(true, kCreateRet, kCreateRet, WS_OVERLAPPEDWINDOW, nullptr));
+    EXPECT(bw::ShouldInterceptMainWindowCreate(true, kCreateRet, kCreateRet, WS_POPUP, nullptr));
+    EXPECT(!bw::ShouldInterceptMainWindowCreate(false, kCreateRet, kCreateRet, WS_OVERLAPPEDWINDOW, nullptr));
+    EXPECT(!bw::ShouldInterceptMainWindowCreate(true, kCreateRet + 4, kCreateRet, WS_OVERLAPPEDWINDOW, nullptr));
+    EXPECT(!bw::ShouldInterceptMainWindowCreate(true, kCreateRet, 0, WS_OVERLAPPEDWINDOW, nullptr));
+    EXPECT(!bw::ShouldInterceptMainWindowCreate(true, kCreateRet, kCreateRet, WS_CHILD | WS_VISIBLE, nullptr));
+    EXPECT(!bw::ShouldInterceptMainWindowCreate(true, kCreateRet, kCreateRet, WS_OVERLAPPEDWINDOW, fakeParent));
+
+    // 5. ShowWindow focus-loss SW_MINIMIZE suppression predicate (both paths).
+    const void* const mainHwnd = reinterpret_cast<const void*>(0x00110022);
+    const void* const dialogHwnd = reinterpret_cast<const void*>(0x00330044);
+    constexpr uintptr_t kMin1Ret = 0x0062853Fu;
+    constexpr uintptr_t kMin2Ret = 0x0062865Au;
+    EXPECT(bw::ShouldSuppressShowWindow(true, mainHwnd, mainHwnd, SW_MINIMIZE, kMin1Ret, kMin1Ret, kMin2Ret));
+    EXPECT(bw::ShouldSuppressShowWindow(true, mainHwnd, mainHwnd, SW_MINIMIZE, kMin2Ret, kMin1Ret, kMin2Ret));
+    EXPECT(!bw::ShouldSuppressShowWindow(false, mainHwnd, mainHwnd, SW_MINIMIZE, kMin1Ret, kMin1Ret, kMin2Ret));
+    EXPECT(!bw::ShouldSuppressShowWindow(true, mainHwnd, dialogHwnd, SW_MINIMIZE, kMin1Ret, kMin1Ret, kMin2Ret));
+    EXPECT(!bw::ShouldSuppressShowWindow(true, nullptr, mainHwnd, SW_MINIMIZE, kMin1Ret, kMin1Ret, kMin2Ret));
+    EXPECT(!bw::ShouldSuppressShowWindow(true, mainHwnd, mainHwnd, SW_SHOWNORMAL, kMin1Ret, kMin1Ret, kMin2Ret));
+    EXPECT(!bw::ShouldSuppressShowWindow(true, mainHwnd, mainHwnd, SW_MINIMIZE, 0x00629999u, kMin1Ret, kMin2Ret));
+
+    // 6. SetWindowLongA WS_SYSMENU suppression predicate (borderless only).
+    constexpr uintptr_t kStyleRet = 0x00628641u;
+    const auto styleWithSysMenu = static_cast<int32_t>(WS_POPUP | WS_VISIBLE | WS_SYSMENU);
+    const auto styleNoSysMenu = static_cast<int32_t>(WS_POPUP | WS_VISIBLE);
+    EXPECT(bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+    EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
+        false, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+    EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Windowed, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+    EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Fullscreen, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+    EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Borderless, mainHwnd, dialogHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+    EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_EXSTYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+    EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleNoSysMenu, kStyleRet, kStyleRet));
+    EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet + 2, kStyleRet));
+
+    // 7. Stock fullscreen with KeepFocus=0 installs nothing.
+    bw::Config stockCfg{};
+    stockCfg.displayMode = bw::DisplayMode::Fullscreen;
+    stockCfg.keepFocus = false;
+    EXPECT(!bw::InstallWindowFocusPatch(stockCfg));
 }
 
 void TestBuildClassifier() {
@@ -344,6 +541,44 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         exePath, bw::sig::kTraceFileCreateCall.section, bw::sig::kTraceFileCreateCall.pattern);
     EXPECT(pathVa.has_value());
 
+    // Verify window/focus call-site return offsets point immediately past a 6-byte FF 15 IAT call.
+    auto verifyIatCallSite = [&](const bw::sig::SignatureSpec& sigSpec, uintptr_t callOff, uintptr_t retOff) {
+        const auto siteVa = bw::ScanPeFileSectionUnique(*textSec, sigSpec.pattern);
+        EXPECT(siteVa.has_value());
+        EXPECT(retOff == callOff + 6);
+        if (!siteVa) return;
+        const uint64_t secBaseVa =
+            static_cast<uint64_t>(textSec->imageBase) + static_cast<uint64_t>(textSec->virtualAddress);
+        EXPECT(*siteVa >= secBaseVa);
+        const size_t callIdx = static_cast<size_t>((*siteVa - secBaseVa) + callOff);
+        EXPECT(callIdx + 6 <= textSec->bytes.size());
+        if (callIdx + 6 <= textSec->bytes.size()) {
+            EXPECT(textSec->bytes[callIdx] == 0xFF && textSec->bytes[callIdx + 1] == 0x15);
+        }
+    };
+
+    EXPECT(bw::ScanPeFileSectionUnique(*textSec, bw::sig::kWindowSetup.pattern).has_value());
+    verifyIatCallSite(
+        bw::sig::kCreateWindowSite,
+        bw::sig::kCreateWindowCallOffset,
+        bw::sig::kCreateWindowReturnOffset
+    );
+    verifyIatCallSite(
+        bw::sig::kMessageHandlerMinimize1,
+        bw::sig::kMessageHandlerMinimize1CallOffset,
+        bw::sig::kMessageHandlerMinimize1ReturnOffset
+    );
+    verifyIatCallSite(
+        bw::sig::kMinimize2,
+        bw::sig::kMinimize2CallOffset,
+        bw::sig::kMinimize2ReturnOffset
+    );
+    verifyIatCallSite(
+        bw::sig::kWmActivateAppStyle,
+        bw::sig::kWmActivateAppStyleCallOffset,
+        bw::sig::kWmActivateAppStyleReturnOffset
+    );
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -366,6 +601,7 @@ void TestOfflinePeAoBVerification() {
 int main() {
     TestAoBScanner();
     TestConfigParser();
+    TestWindowFocusLogic();
     TestBuildClassifier();
     TestLiveLogHelpersAndHook();
     TestOfflinePeAoBVerification();

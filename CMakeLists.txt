@@ -102,9 +102,11 @@ add_library(bw_hook_core STATIC
     src/hook/bw_runtime.cpp
     src/hook/patch_live_log.h
     src/hook/patch_live_log.cpp
+    src/hook/patch_window_focus.h
+    src/hook/patch_window_focus.cpp
 )
 target_include_directories(bw_hook_core PUBLIC src)
-target_link_libraries(bw_hook_core PUBLIC bw_common user32)
+target_link_libraries(bw_hook_core PUBLIC bw_common user32 advapi32)
 bw_configure_target(bw_hook_core)
 
 # ---------------------------------------------------------------------------

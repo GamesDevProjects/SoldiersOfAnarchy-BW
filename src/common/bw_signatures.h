@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 
 namespace bw::sig {
 
@@ -29,24 +30,32 @@ inline constexpr SignatureSpec kCreateWindowSite{
     ".text",
     "50 52 33 D2 66 8B 55 7C 52 51 FF 15 ?? ?? ?? ?? 8B F8 3B FB 75 1C"
 };
+inline constexpr uintptr_t kCreateWindowCallOffset = 0x0A;
+inline constexpr uintptr_t kCreateWindowReturnOffset = 0x10;
 
 inline constexpr SignatureSpec kMessageHandlerMinimize1{
     "MESSAGE_HANDLER_MINIMIZE_1",
     ".text",
     "83 EC 20 53 55 8B 6C 24 30 56 83 FD 08 57 8B F1 75 0D 8B 44 24 34 6A 06 50 FF 15 ?? ?? ?? ??"
 };
+inline constexpr uintptr_t kMessageHandlerMinimize1CallOffset = 0x19;
+inline constexpr uintptr_t kMessageHandlerMinimize1ReturnOffset = 0x1F;
 
 inline constexpr SignatureSpec kMinimize2{
     "MINIMIZE_2",
     ".text",
     "8B 44 24 34 6A 06 50 FF 15 ?? ?? ?? ?? E9 ?? ?? ?? ??"
 };
+inline constexpr uintptr_t kMinimize2CallOffset = 0x07;
+inline constexpr uintptr_t kMinimize2ReturnOffset = 0x0D;
 
 inline constexpr SignatureSpec kWmActivateAppStyle{
     "WM_ACTIVATEAPP_STYLE",
     ".text",
     "0D 00 00 08 00 50 6A F0 52 FF 15 ?? ?? ?? ?? 38 9E C5 00 00 00"
 };
+inline constexpr uintptr_t kWmActivateAppStyleCallOffset = 0x09;
+inline constexpr uintptr_t kWmActivateAppStyleReturnOffset = 0x0F;
 
 inline constexpr SignatureSpec kRenderFrame{
     "RENDER_FRAME",

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <optional>
 #include <sstream>
 
 namespace bw {
@@ -30,6 +31,14 @@ bool ParseBool(const std::string& v, bool fallback) {
     return fallback;
 }
 
+std::optional<DisplayMode> ParseDisplayMode(const std::string& v) {
+    const std::string low = ToLower(Trim(v));
+    if (low == "borderless") return DisplayMode::Borderless;
+    if (low == "windowed") return DisplayMode::Windowed;
+    if (low == "fullscreen") return DisplayMode::Fullscreen;
+    return std::nullopt;
+}
+
 constexpr const char* kDefaultIni =
     "; Soldiers of Anarchy: Basov Works configuration\n"
     "[General]\n"
@@ -38,6 +47,7 @@ constexpr const char* kDefaultIni =
     "LogVerbose=0\n"
     "\n"
     "[Display]\n"
+    "DisplayMode=borderless\n"
     "BorderlessWindow=1\n"
     "KeepFocus=1\n"
     "WidescreenHud=1\n"
@@ -49,8 +59,19 @@ constexpr const char* kDefaultIni =
 
 } // namespace
 
+const char* DisplayModeName(DisplayMode mode) {
+    switch (mode) {
+        case DisplayMode::Borderless: return "borderless";
+        case DisplayMode::Windowed: return "windowed";
+        case DisplayMode::Fullscreen: return "fullscreen";
+    }
+    return "borderless";
+}
+
 Config ParseConfigText(const std::string& text) {
     Config cfg{};
+    bool hasDisplayMode = false;
+    bool hasBorderlessWindow = false;
     std::istringstream iss(text);
     std::string line;
     std::string section;
@@ -79,15 +100,30 @@ Config ParseConfigText(const std::string& text) {
             else if (key == "livelog") cfg.liveLog = ParseBool(val, cfg.liveLog);
             else if (key == "logverbose") cfg.logVerbose = ParseBool(val, cfg.logVerbose);
         } else if (section == "display") {
-            if (key == "borderlesswindow") cfg.borderlessWindow = ParseBool(val, cfg.borderlessWindow);
-            else if (key == "keepfocus") cfg.keepFocus = ParseBool(val, cfg.keepFocus);
-            else if (key == "widescreenhud") cfg.widescreenHud = ParseBool(val, cfg.widescreenHud);
+            if (key == "displaymode") {
+                if (const auto parsed = ParseDisplayMode(val)) {
+                    cfg.displayMode = *parsed;
+                    hasDisplayMode = true;
+                }
+            } else if (key == "borderlesswindow") {
+                cfg.borderlessWindow = ParseBool(val, cfg.borderlessWindow);
+                hasBorderlessWindow = true;
+            } else if (key == "keepfocus") {
+                cfg.keepFocus = ParseBool(val, cfg.keepFocus);
+            } else if (key == "widescreenhud") {
+                cfg.widescreenHud = ParseBool(val, cfg.widescreenHud);
+            }
         } else if (section == "qol") {
             if (key == "skipintro") cfg.skipIntro = ParseBool(val, cfg.skipIntro);
             else if (key == "activepause") cfg.activePause = ParseBool(val, cfg.activePause);
             else if (key == "fixmissingsounds") cfg.fixMissingSounds = ParseBool(val, cfg.fixMissingSounds);
         }
     }
+
+    if (!hasDisplayMode && hasBorderlessWindow) {
+        cfg.displayMode = cfg.borderlessWindow ? DisplayMode::Borderless : DisplayMode::Fullscreen;
+    }
+    cfg.borderlessWindow = (cfg.displayMode == DisplayMode::Borderless);
     return cfg;
 }
 
