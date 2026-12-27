@@ -219,6 +219,9 @@ bool ValidateLayoutRecordSpan(
 
     const uintptr_t beginAddr = reinterpret_cast<uintptr_t>(begin);
     const uintptr_t endAddr = reinterpret_cast<uintptr_t>(end);
+    if ((beginAddr % alignof(LayoutRecord)) != 0u) {
+        return false;
+    }
     if (endAddr < beginAddr) {
         return false;
     }

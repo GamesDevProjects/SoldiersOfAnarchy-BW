@@ -29,8 +29,6 @@ constexpr uint8_t kModFsub = 0x25u;  // D8 25: fsub dword ptr [disp32]
 constexpr uint8_t kModFdivr = 0x3Du; // D8 3D: fdivr dword ptr [disp32]
 constexpr uint8_t kModFld = 0x05u;   // D9 05: fld dword ptr [disp32]
 
-constexpr uint32_t kMaxValidPhysicalDim = 16384u;
-
 using InitializeFontsFn = HRESULT(__thiscall*)(void* app, void* fontManager);
 using EventDispatcherFn = HRESULT(__thiscall*)(void* self, uint32_t eventType, void* eventData);
 using CreateFontAFn = HFONT(WINAPI*)(
@@ -310,6 +308,15 @@ T ReadField(const void* base, size_t offset) {
     return val;
 }
 
+template <typename T>
+void WriteField(void* base, size_t offset, const T& val) {
+    std::memcpy(static_cast<uint8_t*>(base) + offset, &val, sizeof(T));
+}
+
+bool IsValidRenderDimension(int32_t dim) {
+    return dim > 0 && static_cast<uint32_t>(dim) <= kMaxValidPhysicalDim;
+}
+
 CreateFontAFn ResolveOriginalCreateFontA() {
     const uint32_t iatSlotVa = g_origCreateFontIatSlotVa.load(std::memory_order_acquire);
     if (iatSlotVa != 0) {
@@ -381,26 +388,42 @@ HFONT WINAPI HookedCreateFontA(
 CreateFontAFn g_createFontProxyPtr = &HookedCreateFontA;
 
 HRESULT __fastcall HookedInitializeFonts(void* app, void* /*edx*/, void* fontManager) {
-    if (app) {
-        void* const displayDevice = ReadField<void*>(app, kAppDisplayDeviceOffset);
-        if (displayDevice) {
-            const uint32_t physW = ReadField<uint32_t>(displayDevice, kDisplayWidthOffset);
-            const uint32_t physH = ReadField<uint32_t>(displayDevice, kDisplayHeightOffset);
-            if (physW > 0 && physH > 0 && physW <= kMaxValidPhysicalDim && physH <= kMaxValidPhysicalDim) {
-                const HudScale scale = g_hudScale.load(std::memory_order_acquire);
-                g_physicalW.store(physW, std::memory_order_release);
-                g_physicalH.store(physH, std::memory_order_release);
-                UpdateDesignSpace(g_designSpace, physW, physH, scale, true);
+    void* displayDevice = nullptr;
+    EffectiveRenderResolution resolved{};
 
-                BW_LOG_INFO(
-                    "WidescreenCore: InitializeFonts physical=%ux%u -> DesignSpace=%.0fx%.0f (HudScale=%s).",
-                    static_cast<unsigned>(physW),
-                    static_cast<unsigned>(physH),
-                    static_cast<double>(g_designSpace.w),
-                    static_cast<double>(g_designSpace.h),
-                    HudScaleName(scale)
-                );
-            }
+    if (app) {
+        const bool isExclusive = ReadField<uint8_t>(app, kAppFullscreenFlagOffset) != 0u;
+        const int32_t clientW = ReadField<int32_t>(app, kAppClientWidthOffset);
+        const int32_t clientH = ReadField<int32_t>(app, kAppClientHeightOffset);
+        displayDevice = ReadField<void*>(app, kAppDisplayDeviceOffset);
+        int32_t deviceW = 0;
+        int32_t deviceH = 0;
+        if (displayDevice) {
+            deviceW = ReadField<int32_t>(displayDevice, kDisplayWidthOffset);
+            deviceH = ReadField<int32_t>(displayDevice, kDisplayHeightOffset);
+        }
+
+        resolved = ResolveEffectiveRenderResolution(isExclusive, clientW, clientH, deviceW, deviceH);
+        if (resolved.valid) {
+            const HudScale scale = g_hudScale.load(std::memory_order_acquire);
+            g_physicalW.store(resolved.width, std::memory_order_release);
+            g_physicalH.store(resolved.height, std::memory_order_release);
+            UpdateDesignSpace(g_designSpace, resolved.width, resolved.height, scale, true);
+
+            BW_LOG_INFO(
+                "WidescreenCore: InitializeFonts mode=%s physical=%ux%u (device=%dx%d, client=%dx%d, deviceSync=%d) -> DesignSpace=%.0fx%.0f (HudScale=%s).",
+                isExclusive ? "exclusive" : "non-exclusive",
+                static_cast<unsigned>(resolved.width),
+                static_cast<unsigned>(resolved.height),
+                static_cast<int>(deviceW),
+                static_cast<int>(deviceH),
+                static_cast<int>(clientW),
+                static_cast<int>(clientH),
+                (displayDevice && resolved.overrideDisplayDevice) ? 1 : 0,
+                static_cast<double>(g_designSpace.w),
+                static_cast<double>(g_designSpace.h),
+                HudScaleName(scale)
+            );
         }
     }
 
@@ -408,6 +431,13 @@ HRESULT __fastcall HookedInitializeFonts(void* app, void* /*edx*/, void* fontMan
     if (!orig) {
         return E_FAIL;
     }
+
+    ScopedDisplayDeviceSizeGuard deviceGuard(
+        displayDevice,
+        resolved.valid && resolved.overrideDisplayDevice,
+        static_cast<int32_t>(resolved.width),
+        static_cast<int32_t>(resolved.height)
+    );
     return orig(app, fontManager);
 }
 
@@ -501,6 +531,61 @@ void* PrepareEventDispatcherPayload(
     }
 
     return eventData;
+}
+
+EffectiveRenderResolution ResolveEffectiveRenderResolution(
+    bool isExclusiveFullscreen,
+    int32_t clientW,
+    int32_t clientH,
+    int32_t displayDeviceW,
+    int32_t displayDeviceH
+) {
+    if (!isExclusiveFullscreen && IsValidRenderDimension(clientW) && IsValidRenderDimension(clientH)) {
+        return EffectiveRenderResolution{
+            static_cast<uint32_t>(clientW),
+            static_cast<uint32_t>(clientH),
+            true,
+            (displayDeviceW != clientW || displayDeviceH != clientH),
+        };
+    }
+
+    if (IsValidRenderDimension(displayDeviceW) && IsValidRenderDimension(displayDeviceH)) {
+        return EffectiveRenderResolution{
+            static_cast<uint32_t>(displayDeviceW),
+            static_cast<uint32_t>(displayDeviceH),
+            true,
+            false,
+        };
+    }
+
+    return EffectiveRenderResolution{};
+}
+
+ScopedDisplayDeviceSizeGuard::ScopedDisplayDeviceSizeGuard(
+    void* displayDevice,
+    bool apply,
+    int32_t width,
+    int32_t height
+)
+    : displayDevice_(displayDevice) {
+    if (!displayDevice_ || !apply || !IsValidRenderDimension(width) || !IsValidRenderDimension(height)) {
+        return;
+    }
+
+    origWidth_ = ReadField<int32_t>(displayDevice_, kDisplayWidthOffset);
+    origHeight_ = ReadField<int32_t>(displayDevice_, kDisplayHeightOffset);
+    WriteField<int32_t>(displayDevice_, kDisplayWidthOffset, width);
+    WriteField<int32_t>(displayDevice_, kDisplayHeightOffset, height);
+    active_ = true;
+}
+
+ScopedDisplayDeviceSizeGuard::~ScopedDisplayDeviceSizeGuard() {
+    if (!active_ || !displayDevice_) {
+        return;
+    }
+    WriteField<int32_t>(displayDevice_, kDisplayWidthOffset, origWidth_);
+    WriteField<int32_t>(displayDevice_, kDisplayHeightOffset, origHeight_);
+    active_ = false;
 }
 
 int ScaleCreateFontHeight(

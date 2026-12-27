@@ -15,6 +15,10 @@ bool NeedsMissionTracker(const Config& cfg);
 bool InstallMissionTracker();
 void UninstallMissionTracker();
 
+// Returns true only when WidescreenHud is enabled and WidescreenCore installed cleanly,
+// preventing partial widescreen UI/layout activation if core initialization fails.
+bool ShouldInstallWidescreenDependents(const Config& cfg, bool coreInstalled);
+
 // Returns the currently active CY2KMission* (or nullptr outside a mission / after teardown).
 void* GetActiveMission();
 

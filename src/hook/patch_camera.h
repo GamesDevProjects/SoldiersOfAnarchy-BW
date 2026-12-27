@@ -23,6 +23,8 @@ inline constexpr size_t kCameraModeOffset = 0xAC;
 inline constexpr size_t kCameraInputBlockedOffset = 0xD4;
 
 inline constexpr size_t kMissionCameraOffset = 0x238;
+inline constexpr size_t kMissionChatInputOffset = 0x260;
+inline constexpr size_t kMissionBlockingInputOffset = 0x268;
 inline constexpr size_t kMissionUiContainerOffset = 0x270;
 
 // Stock mission camera height limits (restored on uninstall).
@@ -63,6 +65,10 @@ bool CorrectZoomRayPosition(
     float minZ,
     float maxZ
 );
+
+// Returns true only when `mission` and both internal input pointers (+0x260 and +0x268)
+// dereferenced unconditionally by stock MissionInputAllowed(mission) are non-null.
+bool HasValidMissionInputObjects(const void* mission);
 
 // Pure predicate determining whether Shift fast-pan / fast-zoom boost is allowed.
 bool ShouldBoostCamera(const CameraBoostContext& ctx);

@@ -114,6 +114,10 @@ bool CanBoostCamera(const void* cam) {
         return false;
     }
 
+    if (!HasValidMissionInputObjects(mission)) {
+        return false;
+    }
+
     MissionInputAllowedFn inputAllowedFn = g_missionInputAllowed.load(std::memory_order_acquire);
     UiModalQueryFn uiModalQueryFn = g_uiModalQuery.load(std::memory_order_acquire);
     if (!inputAllowedFn || !uiModalQueryFn) {
@@ -321,6 +325,14 @@ bool CorrectZoomRayPosition(
     }
     pos.z = clampedZ;
     return true;
+}
+
+bool HasValidMissionInputObjects(const void* mission) {
+    if (!mission) {
+        return false;
+    }
+    return ReadField<void*>(mission, kMissionChatInputOffset) != nullptr &&
+           ReadField<void*>(mission, kMissionBlockingInputOffset) != nullptr;
 }
 
 bool ShouldBoostCamera(const CameraBoostContext& ctx) {

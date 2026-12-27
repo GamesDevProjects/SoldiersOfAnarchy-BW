@@ -1071,6 +1071,23 @@ void TestCameraLogic() {
         copy = ok; copy.cameraInputBlocked = true; EXPECT(!bw::ShouldBoostCamera(copy));
         copy = ok; copy.missionInputAllowed = false; EXPECT(!bw::ShouldBoostCamera(copy));
         copy = ok; copy.modalUiOpen = true; EXPECT(!bw::ShouldBoostCamera(copy));
+        // Null-safety guard before calling stock MissionInputAllowed(mission):
+        // both *(mission + 0x260) and *(mission + 0x268) must be non-null.
+        alignas(16) uint8_t fakeMission[0x280]{};
+        void* const dummyObjA = reinterpret_cast<void*>(0x10010000);
+        void* const dummyObjB = reinterpret_cast<void*>(0x10020000);
+        EXPECT(!bw::HasValidMissionInputObjects(nullptr));
+        EXPECT(!bw::HasValidMissionInputObjects(fakeMission));
+
+        std::memcpy(fakeMission + bw::kMissionChatInputOffset, &dummyObjA, sizeof(dummyObjA));
+        EXPECT(!bw::HasValidMissionInputObjects(fakeMission));
+
+        std::memset(fakeMission, 0, sizeof(fakeMission));
+        std::memcpy(fakeMission + bw::kMissionBlockingInputOffset, &dummyObjB, sizeof(dummyObjB));
+        EXPECT(!bw::HasValidMissionInputObjects(fakeMission));
+
+        std::memcpy(fakeMission + bw::kMissionChatInputOffset, &dummyObjA, sizeof(dummyObjA));
+        EXPECT(bw::HasValidMissionInputObjects(fakeMission));
     }
 
     // 4. Shift dt scaling & uint32_t overflow clamping + wheel distance scaling.
@@ -1747,7 +1764,130 @@ void TestWidescreenCoreLogic() {
         EXPECT(!bw::VerifyRenderClearPushSite(validPush, 1));
     }
 
-    // 6. Config toggle: WidescreenHud=0 installs nothing.
+    // 6. Borderless/non-exclusive resolution sync (REQ-10 P1) & RAII displayDevice guard.
+    {
+        // Non-exclusive (app+0xC5 == 0): registry/device holds 800x600 while borderless client
+        // is 1920x1080 -> authoritative 1920x1080, overrideDisplayDevice=true, DesignSpace 1067x600.
+        const auto borderlessRes = bw::ResolveEffectiveRenderResolution(false, 1920, 1080, 800, 600);
+        EXPECT(borderlessRes.valid);
+        EXPECT(borderlessRes.width == 1920u);
+        EXPECT(borderlessRes.height == 1080u);
+        EXPECT(borderlessRes.overrideDisplayDevice);
+
+        bw::DesignSpace dsBorderless{};
+        bw::UpdateDesignSpace(dsBorderless, borderlessRes.width, borderlessRes.height, bw::HudScale::Large, true);
+        expectDesign(dsBorderless, 1067.0f, 600.0f);
+
+        // Verify font height scaling uses the synced 1920x1080 client size (not stale 800x600).
+        constexpr uintptr_t kInitBase = 0x006DA330u;
+        EXPECT(bw::ScaleCreateFontHeight(
+                   kInitBase + 0x19Bu, kInitBase, 14, borderlessRes.width, borderlessRes.height, dsBorderless) == 25);
+
+        // Non-exclusive when device already matches client: valid without redundant device override.
+        const auto matchedRes = bw::ResolveEffectiveRenderResolution(false, 1280, 720, 1280, 720);
+        EXPECT(matchedRes.valid && matchedRes.width == 1280u && matchedRes.height == 720u);
+        EXPECT(!matchedRes.overrideDisplayDevice);
+
+        // Non-exclusive with unset/invalid client dimensions falls back cleanly to displayDevice.
+        const auto fallbackZero = bw::ResolveEffectiveRenderResolution(false, 0, 0, 1280, 720);
+        EXPECT(fallbackZero.valid && fallbackZero.width == 1280u && fallbackZero.height == 720u);
+        EXPECT(!fallbackZero.overrideDisplayDevice);
+
+        const auto fallbackNeg = bw::ResolveEffectiveRenderResolution(false, -1, 1080, 1280, 720);
+        EXPECT(fallbackNeg.valid && fallbackNeg.width == 1280u && fallbackNeg.height == 720u);
+        EXPECT(!fallbackNeg.overrideDisplayDevice);
+
+        const auto fallbackHuge = bw::ResolveEffectiveRenderResolution(
+            false, static_cast<int32_t>(bw::kMaxValidPhysicalDim + 1u), 1080, 1280, 720);
+        EXPECT(fallbackHuge.valid && fallbackHuge.width == 1280u && fallbackHuge.height == 720u);
+        EXPECT(!fallbackHuge.overrideDisplayDevice);
+
+        // Non-exclusive with null/zero displayDevice still resolves valid client dimensions.
+        const auto noDevRes = bw::ResolveEffectiveRenderResolution(false, 1920, 1080, 0, 0);
+        EXPECT(noDevRes.valid && noDevRes.width == 1920u && noDevRes.height == 1080u);
+        EXPECT(noDevRes.overrideDisplayDevice);
+
+        // Exclusive fullscreen (app+0xC5 != 0): always preserves [app+0xB4]+0x20/+0x24 untouched.
+        const auto fsRes1 = bw::ResolveEffectiveRenderResolution(true, 1920, 1080, 800, 600);
+        EXPECT(fsRes1.valid && fsRes1.width == 800u && fsRes1.height == 600u);
+        EXPECT(!fsRes1.overrideDisplayDevice);
+
+        const auto fsRes2 = bw::ResolveEffectiveRenderResolution(true, 800, 600, 1920, 1080);
+        EXPECT(fsRes2.valid && fsRes2.width == 1920u && fsRes2.height == 1080u);
+        EXPECT(!fsRes2.overrideDisplayDevice);
+
+        // Both invalid -> invalid resolution.
+        const auto invalidRes = bw::ResolveEffectiveRenderResolution(false, 0, 0, 0, 0);
+        EXPECT(!invalidRes.valid && !invalidRes.overrideDisplayDevice);
+
+        const auto invalidFs = bw::ResolveEffectiveRenderResolution(true, 1920, 1080, 0, 0);
+        EXPECT(!invalidFs.valid && !invalidFs.overrideDisplayDevice);
+
+        // RAII ScopedDisplayDeviceSizeGuard temporarily overrides [displayDevice+0x20/+0x24]
+        // and restores exact original values immediately on scope exit.
+        alignas(16) uint8_t fakeDevice[0x40]{};
+        auto readDevDim = [&](size_t off) -> int32_t {
+            int32_t v = 0;
+            std::memcpy(&v, fakeDevice + off, sizeof(v));
+            return v;
+        };
+        const int32_t initW = 800;
+        const int32_t initH = 600;
+        std::memcpy(fakeDevice + bw::kDisplayWidthOffset, &initW, sizeof(initW));
+        std::memcpy(fakeDevice + bw::kDisplayHeightOffset, &initH, sizeof(initH));
+
+        {
+            bw::ScopedDisplayDeviceSizeGuard guard(
+                fakeDevice,
+                borderlessRes.valid && borderlessRes.overrideDisplayDevice,
+                static_cast<int32_t>(borderlessRes.width),
+                static_cast<int32_t>(borderlessRes.height)
+            );
+            EXPECT(guard.Active());
+            EXPECT(readDevDim(bw::kDisplayWidthOffset) == 1920);
+            EXPECT(readDevDim(bw::kDisplayHeightOffset) == 1080);
+        }
+        EXPECT(readDevDim(bw::kDisplayWidthOffset) == 800);
+        EXPECT(readDevDim(bw::kDisplayHeightOffset) == 600);
+
+        // Fullscreen mode (apply=false) leaves [displayDevice+0x20/+0x24] untouched.
+        {
+            bw::ScopedDisplayDeviceSizeGuard guard(
+                fakeDevice,
+                fsRes1.valid && fsRes1.overrideDisplayDevice,
+                1920,
+                1080
+            );
+            EXPECT(!guard.Active());
+            EXPECT(readDevDim(bw::kDisplayWidthOffset) == 800);
+            EXPECT(readDevDim(bw::kDisplayHeightOffset) == 600);
+        }
+
+        // Null displayDevice or invalid dims are safe no-ops.
+        {
+            bw::ScopedDisplayDeviceSizeGuard nullGuard(nullptr, true, 1920, 1080);
+            EXPECT(!nullGuard.Active());
+            bw::ScopedDisplayDeviceSizeGuard badDimGuard(fakeDevice, true, 0, 1080);
+            EXPECT(!badDimGuard.Active());
+            EXPECT(readDevDim(bw::kDisplayWidthOffset) == 800);
+            EXPECT(readDevDim(bw::kDisplayHeightOffset) == 600);
+        }
+    }
+
+    // 7. Runtime dependency gating for WidescreenUi & WidescreenLayout.
+    {
+        bw::Config enabledCfg{};
+        enabledCfg.widescreenHud = true;
+        bw::Config disabledCfg{};
+        disabledCfg.widescreenHud = false;
+
+        EXPECT(bw::ShouldInstallWidescreenDependents(enabledCfg, true));
+        EXPECT(!bw::ShouldInstallWidescreenDependents(enabledCfg, false));
+        EXPECT(!bw::ShouldInstallWidescreenDependents(disabledCfg, true));
+        EXPECT(!bw::ShouldInstallWidescreenDependents(disabledCfg, false));
+    }
+
+    // 8. Config toggle: WidescreenHud=0 installs nothing.
     bw::Config disabledCfg{};
     disabledCfg.widescreenHud = false;
     EXPECT(!bw::InstallWidescreenCorePatch(disabledCfg));
@@ -2515,6 +2655,17 @@ void TestWidescreenLayoutLogic() {
         const auto* misalignedEnd = reinterpret_cast<const bw::LayoutRecord*>(
             reinterpret_cast<const uint8_t*>(&arr[0]) + 4u);
         EXPECT(!bw::ValidateLayoutRecordSpan(&arr[0], misalignedEnd, count));
+
+        // Misaligned begin pointer (even when end - begin == 0x30 bytes) must be rejected (f2).
+        alignas(bw::LayoutRecord) uint8_t rawSpanBuf[sizeof(bw::LayoutRecord) * 2u + alignof(bw::LayoutRecord)]{};
+        for (size_t misalign = 1u; misalign < alignof(bw::LayoutRecord); ++misalign) {
+            auto* unalignedBegin = reinterpret_cast<bw::LayoutRecord*>(rawSpanBuf + misalign);
+            auto* unalignedEnd = reinterpret_cast<bw::LayoutRecord*>(rawSpanBuf + misalign + sizeof(bw::LayoutRecord));
+            count = 77u;
+            EXPECT(!bw::ValidateLayoutRecordSpan(unalignedBegin, unalignedEnd, count));
+            EXPECT(count == 0u);
+            EXPECT(!bw::ReflowMissionLayoutRecords(unalignedBegin, unalignedEnd, 1280.0f, 720.0f).validSpan);
+        }
 
         // Excessive count above defensive cap.
         const auto* hugeEnd = reinterpret_cast<const bw::LayoutRecord*>(

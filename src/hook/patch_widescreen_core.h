@@ -14,8 +14,20 @@ namespace bw {
 
 // Verified struct offsets for InitializeFonts physical resolution lookup (RU = EN v1.1.2.178).
 inline constexpr size_t kAppDisplayDeviceOffset = 0xB4u;
+inline constexpr size_t kAppFullscreenFlagOffset = 0xC5u;
+inline constexpr size_t kAppClientWidthOffset = 0xE8u;
+inline constexpr size_t kAppClientHeightOffset = 0xECu;
 inline constexpr size_t kDisplayWidthOffset = 0x20u;
 inline constexpr size_t kDisplayHeightOffset = 0x24u;
+
+inline constexpr uint32_t kMaxValidPhysicalDim = 16384u;
+
+struct EffectiveRenderResolution {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool valid = false;
+    bool overrideDisplayDevice = false;
+};
 
 // Verified EventDispatcher mouse event type constants and axis identifiers.
 inline constexpr uint32_t kEventTypeMouseAxis = 5u;
@@ -103,6 +115,39 @@ void* PrepareEventDispatcherPayload(
     AxisEvent& localAxisOut,
     ButtonEvent& localButtonOut
 );
+
+// Resolves authoritative physical render dimensions for InitializeFonts.
+// In non-exclusive mode (app+0xC5 == 0), valid client dimensions (app+0xE8/+0xEC) override
+// [app+0xB4]+0x20/+0x24 so borderless/windowed runs match the real client window even when
+// registry DisplayModeWidth/Height still holds 800x600. Exclusive fullscreen preserves
+// [app+0xB4]+0x20/+0x24 verbatim.
+EffectiveRenderResolution ResolveEffectiveRenderResolution(
+    bool isExclusiveFullscreen,
+    int32_t clientW,
+    int32_t clientH,
+    int32_t displayDeviceW,
+    int32_t displayDeviceH
+);
+
+// RAII guard that temporarily synchronizes [displayDevice+0x20/+0x24] to the effective
+// non-exclusive client render dimensions across originalInitializeFonts and restores the
+// original fields immediately on scope exit.
+class ScopedDisplayDeviceSizeGuard {
+public:
+    ScopedDisplayDeviceSizeGuard(void* displayDevice, bool apply, int32_t width, int32_t height);
+    ~ScopedDisplayDeviceSizeGuard();
+
+    ScopedDisplayDeviceSizeGuard(const ScopedDisplayDeviceSizeGuard&) = delete;
+    ScopedDisplayDeviceSizeGuard& operator=(const ScopedDisplayDeviceSizeGuard&) = delete;
+
+    bool Active() const noexcept { return active_; }
+
+private:
+    void* displayDevice_ = nullptr;
+    int32_t origWidth_ = 0;
+    int32_t origHeight_ = 0;
+    bool active_ = false;
+};
 
 // Computes rescaled CreateFontA cHeight for the 9 Tahoma call sites inside InitializeFonts,
 // preserving the sign of `originalHeight` and leaving non-matching callers untouched.

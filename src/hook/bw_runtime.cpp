@@ -162,6 +162,10 @@ bool NeedsMissionTracker(const Config& cfg) {
     return cameraNeeds || cfg.activePause;
 }
 
+bool ShouldInstallWidescreenDependents(const Config& cfg, bool coreInstalled) {
+    return cfg.widescreenHud && coreInstalled;
+}
+
 bool InstallMissionTracker() {
     bool expected = false;
     if (!g_missionTrackerInstalled.compare_exchange_strong(expected, true)) {
@@ -290,9 +294,19 @@ void Runtime::Initialize() {
     InstallMissingSoundsPatch(g_config);
     InstallCameraPatch(g_config);
     InstallActivePausePatch(g_config);
-    InstallWidescreenCorePatch(g_config);
-    InstallWidescreenUiPatch(g_config);
-    InstallWidescreenLayoutPatch(g_config);
+    const bool widescreenCoreInstalled = InstallWidescreenCorePatch(g_config);
+    if (ShouldInstallWidescreenDependents(g_config, widescreenCoreInstalled)) {
+        InstallWidescreenUiPatch(g_config);
+        InstallWidescreenLayoutPatch(g_config);
+    } else if (g_config.widescreenHud) {
+        BW_LOG_WARN(
+            "Runtime: skipping WidescreenUi and WidescreenLayout because WidescreenCore failed to install."
+        );
+    } else {
+        BW_LOG_INFO(
+            "Runtime: skipping WidescreenUi and WidescreenLayout because WidescreenHud=0."
+        );
+    }
 
     BW_LOG_INFO("MinHook ready; runtime patch modules active.");
 }
