@@ -392,7 +392,7 @@ void SmartAStarSolver::ExpandSimpleNode(int32_t nodeIndex) {
         if (!IsInBounds(nx, ny)) {
             continue;
         }
-        const float cost = callbacks_.moveCost(callbacks_.userData, x, y, nx, ny, 0);
+        const float cost = callbacks_.moveCost(callbacks_.userData, x, y, nx, ny, moveDir);
         if (!IsPositiveCost(cost)) {
             continue;
         }
@@ -415,7 +415,7 @@ void SmartAStarSolver::ExpandSimpleNode(int32_t nodeIndex) {
         if (!IsInBounds(nx, ny)) {
             continue;
         }
-        const float cost = callbacks_.moveCost(callbacks_.userData, x, y, nx, ny, 0);
+        const float cost = callbacks_.moveCost(callbacks_.userData, x, y, nx, ny, moveDir);
         if (!IsPositiveCost(cost)) {
             continue;
         }

@@ -731,10 +731,12 @@ void ExecuteFixedSearchSlice(
 
             if (nextIter > iterLimit || node == nullptr) {
                 if (ReadU8(router, kRouterPartialAllowedOffset) != 0u) {
-                    if (!helpers.nodeSetIsEmpty(closedSet)) {
-                        WritePtr(router, kRouterCurrentNodeOffset, helpers.nodeSetTop(closedSet));
-                    } else {
-                        WritePtr(router, kRouterCurrentNodeOffset, nullptr);
+                    void* const bestClosed = !helpers.nodeSetIsEmpty(closedSet)
+                        ? helpers.nodeSetTop(closedSet)
+                        : nullptr;
+                    WritePtr(router, kRouterCurrentNodeOffset, bestClosed);
+                    if (bestClosed == nullptr) {
+                        failed = true;
                     }
                 } else {
                     failed = true;

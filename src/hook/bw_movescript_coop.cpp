@@ -199,23 +199,34 @@ bool VehicleCoopTracker::OnTick(
                 kVehicleProgressThreshold * kVehicleProgressThreshold;
             constexpr float kBackoffResetDistSq =
                 kVehicleBackoffResetDistance * kVehicleBackoffResetDistance;
+            constexpr float kSustainedProgressThresholdSq =
+                kVehicleSustainedProgressThreshold * kVehicleSustainedProgressThreshold;
 
-            if (backoffDistSq >= kBackoffResetDistSq) {
-                state.backoffMs = kVehicleBackoffTier1Ms;
-                state.cooldownRemainingMs = 0;
-                state.backoffAnchorX = posX;
-                state.backoffAnchorY = posY;
-            }
-
-            if (distSq >= kProgressThresholdSq) {
+            // Only reset early mid-window on clear sustained progress (>= 1.5 units) so short
+            // cyclic back-and-forth wobble (e.g. 0 -> 0.6 -> 0 -> 0.6 -> 0) cannot wipe the
+            // observation window or gear-flip counter.
+            if (distSq >= kSustainedProgressThresholdSq) {
                 state.anchorX = posX;
                 state.anchorY = posY;
                 state.windowElapsedMs = 0;
                 state.recentGearFlips = 0;
-            } else {
-                const bool timeStuck = state.windowElapsedMs >= kVehicleStuckWindowMs;
-                const bool flipStuck = state.recentGearFlips >= kVehicleGearFlipThreshold;
-                if (state.cooldownRemainingMs == 0 && (timeStuck || flipStuck) && canTriggerRecovery) {
+                state.backoffMs = kVehicleBackoffTier1Ms;
+                state.cooldownRemainingMs = 0;
+                state.backoffAnchorX = posX;
+                state.backoffAnchorY = posY;
+            } else if (state.windowElapsedMs >= kVehicleStuckWindowMs) {
+                if (distSq >= kProgressThresholdSq) {
+                    state.anchorX = posX;
+                    state.anchorY = posY;
+                    state.windowElapsedMs = 0;
+                    state.recentGearFlips = 0;
+                    if (distSq >= kBackoffResetDistSq || backoffDistSq >= kBackoffResetDistSq) {
+                        state.backoffMs = kVehicleBackoffTier1Ms;
+                        state.cooldownRemainingMs = 0;
+                        state.backoffAnchorX = posX;
+                        state.backoffAnchorY = posY;
+                    }
+                } else if (state.cooldownRemainingMs == 0 && canTriggerRecovery) {
                     state.cooldownRemainingMs = state.backoffMs;
                     state.backoffMs = EscalateBackoffMs(state.backoffMs);
                     state.windowElapsedMs = 0;
@@ -226,6 +237,19 @@ bool VehicleCoopTracker::OnTick(
                     state.backoffAnchorY = posY;
                     shouldTriggerRecovery = true;
                 }
+            } else if (distSq < kProgressThresholdSq &&
+                       state.recentGearFlips >= kVehicleGearFlipThreshold &&
+                       state.cooldownRemainingMs == 0 &&
+                       canTriggerRecovery) {
+                state.cooldownRemainingMs = state.backoffMs;
+                state.backoffMs = EscalateBackoffMs(state.backoffMs);
+                state.windowElapsedMs = 0;
+                state.recentGearFlips = 0;
+                state.anchorX = posX;
+                state.anchorY = posY;
+                state.backoffAnchorX = posX;
+                state.backoffAnchorY = posY;
+                shouldTriggerRecovery = true;
             }
         }
     }

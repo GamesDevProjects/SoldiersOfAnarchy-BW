@@ -4702,7 +4702,8 @@ void TestPathfindingRouterLogic() {
             EXPECT(env.unit.clearCount == 0 && env.unit.restoreCount == 0);
         }
 
-        // 3d. Exhaustion semantics: partialAllowed=1 picks CLOSED.Top() & succeeds; partialAllowed=0 fails.
+        // 3d. Exhaustion semantics: partialAllowed=1 picks CLOSED.Top() & succeeds; partialAllowed=0 fails;
+        //     P1-02 regression: partialAllowed=1 with empty OPEN and empty CLOSED MUST fail (succeeded=0, result=nullptr).
         {
             SearchTestEnv env{};
             FakeNode n1{};
@@ -4727,6 +4728,16 @@ void TestPathfindingRouterLogic() {
             bw::ExecuteFixedSearchSlice(env.router, pf, true, origSliceFn, helpers);
             EXPECT(readU8(env.router, bw::kRouterSearchActiveOffset) == 0u);
             EXPECT(readU8(env.router, bw::kRouterSearchSucceededOffset) == 0u);
+        }
+        {
+            SearchTestEnv env{};
+            // Empty OPEN and empty CLOSED with allowPartial=1 must satisfy succeeded => (resultNode != nullptr).
+            initEnv(env, 0, 4, -1, makeNodeId(99, 99, 0), 1024, true, true);
+
+            bw::ExecuteFixedSearchSlice(env.router, pf, true, origSliceFn, helpers);
+            EXPECT(readU8(env.router, bw::kRouterSearchActiveOffset) == 0u);
+            EXPECT(readU8(env.router, bw::kRouterSearchSucceededOffset) == 0u);
+            EXPECT(readPtr(env.router, bw::kRouterCurrentNodeOffset) == nullptr);
         }
 
         // 3e. Bypasses: MP (isSafeSinglePlayer==false), Enabled=0, and FixNodeDropBug=0 all call origSearchSlice cleanly.
@@ -5037,6 +5048,86 @@ void TestSmartAStarCore() {
 
         EXPECT(unguardedCost < 2.5f); // 1.414 + 1.0 = 2.414
         EXPECT(guardedCost > unguardedCost + 2.0f);
+    }
+
+    // 2c. P1-01 regression: ExpandSimpleNode passes exact moveDir (0..7) to callbacks_.moveCost
+    //     for both cardinal and diagonal checks while keeping normalized dir=0 in simple-mode keys.
+    {
+        struct DirCheckingEnv {
+            uint32_t observedDirMask = 0u;
+            bool anyMismatch = false;
+            bool blockDir5AtCenter = false;
+
+            static int32_t ExpectedDir(int32_t fx, int32_t fy, int32_t tx, int32_t ty) noexcept {
+                const int32_t dx = tx - fx;
+                const int32_t dy = ty - fy;
+                for (int32_t d = 0; d < bw::kSmartAStarDirCount; ++d) {
+                    if (bw::kSmartAStarDirDelta[d].dx == dx && bw::kSmartAStarDirDelta[d].dy == dy) {
+                        return d;
+                    }
+                }
+                return -1;
+            }
+
+            static float MoveCost(void* ud, int32_t fx, int32_t fy, int32_t tx, int32_t ty, int32_t facing) {
+                auto* env = static_cast<DirCheckingEnv*>(ud);
+                const int32_t expDir = ExpectedDir(fx, fy, tx, ty);
+                if (expDir < 0 || facing != expDir) {
+                    env->anyMismatch = true;
+                    return -1.0f;
+                }
+                env->observedDirMask |= (1u << static_cast<uint32_t>(facing));
+                if (env->blockDir5AtCenter && fx == 2 && fy == 2 && facing == 5) {
+                    return -1.0f;
+                }
+                return ((facing & 1) != 0) ? 1.41421356f : 1.0f;
+            }
+        };
+
+        DirCheckingEnv env{};
+        bw::SmartAStarCallbacks cb{};
+        cb.moveCost = &DirCheckingEnv::MoveCost;
+        cb.userData = &env;
+
+        bw::SmartAStarParams p{};
+        p.startX = 2;
+        p.startY = 2;
+        p.goalX = 4;
+        p.goalY = 4;
+        p.turnAfterSteps = 0;
+        p.maxTurns = 4;
+        p.allowDiagWithoutOrthogonals = false;
+        p.maxExpansions = 256;
+        p.gridWidth = 5;
+        p.gridHeight = 5;
+
+        bw::SmartAStarSolver solver;
+        EXPECT(solver.Begin(p, cb));
+        EXPECT(solver.IsSimpleMode());
+        EXPECT(solver.StepSlice(256) == bw::SmartAStarStatus::Succeeded);
+        EXPECT(!env.anyMismatch);
+        EXPECT(env.observedDirMask == 0xFFu); // All 8 directions (cardinal 0,2,4,6 + diagonal 1,3,5,7)
+        for (const auto& node : solver.ResultChain()) {
+            EXPECT(bw::UnpackRetailNodeDir(node.key) == 0);
+            EXPECT(node.backward == 0u);
+        }
+        EXPECT(std::fabs(solver.ResultNode()->g - (2.0f * 1.41421356f)) < 1e-3f);
+
+        // Direction-dependent obstacle on SE (facing == 5) at (2,2)->(3,3) must be honored
+        // (would be missed if ExpandSimpleNode passed constant 0 instead of moveDir).
+        DirCheckingEnv envBlocked{};
+        envBlocked.blockDir5AtCenter = true;
+        cb.userData = &envBlocked;
+        p.allowDiagWithoutOrthogonals = true;
+        bw::SmartAStarSolver solverBlocked;
+        EXPECT(solverBlocked.Begin(p, cb));
+        EXPECT(solverBlocked.StepSlice(256) == bw::SmartAStarStatus::Succeeded);
+        EXPECT(!envBlocked.anyMismatch);
+        EXPECT(solverBlocked.ResultNode()->g > (2.0f * 1.41421356f) + 0.5f);
+        for (const auto& node : solverBlocked.ResultChain()) {
+            EXPECT(bw::UnpackRetailNodeDir(node.key) == 0);
+            EXPECT(node.backward == 0u);
+        }
     }
 
     // 3. Directional mode: optimal forward routing + diagonal corner guard.
@@ -6450,11 +6541,11 @@ void TestMoveScriptCoopCore() {
             EXPECT(triggerTimes[3] == 19000); // +8000ms backoff tier 3
         }
 
-        // Smooth real progress (>= 1.0 units across 4 x 0.26-unit increments) resets escalated
-        // 8000ms backoff back to 3000ms; step 3 lands cleanly on an anchor advance (windowElapsed=0).
+        // Sustained real progress (>= 1.5 units across 6 x 0.26-unit increments) triggers an
+        // early mid-window anchor + backoff reset from 8000ms back to 3000ms.
         float moveX = 49.9f;
-        for (int i = 0; i < 4; ++i) {
-            moveX += 0.26f; // +0.26, +0.52 (anchor), +0.78, +1.04 (anchor + backoff reset)
+        for (int i = 0; i < 6; ++i) {
+            moveX += 0.26f; // reaches +1.56 >= 1.5f on step 5 (early reset of anchor, window, flips, backoff)
             EXPECT(!tracker.OnTick(kVehWedged, 101u, moveX, 50.0f, false, 100, true, false, false, false));
         }
         // Now wedge again: first trigger at +3000ms, second trigger MUST be at +3000ms (reset backoff, not 8000ms!).
@@ -6473,6 +6564,105 @@ void TestMoveScriptCoopCore() {
         }
         EXPECT(postResetFirst == 3000);
         EXPECT(postResetSecond == 6000);
+
+        // P1-03 regression: cyclic back-and-forth oscillation (0.0 -> 0.6 -> 0.0 -> 0.6 -> 0.0
+        // over 3000ms, zero net displacement) MUST trigger recovery without premature 0.5-unit wipe!
+        {
+            constexpr uintptr_t kVehCyclic = 0x40025000u;
+            EXPECT(!tracker.OnTick(kVehCyclic, 110u, 0.0f, 0.0f, false, 100, true, false, false, false));
+            // 2 cycles of 1500ms each (15 ticks x 100ms): 0.0 -> 0.6 (ticks 1..8) -> 0.0 (ticks 9..15).
+            int32_t cyclicTriggerAt = -1;
+            int32_t cyclicElapsed = 0;
+            for (int tick = 1; tick <= 30; ++tick) {
+                cyclicElapsed += 100;
+                const int phase = (tick - 1) % 15; // 0..14
+                float wobbleX = 0.0f;
+                if (phase < 7) {
+                    wobbleX = 0.6f * (static_cast<float>(phase + 1) / 8.0f);
+                } else if (phase == 7) {
+                    wobbleX = 0.6f; // peak >= 0.5f, < 1.5f
+                } else {
+                    wobbleX = 0.6f * (static_cast<float>(14 - phase) / 7.0f);
+                }
+                if (tracker.OnTick(kVehCyclic, 110u, wobbleX, 0.0f, false, 100, true, false, false, false)) {
+                    cyclicTriggerAt = cyclicElapsed;
+                }
+            }
+            EXPECT(cyclicTriggerAt == 3000);
+        }
+
+        // P1-03 regression: rapid >= 3 gear flips with 0.6-unit excursion returning near anchor
+        // MUST preserve recentGearFlips across the 0.6-unit wobble and trigger recovery!
+        {
+            constexpr uintptr_t kVehWobbleFlip = 0x40026000u;
+            EXPECT(!tracker.OnTick(kVehWobbleFlip, 111u, 10.0f, 10.0f, false, 100, true, false, false, false));
+            // Excursion to 10.6 (+0.6 units) and flip 1 -> MUST NOT wipe anchor or flips.
+            EXPECT(!tracker.OnTick(kVehWobbleFlip, 111u, 10.6f, 10.0f, true, 200, true, false, false, false));
+            // Return to 10.0 and flip 2.
+            EXPECT(!tracker.OnTick(kVehWobbleFlip, 111u, 10.0f, 10.0f, false, 200, true, false, false, false));
+            // Excursion to 10.6 and flip 3 (at 10.6 dist=0.6 >= 0.5 so wait until return near anchor).
+            EXPECT(!tracker.OnTick(kVehWobbleFlip, 111u, 10.6f, 10.0f, true, 200, true, false, false, false));
+            // Return to 10.2 (net displacement 0.2 < 0.5 with 3 flips in window) -> MUST trigger!
+            EXPECT(tracker.OnTick(kVehWobbleFlip, 111u, 10.2f, 10.0f, true, 200, true, false, false, false));
+        }
+
+        // P1-03 regression: genuine steady slow forward travel (>= 0.5 net per 3000ms, strictly < 1.5
+        // per window) MUST NEVER falsely trigger recovery, and >= 1.0 net at 3000ms resets backoff!
+        {
+            constexpr uintptr_t kVehSteadySlow = 0x40027000u;
+            float steadyX = 0.0f;
+            EXPECT(!tracker.OnTick(kVehSteadySlow, 112u, steadyX, 0.0f, false, 100, true, false, false, false));
+            // 0.02 units per 100ms = 0.60 units per 3000ms window across 5 windows (15000ms).
+            for (int i = 0; i < 150; ++i) {
+                steadyX += 0.02f;
+                EXPECT(!tracker.OnTick(kVehSteadySlow, 112u, steadyX, 0.0f, false, 100, true, false, false, false));
+            }
+
+            // Also verify >= 1.0 (sub-1.5) net progress at 3000ms resets escalated 8000ms backoff to 3000ms.
+            constexpr uintptr_t kVehBoundaryReset = 0x40027500u;
+            EXPECT(!tracker.OnTick(kVehBoundaryReset, 114u, 0.0f, 0.0f, false, 100, true, false, false, false));
+            int32_t escalations = 0;
+            for (int i = 0; i < 110; ++i) { // triggers at 3000 (tier1->5000), 6000 (tier2->8000), 11000 (tier3->8000)
+                if (tracker.OnTick(kVehBoundaryReset, 114u, 0.0f, 0.0f, false, 100, true, false, false, false)) {
+                    ++escalations;
+                }
+            }
+            EXPECT(escalations == 3);
+            // Move 1.2 units (< 1.5f early threshold, >= 1.0f backoff reset) over 3000ms (30 x 0.04).
+            float bx = 0.0f;
+            for (int i = 0; i < 30; ++i) {
+                bx += 0.04f;
+                EXPECT(!tracker.OnTick(kVehBoundaryReset, 114u, bx, 0.0f, false, 100, true, false, false, false));
+            }
+            // Wedge again: backoff was reset to 3000ms at the 3000ms boundary, so triggers at +3000 and +6000!
+            int32_t bFirst = -1;
+            int32_t bSecond = -1;
+            int32_t bElapsed = 0;
+            for (int i = 0; i < 70; ++i) {
+                bElapsed += 100;
+                if (tracker.OnTick(kVehBoundaryReset, 114u, bx, 0.0f, false, 100, true, false, false, false)) {
+                    if (bFirst < 0) bFirst = bElapsed;
+                    else if (bSecond < 0) bSecond = bElapsed;
+                }
+            }
+            EXPECT(bFirst == 3000);
+            EXPECT(bSecond == 6000);
+        }
+
+        // P1-03 regression: waiting/stopping pauses the window & gear-flip count across 0.6-unit wobble.
+        {
+            constexpr uintptr_t kVehPauseWobble = 0x40028000u;
+            EXPECT(!tracker.OnTick(kVehPauseWobble, 113u, 0.0f, 0.0f, false, 100, true, false, false, false));
+            // First 1500ms wobble 0.0 -> 0.6 -> 0.0 with 2 gear flips.
+            EXPECT(!tracker.OnTick(kVehPauseWobble, 113u, 0.6f, 0.0f, true, 750, true, false, false, false));
+            EXPECT(!tracker.OnTick(kVehPauseWobble, 113u, 0.0f, 0.0f, false, 750, true, false, false, false));
+            // Pause while waiting for 2000ms: must NOT trigger or wipe elapsed time / gear flips.
+            for (int i = 0; i < 20; ++i) {
+                EXPECT(!tracker.OnTick(kVehPauseWobble, 113u, 0.0f, 0.0f, false, 100, true, true, false, false));
+            }
+            // Resume with 3rd gear flip at 0.0 -> triggers immediately because flips were preserved!
+            EXPECT(tracker.OnTick(kVehPauseWobble, 113u, 0.1f, 0.0f, true, 100, true, false, false, false));
+        }
 
         // Rapid gear flips via OnSegmentTransition (must NOT double-count with subsequent OnTick).
         constexpr uintptr_t kVehFlipSeg = 0x40030000u;
@@ -7286,6 +7476,53 @@ void TestPathfindingMoveScriptHooks() {
         EXPECT(readU8(script.raw, bw::kVehMovePendingPathOffset) == 1u);
         EXPECT(s_ms.origVehTickCalls == 30); // 1 register + 29 non-trigger ticks; 30th tick invoked origWait instead!
 
+        // 3e. P1-04 (followup f2) regression: cfg.antiOscillation=false suppresses recovery in
+        //     ExecuteVehMoveTickHook even when tracker's internal policy has antiOscillation=true,
+        //     while still updating spatial positions for corridor deadlock priority!
+        {
+            bw::PathfindingConfig trackerPolicyCfg = pfCfg;
+            trackerPolicyCfg.antiOscillation = true;
+            bw::VehicleCoopTracker mismatchedTracker(trackerPolicyCfg);
+
+            bw::PathfindingConfig callCfg = pfCfg;
+            callCfg.antiOscillation = false;
+
+            FakeUnit peerUnit{};
+            peerUnit.Init(99u, 11.0f, 8.0f, &path, 4, true); // 3.0 units away from unit (id=33 at 8,8)
+            FakeVehScript peerScript{};
+            peerScript.BindUnit(&peerUnit);
+            writeI32(peerScript.raw, bw::kVehMoveStopStateOffset, 0);
+            writeI32(peerScript.raw, bw::kVehMoveWaitTimerOffset, 0);
+            writeU8(peerScript.raw, bw::kVehMovePendingPathOffset, 0u);
+            writeU8(peerScript.raw, bw::kVehMoveFinishedOffset, 0u);
+
+            unit.movingFlag = true;
+            writeI32(script.raw, bw::kVehMoveStopStateOffset, 0);
+            writeI32(script.raw, bw::kVehMoveWaitTimerOffset, 0);
+            writeU8(script.raw, bw::kVehMovePendingPathOffset, 0u);
+            writeU8(script.raw, bw::kVehMoveFinishedOffset, 0u);
+            s_ms.origVehTickCalls = 0;
+            s_ms.origVehWaitCalls = 0;
+
+            for (int i = 0; i < 40; ++i) {
+                writeU32(script.raw, bw::kVehMoveDtAccumOffset, 0u);
+                writeU32(peerScript.raw, bw::kVehMoveDtAccumOffset, 0u);
+                bw::ExecuteVehMoveTickHook(
+                    script.raw, 100u, callCfg, true, origVehTickFn, origVehWaitFn, mismatchedTracker);
+                bw::ExecuteVehMoveTickHook(
+                    peerScript.raw, 100u, callCfg, true, origVehTickFn, origVehWaitFn, mismatchedTracker);
+            }
+            EXPECT(s_ms.origVehWaitCalls == 0);
+            EXPECT(s_ms.origVehTickCalls == 80);
+            EXPECT(mismatchedTracker.TrackedCount() == 2u);
+
+            // Spatial tracking remained active: unit (id=33) sees peerUnit (id=99) within corridor radius!
+            const auto peerDec = mismatchedTracker.EvaluateWaitStep(
+                reinterpret_cast<uintptr_t>(script.raw), 33u, 1, 20, 2000, true, 0u);
+            EXPECT(peerDec.effectiveTimeoutMs == 1400);
+            EXPECT(peerDec.pollIntervalMs == 250);
+        }
+
         // MP bypass on H3/H5/H7: zero tracker state written.
         vehTracker.Clear();
         s_ms.origVehWaitCalls = 0;
@@ -7387,32 +7624,63 @@ void TestPathfindingMoveScriptHooks() {
         EXPECT(s_ms.vanillaPathWipeCalls == 1);
         EXPECT(infTracker.TrackedCount() == 0u);
 
-        // 4b. Clearing on Expiry #1 -> sets retryTimer=0, OnSegmentSuccess, zero wipes!
+        // 4b. Clearing on Expiry #1 -> resumes smoothly without path wipe and invokes TryNextSeg ONCE!
+        //     4b-1: Ally vacates the map cell (!isMovingBlocker) -> falls through to retail H1 single probe.
         s_ms.origCharTryNextSegCalls = 0;
         s_ms.vanillaPathWipeCalls = 0;
         s_ms.nextCharTryNextResult = 0u;
         writeF32(charScript.raw, bw::kCharMoveDtScaleOffset, 1.0f);
+        map.Init(16, 16);
+        allyMoving.movingFlag = true;
+        map.PlaceDynamic(7, 9, &allyObj);
         EXPECT(bw::ExecuteCharMoveTryNextSegHook(
             charScript.raw, pfCfg, true, origCharTryNextFn, rtHelpers, infTracker) == 0u);
         EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 150);
-        s_ms.nextCharTryNextResult = 1u; // Ally moved out of the way!
+        EXPECT(s_ms.origCharTryNextSegCalls == 1);
+        map.Init(16, 16); // Ally moved out of (7, 9): cell is now clear!
+        s_ms.nextCharTryNextResult = 1u;
         bw::ExecuteCharMoveTickHook(
             charScript.raw, 150u, pfCfg, true, origCharTickFn, origCharTryNextFn, rtHelpers, infTracker);
         EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 0);
+        EXPECT(s_ms.origCharTryNextSegCalls == 2); // 1 initial + 1 expiry (zero extra probe!)
         EXPECT(s_ms.vanillaPathWipeCalls == 0);
         EXPECT(infTracker.TrackedCount() == 0u);
 
-        // 4c. Moving blocker becomes static before Expiry #1 -> immediate VanillaReroute wipe, no re-insert!
+        //     4b-2: Cell still reports moving ally, managed probe succeeds -> also invokes TryNextSeg ONCE!
         s_ms.origCharTryNextSegCalls = 0;
         s_ms.vanillaPathWipeCalls = 0;
         s_ms.nextCharTryNextResult = 0u;
+        map.Init(16, 16);
         allyMoving.movingFlag = true;
+        map.PlaceDynamic(7, 9, &allyObj);
         EXPECT(bw::ExecuteCharMoveTryNextSegHook(
             charScript.raw, pfCfg, true, origCharTryNextFn, rtHelpers, infTracker) == 0u);
         EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 150);
+        EXPECT(s_ms.origCharTryNextSegCalls == 1);
+        s_ms.nextCharTryNextResult = 1u;
+        bw::ExecuteCharMoveTickHook(
+            charScript.raw, 150u, pfCfg, true, origCharTickFn, origCharTryNextFn, rtHelpers, infTracker);
+        EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 0);
+        EXPECT(s_ms.origCharTryNextSegCalls == 2); // 1 initial + 1 managed probe (origTick sees retryTimer=0)
+        EXPECT(s_ms.vanillaPathWipeCalls == 0);
+        EXPECT(infTracker.TrackedCount() == 0u);
+
+        // 4c. P1-05 regression: Moving blocker becomes static before Expiry #1 -> immediate VanillaReroute
+        //     wipe with EXACTLY ONE TryNextSeg/PRNG invocation on expiry (no double probe, no re-insert!).
+        s_ms.origCharTryNextSegCalls = 0;
+        s_ms.vanillaPathWipeCalls = 0;
+        s_ms.nextCharTryNextResult = 0u;
+        map.Init(16, 16);
+        allyMoving.movingFlag = true;
+        map.PlaceDynamic(7, 9, &allyObj);
+        EXPECT(bw::ExecuteCharMoveTryNextSegHook(
+            charScript.raw, pfCfg, true, origCharTryNextFn, rtHelpers, infTracker) == 0u);
+        EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 150);
+        EXPECT(s_ms.origCharTryNextSegCalls == 1);
         allyMoving.movingFlag = false; // Stopped moving -> static blocker!
         bw::ExecuteCharMoveTickHook(
             charScript.raw, 150u, pfCfg, true, origCharTickFn, origCharTryNextFn, rtHelpers, infTracker);
+        EXPECT(s_ms.origCharTryNextSegCalls == 2); // Exactly 1 TryNextSeg call on expiry (never 2!)
         EXPECT(s_ms.vanillaPathWipeCalls == 1);
         EXPECT(infTracker.TrackedCount() == 0u);
 

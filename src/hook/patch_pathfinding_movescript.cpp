@@ -823,6 +823,7 @@ void ExecuteVehMoveTickHook(
     const uint64_t combinedDtAccum =
         static_cast<uint64_t>(dtAccum) + static_cast<uint64_t>(dt);
     const bool canTriggerRecovery =
+        cfg.antiOscillation &&
         hasActiveMove &&
         !isPausedForWaitOrStop &&
         (combinedDtAccum >= static_cast<uint64_t>(kVehMoveMinDtAccumMs)) &&
@@ -938,7 +939,23 @@ void ExecuteCharMoveTickHook(
             origTryNextSeg != nullptr &&
             tracker.CanAttemptShortYield(scriptKey, cfg.infantryYieldRetries)) {
             void* const unit = ResolveMoveScriptUnit(script);
-            if (unit != nullptr && UnitHasRemainingSegments(unit)) {
+            void* pathPtr = nullptr;
+            void* const segPtr = GetCurrentUnitPathSegment(unit, &pathPtr);
+            if (unit != nullptr && segPtr != nullptr && pathPtr != nullptr) {
+                const bool isMovingBlocker =
+                    IsTargetCellBlockedByMovingUnit(unit, pathPtr, helpers);
+                if (!isMovingBlocker) {
+                    // Target cell is now either clear or occupied by a static/stopped obstacle.
+                    // Clear tracked yield state and fall straight through to retail H1 so
+                    // TryNextSeg (and retail PRNG) is invoked at most ONCE.
+                    tracker.OnSegmentSuccess(scriptKey);
+                    if (origTick) {
+                        ScopedBoolFlag rerouteGuard(t_inVanillaInfantryReroute);
+                        origTick(script, dt);
+                    }
+                    return;
+                }
+
                 uint8_t ok = 0u;
                 {
                     ScopedBoolFlag probeGuard(t_inManagedInfantryProbe);
@@ -954,18 +971,13 @@ void ExecuteCharMoveTickHook(
                     return;
                 }
 
-                void* pathPtr = nullptr;
-                void* const segPtr = GetCurrentUnitPathSegment(unit, &pathPtr);
                 const uint32_t unitId = ReadU32(unit, kUnitObjectIdOffset);
-                const bool isMovingBlocker =
-                    (pathPtr != nullptr) && IsTargetCellBlockedByMovingUnit(unit, pathPtr, helpers);
-
                 const InfantryYieldDecision decision = tracker.EvaluateBlockedSegment(
                     scriptKey,
                     unitId,
                     reinterpret_cast<uintptr_t>(pathPtr),
                     reinterpret_cast<uintptr_t>(segPtr),
-                    isMovingBlocker,
+                    true,
                     cfg.infantryYieldRetries,
                     true
                 );
@@ -975,8 +987,7 @@ void ExecuteCharMoveTickHook(
                     return;
                 }
 
-                // VanillaReroute: set retryTimer = scaledDt so OriginalCharMoveTick immediately
-                // triggers its exact retail 6CA110 path-wipe & re-route branch without H2 re-inserting.
+                // VanillaReroute fallback: trigger retail 6CA110 path-wipe & re-route cleanly.
                 WriteI32(script, kCharMoveRetryTimerOffset, scaledDt);
                 if (origTick) {
                     ScopedBoolFlag rerouteGuard(t_inVanillaInfantryReroute);

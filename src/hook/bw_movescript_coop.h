@@ -25,6 +25,7 @@ inline constexpr uint64_t kVehicleEvictionSweepIntervalMs = 500u;
 
 inline constexpr float kVehicleProgressThreshold = 0.5f;
 inline constexpr float kVehicleBackoffResetDistance = 1.0f;
+inline constexpr float kVehicleSustainedProgressThreshold = 1.5f;
 inline constexpr int32_t kVehicleStuckWindowMs = 3000;
 inline constexpr int32_t kVehicleGearFlipThreshold = 3;
 
