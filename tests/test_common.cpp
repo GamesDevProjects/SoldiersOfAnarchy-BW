@@ -12,6 +12,7 @@
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
+#include "hook/patch_pathfinding_router.h"
 #include "hook/patch_render_pass.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_widescreen_core.h"
@@ -492,6 +493,7 @@ void TestConfigParser() {
     EXPECT(written.find("CameraFixZoomDrift=1") != std::string::npos);
     EXPECT(written.find("CameraFastMultiplier=5.0") != std::string::npos);
     EXPECT(written.find("[Pathfinding]") != std::string::npos);
+    EXPECT(written.find("[Pathfinding]\nEnabled=1") != std::string::npos);
     EXPECT(written.find("RouterStepsPerTick=16") != std::string::npos);
     EXPECT(written.find("MaxJobsPerTick=4") != std::string::npos);
     EXPECT(written.find("FixNodeDropBug=1") != std::string::npos);
@@ -3698,6 +3700,47 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
             EXPECT(stage3Vas.insert(*va).second);
         }
         EXPECT(stage3Vas.size() == 17u);
+
+        // Verify Stage 3 Slice 1 Task 2 (REQ-3): CRouter::Tick (0x672A20) internal layout +
+        // StartJob/Step call targets, and CRouter::SearchSlice (0x6761E0) exact 26th-node-drop
+        // bug-site bytes, footprint vtable calls, and all 7 internal helper targets on RU + EN.
+        const auto routerTickVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kCRouterTick.pattern);
+        const auto searchSliceVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kCRouterSearchSlice.pattern);
+        EXPECT(routerTickVa.has_value() && *routerTickVa == 0x00672A20u);
+        EXPECT(searchSliceVa.has_value() && *searchSliceVa == 0x006761E0u);
+
+        if (routerTickVa && *routerTickVa >= textBaseVa) {
+            const size_t tickIdx = static_cast<size_t>(*routerTickVa - textBaseVa);
+            const auto tickBindings = bw::ResolveCRouterTickBindings(
+                textSec->bytes.data() + tickIdx,
+                textSec->bytes.size() - tickIdx,
+                static_cast<uintptr_t>(*routerTickVa)
+            );
+            EXPECT(tickBindings.has_value());
+            if (tickBindings) {
+                EXPECT(tickBindings->startJobAddr == 0x006738F0u);
+                EXPECT(tickBindings->stepAddr == 0x00673AE0u);
+            }
+        }
+
+        if (searchSliceVa && *searchSliceVa >= textBaseVa) {
+            const size_t sliceIdx = static_cast<size_t>(*searchSliceVa - textBaseVa);
+            const auto sliceBindings = bw::ResolveSearchSliceBindings(
+                textSec->bytes.data() + sliceIdx,
+                textSec->bytes.size() - sliceIdx,
+                static_cast<uintptr_t>(*searchSliceVa)
+            );
+            EXPECT(sliceBindings.has_value());
+            if (sliceBindings) {
+                EXPECT(sliceBindings->getOwnerUnitAddr == 0x006A7D10u);
+                EXPECT(sliceBindings->nodeSetIsEmptyAddr == 0x0067D980u);
+                EXPECT(sliceBindings->nodeSetTopAddr == 0x0067D5C0u);
+                EXPECT(sliceBindings->nodeSetPopAddr == 0x0067D5D0u);
+                EXPECT(sliceBindings->nodeSetPushAddr == 0x0067D6D0u);
+                EXPECT(sliceBindings->expandSimpleAddr == 0x00678FC0u);
+                EXPECT(sliceBindings->expandDirectionalAddr == 0x006763F0u);
+            }
+        }
     }
 
     // Sanity-check .data section scanning on real retail builds.
@@ -3966,6 +4009,584 @@ void TestGameStateSinglePlayerGuard() {
     }
 }
 
+void TestPathfindingRouterLogic() {
+    auto writeU8 = [](uint8_t* base, size_t off, uint8_t v) {
+        std::memcpy(base + off, &v, sizeof(v));
+    };
+    auto readU8 = [](const uint8_t* base, size_t off) -> uint8_t {
+        uint8_t v = 0;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+    auto writeI32 = [](uint8_t* base, size_t off, int32_t v) {
+        std::memcpy(base + off, &v, sizeof(v));
+    };
+    auto readI32 = [](const uint8_t* base, size_t off) -> int32_t {
+        int32_t v = 0;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+    auto writeU32 = [](uint8_t* base, size_t off, uint32_t v) {
+        std::memcpy(base + off, &v, sizeof(v));
+    };
+    auto writePtr = [](uint8_t* base, size_t off, void* v) {
+        std::memcpy(base + off, &v, sizeof(v));
+    };
+    auto readPtr = [](const uint8_t* base, size_t off) -> void* {
+        void* v = nullptr;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+
+    // 1. ScopedRouterStepsPerTick RAII guard: saves, raises, updates, restores cleanly, null-safe.
+    {
+        alignas(16) uint8_t fakeRouter[0x200]{};
+        writeI32(fakeRouter, bw::kRouterStepsPerTickOffset, 2);
+        {
+            bw::ScopedRouterStepsPerTick guard(fakeRouter, 16);
+            EXPECT(guard.Original() == 2);
+            EXPECT(readI32(fakeRouter, bw::kRouterStepsPerTickOffset) == 16);
+            guard.Set(10);
+            EXPECT(readI32(fakeRouter, bw::kRouterStepsPerTickOffset) == 10);
+        }
+        EXPECT(readI32(fakeRouter, bw::kRouterStepsPerTickOffset) == 2);
+
+        bw::ScopedRouterStepsPerTick nullGuard(nullptr, 16);
+        nullGuard.Set(8);
+        EXPECT(nullGuard.Original() == 0);
+    }
+
+    // 2. ExecuteCRouterFastTick: multi-job drain, step budget cap, maxJobs cap, RAII restore, bypasses.
+    {
+        struct FakeTickRouter {
+            alignas(16) uint8_t raw[0x200]{};
+            std::vector<int32_t> queuedJobSteps;
+            int32_t activeRemainingSteps = 0;
+            bool failStartJob = false;
+
+            int32_t origTickCalls = 0;
+            uint32_t lastOrigDt = 0;
+            int32_t startJobCalls = 0;
+            int32_t stepCalls = 0;
+            std::vector<int32_t> observedStepsPerTickInStep;
+
+            void SyncFields() {
+                const uint32_t q = static_cast<uint32_t>(queuedJobSteps.size());
+                std::memcpy(raw + bw::kRouterQueueCountOffset, &q, sizeof(q));
+                const uint8_t act = (activeRemainingSteps > 0) ? 1u : 0u;
+                std::memcpy(raw + bw::kRouterActiveFlagOffset, &act, sizeof(act));
+            }
+        };
+
+        struct TickAdapters {
+            static void __fastcall OrigTick(void* self, void* /*edx*/, uint32_t dt) {
+                auto* r = static_cast<FakeTickRouter*>(self);
+                ++r->origTickCalls;
+                r->lastOrigDt = dt;
+            }
+            static void __fastcall StartJob(void* self, void* /*edx*/) {
+                auto* r = static_cast<FakeTickRouter*>(self);
+                ++r->startJobCalls;
+                if (r->failStartJob || r->queuedJobSteps.empty()) {
+                    return;
+                }
+                r->activeRemainingSteps = r->queuedJobSteps.front();
+                r->queuedJobSteps.erase(r->queuedJobSteps.begin());
+                r->SyncFields();
+            }
+            static void __fastcall Step(void* self, void* /*edx*/) {
+                auto* r = static_cast<FakeTickRouter*>(self);
+                ++r->stepCalls;
+                int32_t curSteps = 0;
+                std::memcpy(&curSteps, r->raw + bw::kRouterStepsPerTickOffset, sizeof(curSteps));
+                r->observedStepsPerTickInStep.push_back(curSteps);
+                if (r->activeRemainingSteps > 0) {
+                    --r->activeRemainingSteps;
+                }
+                r->SyncFields();
+            }
+        };
+
+        const auto origTickFn = reinterpret_cast<bw::CRouterTickFn>(&TickAdapters::OrigTick);
+        const auto startJobFn = reinterpret_cast<bw::CRouterVoidFn>(&TickAdapters::StartJob);
+        const auto stepFn = reinterpret_cast<bw::CRouterVoidFn>(&TickAdapters::Step);
+
+        bw::PathfindingConfig pf{};
+        pf.enabled = true;
+        pf.routerStepsPerTick = 16;
+        pf.maxJobsPerTick = 4;
+
+        // 2a. 6 queued jobs (each 2 steps) with maxJobs=4, steps=16 -> drains exactly 4 jobs (8 steps),
+        //     leaves 2 jobs queued, raises [router+0x1FC] to remaining budget per job, and restores 2 on exit.
+        {
+            FakeTickRouter r{};
+            writeI32(r.raw, bw::kRouterStepsPerTickOffset, 2);
+            r.queuedJobSteps = {2, 2, 2, 2, 2, 2};
+            r.SyncFields();
+
+            bw::ExecuteCRouterFastTick(&r, 33u, pf, true, origTickFn, startJobFn, stepFn);
+            EXPECT(r.origTickCalls == 0);
+            EXPECT(r.startJobCalls == 4);
+            EXPECT(r.stepCalls == 8);
+            EXPECT(r.queuedJobSteps.size() == 2u);
+            EXPECT(readU8(r.raw, bw::kRouterActiveFlagOffset) == 0u);
+            EXPECT(readI32(r.raw, bw::kRouterStepsPerTickOffset) == 2);
+            EXPECT(r.observedStepsPerTickInStep.size() == 8u);
+            EXPECT(r.observedStepsPerTickInStep[0] == 16);
+            EXPECT(r.observedStepsPerTickInStep[2] == 14);
+            EXPECT(r.observedStepsPerTickInStep[4] == 12);
+            EXPECT(r.observedStepsPerTickInStep[6] == 10);
+        }
+
+        // 2b. Step-budget cap across jobs: steps=10, job1=6 steps, job2=8 steps, job3=3 steps ->
+        //     job1 completes (6 steps), job2 runs 4 steps and stays active (4 left), job3 stays queued.
+        {
+            FakeTickRouter r{};
+            writeI32(r.raw, bw::kRouterStepsPerTickOffset, 3);
+            r.queuedJobSteps = {6, 8, 3};
+            r.SyncFields();
+
+            bw::PathfindingConfig capped = pf;
+            capped.routerStepsPerTick = 10;
+            capped.maxJobsPerTick = 4;
+
+            bw::ExecuteCRouterFastTick(&r, 16u, capped, true, origTickFn, startJobFn, stepFn);
+            EXPECT(r.startJobCalls == 2);
+            EXPECT(r.stepCalls == 10);
+            EXPECT(r.activeRemainingSteps == 4);
+            EXPECT(readU8(r.raw, bw::kRouterActiveFlagOffset) == 1u);
+            EXPECT(r.queuedJobSteps.size() == 1u);
+            EXPECT(readI32(r.raw, bw::kRouterStepsPerTickOffset) == 3);
+            EXPECT(r.observedStepsPerTickInStep[0] == 10);
+            EXPECT(r.observedStepsPerTickInStep[6] == 4);
+
+            // Second tick finishes job2 (4 steps) and drains job3 (3 steps) cleanly.
+            bw::ExecuteCRouterFastTick(&r, 16u, capped, true, origTickFn, startJobFn, stepFn);
+            EXPECT(r.startJobCalls == 3);
+            EXPECT(r.stepCalls == 17);
+            EXPECT(r.activeRemainingSteps == 0);
+            EXPECT(r.queuedJobSteps.empty());
+            EXPECT(readI32(r.raw, bw::kRouterStepsPerTickOffset) == 3);
+        }
+
+        // 2c. Continuing an already-active job counts toward maxJobsPerTick and remaining step budget.
+        {
+            FakeTickRouter r{};
+            writeI32(r.raw, bw::kRouterStepsPerTickOffset, 1);
+            r.activeRemainingSteps = 3;
+            r.queuedJobSteps = {2, 2};
+            r.SyncFields();
+
+            bw::PathfindingConfig twoJobs = pf;
+            twoJobs.maxJobsPerTick = 2;
+
+            bw::ExecuteCRouterFastTick(&r, 20u, twoJobs, true, origTickFn, startJobFn, stepFn);
+            EXPECT(r.startJobCalls == 1); // 1 active + 1 started = 2 jobs
+            EXPECT(r.stepCalls == 5);
+            EXPECT(r.queuedJobSteps.size() == 1u);
+            EXPECT(readI32(r.raw, bw::kRouterStepsPerTickOffset) == 1);
+        }
+
+        // 2d. Idle router (!active && queue == 0) forwards cleanly to origTick with zero mutations.
+        {
+            FakeTickRouter r{};
+            writeI32(r.raw, bw::kRouterStepsPerTickOffset, 2);
+            r.SyncFields();
+
+            bw::ExecuteCRouterFastTick(&r, 42u, pf, true, origTickFn, startJobFn, stepFn);
+            EXPECT(r.origTickCalls == 1 && r.lastOrigDt == 42u);
+            EXPECT(r.startJobCalls == 0 && r.stepCalls == 0);
+            EXPECT(readI32(r.raw, bw::kRouterStepsPerTickOffset) == 2);
+        }
+
+        // 2e. Defensive break if StartJob fails to activate a job (no infinite loop).
+        {
+            FakeTickRouter r{};
+            writeI32(r.raw, bw::kRouterStepsPerTickOffset, 2);
+            r.queuedJobSteps = {3};
+            r.failStartJob = true;
+            r.SyncFields();
+
+            bw::ExecuteCRouterFastTick(&r, 16u, pf, true, origTickFn, startJobFn, stepFn);
+            EXPECT(r.startJobCalls == 1);
+            EXPECT(r.stepCalls == 0);
+            EXPECT(readI32(r.raw, bw::kRouterStepsPerTickOffset) == 2);
+        }
+
+        // 2f. Multiplayer bypass (isSafeSinglePlayer == false) -> 100% vanilla origTick, zero side effects.
+        {
+            FakeTickRouter r{};
+            writeI32(r.raw, bw::kRouterStepsPerTickOffset, 2);
+            r.queuedJobSteps = {4, 4};
+            r.SyncFields();
+
+            bw::ExecuteCRouterFastTick(&r, 55u, pf, false, origTickFn, startJobFn, stepFn);
+            EXPECT(r.origTickCalls == 1 && r.lastOrigDt == 55u);
+            EXPECT(r.startJobCalls == 0 && r.stepCalls == 0);
+            EXPECT(r.queuedJobSteps.size() == 2u);
+            EXPECT(readI32(r.raw, bw::kRouterStepsPerTickOffset) == 2);
+        }
+
+        // 2g. Disabled config bypass (cfg.enabled == false) -> 100% vanilla origTick, zero side effects.
+        {
+            FakeTickRouter r{};
+            writeI32(r.raw, bw::kRouterStepsPerTickOffset, 2);
+            r.queuedJobSteps = {4};
+            r.SyncFields();
+
+            bw::PathfindingConfig disabledPf = pf;
+            disabledPf.enabled = false;
+            bw::ExecuteCRouterFastTick(&r, 77u, disabledPf, true, origTickFn, startJobFn, stepFn);
+            EXPECT(r.origTickCalls == 1 && r.lastOrigDt == 77u);
+            EXPECT(r.startJobCalls == 0 && r.stepCalls == 0);
+            EXPECT(readI32(r.raw, bw::kRouterStepsPerTickOffset) == 2);
+        }
+    }
+
+    // 3. ExecuteFixedSearchSlice: 26th-node-drop prevention across slice boundaries + MP/disabled bypass.
+    {
+        struct FakeNode {
+            alignas(8) uint8_t raw[0x40]{};
+            int32_t seq = 0;
+            bool expanded = false;
+            void SetId(uint32_t id) {
+                std::memcpy(raw + bw::kNodeIdOffset, &id, sizeof(id));
+            }
+        };
+
+        struct FakeUnit {
+            const uintptr_t* vtable = nullptr;
+            int32_t clearCount = 0;
+            int32_t restoreCount = 0;
+            bool footprintCleared = false;
+        };
+
+        struct FakeUnitPath {
+            FakeUnit* owner = nullptr;
+        };
+
+        struct FakeNodeSet {
+            std::vector<FakeNode*> items;
+        };
+
+        struct SearchTestEnv {
+            alignas(16) uint8_t router[0x200]{};
+            alignas(16) uint8_t job[0xD4]{};
+            FakeUnit unit{};
+            FakeUnitPath unitPath{};
+            FakeNodeSet openSet{};
+            FakeNodeSet closedSet{};
+            std::vector<FakeNode*> poppedOrder;
+            std::vector<FakeNode*> expandedOrder;
+            std::map<int32_t, std::vector<FakeNode*>> childrenBySeq;
+            int32_t simpleExpandCalls = 0;
+            int32_t dirExpandCalls = 0;
+            int32_t origSearchSliceCalls = 0;
+            bool sawClearedFootprintDuringExpand = true;
+            int32_t lastExpandEndX = -1;
+            int32_t lastExpandEndY = -1;
+        };
+
+        static SearchTestEnv* s_env = nullptr;
+
+        struct UnitVtableAdapters {
+            static void __fastcall ClearFootprint(void* self, void* /*edx*/) {
+                auto* u = static_cast<FakeUnit*>(self);
+                ++u->clearCount;
+                u->footprintCleared = true;
+            }
+            static void __fastcall RestoreFootprint(void* self, void* /*edx*/) {
+                auto* u = static_cast<FakeUnit*>(self);
+                ++u->restoreCount;
+                u->footprintCleared = false;
+            }
+        };
+
+        static uintptr_t s_fakeUnitVtable[32]{};
+        s_fakeUnitVtable[bw::kUnitVtableClearFootprintOffset / sizeof(uintptr_t)] =
+            reinterpret_cast<uintptr_t>(&UnitVtableAdapters::ClearFootprint);
+        s_fakeUnitVtable[bw::kUnitVtableRestoreFootprintOffset / sizeof(uintptr_t)] =
+            reinterpret_cast<uintptr_t>(&UnitVtableAdapters::RestoreFootprint);
+
+        struct SliceAdapters {
+            static FakeNodeSet* MapSet(void* setPtr) {
+                if (setPtr == s_env->router + bw::kRouterOpenSetOffset) return &s_env->openSet;
+                if (setPtr == s_env->router + bw::kRouterClosedSetOffset) return &s_env->closedSet;
+                return nullptr;
+            }
+            static void __fastcall OrigSearchSlice(void* /*router*/, void* /*edx*/) {
+                ++s_env->origSearchSliceCalls;
+            }
+            static void* __fastcall GetOwner(void* unitPathPtr, void* /*edx*/) {
+                return static_cast<FakeUnitPath*>(unitPathPtr)->owner;
+            }
+            static bool __fastcall IsEmpty(void* setPtr, void* /*edx*/) {
+                auto* s = MapSet(setPtr);
+                return !s || s->items.empty();
+            }
+            static void* __fastcall Top(void* setPtr, void* /*edx*/) {
+                auto* s = MapSet(setPtr);
+                return (s && !s->items.empty()) ? s->items.front() : nullptr;
+            }
+            static void __fastcall Pop(void* setPtr, void* /*edx*/) {
+                auto* s = MapSet(setPtr);
+                if (s && !s->items.empty()) {
+                    s_env->poppedOrder.push_back(s->items.front());
+                    s->items.erase(s->items.begin());
+                }
+            }
+            static void __fastcall Push(void* setPtr, void* /*edx*/, void* nodePtr) {
+                auto* s = MapSet(setPtr);
+                if (s) {
+                    s->items.push_back(static_cast<FakeNode*>(nodePtr));
+                }
+            }
+            static void DoExpand(void* nodePtr, int32_t endX, int32_t endY, bool directional) {
+                auto* n = static_cast<FakeNode*>(nodePtr);
+                n->expanded = true;
+                s_env->expandedOrder.push_back(n);
+                s_env->lastExpandEndX = endX;
+                s_env->lastExpandEndY = endY;
+                if (s_env->unitPath.owner && !s_env->unit.footprintCleared) {
+                    s_env->sawClearedFootprintDuringExpand = false;
+                }
+                if (directional) {
+                    ++s_env->dirExpandCalls;
+                } else {
+                    ++s_env->simpleExpandCalls;
+                }
+                auto it = s_env->childrenBySeq.find(n->seq);
+                if (it != s_env->childrenBySeq.end()) {
+                    for (FakeNode* child : it->second) {
+                        s_env->openSet.items.push_back(child);
+                    }
+                }
+            }
+            static void __fastcall ExpandSimple(void* /*router*/, void* /*edx*/, void* nodePtr, int32_t endX, int32_t endY) {
+                DoExpand(nodePtr, endX, endY, false);
+            }
+            static void __fastcall ExpandDir(void* /*router*/, void* /*edx*/, void* nodePtr, int32_t endX, int32_t endY) {
+                DoExpand(nodePtr, endX, endY, true);
+            }
+        };
+
+        bw::SearchSliceHelpers helpers{};
+        helpers.getOwnerUnit = reinterpret_cast<bw::UnitPathGetOwnerFn>(&SliceAdapters::GetOwner);
+        helpers.nodeSetIsEmpty = reinterpret_cast<bw::NodeSetIsEmptyFn>(&SliceAdapters::IsEmpty);
+        helpers.nodeSetTop = reinterpret_cast<bw::NodeSetTopFn>(&SliceAdapters::Top);
+        helpers.nodeSetPop = reinterpret_cast<bw::NodeSetPopFn>(&SliceAdapters::Pop);
+        helpers.nodeSetPush = reinterpret_cast<bw::NodeSetPushFn>(&SliceAdapters::Push);
+        helpers.expandSimple = reinterpret_cast<bw::CRouterExpandFn>(&SliceAdapters::ExpandSimple);
+        helpers.expandDirectional = reinterpret_cast<bw::CRouterExpandFn>(&SliceAdapters::ExpandDir);
+        const auto origSliceFn = reinterpret_cast<bw::CRouterVoidFn>(&SliceAdapters::OrigSearchSlice);
+        EXPECT(helpers.IsValid());
+
+        auto makeNodeId = [](uint32_t x, uint32_t y, uint32_t dir) -> uint32_t {
+            return (x & 0x3FFFu) | ((y & 0x3FFFu) << 14u) | ((dir & 7u) << 28u);
+        };
+
+        auto initEnv = [&](SearchTestEnv& env, int32_t turnAfterSteps, int32_t maxTurns,
+                           int32_t endDir, uint32_t goalId, int32_t iterLimit, bool partialAllowed,
+                           bool attachUnit) {
+            env.unit.vtable = s_fakeUnitVtable;
+            env.unitPath.owner = attachUnit ? &env.unit : nullptr;
+            writePtr(env.job, bw::kJobUnitPathOffset, attachUnit ? &env.unitPath : nullptr);
+            writeI32(env.job, bw::kJobTurnAfterStepsOffset, turnAfterSteps);
+            writeI32(env.job, bw::kJobMaxTurnsOffset, maxTurns);
+            writePtr(env.router, bw::kRouterActiveJobOffset, env.job);
+            writeI32(env.router, bw::kRouterEndXOffset, 100);
+            writeI32(env.router, bw::kRouterEndYOffset, 200);
+            writeI32(env.router, bw::kRouterEndDirOffset, endDir);
+            writeU32(env.router, bw::kRouterGoalNodeIdOffset, goalId);
+            writeI32(env.router, bw::kRouterIterCountOffset, 0);
+            writeI32(env.router, bw::kRouterIterLimitOffset, iterLimit);
+            writeU8(env.router, bw::kRouterPartialAllowedOffset, partialAllowed ? 1u : 0u);
+            writeU8(env.router, bw::kRouterSearchActiveOffset, 1u);
+            writeU8(env.router, bw::kRouterSearchSucceededOffset, 0u);
+            s_env = &env;
+        };
+
+        bw::PathfindingConfig pf{};
+        pf.enabled = true;
+        pf.fixNodeDropBug = true;
+
+        // 3a. 26th-node-drop regression (goal is the 26th node in OPEN, simple mode, EndDir == -1).
+        //     In vanilla, slice 1 popped node #26 into CLOSED and returned without checking goal.
+        //     With fix, slice 1 stops at 25 leaving node #26 in OPEN, and slice 2 finds the goal!
+        {
+            SearchTestEnv env{};
+            std::vector<FakeNode> nodes(26);
+            for (int i = 0; i < 26; ++i) {
+                nodes[static_cast<size_t>(i)].seq = i + 1;
+                // Node #26 has matching (x,y)=(100,200) with a different dir bit (5 vs 1); EndDir==-1 ignores dir.
+                nodes[static_cast<size_t>(i)].SetId(
+                    i == 25 ? makeNodeId(100, 200, 5) : makeNodeId(static_cast<uint32_t>(i + 1), 10, 0));
+                env.openSet.items.push_back(&nodes[static_cast<size_t>(i)]);
+            }
+            initEnv(env, 0, 4, -1, makeNodeId(100, 200, 1), 1024, false, true);
+
+            // Slice 1: expands nodes 1..25, leaves node 26 safely in OPEN!
+            bw::ExecuteFixedSearchSlice(env.router, pf, true, origSliceFn, helpers);
+            EXPECT(env.origSearchSliceCalls == 0);
+            EXPECT(readU8(env.router, bw::kRouterSearchActiveOffset) == 1u);
+            EXPECT(readI32(env.router, bw::kRouterIterCountOffset) == 25);
+            EXPECT(env.poppedOrder.size() == 25u);
+            EXPECT(env.expandedOrder.size() == 25u);
+            EXPECT(env.simpleExpandCalls == 25 && env.dirExpandCalls == 0);
+            EXPECT(env.openSet.items.size() == 1u && env.openSet.items.front() == &nodes[25]);
+            EXPECT(env.unit.clearCount == 1 && env.unit.restoreCount == 1 && !env.unit.footprintCleared);
+            EXPECT(env.sawClearedFootprintDuringExpand);
+            EXPECT(env.lastExpandEndX == 100 && env.lastExpandEndY == 200);
+
+            // Slice 2: pops node 26, matches goal, succeeds!
+            bw::ExecuteFixedSearchSlice(env.router, pf, true, origSliceFn, helpers);
+            EXPECT(readU8(env.router, bw::kRouterSearchActiveOffset) == 0u);
+            EXPECT(readU8(env.router, bw::kRouterSearchSucceededOffset) == 1u);
+            EXPECT(readPtr(env.router, bw::kRouterCurrentNodeOffset) == &nodes[25]);
+            EXPECT(readI32(env.router, bw::kRouterIterCountOffset) == 26);
+            EXPECT(env.unit.clearCount == 2 && env.unit.restoreCount == 2 && !env.unit.footprintCleared);
+        }
+
+        // 3b. 26th-node-drop regression (chokepoint bridge at #26 -> expands #27 goal, directional mode,
+        //     exact EndDir != -1 check: same XY with wrong dir does NOT falsely match, exact dir matches!).
+        {
+            SearchTestEnv env{};
+            std::vector<FakeNode> nodes(28);
+            for (int i = 0; i < 26; ++i) {
+                nodes[static_cast<size_t>(i)].seq = i + 1;
+                // Node #26 has goal XY (100,200) but wrong dir=3 (goal requires dir=2),
+                // and is the ONLY bridge node whose expansion pushes node #27 (exact goal dir=2).
+                nodes[static_cast<size_t>(i)].SetId(
+                    i == 25 ? makeNodeId(100, 200, 3) : makeNodeId(static_cast<uint32_t>(i + 1), 20, 0));
+                env.openSet.items.push_back(&nodes[static_cast<size_t>(i)]);
+            }
+            nodes[26].seq = 27;
+            nodes[26].SetId(makeNodeId(100, 200, 2)); // exact goal
+            env.childrenBySeq[26] = {&nodes[26]};
+
+            // TurnAfterSteps=1 -> directional mode.
+            initEnv(env, 1, 4, 2, makeNodeId(100, 200, 2), 1024, false, true);
+
+            bw::ExecuteFixedSearchSlice(env.router, pf, true, origSliceFn, helpers);
+            EXPECT(readU8(env.router, bw::kRouterSearchActiveOffset) == 1u);
+            EXPECT(env.dirExpandCalls == 25 && env.simpleExpandCalls == 0);
+            EXPECT(!nodes[25].expanded);
+
+            bw::ExecuteFixedSearchSlice(env.router, pf, true, origSliceFn, helpers);
+            EXPECT(nodes[25].expanded); // 26th node WAS expanded!
+            EXPECT(readU8(env.router, bw::kRouterSearchActiveOffset) == 0u);
+            EXPECT(readU8(env.router, bw::kRouterSearchSucceededOffset) == 1u);
+            EXPECT(readPtr(env.router, bw::kRouterCurrentNodeOffset) == &nodes[26]);
+            EXPECT(env.dirExpandCalls == 26 && env.simpleExpandCalls == 0);
+        }
+
+        // 3c. Multi-slice chain of 55 nodes (25 + 25 + 5 across 3 slices, MaxTurns=3 -> directional):
+        //     verifies every single node (including #26 and #51) is visited with zero drops.
+        {
+            SearchTestEnv env{};
+            std::vector<FakeNode> nodes(55);
+            for (int i = 0; i < 55; ++i) {
+                nodes[static_cast<size_t>(i)].seq = i + 1;
+                nodes[static_cast<size_t>(i)].SetId(makeNodeId(static_cast<uint32_t>(i + 1), 30, 0));
+                if (i > 0) {
+                    env.childrenBySeq[i] = {&nodes[static_cast<size_t>(i)]};
+                }
+            }
+            env.openSet.items.push_back(&nodes[0]);
+            initEnv(env, 0, 3, -1, makeNodeId(55, 30, 0), 1024, false, false);
+
+            int slices = 0;
+            while (readU8(env.router, bw::kRouterSearchActiveOffset) != 0u && slices < 10) {
+                bw::ExecuteFixedSearchSlice(env.router, pf, true, origSliceFn, helpers);
+                ++slices;
+            }
+            EXPECT(slices == 3);
+            EXPECT(readU8(env.router, bw::kRouterSearchSucceededOffset) == 1u);
+            EXPECT(readPtr(env.router, bw::kRouterCurrentNodeOffset) == &nodes[54]);
+            EXPECT(env.poppedOrder.size() == 55u);
+            EXPECT(env.expandedOrder.size() == 54u);
+            EXPECT(env.dirExpandCalls == 54 && env.simpleExpandCalls == 0);
+            EXPECT(nodes[25].expanded && nodes[50].expanded);
+            // Null unitPath skips footprint vfuncs safely.
+            EXPECT(env.unit.clearCount == 0 && env.unit.restoreCount == 0);
+        }
+
+        // 3d. Exhaustion semantics: partialAllowed=1 picks CLOSED.Top() & succeeds; partialAllowed=0 fails.
+        {
+            SearchTestEnv env{};
+            FakeNode n1{};
+            n1.seq = 1;
+            n1.SetId(makeNodeId(1, 1, 0));
+            env.openSet.items.push_back(&n1);
+            initEnv(env, 0, 4, -1, makeNodeId(99, 99, 0), 1024, true, true);
+
+            bw::ExecuteFixedSearchSlice(env.router, pf, true, origSliceFn, helpers);
+            EXPECT(readU8(env.router, bw::kRouterSearchActiveOffset) == 0u);
+            EXPECT(readU8(env.router, bw::kRouterSearchSucceededOffset) == 1u);
+            EXPECT(readPtr(env.router, bw::kRouterCurrentNodeOffset) == &n1);
+        }
+        {
+            SearchTestEnv env{};
+            FakeNode n1{};
+            n1.seq = 1;
+            n1.SetId(makeNodeId(1, 1, 0));
+            env.openSet.items.push_back(&n1);
+            initEnv(env, 0, 4, -1, makeNodeId(99, 99, 0), 1024, false, true);
+
+            bw::ExecuteFixedSearchSlice(env.router, pf, true, origSliceFn, helpers);
+            EXPECT(readU8(env.router, bw::kRouterSearchActiveOffset) == 0u);
+            EXPECT(readU8(env.router, bw::kRouterSearchSucceededOffset) == 0u);
+        }
+
+        // 3e. Bypasses: MP (isSafeSinglePlayer==false), Enabled=0, and FixNodeDropBug=0 all call origSearchSlice cleanly.
+        {
+            SearchTestEnv env{};
+            FakeNode n1{};
+            n1.seq = 1;
+            n1.SetId(makeNodeId(1, 1, 0));
+            env.openSet.items.push_back(&n1);
+            initEnv(env, 0, 4, -1, makeNodeId(1, 1, 0), 1024, false, true);
+
+            bw::ExecuteFixedSearchSlice(env.router, pf, false, origSliceFn, helpers);
+            EXPECT(env.origSearchSliceCalls == 1);
+            EXPECT(env.poppedOrder.empty() && env.unit.clearCount == 0);
+
+            bw::PathfindingConfig pfDisabled = pf;
+            pfDisabled.enabled = false;
+            bw::ExecuteFixedSearchSlice(env.router, pfDisabled, true, origSliceFn, helpers);
+            EXPECT(env.origSearchSliceCalls == 2);
+            EXPECT(env.poppedOrder.empty() && env.unit.clearCount == 0);
+
+            bw::PathfindingConfig pfNoFix = pf;
+            pfNoFix.fixNodeDropBug = false;
+            bw::ExecuteFixedSearchSlice(env.router, pfNoFix, true, origSliceFn, helpers);
+            EXPECT(env.origSearchSliceCalls == 3);
+            EXPECT(env.poppedOrder.empty() && env.unit.clearCount == 0);
+        }
+
+        s_env = nullptr;
+    }
+
+    // 4. Negative byte-decoder checks & InstallPathfindingRouterPatch config gating.
+    {
+        std::vector<uint8_t> zeros(0x200, 0x00u);
+        EXPECT(!bw::ResolveCRouterTickBindings(nullptr, 0x100, 0x00672A20u).has_value());
+        EXPECT(!bw::ResolveCRouterTickBindings(zeros.data(), 0x40, 0x00672A20u).has_value());
+        EXPECT(!bw::ResolveCRouterTickBindings(zeros.data(), zeros.size(), 0x00672A20u).has_value());
+        EXPECT(!bw::ResolveSearchSliceBindings(nullptr, 0x200, 0x006761E0u).has_value());
+        EXPECT(!bw::ResolveSearchSliceBindings(zeros.data(), 0x100, 0x006761E0u).has_value());
+        EXPECT(!bw::ResolveSearchSliceBindings(zeros.data(), zeros.size(), 0x006761E0u).has_value());
+
+        bw::Config disabledAll{};
+        disabledAll.enabled = false;
+        EXPECT(!bw::InstallPathfindingRouterPatch(disabledAll));
+
+        bw::Config disabledPath{};
+        disabledPath.pathfinding.enabled = false;
+        EXPECT(!bw::InstallPathfindingRouterPatch(disabledPath));
+    }
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -3983,6 +4604,7 @@ int main() {
     TestCameraLogic();
     TestActivePauseLogic();
     TestGameStateSinglePlayerGuard();
+    TestPathfindingRouterLogic();
     TestRenderPassPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();

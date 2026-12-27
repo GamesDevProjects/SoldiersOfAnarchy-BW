@@ -127,6 +127,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_widescreen_ui.cpp
     src/hook/patch_widescreen_layout.h
     src/hook/patch_widescreen_layout.cpp
+    src/hook/patch_pathfinding_router.h
+    src/hook/patch_pathfinding_router.cpp
 )
 target_include_directories(bw_hook_core PUBLIC src)
 target_link_libraries(bw_hook_core PUBLIC bw_common user32 advapi32)
