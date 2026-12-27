@@ -94,6 +94,8 @@ inline constexpr SignatureSpec kSoundLookupCall{
     ".text",
     "8B 4E 30 6A 00 50 E8 ?? ?? ?? ?? 8B E8 8B 44 24 10 85 ED 0F 95 C3 40"
 };
+inline constexpr uintptr_t kSoundLookupCallOffset = 0x06;
+inline constexpr uintptr_t kSoundLookupReturnOffset = 0x0B;
 
 inline constexpr std::array<SignatureSpec, 12> kAllSignatures{{
     kTraceFileCreateCall,

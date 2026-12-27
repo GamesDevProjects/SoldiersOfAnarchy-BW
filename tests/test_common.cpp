@@ -4,6 +4,7 @@
 #include "hook/bw_build_info.h"
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
+#include "hook/patch_missing_sounds.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_window_focus.h"
 
@@ -95,6 +96,7 @@ void TestConfigParser() {
     EXPECT(defaults.keepFocus == true);
     EXPECT(defaults.fixRefusedFrames == true);
     EXPECT(defaults.skipIntro == true);
+    EXPECT(defaults.fixMissingSounds == true);
     EXPECT(defaults.logVerbose == false);
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Borderless)) == "borderless");
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Windowed)) == "windowed");
@@ -175,7 +177,13 @@ void TestConfigParser() {
     const bw::Config refusedOff = bw::ParseConfigText("[Display]\nFixRefusedFrames = off\n");
     EXPECT(refusedOff.fixRefusedFrames == false);
 
-    // Verify LoadConfig writes DisplayMode=borderless, FixRefusedFrames=1, SkipIntro=1, and LiveLog=1 in default INI.
+    const bw::Config soundsOff = bw::ParseConfigText("[QoL]\nFixMissingSounds = 0\n");
+    EXPECT(soundsOff.fixMissingSounds == false);
+
+    const bw::Config soundsOn = bw::ParseConfigText("[QoL]\nFixMissingSounds = true\n");
+    EXPECT(soundsOn.fixMissingSounds == true);
+
+    // Verify LoadConfig writes DisplayMode=borderless, FixRefusedFrames=1, SkipIntro=1, FixMissingSounds=1, and LiveLog=1 in default INI.
     const auto dir = MakeUniqueTempDir(L"cfg");
     const auto iniPath = dir / L"soa_bw.ini";
     const bw::Config loaded = bw::LoadConfig(iniPath.wstring());
@@ -184,12 +192,14 @@ void TestConfigParser() {
     EXPECT(loaded.keepFocus == true);
     EXPECT(loaded.fixRefusedFrames == true);
     EXPECT(loaded.skipIntro == true);
+    EXPECT(loaded.fixMissingSounds == true);
     const std::string written = ReadTextFile(iniPath);
     EXPECT(written.find("LiveLog=1") != std::string::npos);
     EXPECT(written.find("DisplayMode=borderless") != std::string::npos);
     EXPECT(written.find("KeepFocus=1") != std::string::npos);
     EXPECT(written.find("FixRefusedFrames=1") != std::string::npos);
     EXPECT(written.find("SkipIntro=1") != std::string::npos);
+    EXPECT(written.find("FixMissingSounds=1") != std::string::npos);
     EXPECT(written.find("\xE2\x80\x94") == std::string::npos); // zero em dashes
 
     std::error_code ec;
@@ -515,6 +525,215 @@ void TestSkipIntroLogic() {
     EXPECT(!bw::InstallSkipIntroPatch(disabledCfg));
 }
 
+void TestMissingSoundsLogic() {
+    // 1. .wav path suffix matching (case-insensitive, non-.wav rejected).
+    EXPECT(bw::IsWavPath("explosion_house_1.wav"));
+    EXPECT(bw::IsWavPath("EXPLOSION_HOUSE_1.WAV"));
+    EXPECT(bw::IsWavPath("sounds/InGame/explosionen/test.WaV"));
+    EXPECT(bw::IsWavPath("sounds\\InGame\\SchussTreffer_K\xF6rper_1.wav"));
+    EXPECT(!bw::IsWavPath(""));
+    EXPECT(!bw::IsWavPath("wav"));
+    EXPECT(!bw::IsWavPath("sounds/music.ogg"));
+    EXPECT(!bw::IsWavPath("movies/SSE.bik"));
+    EXPECT(!bw::IsWavPath("sounds/test.wav.bak"));
+    EXPECT(!bw::IsWavPath("sounds/test.wav/"));
+    EXPECT(!bw::IsWavPath("data/Buildings.olb"));
+
+    // 2. Explosion house alias resolution for all 1..5 preserving directory prefix & case-insensitivity.
+    for (int i = 1; i <= 5; ++i) {
+        const std::string idx = std::to_string(i);
+
+        const auto bare = bw::ResolveExplosionSoundAlias("explosion_house_" + idx + ".wav");
+        EXPECT(bare.has_value() && *bare == "ex_stadthaus_gross_" + idx + ".wav");
+
+        const auto slash = bw::ResolveExplosionSoundAlias(
+            "sounds/InGame/explosionen/explosion_house_" + idx + ".wav");
+        EXPECT(slash.has_value() && *slash == "sounds/InGame/explosionen/ex_stadthaus_gross_" + idx + ".wav");
+
+        const auto backslash = bw::ResolveExplosionSoundAlias(
+            "Sounds\\InGame\\Explosionen\\EXPLOSION_HOUSE_" + idx + ".WAV");
+        EXPECT(backslash.has_value() &&
+               *backslash == "Sounds\\InGame\\Explosionen\\ex_stadthaus_gross_" + idx + ".wav");
+    }
+
+    // Non-matching explosion names and out-of-range indices must return nullopt.
+    EXPECT(!bw::ResolveExplosionSoundAlias("").has_value());
+    EXPECT(!bw::ResolveExplosionSoundAlias("explosion_house_0.wav").has_value());
+    EXPECT(!bw::ResolveExplosionSoundAlias("explosion_house_6.wav").has_value());
+    EXPECT(!bw::ResolveExplosionSoundAlias("explosion_house_10.wav").has_value());
+    EXPECT(!bw::ResolveExplosionSoundAlias("my_explosion_house_1.wav").has_value());
+    EXPECT(!bw::ResolveExplosionSoundAlias("explosion_house_1.ogg").has_value());
+    EXPECT(!bw::ResolveExplosionSoundAlias("sounds/ex_stadthaus_gross_1.wav").has_value());
+    EXPECT(!bw::ResolveExplosionSoundAlias("sounds/explosion_house_1.wav/").has_value());
+
+    // 3. CP1252 <-> CP437 German umlaut/eszett round-trip conversion.
+    const std::string allCp1252 = "\xE4\xF6\xFC\xC4\xD6\xDC\xDF";
+    const std::string allCp437 = "\x84\x94\x81\x8E\x99\x9A\xE1";
+
+    const auto toCp437 = bw::BuildAlternateGermanEncoding(allCp1252);
+    EXPECT(toCp437.has_value() && *toCp437 == allCp437);
+
+    const auto backToCp1252 = bw::BuildAlternateGermanEncoding(*toCp437);
+    EXPECT(backToCp1252.has_value() && *backToCp1252 == allCp1252);
+
+    // Individual pair checks.
+    for (size_t i = 0; i < allCp1252.size(); ++i) {
+        const std::string one1252(1, allCp1252[i]);
+        const std::string one437(1, allCp437[i]);
+        const auto fwd = bw::BuildAlternateGermanEncoding(one1252);
+        const auto rev = bw::BuildAlternateGermanEncoding(one437);
+        EXPECT(fwd.has_value() && *fwd == one437);
+        EXPECT(rev.has_value() && *rev == one1252);
+    }
+
+    // Retail body-hit sounds (SchussTreffer_Körper_1..5.wav) CP1252 <-> CP437.
+    for (int i = 1; i <= 5; ++i) {
+        const std::string idx = std::to_string(i);
+        const std::string cp1252Path = "sounds/InGame/SchussTreffer_K\xF6rper_" + idx + ".wav";
+        const std::string cp437Path = "sounds/InGame/SchussTreffer_K\x94rper_" + idx + ".wav";
+        const auto to437 = bw::BuildAlternateGermanEncoding(cp1252Path);
+        EXPECT(to437.has_value() && *to437 == cp437Path);
+        const auto to1252 = bw::BuildAlternateGermanEncoding(cp437Path);
+        EXPECT(to1252.has_value() && *to1252 == cp1252Path);
+    }
+
+    // Pure ASCII and non-German high bytes without German chars return nullopt.
+    EXPECT(!bw::BuildAlternateGermanEncoding("").has_value());
+    EXPECT(!bw::BuildAlternateGermanEncoding("sounds/InGame/rifle_shot.wav").has_value());
+    EXPECT(!bw::BuildAlternateGermanEncoding("sounds/\xC0\xFF.wav").has_value());
+
+    // Non-German bytes alongside a German byte are preserved verbatim.
+    const auto mixed = bw::BuildAlternateGermanEncoding("a\xC0\xF6\xFF.wav");
+    EXPECT(mixed.has_value() && *mixed == std::string("a\xC0\x94\xFF.wav"));
+
+    // 4. Miss fallback orchestration: preserves self/allowFallback, enforces .wav filter & reentrancy guard.
+    struct MockLookupCtx {
+        void* expectedSelf = nullptr;
+        uint32_t expectedAllowFallback = 0;
+        std::string matchPath;
+        void* matchResult = nullptr;
+        bool triggerRecursion = false;
+        int calls = 0;
+        int nestedResultNonNull = 0;
+        std::vector<std::string> attempted;
+        bool selfMatched = true;
+        bool allowFallbackMatched = true;
+    };
+
+    auto mockLookup = [](void* self, const char* filename, uint32_t allowFallback, void* rawCtx) -> void* {
+        auto* ctx = static_cast<MockLookupCtx*>(rawCtx);
+        ++ctx->calls;
+        if (self != ctx->expectedSelf) ctx->selfMatched = false;
+        if (allowFallback != ctx->expectedAllowFallback) ctx->allowFallbackMatched = false;
+        ctx->attempted.emplace_back(filename ? filename : "");
+
+        if (ctx->triggerRecursion) {
+            ctx->triggerRecursion = false;
+            const auto nested = bw::TryMissingSoundFallback(
+                self,
+                "sounds/InGame/explosionen/explosion_house_2.wav",
+                allowFallback,
+                +[](void*, const char*, uint32_t, void*) -> void* {
+                    return reinterpret_cast<void*>(0xBEEF);
+                },
+                nullptr
+            );
+            if (nested.resource != nullptr) {
+                ++ctx->nestedResultNonNull;
+            }
+        }
+
+        if (filename && ctx->matchPath == filename) {
+            return ctx->matchResult;
+        }
+        return nullptr;
+    };
+
+    void* const fakeSelf = reinterpret_cast<void*>(0x12345678);
+    void* const fakeRes = reinterpret_cast<void*>(0x00ABCDEF);
+
+    // 4a. Alias miss -> remapped hit preserves self & allowFallback and blocks nested recursion.
+    {
+        MockLookupCtx ctx{};
+        ctx.expectedSelf = fakeSelf;
+        ctx.expectedAllowFallback = 1u;
+        ctx.matchPath = "sounds/InGame/explosionen/ex_stadthaus_gross_3.wav";
+        ctx.matchResult = fakeRes;
+        ctx.triggerRecursion = true;
+
+        const auto res = bw::TryMissingSoundFallback(
+            fakeSelf,
+            "sounds/InGame/explosionen/explosion_house_3.wav",
+            1u,
+            mockLookup,
+            &ctx
+        );
+        EXPECT(res.resource == fakeRes);
+        EXPECT(res.kind == bw::MissingSoundRemapKind::ExplosionAlias);
+        EXPECT(res.resolvedPath == ctx.matchPath);
+        EXPECT(ctx.calls == 1);
+        EXPECT(ctx.selfMatched && ctx.allowFallbackMatched);
+        EXPECT(ctx.nestedResultNonNull == 0);
+    }
+
+    // 4b. CP1252 -> CP437 umlaut miss -> remapped hit preserves self & allowFallback.
+    {
+        MockLookupCtx ctx{};
+        ctx.expectedSelf = fakeSelf;
+        ctx.expectedAllowFallback = 0u;
+        ctx.matchPath = "sounds/InGame/SchussTreffer_K\x94rper_1.wav";
+        ctx.matchResult = fakeRes;
+
+        const auto res = bw::TryMissingSoundFallback(
+            fakeSelf,
+            "sounds/InGame/SchussTreffer_K\xF6rper_1.wav",
+            0u,
+            mockLookup,
+            &ctx
+        );
+        EXPECT(res.resource == fakeRes);
+        EXPECT(res.kind == bw::MissingSoundRemapKind::GermanEncoding);
+        EXPECT(res.resolvedPath == ctx.matchPath);
+        EXPECT(ctx.calls == 1);
+        EXPECT(ctx.selfMatched && ctx.allowFallbackMatched);
+    }
+
+    // 4c. Non-.wav passthrough (even with umlauts or explosion_house prefix) makes zero retries.
+    {
+        MockLookupCtx ctx{};
+        ctx.expectedSelf = fakeSelf;
+        ctx.expectedAllowFallback = 0u;
+
+        const auto nonWav1 = bw::TryMissingSoundFallback(
+            fakeSelf, "data/SchussTreffer_K\xF6rper_1.olb", 0u, mockLookup, &ctx);
+        const auto nonWav2 = bw::TryMissingSoundFallback(
+            fakeSelf, "sounds/explosion_house_1.ogg", 0u, mockLookup, &ctx);
+        const auto nullPath = bw::TryMissingSoundFallback(
+            fakeSelf, nullptr, 0u, mockLookup, &ctx);
+        EXPECT(nonWav1.resource == nullptr && nonWav1.kind == bw::MissingSoundRemapKind::None);
+        EXPECT(nonWav2.resource == nullptr && nonWav2.kind == bw::MissingSoundRemapKind::None);
+        EXPECT(nullPath.resource == nullptr && nullPath.kind == bw::MissingSoundRemapKind::None);
+        EXPECT(ctx.calls == 0);
+    }
+
+    // 4d. Miss on all candidates returns nullptr cleanly.
+    {
+        MockLookupCtx ctx{};
+        ctx.expectedSelf = fakeSelf;
+        ctx.expectedAllowFallback = 0u;
+
+        const auto miss = bw::TryMissingSoundFallback(
+            fakeSelf, "sounds/InGame/explosionen/explosion_house_5.wav", 0u, mockLookup, &ctx);
+        EXPECT(miss.resource == nullptr && miss.kind == bw::MissingSoundRemapKind::None);
+        EXPECT(ctx.calls == 1);
+    }
+
+    // 5. Config toggle: FixMissingSounds=0 installs nothing.
+    bw::Config disabledCfg{};
+    disabledCfg.fixMissingSounds = false;
+    EXPECT(!bw::InstallMissingSoundsPatch(disabledCfg));
+}
+
 void TestBuildClassifier() {
     EXPECT(bw::ClassifyBuild(0x0035CEBCu, false) == bw::GameBuild::Retail_112178_RU);
     EXPECT(bw::ClassifyBuild(0x0035CEFCu, true) == bw::GameBuild::Retail_112178_EN);
@@ -792,6 +1011,32 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         }
     }
 
+    // Verify ARCHIVE_OPEN (OpenResource) and SOUND_LOOKUP_CALL signatures, and that
+    // SOUND_LOOKUP_CALL+0x06 is a rel32 E8 CALL directly targeting ARCHIVE_OPEN.
+    const auto archiveOpenVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kArchiveOpen.pattern);
+    const auto soundLookupCallVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kSoundLookupCall.pattern);
+    EXPECT(archiveOpenVa.has_value());
+    EXPECT(soundLookupCallVa.has_value());
+    EXPECT(bw::sig::kSoundLookupReturnOffset == bw::sig::kSoundLookupCallOffset + 5);
+    if (archiveOpenVa && soundLookupCallVa) {
+        const uint64_t secBaseVa =
+            static_cast<uint64_t>(textSec->imageBase) + static_cast<uint64_t>(textSec->virtualAddress);
+        EXPECT(*soundLookupCallVa >= secBaseVa);
+        const size_t callIdx =
+            static_cast<size_t>((*soundLookupCallVa - secBaseVa) + bw::sig::kSoundLookupCallOffset);
+        EXPECT(callIdx + 5 <= textSec->bytes.size());
+        if (callIdx + 5 <= textSec->bytes.size()) {
+            EXPECT(textSec->bytes[callIdx] == 0xE8);
+            int32_t rel32 = 0;
+            std::memcpy(&rel32, textSec->bytes.data() + callIdx + 1, sizeof(rel32));
+            const uint32_t nextVa =
+                *soundLookupCallVa + static_cast<uint32_t>(bw::sig::kSoundLookupReturnOffset);
+            const uint32_t decodedTarget =
+                static_cast<uint32_t>(static_cast<int64_t>(nextVa) + static_cast<int64_t>(rel32));
+            EXPECT(decodedTarget == *archiveOpenVa);
+        }
+    }
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -817,6 +1062,7 @@ int main() {
     TestWindowFocusLogic();
     TestDdrawFrameLogic();
     TestSkipIntroLogic();
+    TestMissingSoundsLogic();
     TestBuildClassifier();
     TestLiveLogHelpersAndHook();
     TestOfflinePeAoBVerification();

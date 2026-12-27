@@ -3,6 +3,7 @@
 #include "common/bw_logger.h"
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
+#include "hook/patch_missing_sounds.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_window_focus.h"
 
@@ -72,6 +73,7 @@ void Runtime::Initialize() {
     InstallWindowFocusPatch(g_config);
     InstallDdrawFramePatch(g_config);
     InstallSkipIntroPatch(g_config);
+    InstallMissingSoundsPatch(g_config);
 
     BW_LOG_INFO("MinHook ready; runtime patch modules active.");
 }
@@ -80,6 +82,7 @@ void Runtime::Shutdown() {
     if (!g_initialized.exchange(false)) {
         return;
     }
+    UninstallMissingSoundsPatch();
     UninstallSkipIntroPatch();
     UninstallDdrawFramePatch();
     UninstallWindowFocusPatch();
