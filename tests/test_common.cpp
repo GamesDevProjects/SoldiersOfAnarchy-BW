@@ -5,6 +5,7 @@
 #include "common/bw_signatures.h"
 #include "hook/bw_build_info.h"
 #include "hook/bw_design_space.h"
+#include "hook/bw_game_state.h"
 #include "hook/bw_runtime.h"
 #include "hook/patch_active_pause.h"
 #include "hook/patch_camera.h"
@@ -29,6 +30,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -169,6 +171,15 @@ void TestConfigParser() {
     EXPECT(std::fabs(defaults.cameraMaxHeight - 150.0f) < 1e-6f);
     EXPECT(defaults.cameraFixZoomDrift == true);
     EXPECT(std::fabs(defaults.cameraFastMultiplier - 5.0f) < 1e-6f);
+    EXPECT(defaults.pathfinding.enabled == true);
+    EXPECT(defaults.pathfinding.routerStepsPerTick == 16);
+    EXPECT(defaults.pathfinding.maxJobsPerTick == 4);
+    EXPECT(defaults.pathfinding.fixNodeDropBug == true);
+    EXPECT(defaults.pathfinding.smartAStar == true);
+    EXPECT(defaults.pathfinding.vehicleWaitTimeoutMs == 2000);
+    EXPECT(defaults.pathfinding.deadlockStagger == true);
+    EXPECT(defaults.pathfinding.antiOscillation == true);
+    EXPECT(defaults.pathfinding.infantryYieldRetries == 2);
     EXPECT(defaults.logVerbose == false);
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Borderless)) == "borderless");
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Windowed)) == "windowed");
@@ -355,6 +366,97 @@ void TestConfigParser() {
         EXPECT(camHuge.cameraFastMultiplier >= 1.0f && camHuge.cameraFastMultiplier <= 50.0f);
     }
 
+    // [Pathfinding] section parsing, invalid fallbacks, and safe clamping.
+    {
+        const bw::Config pfCustom = bw::ParseConfigText(
+            "[Pathfinding]\n"
+            "Enabled = 0\n"
+            "RouterStepsPerTick = +32\n"
+            "MaxJobsPerTick = 8\n"
+            "FixNodeDropBug = false\n"
+            "SmartAStar = off\n"
+            "VehicleWaitTimeoutMs = 3500\n"
+            "DeadlockStagger = no\n"
+            "AntiOscillation = 0\n"
+            "InfantryYieldRetries = 5\n"
+        );
+        EXPECT(pfCustom.pathfinding.enabled == false);
+        EXPECT(pfCustom.pathfinding.routerStepsPerTick == 32);
+        EXPECT(pfCustom.pathfinding.maxJobsPerTick == 8);
+        EXPECT(pfCustom.pathfinding.fixNodeDropBug == false);
+        EXPECT(pfCustom.pathfinding.smartAStar == false);
+        EXPECT(pfCustom.pathfinding.vehicleWaitTimeoutMs == 3500);
+        EXPECT(pfCustom.pathfinding.deadlockStagger == false);
+        EXPECT(pfCustom.pathfinding.antiOscillation == false);
+        EXPECT(pfCustom.pathfinding.infantryYieldRetries == 5);
+
+        // Exact lower and upper boundary values pass through unchanged.
+        const bw::Config pfMinBounds = bw::ParseConfigText(
+            "[Pathfinding]\n"
+            "RouterStepsPerTick = 1\n"
+            "MaxJobsPerTick = 1\n"
+            "VehicleWaitTimeoutMs = 500\n"
+            "InfantryYieldRetries = 0\n"
+        );
+        EXPECT(pfMinBounds.pathfinding.routerStepsPerTick == 1);
+        EXPECT(pfMinBounds.pathfinding.maxJobsPerTick == 1);
+        EXPECT(pfMinBounds.pathfinding.vehicleWaitTimeoutMs == 500);
+        EXPECT(pfMinBounds.pathfinding.infantryYieldRetries == 0);
+
+        const bw::Config pfMaxBounds = bw::ParseConfigText(
+            "[Pathfinding]\n"
+            "RouterStepsPerTick = 64\n"
+            "MaxJobsPerTick = 16\n"
+            "VehicleWaitTimeoutMs = 8000\n"
+            "InfantryYieldRetries = 8\n"
+        );
+        EXPECT(pfMaxBounds.pathfinding.routerStepsPerTick == 64);
+        EXPECT(pfMaxBounds.pathfinding.maxJobsPerTick == 16);
+        EXPECT(pfMaxBounds.pathfinding.vehicleWaitTimeoutMs == 8000);
+        EXPECT(pfMaxBounds.pathfinding.infantryYieldRetries == 8);
+
+        // Below-minimum and negative values clamp cleanly to lower bounds.
+        const bw::Config pfLow = bw::ParseConfigText(
+            "[Pathfinding]\n"
+            "RouterStepsPerTick = 0\n"
+            "MaxJobsPerTick = -10\n"
+            "VehicleWaitTimeoutMs = 100\n"
+            "InfantryYieldRetries = -3\n"
+        );
+        EXPECT(pfLow.pathfinding.routerStepsPerTick == 1);
+        EXPECT(pfLow.pathfinding.maxJobsPerTick == 1);
+        EXPECT(pfLow.pathfinding.vehicleWaitTimeoutMs == 500);
+        EXPECT(pfLow.pathfinding.infantryYieldRetries == 0);
+
+        // Above-maximum values clamp cleanly to upper bounds.
+        const bw::Config pfHigh = bw::ParseConfigText(
+            "[Pathfinding]\n"
+            "RouterStepsPerTick = 500\n"
+            "MaxJobsPerTick = 999\n"
+            "VehicleWaitTimeoutMs = 60000\n"
+            "InfantryYieldRetries = 99\n"
+        );
+        EXPECT(pfHigh.pathfinding.routerStepsPerTick == 64);
+        EXPECT(pfHigh.pathfinding.maxJobsPerTick == 16);
+        EXPECT(pfHigh.pathfinding.vehicleWaitTimeoutMs == 8000);
+        EXPECT(pfHigh.pathfinding.infantryYieldRetries == 8);
+
+        // Malformed / non-integer / out-of-range values fall back to safe defaults.
+        const bw::Config pfBad = bw::ParseConfigText(
+            "[Pathfinding]\n"
+            "Enabled = maybe\n"
+            "RouterStepsPerTick = 16.5\n"
+            "MaxJobsPerTick = 4abc\n"
+            "VehicleWaitTimeoutMs = ++2000\n"
+            "InfantryYieldRetries = 99999999999999999999\n"
+        );
+        EXPECT(pfBad.pathfinding.enabled == true);
+        EXPECT(pfBad.pathfinding.routerStepsPerTick == 16);
+        EXPECT(pfBad.pathfinding.maxJobsPerTick == 4);
+        EXPECT(pfBad.pathfinding.vehicleWaitTimeoutMs == 2000);
+        EXPECT(pfBad.pathfinding.infantryYieldRetries == 2);
+    }
+
     // Verify LoadConfig writes DisplayMode=borderless (without redundant BorderlessWindow),
     // FixRefusedFrames=1, SkipIntro=1, FixMissingSounds=1, LiveLog=1, and [Camera] defaults.
     const auto dir = MakeUniqueTempDir(L"cfg");
@@ -389,6 +491,15 @@ void TestConfigParser() {
     EXPECT(written.find("CameraMaxHeight=150.0") != std::string::npos);
     EXPECT(written.find("CameraFixZoomDrift=1") != std::string::npos);
     EXPECT(written.find("CameraFastMultiplier=5.0") != std::string::npos);
+    EXPECT(written.find("[Pathfinding]") != std::string::npos);
+    EXPECT(written.find("RouterStepsPerTick=16") != std::string::npos);
+    EXPECT(written.find("MaxJobsPerTick=4") != std::string::npos);
+    EXPECT(written.find("FixNodeDropBug=1") != std::string::npos);
+    EXPECT(written.find("SmartAStar=1") != std::string::npos);
+    EXPECT(written.find("VehicleWaitTimeoutMs=2000") != std::string::npos);
+    EXPECT(written.find("DeadlockStagger=1") != std::string::npos);
+    EXPECT(written.find("AntiOscillation=1") != std::string::npos);
+    EXPECT(written.find("InfantryYieldRetries=2") != std::string::npos);
     EXPECT(written.find("\xE2\x80\x94") == std::string::npos); // zero em dashes
 
     const bw::Config reloaded = bw::LoadConfig(iniPath.wstring());
@@ -401,6 +512,15 @@ void TestConfigParser() {
     EXPECT(std::fabs(reloaded.cameraMaxHeight - 150.0f) < 1e-6f);
     EXPECT(reloaded.cameraFixZoomDrift == true);
     EXPECT(std::fabs(reloaded.cameraFastMultiplier - 5.0f) < 1e-6f);
+    EXPECT(reloaded.pathfinding.enabled == true);
+    EXPECT(reloaded.pathfinding.routerStepsPerTick == 16);
+    EXPECT(reloaded.pathfinding.maxJobsPerTick == 4);
+    EXPECT(reloaded.pathfinding.fixNodeDropBug == true);
+    EXPECT(reloaded.pathfinding.smartAStar == true);
+    EXPECT(reloaded.pathfinding.vehicleWaitTimeoutMs == 2000);
+    EXPECT(reloaded.pathfinding.deadlockStagger == true);
+    EXPECT(reloaded.pathfinding.antiOscillation == true);
+    EXPECT(reloaded.pathfinding.infantryYieldRetries == 2);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -2948,7 +3068,9 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
     secCache[".rdata"] = &(*rdataSec);
     secCache[".data"] = &(*dataSec);
 
-    for (const auto& sig : bw::sig::kAllSignatures) {
+    std::set<uint32_t> stage1And2TextVas;
+    for (size_t i = 0; i < bw::sig::kAllSignatures.size(); ++i) {
+        const auto& sig = bw::sig::kAllSignatures[i];
         const auto it = secCache.find(sig.section);
         bw::PeFileSection dynamicSec{};
         const bw::PeFileSection* targetSec = nullptr;
@@ -2976,6 +3098,8 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                          buildLabel, sig.name, sig.section,
                          count ? std::to_string(*count).c_str() : "invalid");
             ++g_failures;
+        } else if (i < bw::sig::kStage1And2SignatureCount && std::string(sig.section) == ".text") {
+            stage1And2TextVas.insert(*va);
         }
     }
 
@@ -3515,6 +3639,67 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         EXPECT(stockShadowRttGenVa.has_value() && *stockShadowRttGenVa == 0x0066DD40u);
     }
 
+    // Verify Stage 3 (REQ-2): all 17 CRouter, FootprintCost, UnitPath, CharMove, and VehMove
+    // AoB signatures resolve 1:1 uniquely at exact expected RU and EN VAs with zero VA collisions
+    // against each other or against any existing Stage 1 & Stage 2 signature/hook target.
+    {
+        struct ExpectedStage3Sig {
+            const bw::sig::SignatureSpec* spec;
+            uint32_t ruVa;
+            uint32_t enVa;
+        };
+        const ExpectedStage3Sig expectedStage3[17] = {
+            {&bw::sig::kCRouterTick,            0x00672A20u, 0x00672A20u},
+            {&bw::sig::kCRouterStartJob,        0x006738F0u, 0x006738F0u},
+            {&bw::sig::kCRouterStep,            0x00673AE0u, 0x00673AE0u},
+            {&bw::sig::kCRouterBeginSearch,     0x006760F0u, 0x006760F0u},
+            {&bw::sig::kCRouterSearchSlice,     0x006761E0u, 0x006761E0u},
+            {&bw::sig::kCRouterMoveCost,        0x00678D20u, 0x00678D20u},
+            {&bw::sig::kCRouterBuildWaypoints,  0x0067CC80u, 0x0067CC80u},
+            {&bw::sig::kCRouterDeliverPath,     0x0067D140u, 0x0067D140u},
+            {&bw::sig::kFootprintCost,          0x006C42C0u, 0x006C42C0u},
+            {&bw::sig::kUnitPathCalcSmoothPath, 0x006CA140u, 0x006CA140u},
+            {&bw::sig::kCharMoveTick,           0x006ED4D0u, 0x006ED510u},
+            {&bw::sig::kCharMoveTryNextSeg,     0x006EE040u, 0x006EE080u},
+            {&bw::sig::kVehMoveTick,            0x00736ED0u, 0x00736F10u},
+            {&bw::sig::kVehMoveMovement,        0x00737E20u, 0x00737E60u},
+            {&bw::sig::kVehMoveAdvance,         0x007379F0u, 0x00737A30u},
+            {&bw::sig::kVehMoveWait,            0x00739810u, 0x00739850u},
+            {&bw::sig::kVehMoveInitSeg,         0x00739E20u, 0x00739E60u},
+        };
+
+        // Include dynamically resolved Stage 1/2 hook targets in the collision set as well.
+        std::set<uint32_t> existingTargets = stage1And2TextVas;
+        existingTargets.insert(0x004E70A0u); // Network::IsMultiplayer
+        existingTargets.insert(0x005F06B0u); // Mission::IsPartialPaused
+        existingTargets.insert(0x006A0F60u); // LayoutLoad
+
+        std::set<uint32_t> stage3Vas;
+        for (const ExpectedStage3Sig& item : expectedStage3) {
+            const auto count = bw::CountPeFileSectionMatches(*textSec, item.spec->pattern);
+            const auto va = bw::ScanPeFileSectionUnique(*textSec, item.spec->pattern);
+            const uint32_t expectedVa = expectSimonSchusterLogo ? item.enVa : item.ruVa;
+            if (!count || *count != 1 || !va || *va != expectedVa) {
+                std::fprintf(
+                    stderr,
+                    "FAIL: [%s] Stage 3 signature %s expected unique VA 0x%08X, got count=%s VA=0x%08X\n",
+                    buildLabel,
+                    item.spec->name,
+                    static_cast<unsigned>(expectedVa),
+                    count ? std::to_string(*count).c_str() : "invalid",
+                    va ? static_cast<unsigned>(*va) : 0u
+                );
+                ++g_failures;
+                continue;
+            }
+            // Zero VA collision against all existing Stage 1 & Stage 2 signatures/targets.
+            EXPECT(existingTargets.find(*va) == existingTargets.end());
+            // Zero duplicate VAs among the 17 Stage 3 signatures themselves.
+            EXPECT(stage3Vas.insert(*va).second);
+        }
+        EXPECT(stage3Vas.size() == 17u);
+    }
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -3678,6 +3863,109 @@ void TestRenderPassPatchLogic() {
     EXPECT(client.ResolveCountForTest() == 3u);
 }
 
+void TestGameStateSinglePlayerGuard() {
+    // Simulate retail Network object layout: Network::IsMultiplayer reads [ecx+0x5F1].
+    struct FakeNetwork {
+        uint8_t bytes[0x600]{};
+    };
+    struct ThiscallAdapter {
+        static bool __fastcall IsMultiplayer(void* self, void* /*edx*/) {
+            const auto* net = static_cast<const FakeNetwork*>(self);
+            return net->bytes[0x5F1] != 0;
+        }
+    };
+    const auto isMpFn = reinterpret_cast<bw::NetworkIsMultiplayerFn>(&ThiscallAdapter::IsMultiplayer);
+
+    FakeNetwork fakeNet{};
+    void* netPtr = nullptr;
+
+    // 1. Pure evaluators: unresolved or null g_network must fail closed for SP guard.
+    {
+        bw::GameNetworkBindings empty{};
+        EXPECT(!empty.IsResolved());
+        EXPECT(!bw::EvaluateSafeSinglePlayerSession(empty));
+        EXPECT(!bw::EvaluateIsMultiplayerSession(empty));
+
+        bw::GameNetworkBindings onlySlot{0x005EA27Du, &netPtr, nullptr};
+        EXPECT(!onlySlot.IsResolved());
+        EXPECT(!bw::EvaluateSafeSinglePlayerSession(onlySlot));
+        EXPECT(!bw::EvaluateIsMultiplayerSession(onlySlot));
+
+        bw::GameNetworkBindings onlyFn{0x005EA27Du, nullptr, isMpFn};
+        EXPECT(!onlyFn.IsResolved());
+        EXPECT(!bw::EvaluateSafeSinglePlayerSession(onlyFn));
+        EXPECT(!bw::EvaluateIsMultiplayerSession(onlyFn));
+
+        // Resolved slot, but *g_network == nullptr -> SP guard MUST return false.
+        bw::GameNetworkBindings resolved{0x005EA27Du, &netPtr, isMpFn};
+        EXPECT(resolved.IsResolved());
+        netPtr = nullptr;
+        EXPECT(!bw::EvaluateSafeSinglePlayerSession(resolved));
+        EXPECT(!bw::EvaluateIsMultiplayerSession(resolved));
+
+        // Single-player: g_network != nullptr && IsMultiplayer() == false -> SP guard returns true.
+        netPtr = &fakeNet;
+        fakeNet.bytes[0x5F1] = 0;
+        EXPECT(bw::EvaluateSafeSinglePlayerSession(resolved));
+        EXPECT(!bw::EvaluateIsMultiplayerSession(resolved));
+
+        // Multiplayer: g_network != nullptr && IsMultiplayer() == true -> SP guard returns false.
+        fakeNet.bytes[0x5F1] = 1;
+        EXPECT(!bw::EvaluateSafeSinglePlayerSession(resolved));
+        EXPECT(bw::EvaluateIsMultiplayerSession(resolved));
+
+        // Any non-zero byte at +0x5F1 is treated as multiplayer.
+        fakeNet.bytes[0x5F1] = 0x7Fu;
+        EXPECT(!bw::EvaluateSafeSinglePlayerSession(resolved));
+        EXPECT(bw::EvaluateIsMultiplayerSession(resolved));
+    }
+
+    // 2. Shared cached state lifecycle (SetGameNetworkBindingsForTest / ResetGameNetworkBindings).
+    {
+        bw::ResetGameNetworkBindings();
+        EXPECT(!bw::GetCachedGameNetworkBindings().IsResolved());
+        EXPECT(!bw::QueryIsMultiplayerSession());
+
+        // On bw_tests.exe (not soa.exe), resolving fails gracefully and SP guard fails closed.
+        EXPECT(!bw::ResolveGameNetworkBindings().IsResolved());
+        EXPECT(!bw::IsSafeSinglePlayerSession());
+        EXPECT(!bw::QueryIsMultiplayerSession());
+
+        // Inject synthetic resolved bindings and verify SP <-> MP <-> nullptr transitions.
+        netPtr = nullptr;
+        fakeNet.bytes[0x5F1] = 0;
+        bw::SetGameNetworkBindingsForTest(bw::GameNetworkBindings{0x005EA27Du, &netPtr, isMpFn});
+        const auto cached = bw::GetCachedGameNetworkBindings();
+        EXPECT(cached.IsResolved());
+        EXPECT(cached.pauseSpMpBranchAddr == 0x005EA27Du);
+        EXPECT(cached.networkGlobalPtrSlot == &netPtr);
+        EXPECT(cached.isMultiplayerFn == isMpFn);
+
+        EXPECT(!bw::IsSafeSinglePlayerSession());
+        EXPECT(!bw::QueryIsMultiplayerSession());
+
+        netPtr = &fakeNet;
+        EXPECT(bw::IsSafeSinglePlayerSession());
+        EXPECT(!bw::QueryIsMultiplayerSession());
+
+        fakeNet.bytes[0x5F1] = 1;
+        EXPECT(!bw::IsSafeSinglePlayerSession());
+        EXPECT(bw::QueryIsMultiplayerSession());
+
+        fakeNet.bytes[0x5F1] = 0;
+        EXPECT(bw::IsSafeSinglePlayerSession());
+        EXPECT(!bw::QueryIsMultiplayerSession());
+
+        netPtr = nullptr;
+        EXPECT(!bw::IsSafeSinglePlayerSession());
+        EXPECT(!bw::QueryIsMultiplayerSession());
+
+        // Clean up global test state before returning.
+        bw::ResetGameNetworkBindings();
+        EXPECT(!bw::GetCachedGameNetworkBindings().IsResolved());
+    }
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -3694,6 +3982,7 @@ int main() {
     TestMissingSoundsLogic();
     TestCameraLogic();
     TestActivePauseLogic();
+    TestGameStateSinglePlayerGuard();
     TestRenderPassPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();

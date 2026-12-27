@@ -3,6 +3,7 @@
 #include "common/bw_aob.h"
 #include "common/bw_logger.h"
 #include "common/bw_signatures.h"
+#include "hook/bw_game_state.h"
 #include "hook/bw_runtime.h"
 
 #include <MinHook.h>
@@ -21,7 +22,6 @@ namespace {
 
 using MissionCommandForwardFn = void(__thiscall*)(void* mission, uint32_t cmd, uint32_t a1, uint32_t a2);
 using MissionIsPartialPausedFn = bool(__thiscall*)(void* mission);
-using NetworkIsMultiplayerFn = bool(__thiscall*)(void* network);
 using KiMissionTickFn = void(__thiscall*)(void* kiMission, uint32_t dt);
 using LandscapeTickFn = void(__thiscall*)(void* landscape, uint32_t dt);
 using WeatherTickFn = void(__thiscall*)(void* weather, uint32_t dt);
@@ -36,8 +36,6 @@ ActivePauseController g_controller{};
 
 std::atomic<uintptr_t> g_pauseSpReturnAddr{0};
 std::atomic<uintptr_t> g_missionTimerPartialPauseReturnAddr{0};
-std::atomic<void* const*> g_networkGlobalPtrSlot{nullptr};
-std::atomic<NetworkIsMultiplayerFn> g_networkIsMultiplayer{nullptr};
 
 void* g_missionCommandForwardTarget = nullptr;
 void* g_missionIsPartialPausedTarget = nullptr;
@@ -69,16 +67,7 @@ void* ReadMissionKiMission(const void* mission) {
 }
 
 bool QueryIsMultiplayer() {
-    void* const* const netSlot = g_networkGlobalPtrSlot.load(std::memory_order_acquire);
-    NetworkIsMultiplayerFn isMpFn = g_networkIsMultiplayer.load(std::memory_order_acquire);
-    if (!netSlot || !isMpFn) {
-        return false;
-    }
-    void* const netObj = *netSlot;
-    if (!netObj) {
-        return false;
-    }
-    return isMpFn(netObj);
+    return QueryIsMultiplayerSession();
 }
 
 void* GetEngagedActiveMission() {
@@ -432,8 +421,7 @@ bool InstallActivePausePatch(const Config& cfg) {
     void* const exeBase = GetModuleHandleW(nullptr);
     const auto pauseSpCallBlockAddr = ScanModuleSectionUnique(
         exeBase, sig::kPauseSpCallBlock.section, sig::kPauseSpCallBlock.pattern);
-    const auto pauseSpMpBranchAddr = ScanModuleSectionUnique(
-        exeBase, sig::kPauseSpMpBranch.section, sig::kPauseSpMpBranch.pattern);
+    const GameNetworkBindings netBindings = ResolveGameNetworkBindings();
     const auto missionCommandForwardAddr = ScanModuleSectionUnique(
         exeBase, sig::kMissionCommandForward.section, sig::kMissionCommandForward.pattern);
     const auto missionTimerPartialPauseAddr = ScanModuleSectionUnique(
@@ -449,13 +437,13 @@ bool InstallActivePausePatch(const Config& cfg) {
     const auto missionStartFinalAddr = ScanModuleSectionUnique(
         exeBase, sig::kMissionStartFinal.section, sig::kMissionStartFinal.pattern);
 
-    if (!pauseSpCallBlockAddr || !pauseSpMpBranchAddr || !missionCommandForwardAddr ||
-        !missionTimerPartialPauseAddr || !kiMissionTickAddr || !landscapeTickAddr ||
-        !weatherTickAddr || !globalEffectsTickAddr || !missionStartFinalAddr) {
+    if (!pauseSpCallBlockAddr || !netBindings.IsResolved() || netBindings.pauseSpMpBranchAddr == 0 ||
+        !missionCommandForwardAddr || !missionTimerPartialPauseAddr || !kiMissionTickAddr ||
+        !landscapeTickAddr || !weatherTickAddr || !globalEffectsTickAddr || !missionStartFinalAddr) {
         BW_LOG_WARN(
             "ActivePause: failed to resolve required signatures (SP_CALL=%d, SP_MP=%d, CMD_FWD=%d, TIMER=%d, KI=%d, LAND=%d, WTH=%d, GFX=%d, START=%d).",
             pauseSpCallBlockAddr.has_value() ? 1 : 0,
-            pauseSpMpBranchAddr.has_value() ? 1 : 0,
+            (netBindings.IsResolved() && netBindings.pauseSpMpBranchAddr != 0) ? 1 : 0,
             missionCommandForwardAddr.has_value() ? 1 : 0,
             missionTimerPartialPauseAddr.has_value() ? 1 : 0,
             kiMissionTickAddr.has_value() ? 1 : 0,
@@ -468,13 +456,8 @@ bool InstallActivePausePatch(const Config& cfg) {
         return false;
     }
 
-    // Dynamically decode g_network + Network::IsMultiplayer from PAUSE_SP_MP_BRANCH,
-    // and Mission::IsPartialPaused from MISSION_TIMER_PARTIAL_PAUSE + 0x06.
-    const auto spMpTargets = ResolvePauseSpMpTargets(
-        reinterpret_cast<const uint8_t*>(*pauseSpMpBranchAddr),
-        sig::kPauseSpMpIsMultiplayerNextOffset,
-        *pauseSpMpBranchAddr
-    );
+    // Reuse shared g_network + Network::IsMultiplayer resolution from bw_game_state,
+    // and dynamically decode Mission::IsPartialPaused from MISSION_TIMER_PARTIAL_PAUSE + 0x06.
     const auto timerTargets = ResolveMissionTimerPauseTargets(
         reinterpret_cast<const uint8_t*>(*missionTimerPartialPauseAddr),
         sig::kMissionTimerPartialPauseReturnOffset,
@@ -486,15 +469,15 @@ bool InstallActivePausePatch(const Config& cfg) {
         *pauseSpCallBlockAddr + sig::kPauseSpCallOffset
     );
 
-    if (!spMpTargets || !timerTargets || !decodedSpForwardTarget ||
+    if (!timerTargets || !decodedSpForwardTarget ||
         *decodedSpForwardTarget != *missionCommandForwardAddr ||
-        *pauseSpCallBlockAddr != *pauseSpMpBranchAddr + sig::kPauseSpMpSpBlockOffset) {
+        *pauseSpCallBlockAddr != netBindings.pauseSpMpBranchAddr + sig::kPauseSpMpSpBlockOffset) {
         BW_LOG_WARN(
             "ActivePause: dynamic operand verification failed (spMp=%d, timer=%d, fwdMatch=%d, blockAlign=%d).",
-            spMpTargets.has_value() ? 1 : 0,
+            netBindings.IsResolved() ? 1 : 0,
             timerTargets.has_value() ? 1 : 0,
             (decodedSpForwardTarget && *decodedSpForwardTarget == *missionCommandForwardAddr) ? 1 : 0,
-            (*pauseSpCallBlockAddr == *pauseSpMpBranchAddr + sig::kPauseSpMpSpBlockOffset) ? 1 : 0
+            (*pauseSpCallBlockAddr == netBindings.pauseSpMpBranchAddr + sig::kPauseSpMpSpBlockOffset) ? 1 : 0
         );
         g_installed.store(false, std::memory_order_release);
         return false;
@@ -504,14 +487,6 @@ bool InstallActivePausePatch(const Config& cfg) {
     g_enabled.store(true, std::memory_order_release);
     g_pauseSpReturnAddr.store(*pauseSpCallBlockAddr + sig::kPauseSpReturnOffset, std::memory_order_release);
     g_missionTimerPartialPauseReturnAddr.store(timerTargets->timerReturnAddr, std::memory_order_release);
-    g_networkGlobalPtrSlot.store(
-        reinterpret_cast<void* const*>(spMpTargets->networkGlobalPtrAddr),
-        std::memory_order_release
-    );
-    g_networkIsMultiplayer.store(
-        reinterpret_cast<NetworkIsMultiplayerFn>(spMpTargets->isMultiplayerAddr),
-        std::memory_order_release
-    );
 
     RegisterMissionLifecycleCallback(&OnMissionLifecycleChanged);
 
@@ -557,8 +532,8 @@ bool InstallActivePausePatch(const Config& cfg) {
         "ActivePause: hooks installed (CmdFwd=0x%08X, SpRet=0x%08X, IsMP=0x%08X, gNet=0x%08X, IsPP=0x%08X, TimerRet=0x%08X).",
         static_cast<unsigned>(*missionCommandForwardAddr),
         static_cast<unsigned>(*pauseSpCallBlockAddr + sig::kPauseSpReturnOffset),
-        static_cast<unsigned>(spMpTargets->isMultiplayerAddr),
-        static_cast<unsigned>(spMpTargets->networkGlobalPtrAddr),
+        static_cast<unsigned>(reinterpret_cast<uintptr_t>(netBindings.isMultiplayerFn)),
+        static_cast<unsigned>(reinterpret_cast<uintptr_t>(netBindings.networkGlobalPtrSlot)),
         static_cast<unsigned>(timerTargets->isPartialPausedAddr),
         static_cast<unsigned>(timerTargets->timerReturnAddr)
     );
@@ -594,8 +569,6 @@ void UninstallActivePausePatch() {
 
     g_pauseSpReturnAddr.store(0, std::memory_order_release);
     g_missionTimerPartialPauseReturnAddr.store(0, std::memory_order_release);
-    g_networkGlobalPtrSlot.store(nullptr, std::memory_order_release);
-    g_networkIsMultiplayer.store(nullptr, std::memory_order_release);
 }
 
 } // namespace bw

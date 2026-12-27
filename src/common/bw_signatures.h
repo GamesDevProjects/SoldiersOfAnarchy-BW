@@ -497,7 +497,113 @@ inline constexpr SignatureSpec kStockShadowRttGen{
     "83 EC 60 57 8B F9 8B 47 0C 85 C0 75 07 33 C0 5F 83 C4 60 C3"
 };
 
-inline constexpr std::array<SignatureSpec, 70> kAllSignatures{{
+// Stage 3 (Pathfinding & Squad Movement: CRouter, FootprintCost, UnitPath, CharMove, VehMove)
+
+inline constexpr SignatureSpec kCRouterTick{
+    "CROUTER_TICK",
+    ".text",
+    "A0 88 12 86 00 56 A8 20 57 8B F1 74 33 68 E4 2D"
+};
+
+inline constexpr SignatureSpec kCRouterStartJob{
+    "CROUTER_START_JOB",
+    ".text",
+    "56 8B F1 8B 8E A0 00 00 00 85 C9 74 10 8B 01 6A"
+};
+
+inline constexpr SignatureSpec kCRouterStep{
+    "CROUTER_STEP",
+    ".text",
+    "81 EC B4 00 00 00 53 55 56 8B F1 33 DB 57 38 9E"
+};
+
+inline constexpr SignatureSpec kCRouterBeginSearch{
+    "CROUTER_BEGIN_SEARCH",
+    ".text",
+    "8A 44 24 08 53 33 DB 56 3A C3 8B F1 74 16 8B 96"
+};
+
+inline constexpr SignatureSpec kCRouterSearchSlice{
+    "CROUTER_SEARCH_SLICE",
+    ".text",
+    "83 EC 08 53 55 56 8B F1 33 DB 57 8B 86 A0 00 00"
+};
+
+inline constexpr SignatureSpec kCRouterMoveCost{
+    "CROUTER_MOVE_COST",
+    ".text",
+    "51 53 55 56 8B 74 24 1C 8B E9 57 8B 7C 24 24 8B"
+};
+
+inline constexpr SignatureSpec kCRouterBuildWaypoints{
+    "CROUTER_BUILD_WAYPOINTS",
+    ".text",
+    "83 EC 24 55 8B E9 57 89 6C 24 08 8B 45 6C 85 C0"
+};
+
+inline constexpr SignatureSpec kCRouterDeliverPath{
+    "CROUTER_DELIVER_PATH",
+    ".text",
+    "83 EC 08 53 8B 99 A0 00 00 00 55 89 4C 24 0C 8B"
+};
+
+inline constexpr SignatureSpec kFootprintCost{
+    "FOOTPRINT_COST",
+    ".text",
+    "83 EC 4C 53 55 8B E9 56 57 C7 44 24 10 00 00 80"
+};
+
+inline constexpr SignatureSpec kUnitPathCalcSmoothPath{
+    "UNIT_PATH_CALC_SMOOTH_PATH",
+    ".text",
+    "55 8B EC 83 E4 F8 83 EC 64 53 56 8B F1 57"
+};
+
+inline constexpr SignatureSpec kCharMoveTick{
+    "CHAR_MOVE_TICK",
+    ".text",
+    "A0 88 12 86 00 81 EC AC 00 00 00 A8 20 53 55 56 57 8B F1"
+};
+
+inline constexpr SignatureSpec kCharMoveTryNextSeg{
+    "CHAR_MOVE_TRY_NEXT_SEG",
+    ".text",
+    "83 EC 0C 57 8B F9 C6 44 24 07 00"
+};
+
+inline constexpr SignatureSpec kVehMoveTick{
+    "VEH_MOVE_TICK",
+    ".text",
+    "A0 88 12 86 00 83 EC 18 A8 20 53 55 56 57 8B F1"
+};
+
+inline constexpr SignatureSpec kVehMoveMovement{
+    "VEH_MOVE_MOVEMENT",
+    ".text",
+    "64 A1 00 00 00 00 6A FF 68 ?? ?? 7B 00 50 64 89 25 00 00 00 00 81 EC 2C 01 00 00"
+};
+
+inline constexpr SignatureSpec kVehMoveAdvance{
+    "VEH_MOVE_ADVANCE",
+    ".text",
+    "83 EC 10 53 55 56 57 8B F1 E8 ?? D1 F6 FF 33 DB 3B C3 74 05 8D 78 EC EB 02 33 FF"
+};
+
+inline constexpr SignatureSpec kVehMoveWait{
+    "VEH_MOVE_WAIT",
+    ".text",
+    "53 55 56 57 8B F1 E8 ?? B3 F6 FF 33 ED 3B C5 74 05 8D 58 EC EB 02 33 DB 8B BE"
+};
+
+inline constexpr SignatureSpec kVehMoveInitSeg{
+    "VEH_MOVE_INIT_SEG",
+    ".text",
+    "83 EC 08 53 56 57 8B F1 E8 ?? AD F6 FF 33 DB 3B C3"
+};
+
+inline constexpr size_t kStage1And2SignatureCount = 70;
+
+inline constexpr std::array<SignatureSpec, 87> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -568,6 +674,23 @@ inline constexpr std::array<SignatureSpec, 70> kAllSignatures{{
     kStartRender,
     kLandscapeRender,
     kStockShadowRttGen,
+    kCRouterTick,
+    kCRouterStartJob,
+    kCRouterStep,
+    kCRouterBeginSearch,
+    kCRouterSearchSlice,
+    kCRouterMoveCost,
+    kCRouterBuildWaypoints,
+    kCRouterDeliverPath,
+    kFootprintCost,
+    kUnitPathCalcSmoothPath,
+    kCharMoveTick,
+    kCharMoveTryNextSeg,
+    kVehMoveTick,
+    kVehMoveMovement,
+    kVehMoveAdvance,
+    kVehMoveWait,
+    kVehMoveInitSeg,
 }};
 
 } // namespace bw::sig

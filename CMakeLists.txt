@@ -99,6 +99,8 @@ bw_configure_target(bw_common)
 add_library(bw_hook_core STATIC
     src/hook/bw_build_info.h
     src/hook/bw_build_info.cpp
+    src/hook/bw_game_state.h
+    src/hook/bw_game_state.cpp
     src/hook/bw_runtime.h
     src/hook/bw_runtime.cpp
     src/hook/patch_live_log.h

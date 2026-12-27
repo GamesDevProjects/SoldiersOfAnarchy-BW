@@ -70,11 +70,47 @@ float ParseFloat(const std::string& v, float fallback) {
     return parsed;
 }
 
+int ParseInt(const std::string& v, int fallback) {
+    std::string trimmed = Trim(v);
+    if (trimmed.empty()) return fallback;
+    if (trimmed.front() == '+') {
+        trimmed.erase(trimmed.begin());
+        if (trimmed.empty() || trimmed.front() == '+' || trimmed.front() == '-') {
+            return fallback;
+        }
+    }
+
+    int parsed = 0;
+    const char* const begin = trimmed.data();
+    const char* const end = begin + trimmed.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+    if (ec != std::errc{} || ptr != end) {
+        return fallback;
+    }
+    return parsed;
+}
+
 constexpr float kCameraHeightMinBound = 0.1f;
 constexpr float kCameraHeightMaxBound = 1000.0f;
 constexpr float kCameraHeightMinSpan = 1.0f;
 constexpr float kCameraFastMultMin = 1.0f;
 constexpr float kCameraFastMultMax = 50.0f;
+
+constexpr int kPathRouterStepsMin = 1;
+constexpr int kPathRouterStepsMax = 64;
+constexpr int kPathMaxJobsMin = 1;
+constexpr int kPathMaxJobsMax = 16;
+constexpr int kPathVehicleWaitMinMs = 500;
+constexpr int kPathVehicleWaitMaxMs = 8000;
+constexpr int kPathInfantryYieldMin = 0;
+constexpr int kPathInfantryYieldMax = 8;
+
+void SanitizePathfindingConfig(PathfindingConfig& pf) {
+    pf.routerStepsPerTick = std::clamp(pf.routerStepsPerTick, kPathRouterStepsMin, kPathRouterStepsMax);
+    pf.maxJobsPerTick = std::clamp(pf.maxJobsPerTick, kPathMaxJobsMin, kPathMaxJobsMax);
+    pf.vehicleWaitTimeoutMs = std::clamp(pf.vehicleWaitTimeoutMs, kPathVehicleWaitMinMs, kPathVehicleWaitMaxMs);
+    pf.infantryYieldRetries = std::clamp(pf.infantryYieldRetries, kPathInfantryYieldMin, kPathInfantryYieldMax);
+}
 
 void SanitizeCameraConfig(Config& cfg) {
     if (!std::isfinite(cfg.cameraMinHeight)) cfg.cameraMinHeight = 1.5f;
@@ -126,7 +162,18 @@ constexpr const char* kDefaultIni =
     "CameraMinHeight=1.5\n"
     "CameraMaxHeight=150.0\n"
     "CameraFixZoomDrift=1\n"
-    "CameraFastMultiplier=5.0\n";
+    "CameraFastMultiplier=5.0\n"
+    "\n"
+    "[Pathfinding]\n"
+    "Enabled=1\n"
+    "RouterStepsPerTick=16\n"
+    "MaxJobsPerTick=4\n"
+    "FixNodeDropBug=1\n"
+    "SmartAStar=1\n"
+    "VehicleWaitTimeoutMs=2000\n"
+    "DeadlockStagger=1\n"
+    "AntiOscillation=1\n"
+    "InfantryYieldRetries=2\n";
 
 } // namespace
 
@@ -226,6 +273,26 @@ Config ParseConfigText(const std::string& text) {
             } else if (key == "camerafastmultiplier") {
                 cfg.cameraFastMultiplier = ParseFloat(val, cfg.cameraFastMultiplier);
             }
+        } else if (section == "pathfinding") {
+            if (key == "enabled") {
+                cfg.pathfinding.enabled = ParseBool(val, cfg.pathfinding.enabled);
+            } else if (key == "routerstepspertick") {
+                cfg.pathfinding.routerStepsPerTick = ParseInt(val, cfg.pathfinding.routerStepsPerTick);
+            } else if (key == "maxjobspertick") {
+                cfg.pathfinding.maxJobsPerTick = ParseInt(val, cfg.pathfinding.maxJobsPerTick);
+            } else if (key == "fixnodedropbug") {
+                cfg.pathfinding.fixNodeDropBug = ParseBool(val, cfg.pathfinding.fixNodeDropBug);
+            } else if (key == "smartastar") {
+                cfg.pathfinding.smartAStar = ParseBool(val, cfg.pathfinding.smartAStar);
+            } else if (key == "vehiclewaittimeoutms") {
+                cfg.pathfinding.vehicleWaitTimeoutMs = ParseInt(val, cfg.pathfinding.vehicleWaitTimeoutMs);
+            } else if (key == "deadlockstagger") {
+                cfg.pathfinding.deadlockStagger = ParseBool(val, cfg.pathfinding.deadlockStagger);
+            } else if (key == "antioscillation") {
+                cfg.pathfinding.antiOscillation = ParseBool(val, cfg.pathfinding.antiOscillation);
+            } else if (key == "infantryyieldretries") {
+                cfg.pathfinding.infantryYieldRetries = ParseInt(val, cfg.pathfinding.infantryYieldRetries);
+            }
         }
     }
 
@@ -234,6 +301,7 @@ Config ParseConfigText(const std::string& text) {
     }
     cfg.borderlessWindow = (cfg.displayMode == DisplayMode::Borderless);
     SanitizeCameraConfig(cfg);
+    SanitizePathfindingConfig(cfg.pathfinding);
     return cfg;
 }
 

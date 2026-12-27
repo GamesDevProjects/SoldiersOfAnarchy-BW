@@ -22,6 +22,18 @@ enum class HudScale {
 const char* HudScaleName(HudScale scale);
 float HudScaleDesignHeight(HudScale scale);
 
+struct PathfindingConfig {
+    bool enabled = true;
+    int routerStepsPerTick = 16;      // clamped 1..64
+    int maxJobsPerTick = 4;           // clamped 1..16
+    bool fixNodeDropBug = true;
+    bool smartAStar = true;
+    int vehicleWaitTimeoutMs = 2000;  // clamped 500..8000
+    bool deadlockStagger = true;
+    bool antiOscillation = true;
+    int infantryYieldRetries = 2;     // clamped 0..8
+};
+
 struct Config {
     bool enabled = true;
     bool liveLog = true;
@@ -39,6 +51,7 @@ struct Config {
     float cameraMaxHeight = 150.0f;
     bool cameraFixZoomDrift = true;
     float cameraFastMultiplier = 5.0f;
+    PathfindingConfig pathfinding{};
     bool logVerbose = false;
 };
 
