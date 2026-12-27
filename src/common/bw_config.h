@@ -1,0 +1,24 @@
+#pragma once
+
+#include <string>
+
+namespace bw {
+
+struct Config {
+    bool enabled = true;
+    bool skipIntro = true;
+    bool borderlessWindow = true;
+    bool keepFocus = true;
+    bool widescreenHud = true;
+    bool activePause = true;
+    bool fixMissingSounds = true;
+    bool logVerbose = false;
+};
+
+// Loads config from INI file (creates a default file if missing).
+Config LoadConfig(const std::wstring& iniPath);
+
+// Parses INI text directly (exposed for unit tests).
+Config ParseConfigText(const std::string& text);
+
+} // namespace bw

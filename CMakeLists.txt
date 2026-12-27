@@ -1,0 +1,134 @@
+cmake_minimum_required(VERSION 3.20)
+cmake_policy(SET CMP0091 NEW)
+
+# When configured inside a Visual Studio Developer Prompt on a machine that also has
+# 64-bit LLVM/Clang on PATH, select the active MSVC cl.exe unless overridden.
+if(DEFINED ENV{VCToolsInstallDir} AND NOT CMAKE_C_COMPILER AND NOT CMAKE_CXX_COMPILER
+   AND "$ENV{CC}" STREQUAL "" AND "$ENV{CXX}" STREQUAL "")
+    find_program(_BW_MSVC_CL NAMES cl.exe cl NO_DEFAULT_PATH PATHS ENV PATH)
+    if(_BW_MSVC_CL)
+        set(CMAKE_C_COMPILER "${_BW_MSVC_CL}" CACHE FILEPATH "C compiler")
+        set(CMAKE_CXX_COMPILER "${_BW_MSVC_CL}" CACHE FILEPATH "C++ compiler")
+    endif()
+endif()
+
+project(SoldiersOfAnarchyBW VERSION 0.1.0 LANGUAGES C CXX)
+
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+    message(FATAL_ERROR
+        "SoldiersOfAnarchy-BW must be built as 32-bit Win32 x86 (target game is Win32 x86). "
+        "Detected CMAKE_SIZEOF_VOID_P=${CMAKE_SIZEOF_VOID_P}.")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Self-contained Win32 x86 binaries with no external VC++ redistributable dependency.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+foreach(cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${cfg} "${CMAKE_BINARY_DIR}")
+    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY_${cfg} "${CMAKE_BINARY_DIR}")
+    set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY_${cfg} "${CMAKE_BINARY_DIR}/lib")
+endforeach()
+
+# ---------------------------------------------------------------------------
+# Third-party vendored libraries (offline build, zero network access)
+# ---------------------------------------------------------------------------
+
+add_library(minhook STATIC
+    third_party/minhook/src/buffer.c
+    third_party/minhook/src/hook.c
+    third_party/minhook/src/trampoline.c
+    third_party/minhook/src/hde/hde32.c
+)
+target_include_directories(minhook PUBLIC
+    third_party/minhook/include
+)
+if(MSVC)
+    target_compile_options(minhook PRIVATE /W0)
+endif()
+
+# ---------------------------------------------------------------------------
+# Shared compiler settings
+# ---------------------------------------------------------------------------
+
+function(bw_configure_target target_name)
+    target_compile_definitions(${target_name} PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _CRT_SECURE_NO_WARNINGS
+    )
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE
+            /W4
+            /permissive-
+            /utf-8
+        )
+    endif()
+endfunction()
+
+# ---------------------------------------------------------------------------
+# bw_common: file logger, INI config, PE AoB scanner, memory patch helpers
+# ---------------------------------------------------------------------------
+
+add_library(bw_common STATIC
+    src/common/bw_logger.h
+    src/common/bw_logger.cpp
+    src/common/bw_config.h
+    src/common/bw_config.cpp
+    src/common/bw_aob.h
+    src/common/bw_aob.cpp
+    src/common/bw_memory.h
+    src/common/bw_memory.cpp
+)
+target_include_directories(bw_common PUBLIC src)
+target_link_libraries(bw_common PUBLIC minhook)
+bw_configure_target(bw_common)
+
+# ---------------------------------------------------------------------------
+# bw_hook_core: build detection & clean-room runtime patch modules
+# ---------------------------------------------------------------------------
+
+add_library(bw_hook_core STATIC
+    src/hook/bw_build_info.h
+    src/hook/bw_build_info.cpp
+    src/hook/bw_runtime.h
+    src/hook/bw_runtime.cpp
+)
+target_include_directories(bw_hook_core PUBLIC src)
+target_link_libraries(bw_hook_core PUBLIC bw_common user32)
+bw_configure_target(bw_hook_core)
+
+# ---------------------------------------------------------------------------
+# version.dll: lightweight Win32 proxy DLL loaded automatically by soa.exe
+# ---------------------------------------------------------------------------
+
+add_library(soa_bw_version SHARED
+    src/proxy/version_proxy.cpp
+    src/proxy/version_proxy.def
+)
+set_target_properties(soa_bw_version PROPERTIES
+    OUTPUT_NAME "version"
+    PREFIX ""
+)
+target_link_libraries(soa_bw_version PRIVATE bw_hook_core)
+bw_configure_target(soa_bw_version)
+
+# ---------------------------------------------------------------------------
+# Unit tests (CTest)
+# ---------------------------------------------------------------------------
+
+enable_testing()
+
+add_executable(bw_tests
+    tests/test_common.cpp
+)
+target_link_libraries(bw_tests PRIVATE bw_hook_core)
+bw_configure_target(bw_tests)
+
+add_test(NAME bw_common_tests COMMAND bw_tests)
