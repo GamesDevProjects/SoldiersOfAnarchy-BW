@@ -133,6 +133,8 @@ add_library(bw_hook_core STATIC
     src/hook/bw_movescript_coop.cpp
     src/hook/patch_pathfinding_router.h
     src/hook/patch_pathfinding_router.cpp
+    src/hook/patch_pathfinding_movescript.h
+    src/hook/patch_pathfinding_movescript.cpp
 )
 target_include_directories(bw_hook_core PUBLIC src)
 target_link_libraries(bw_hook_core PUBLIC bw_common user32 advapi32)

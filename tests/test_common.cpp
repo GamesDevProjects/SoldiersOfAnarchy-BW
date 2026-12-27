@@ -14,6 +14,7 @@
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_missing_sounds.h"
+#include "hook/patch_pathfinding_movescript.h"
 #include "hook/patch_pathfinding_router.h"
 #include "hook/patch_render_pass.h"
 #include "hook/patch_skip_intro.h"
@@ -1535,13 +1536,14 @@ void TestActivePauseLogic() {
     disabledCfg.activePause = false;
     EXPECT(!bw::InstallActivePausePatch(disabledCfg));
 
-    // 7. Lazy MissionTracker gating (Slice 2 follow-up f1).
+    // 7. Lazy MissionTracker gating (Slice 2 follow-up f1 + Stage 3 follow-up f2).
     {
         bw::Config none{};
         none.activePause = false;
         none.cameraExpandLimits = false;
         none.cameraFixZoomDrift = false;
         none.cameraFastMultiplier = 1.0f;
+        none.pathfinding.enabled = false;
         EXPECT(!bw::NeedsMissionTracker(none));
 
         auto onlyPause = none;
@@ -1559,6 +1561,10 @@ void TestActivePauseLogic() {
         auto onlyBoost = none;
         onlyBoost.cameraFastMultiplier = 2.0f;
         EXPECT(bw::NeedsMissionTracker(onlyBoost));
+
+        auto onlyPathfinding = none;
+        onlyPathfinding.pathfinding.enabled = true;
+        EXPECT(bw::NeedsMissionTracker(onlyPathfinding));
     }
 }
 
@@ -3817,6 +3823,112 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                             checkTamperByte(*moveCostVa + bw::kMoveCostRetOffset);
                         }
                     }
+                }
+            }
+        }
+
+        // Verify Stage 3 Slice 3 Task 2 (REQ-5 / REQ-6): MoveScript PE32 binding decoder on
+        // BOTH RU and EN v1.1.2.178 (globalMapPtrAddr 0x880F88/0x880F98, objectLookupFn 0x688010,
+        // isObjectTypeFn 0x57E910, H6 0x1F40 / 0x5D9F7391, H1/H2 retry & UnitPath cursor, H3/H5/H7).
+        {
+            const auto h3Va = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kVehMoveTick.pattern);
+            const auto h4Va = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kVehMoveMovement.pattern);
+            const auto h5Va = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kVehMoveAdvance.pattern);
+            const auto h6Va = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kVehMoveWait.pattern);
+            const auto h7Va = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kVehMoveInitSeg.pattern);
+            const auto h1Va = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kCharMoveTick.pattern);
+            const auto h2Va = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kCharMoveTryNextSeg.pattern);
+
+            EXPECT(h3Va.has_value() && h4Va.has_value() && h5Va.has_value() &&
+                   h6Va.has_value() && h7Va.has_value() && h1Va.has_value() && h2Va.has_value());
+
+            if (h3Va && h4Va && h5Va && h6Va && h7Va && h1Va && h2Va) {
+                const auto msBindings = bw::ResolveMoveScriptBindings(
+                    textSec->bytes.data(),
+                    textSec->bytes.size(),
+                    static_cast<uintptr_t>(textBaseVa),
+                    static_cast<uintptr_t>(*h3Va),
+                    static_cast<uintptr_t>(*h4Va),
+                    static_cast<uintptr_t>(*h5Va),
+                    static_cast<uintptr_t>(*h6Va),
+                    static_cast<uintptr_t>(*h7Va),
+                    static_cast<uintptr_t>(*h1Va),
+                    static_cast<uintptr_t>(*h2Va)
+                );
+                EXPECT(msBindings.has_value());
+                if (msBindings) {
+                    const uint32_t expectedMapSlot = expectSimonSchusterLogo ? 0x00880F98u : 0x00880F88u;
+                    EXPECT(msBindings->globalMapPtrAddr == expectedMapSlot);
+                    EXPECT(msBindings->globalMapPtrAddr >= dataBaseVa);
+                    EXPECT(msBindings->objectLookupAddr == 0x00688010u);
+                    EXPECT(msBindings->isObjectTypeAddr == 0x0057E910u);
+                    EXPECT(msBindings->vehMoveTickAddr == *h3Va);
+                    EXPECT(msBindings->vehMoveMovementAddr == *h4Va);
+                    EXPECT(msBindings->vehMoveAdvanceAddr == *h5Va);
+                    EXPECT(msBindings->vehMoveWaitAddr == *h6Va);
+                    EXPECT(msBindings->vehMoveInitSegAddr == *h7Va);
+                    EXPECT(msBindings->charMoveTickAddr == *h1Va);
+                    EXPECT(msBindings->charMoveTryNextSegAddr == *h2Va);
+
+                    // Negative tampered-buffer checks on a copy of .text.
+                    std::vector<uint8_t> tamperedText = textSec->bytes;
+                    auto runDecode = [&]() {
+                        return bw::ResolveMoveScriptBindings(
+                            tamperedText.data(),
+                            tamperedText.size(),
+                            static_cast<uintptr_t>(textBaseVa),
+                            static_cast<uintptr_t>(*h3Va),
+                            static_cast<uintptr_t>(*h4Va),
+                            static_cast<uintptr_t>(*h5Va),
+                            static_cast<uintptr_t>(*h6Va),
+                            static_cast<uintptr_t>(*h7Va),
+                            static_cast<uintptr_t>(*h1Va),
+                            static_cast<uintptr_t>(*h2Va)
+                        );
+                    };
+
+                    // Baseline copy succeeds.
+                    EXPECT(runDecode().has_value());
+
+                    // Cross-check mismatches must fail.
+                    EXPECT(!bw::ResolveMoveScriptBindings(
+                        tamperedText.data(), tamperedText.size(), static_cast<uintptr_t>(textBaseVa),
+                        static_cast<uintptr_t>(*h3Va), static_cast<uintptr_t>(*h4Va),
+                        static_cast<uintptr_t>(*h5Va), static_cast<uintptr_t>(*h6Va + 1u),
+                        static_cast<uintptr_t>(*h7Va), static_cast<uintptr_t>(*h1Va),
+                        static_cast<uintptr_t>(*h2Va)).has_value());
+                    EXPECT(!bw::ResolveMoveScriptBindings(
+                        tamperedText.data(), tamperedText.size(), static_cast<uintptr_t>(textBaseVa),
+                        static_cast<uintptr_t>(*h3Va), static_cast<uintptr_t>(*h4Va),
+                        static_cast<uintptr_t>(*h5Va), static_cast<uintptr_t>(*h6Va),
+                        static_cast<uintptr_t>(*h7Va), static_cast<uintptr_t>(*h1Va),
+                        static_cast<uintptr_t>(*h2Va + 1u)).has_value());
+
+                    auto checkMsTamperByte = [&](uintptr_t targetVa) {
+                        const size_t idx = static_cast<size_t>(targetVa - textBaseVa);
+                        EXPECT(idx < tamperedText.size());
+                        if (idx >= tamperedText.size()) {
+                            return;
+                        }
+                        const uint8_t saved = tamperedText[idx];
+                        tamperedText[idx] = static_cast<uint8_t>(saved ^ 0xFFu);
+                        EXPECT(!runDecode().has_value());
+                        tamperedText[idx] = saved;
+                    };
+
+                    checkMsTamperByte(*h4Va + bw::kVehMoveMovementDynMaskTestOffset + 4u);
+                    checkMsTamperByte(*h4Va + bw::kVehMoveMovementMapLoad2Offset + 2u);
+                    checkMsTamperByte(*h4Va + bw::kVehMoveMovementObjLookupCallOffset + 1u);
+                    checkMsTamperByte(*h4Va + bw::kVehMoveMovementIsTypeCall2Offset + 1u);
+                    checkMsTamperByte(msBindings->objectLookupAddr + bw::kObjectLookupRet1Offset);
+                    checkMsTamperByte(msBindings->isObjectTypeAddr + bw::kIsObjectTypeRet1Offset);
+                    checkMsTamperByte(*h6Va + bw::kVehMoveWaitTimeoutCmpOffset + 2u);
+                    checkMsTamperByte(*h6Va + bw::kVehMoveWaitDiv700AOffset + 1u);
+                    checkMsTamperByte(*h3Va + bw::kVehMoveTickWaitCallOffset + 1u);
+                    checkMsTamperByte(*h5Va + bw::kVehMoveAdvanceBackwardCmpOffset + 2u);
+                    checkMsTamperByte(*h7Va + bw::kVehMoveInitSegSegStoreOffset + 2u);
+                    checkMsTamperByte(*h1Va + bw::kCharMoveTickRetryTimerLoadOffset + 2u);
+                    checkMsTamperByte(*h2Va + bw::kCharMoveTryNextRetryStoreOffset + 2u);
                 }
             }
         }
@@ -6532,6 +6644,848 @@ void TestMoveScriptCoopCore() {
     }
 }
 
+void TestPathfindingMoveScriptHooks() {
+    auto readU8 = [](const void* p, size_t off) -> uint8_t {
+        uint8_t v = 0;
+        std::memcpy(&v, static_cast<const uint8_t*>(p) + off, sizeof(v));
+        return v;
+    };
+    auto writeU8 = [](void* p, size_t off, uint8_t v) {
+        std::memcpy(static_cast<uint8_t*>(p) + off, &v, sizeof(v));
+    };
+    auto readI32 = [](const void* p, size_t off) -> int32_t {
+        int32_t v = 0;
+        std::memcpy(&v, static_cast<const uint8_t*>(p) + off, sizeof(v));
+        return v;
+    };
+    auto writeI32 = [](void* p, size_t off, int32_t v) {
+        std::memcpy(static_cast<uint8_t*>(p) + off, &v, sizeof(v));
+    };
+    auto readU32 = [](const void* p, size_t off) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, static_cast<const uint8_t*>(p) + off, sizeof(v));
+        return v;
+    };
+    auto writeU32 = [](void* p, size_t off, uint32_t v) {
+        std::memcpy(static_cast<uint8_t*>(p) + off, &v, sizeof(v));
+    };
+    auto writeF32 = [](void* p, size_t off, float v) {
+        std::memcpy(static_cast<uint8_t*>(p) + off, &v, sizeof(v));
+    };
+    auto writePtr = [](void* p, size_t off, void* v) {
+        std::memcpy(static_cast<uint8_t*>(p) + off, &v, sizeof(v));
+    };
+
+    // Fake retail structures mirroring exact verified offsets.
+    struct FakeSegment {
+        alignas(8) uint8_t raw[0x2C]{};
+        void SetEnd(float x, float y) {
+            std::memcpy(raw + bw::kSegmentEndXOffset, &x, sizeof(x));
+            std::memcpy(raw + bw::kSegmentEndYOffset, &y, sizeof(y));
+        }
+    };
+
+    struct FakeUnitPath {
+        alignas(8) uint8_t raw[0x18]{};
+        void SetSegments(FakeSegment* begin, FakeSegment* cur, FakeSegment* end) {
+            std::memcpy(raw + bw::kUnitPathBeginOffset, &begin, sizeof(begin));
+            std::memcpy(raw + bw::kUnitPathEndOffset, &end, sizeof(end));
+            std::memcpy(raw + bw::kUnitPathCurrentOffset, &cur, sizeof(cur));
+        }
+    };
+
+    struct FakeUnit {
+        alignas(8) uint8_t raw[0x360]{};
+        bool movingFlag = true;
+        int32_t objectType = 0; // 0 = infantry, 4 = vehicle, 9 = static prop
+
+        static uint8_t __fastcall IsMovingVfunc(void* self, void* /*edx*/) {
+            return static_cast<FakeUnit*>(self)->movingFlag ? 1u : 0u;
+        }
+
+        static const uintptr_t* Vtable() {
+            static uintptr_t vt[0x100]{};
+            static bool inited = false;
+            if (!inited) {
+                vt[bw::kUnitVtableIsMovingOffset / sizeof(uintptr_t)] =
+                    reinterpret_cast<uintptr_t>(&IsMovingVfunc);
+                inited = true;
+            }
+            return vt;
+        }
+
+        void Init(uint32_t id, float x, float y, FakeUnitPath* path, int32_t type = 4, bool moving = true) {
+            std::memset(raw, 0, sizeof(raw));
+            const uintptr_t* vt = Vtable();
+            std::memcpy(raw, &vt, sizeof(vt));
+            std::memcpy(raw + bw::kUnitObjectIdOffset, &id, sizeof(id));
+            std::memcpy(raw + bw::kUnitPosXOffset, &x, sizeof(x));
+            std::memcpy(raw + bw::kUnitPosYOffset, &y, sizeof(y));
+            std::memcpy(raw + bw::kUnitPathPtrOffset, &path, sizeof(path));
+            objectType = type;
+            movingFlag = moving;
+        }
+    };
+
+    struct FakeMapObject {
+        alignas(8) uint8_t raw[0x64]{};
+        void SetUnit(void* u) {
+            std::memcpy(raw + bw::kMapObjectUnitOffset, &u, sizeof(u));
+        }
+    };
+
+    struct FakeMap {
+        alignas(8) uint8_t raw[0x40]{};
+        int32_t width = 16;
+        int32_t height = 16;
+        std::vector<uint32_t> grid;
+        std::map<std::pair<int32_t, int32_t>, FakeMapObject*> objects;
+
+        void Init(int32_t w, int32_t h) {
+            width = w;
+            height = h;
+            grid.assign(static_cast<size_t>(w * h), 0u);
+            objects.clear();
+            std::memset(raw, 0, sizeof(raw));
+            std::memcpy(raw + bw::kMapWalkWidthOffset, &width, sizeof(width));
+            std::memcpy(raw + bw::kMapWalkHeightOffset, &height, sizeof(height));
+            uint32_t* gridPtr = grid.data();
+            std::memcpy(raw + bw::kMapWalkGridOffset, &gridPtr, sizeof(gridPtr));
+        }
+
+        void PlaceDynamic(int32_t x, int32_t y, FakeMapObject* obj, uint32_t flags = bw::kWalkGridDynamicMask) {
+            grid[static_cast<size_t>(y * width + x)] = flags;
+            objects[{x, y}] = obj;
+        }
+    };
+
+    struct FakeVehScript {
+        alignas(8) uint8_t raw[0xE0]{};
+        void BindUnit(FakeUnit* u) {
+            void* owner = u ? (u->raw + bw::kMoveScriptOwnerToUnitDelta) : nullptr;
+            std::memcpy(raw + bw::kMoveScriptOwnerOffset, &owner, sizeof(owner));
+        }
+    };
+
+    struct FakeCharScript {
+        alignas(8) uint8_t raw[0x100]{};
+        void BindUnit(FakeUnit* u) {
+            void* owner = u ? (u->raw + bw::kMoveScriptOwnerToUnitDelta) : nullptr;
+            std::memcpy(raw + bw::kMoveScriptOwnerOffset, &owner, sizeof(owner));
+        }
+    };
+
+    struct HookMockState {
+        void* globalMapPtr = nullptr;
+        int32_t origVehTickCalls = 0;
+        int32_t origVehWaitCalls = 0;
+        int32_t lastOrigVehWaitTimerObserved = -1;
+        uint32_t lastOrigVehWaitDtAccumObserved = 0;
+        int32_t origVehAdvanceCalls = 0;
+        int32_t origVehInitSegCalls = 0;
+        uint8_t nextBackwardOnSegTransition = 0;
+        FakeSegment* nextSegOnTransition = nullptr;
+
+        int32_t origCharTickCalls = 0;
+        int32_t origCharTryNextSegCalls = 0;
+        int32_t vanillaPathWipeCalls = 0;
+        uint8_t nextCharTryNextResult = 0;
+        int32_t retailRetryDelayMs = 380;
+        bw::PathfindingConfig activeInfantryCfg{};
+        bool activeInfantrySp = true;
+        bw::MoveScriptRuntimeHelpers activeInfantryHelpers{};
+        bw::InfantryYieldTracker* activeInfantryTracker = nullptr;
+    };
+    static HookMockState s_ms;
+    s_ms = HookMockState{};
+
+    struct MockFns {
+        static void* __fastcall ObjectLookup(void* mapPtr, void* /*edx*/, int32_t x, int32_t y) {
+            auto* map = static_cast<FakeMap*>(mapPtr);
+            auto it = map->objects.find({x, y});
+            return (it != map->objects.end()) ? static_cast<void*>(it->second) : nullptr;
+        }
+
+        static uint8_t __fastcall IsObjectType(void* unitPtr, void* /*edx*/, int32_t type) {
+            const auto* u = static_cast<const FakeUnit*>(unitPtr);
+            if (!u) return 0u;
+            if (type == 0) return (u->objectType == 0 || u->objectType == 13) ? 1u : 0u;
+            return (u->objectType == type) ? 1u : 0u;
+        }
+
+        static uint8_t __fastcall OrigVehWait(void* script, void* /*edx*/) {
+            ++s_ms.origVehWaitCalls;
+            int32_t wt = 0;
+            uint32_t dtAcc = 0;
+            std::memcpy(&wt, static_cast<const uint8_t*>(script) + bw::kVehMoveWaitTimerOffset, sizeof(wt));
+            std::memcpy(&dtAcc, static_cast<const uint8_t*>(script) + bw::kVehMoveDtAccumOffset, sizeof(dtAcc));
+            s_ms.lastOrigVehWaitTimerObserved = wt;
+            s_ms.lastOrigVehWaitDtAccumObserved = dtAcc;
+            const int32_t newTimer = wt + static_cast<int32_t>(dtAcc);
+            std::memcpy(static_cast<uint8_t*>(script) + bw::kVehMoveWaitTimerOffset, &newTimer, sizeof(newTimer));
+            if (newTimer > 8000) {
+                const uint8_t pending = 1u;
+                const int32_t zeroI = 0;
+                const uint32_t zeroU = 0u;
+                std::memcpy(static_cast<uint8_t*>(script) + bw::kVehMovePendingPathOffset, &pending, sizeof(pending));
+                std::memcpy(static_cast<uint8_t*>(script) + bw::kVehMoveWaitTimerOffset, &zeroI, sizeof(zeroI));
+                std::memcpy(static_cast<uint8_t*>(script) + bw::kVehMoveDtAccumOffset, &zeroU, sizeof(zeroU));
+                return 0u;
+            }
+            return 1u;
+        }
+
+        static void __fastcall OrigVehTick(void* script, void* /*edx*/, uint32_t dt) {
+            ++s_ms.origVehTickCalls;
+            uint32_t acc = 0;
+            std::memcpy(&acc, static_cast<const uint8_t*>(script) + bw::kVehMoveDtAccumOffset, sizeof(acc));
+            acc += dt;
+            if (acc >= bw::kVehMoveMinDtAccumMs) {
+                acc = 0u;
+            }
+            std::memcpy(static_cast<uint8_t*>(script) + bw::kVehMoveDtAccumOffset, &acc, sizeof(acc));
+        }
+
+        static uint8_t __fastcall OrigVehAdvance(void* script, void* /*edx*/, uint8_t* changed) {
+            ++s_ms.origVehAdvanceCalls;
+            if (changed) *changed = 1u;
+            void* unit = bw::ResolveMoveScriptUnit(script);
+            if (unit) {
+                std::memcpy(static_cast<uint8_t*>(unit) + bw::kUnitBackwardOffset, &s_ms.nextBackwardOnSegTransition, 1u);
+            }
+            std::memcpy(static_cast<uint8_t*>(script) + bw::kVehMoveCurrentSegOffset, &s_ms.nextSegOnTransition, sizeof(void*));
+            return 1u;
+        }
+
+        static uint8_t __fastcall OrigVehInitSeg(void* script, void* /*edx*/) {
+            ++s_ms.origVehInitSegCalls;
+            void* unit = bw::ResolveMoveScriptUnit(script);
+            if (unit) {
+                std::memcpy(static_cast<uint8_t*>(unit) + bw::kUnitBackwardOffset, &s_ms.nextBackwardOnSegTransition, 1u);
+            }
+            std::memcpy(static_cast<uint8_t*>(script) + bw::kVehMoveCurrentSegOffset, &s_ms.nextSegOnTransition, sizeof(void*));
+            return 1u;
+        }
+
+        static uint8_t __fastcall OrigCharTryNextSeg(void* script, void* /*edx*/) {
+            ++s_ms.origCharTryNextSegCalls;
+            if (s_ms.nextCharTryNextResult != 0u) {
+                return 1u;
+            }
+            std::memcpy(
+                static_cast<uint8_t*>(script) + bw::kCharMoveRetryTimerOffset,
+                &s_ms.retailRetryDelayMs,
+                sizeof(s_ms.retailRetryDelayMs)
+            );
+            return 0u;
+        }
+
+        // Models retail H1 calling HookedCharMoveTryNextSeg (H2) when retryTimer expires,
+        // and calling 0x6CA110 path wipe if H2 returns 0.
+        static void __fastcall OrigCharTick(void* script, void* /*edx*/, uint32_t dt) {
+            ++s_ms.origCharTickCalls;
+            int32_t finishTimer = 0;
+            int32_t retryTimer = 0;
+            float dtScale = 1.0f;
+            std::memcpy(&finishTimer, static_cast<const uint8_t*>(script) + bw::kCharMoveFinishTimerOffset, sizeof(finishTimer));
+            std::memcpy(&retryTimer, static_cast<const uint8_t*>(script) + bw::kCharMoveRetryTimerOffset, sizeof(retryTimer));
+            std::memcpy(&dtScale, static_cast<const uint8_t*>(script) + bw::kCharMoveDtScaleOffset, sizeof(dtScale));
+            const int32_t scaledDt = static_cast<int32_t>(static_cast<double>(dt) * static_cast<double>(dtScale));
+            if (finishTimer > 0) {
+                finishTimer -= scaledDt;
+                std::memcpy(static_cast<uint8_t*>(script) + bw::kCharMoveFinishTimerOffset, &finishTimer, sizeof(finishTimer));
+                return;
+            }
+            if (retryTimer > 0) {
+                retryTimer -= scaledDt;
+                std::memcpy(static_cast<uint8_t*>(script) + bw::kCharMoveRetryTimerOffset, &retryTimer, sizeof(retryTimer));
+                if (retryTimer <= 0) {
+                    const auto origTryFn = reinterpret_cast<bw::CharMoveTryNextSegFn>(&OrigCharTryNextSeg);
+                    const uint8_t ok = s_ms.activeInfantryTracker
+                        ? bw::ExecuteCharMoveTryNextSegHook(
+                              script,
+                              s_ms.activeInfantryCfg,
+                              s_ms.activeInfantrySp,
+                              origTryFn,
+                              s_ms.activeInfantryHelpers,
+                              *s_ms.activeInfantryTracker)
+                        : OrigCharTryNextSeg(script, nullptr);
+                    if (ok != 0u) {
+                        const int32_t zero = 0;
+                        std::memcpy(static_cast<uint8_t*>(script) + bw::kCharMoveRetryTimerOffset, &zero, sizeof(zero));
+                    } else {
+                        ++s_ms.vanillaPathWipeCalls;
+                    }
+                }
+            }
+        }
+    };
+
+    const auto origVehWaitFn = reinterpret_cast<bw::VehMoveWaitFn>(&MockFns::OrigVehWait);
+    const auto origVehTickFn = reinterpret_cast<bw::VehMoveTickFn>(&MockFns::OrigVehTick);
+    const auto origVehAdvanceFn = reinterpret_cast<bw::VehMoveAdvanceFn>(&MockFns::OrigVehAdvance);
+    const auto origVehInitSegFn = reinterpret_cast<bw::VehMoveInitSegFn>(&MockFns::OrigVehInitSeg);
+    const auto origCharTickFn = reinterpret_cast<bw::CharMoveTickFn>(&MockFns::OrigCharTick);
+    const auto origCharTryNextFn = reinterpret_cast<bw::CharMoveTryNextSegFn>(&MockFns::OrigCharTryNextSeg);
+
+    FakeMap map{};
+    map.Init(16, 16);
+    s_ms.globalMapPtr = map.raw;
+
+    bw::MoveScriptRuntimeHelpers rtHelpers{};
+    rtHelpers.globalMapPtrSlot = &s_ms.globalMapPtr;
+    rtHelpers.objectLookup = reinterpret_cast<bw::MapObjectLookupFn>(&MockFns::ObjectLookup);
+    rtHelpers.isObjectType = reinterpret_cast<bw::UnitIsObjectTypeFn>(&MockFns::IsObjectType);
+    EXPECT(rtHelpers.IsValid());
+
+    bw::PathfindingConfig pfCfg{};
+    pfCfg.enabled = true;
+    pfCfg.vehicleWaitTimeoutMs = 2000;
+    pfCfg.deadlockStagger = true;
+    pfCfg.antiOscillation = true;
+    pfCfg.infantryYieldRetries = 2;
+
+    // 1. InfantryYieldTracker::CanAttemptShortYield semantics & f1 multi-script + small dtScale test.
+    {
+        bw::InfantryYieldTracker tracker;
+        constexpr uintptr_t kScript0 = 0x61000000u;
+        constexpr uintptr_t kDeadScript = 0x6100FF00u;
+        constexpr uintptr_t kPath = 0x62000000u;
+        constexpr uintptr_t kSeg = 0x63000000u;
+
+        // Untracked / max==0 -> false.
+        EXPECT(!tracker.CanAttemptShortYield(0u, 2));
+        EXPECT(!tracker.CanAttemptShortYield(kScript0, 2));
+        EXPECT(!tracker.CanAttemptShortYield(kScript0, 0));
+
+        // max==1: after initial H2 block (yieldCount=1), CanAttemptShortYield is false (final probe falls through to retail H1!).
+        EXPECT(tracker.EvaluateBlockedSegment(kScript0, 1u, kPath, kSeg, true, 1, false).action ==
+               bw::InfantryYieldAction::ShortYield150ms);
+        EXPECT(!tracker.CanAttemptShortYield(kScript0, 1));
+        tracker.OnSegmentSuccess(kScript0);
+
+        // max==2: after initial H2 block (yieldCount=1) -> true; after expiry #1 (yieldCount=2) -> false (final probe!).
+        EXPECT(tracker.EvaluateBlockedSegment(kScript0, 1u, kPath, kSeg, true, 2, false).action ==
+               bw::InfantryYieldAction::ShortYield150ms);
+        EXPECT(tracker.CanAttemptShortYield(kScript0, 2));
+        EXPECT(tracker.EvaluateBlockedSegment(kScript0, 1u, kPath, kSeg, true, 2, true).action ==
+               bw::InfantryYieldAction::ShortYield150ms);
+        EXPECT(!tracker.CanAttemptShortYield(kScript0, 2));
+
+        // Followup f1: 25 infantry scripts ticking 20ms/frame with small dtScale on blocked script0
+        // MUST NOT accelerate clock eviction of active entries; dead script IS evicted after > 15s sim time.
+        tracker.Clear();
+        EXPECT(tracker.EvaluateBlockedSegment(kScript0, 10u, kPath, kSeg, true, 2, false).action ==
+               bw::InfantryYieldAction::ShortYield150ms);
+        EXPECT(tracker.EvaluateBlockedSegment(kDeadScript, 99u, kPath, kSeg, true, 2, false).action ==
+               bw::InfantryYieldAction::ShortYield150ms);
+        EXPECT(tracker.TrackedCount() == 2u);
+
+        // 150 frames x 25 scripts x 20ms: undeduplicated would be 75,000ms (evicting kScript0!),
+        // deduplicated must stay ~2980ms..3000ms and preserve kScript0's active record!
+        for (int frame = 0; frame < 150; ++frame) {
+            for (int i = 0; i < 25; ++i) {
+                const uintptr_t sKey = kScript0 + static_cast<uintptr_t>(i) * 0x100u;
+                tracker.OnTick(sKey, 20);
+            }
+        }
+        EXPECT(tracker.VirtualClockMs() >= 2960u && tracker.VirtualClockMs() <= 3000u);
+        EXPECT(tracker.TrackedCount() == 2u);
+        EXPECT(tracker.CanAttemptShortYield(kScript0, 2));
+
+        // Continue 650 more frames (+13,000ms -> total ~16,000ms > 15,000ms):
+        // kDeadScript (stopped ticking) is evicted, while kScript0 (actively ticking) survives!
+        for (int frame = 0; frame < 650; ++frame) {
+            for (int i = 0; i < 25; ++i) {
+                const uintptr_t sKey = kScript0 + static_cast<uintptr_t>(i) * 0x100u;
+                tracker.OnTick(sKey, 20);
+            }
+        }
+        EXPECT(tracker.VirtualClockMs() >= 15900u && tracker.VirtualClockMs() <= 16050u);
+        EXPECT(tracker.TrackedCount() == 1u);
+        EXPECT(tracker.CanAttemptShortYield(kScript0, 2));
+        EXPECT(!tracker.CanAttemptShortYield(kDeadScript, 2));
+    }
+
+    // 2. Vehicle H6 Wait hook harness: asymmetric deadlock breaking via H4 blocker lookup,
+    //    staggered ProbeNow/SkipProbe, stock waitTimer=8000 delegation, and MP bypass.
+    {
+        bw::VehicleCoopTracker vehTracker(pfCfg);
+
+        FakeSegment segA[2]{};
+        segA[0].SetEnd(5.5f, 5.5f);
+        FakeUnitPath pathA{};
+        pathA.SetSegments(&segA[0], &segA[0], &segA[1]);
+
+        FakeUnit unitA{};
+        unitA.Init(10u, 4.0f, 5.0f, &pathA, 4, true);
+        FakeVehScript scriptA{};
+        scriptA.BindUnit(&unitA);
+        writePtr(scriptA.raw, bw::kVehMoveCurrentSegOffset, &segA[0]);
+
+        FakeUnit blockerB{};
+        blockerB.Init(20u, 5.5f, 5.5f, nullptr, 4, true);
+        FakeMapObject mapObjB{};
+        mapObjB.SetUnit(&blockerB);
+        map.Init(16, 16);
+        map.PlaceDynamic(5, 5, &mapObjB);
+
+        // Verify ProbeSegmentBlockerUnitId resolves blockerB's id (20).
+        EXPECT(bw::ProbeSegmentBlockerUnitId(&unitA, &segA[0], rtHelpers) == 20u);
+
+        // Drive Vehicle A (id=10 < blocker id=20 -> low priority: 1400ms timeout, 250ms poll).
+        writeI32(scriptA.raw, bw::kVehMoveWaitTimerOffset, 1);
+        int32_t probeCount = 0;
+        int32_t skipCount = 0;
+        bool timedOut = false;
+        s_ms.origVehWaitCalls = 0;
+
+        for (int step = 0; step < 100 && !timedOut; ++step) {
+            writeU32(scriptA.raw, bw::kVehMoveDtAccumOffset, 20u);
+            const uint8_t ret = bw::ExecuteVehMoveWaitHook(
+                scriptA.raw, pfCfg, true, origVehWaitFn, rtHelpers, vehTracker);
+            if (s_ms.origVehWaitCalls > 0) {
+                timedOut = true;
+                EXPECT(ret == 0u);
+                EXPECT(s_ms.lastOrigVehWaitTimerObserved == 8000);
+                EXPECT(s_ms.lastOrigVehWaitDtAccumObserved == 20u);
+                EXPECT(readU8(scriptA.raw, bw::kVehMovePendingPathOffset) == 1u);
+                EXPECT(readI32(scriptA.raw, bw::kVehMoveWaitTimerOffset) == 0);
+                EXPECT(readU32(scriptA.raw, bw::kVehMoveDtAccumOffset) == 0u);
+            } else if (ret == 1u) {
+                ++probeCount;
+                EXPECT(readU32(scriptA.raw, bw::kVehMoveDtAccumOffset) == 20u);
+            } else {
+                ++skipCount;
+                EXPECT(readU32(scriptA.raw, bw::kVehMoveDtAccumOffset) == 0u);
+            }
+        }
+        EXPECT(timedOut);
+        EXPECT(probeCount == 5); // 250ms staggered probes before 1400ms timeout
+        EXPECT(skipCount > 50);
+
+        // Edge case: TriggerTimeout when dtAccum == 0 must set waitTimer = 8001 so newTimer > 8000!
+        s_ms.origVehWaitCalls = 0;
+        writeU8(scriptA.raw, bw::kVehMovePendingPathOffset, 0u);
+        writeI32(scriptA.raw, bw::kVehMoveWaitTimerOffset, 1401);
+        writeU32(scriptA.raw, bw::kVehMoveDtAccumOffset, 0u);
+        EXPECT(bw::ExecuteVehMoveWaitHook(
+            scriptA.raw, pfCfg, true, origVehWaitFn, rtHelpers, vehTracker) == 0u);
+        EXPECT(s_ms.origVehWaitCalls == 1);
+        EXPECT(s_ms.lastOrigVehWaitTimerObserved == 8001);
+        EXPECT(readU8(scriptA.raw, bw::kVehMovePendingPathOffset) == 1u);
+
+        // MP 100% bypass: does not touch tracker or alter waitTimer to 8000.
+        vehTracker.Clear();
+        s_ms.origVehWaitCalls = 0;
+        writeI32(scriptA.raw, bw::kVehMoveWaitTimerOffset, 1500);
+        writeU32(scriptA.raw, bw::kVehMoveDtAccumOffset, 20u);
+        EXPECT(bw::ExecuteVehMoveWaitHook(
+            scriptA.raw, pfCfg, false, origVehWaitFn, rtHelpers, vehTracker) == 1u);
+        EXPECT(s_ms.origVehWaitCalls == 1);
+        EXPECT(s_ms.lastOrigVehWaitTimerObserved == 1500);
+        EXPECT(vehTracker.TrackedCount() == 0u);
+    }
+
+    // 3. Vehicle H3 + H5 + H7 anti-oscillation harness:
+    //    - H5/H7 record backward flips cleanly without calling origWait.
+    //    - H3 triggers stock recovery via origWait(waitTimer=8000) ONLY when vfunc_304() != 0.
+    //    - When vfunc_304() == 0, H3 safely falls through to origTick (never unbalanced vfunc_3A8!).
+    //    - MP bypass calls origTick/origAdvance/origInitSeg directly with zero tracker writes.
+    {
+        bw::VehicleCoopTracker vehTracker(pfCfg);
+
+        FakeSegment segs[2]{};
+        segs[0].SetEnd(10.0f, 10.0f);
+        FakeUnitPath path{};
+        path.SetSegments(&segs[0], &segs[0], &segs[1]);
+
+        FakeUnit unit{};
+        unit.Init(33u, 8.0f, 8.0f, &path, 4, false); // Start with vfunc_304() == false!
+        FakeVehScript script{};
+        script.BindUnit(&unit);
+        writeI32(script.raw, bw::kVehMoveStopStateOffset, 0);
+        writeI32(script.raw, bw::kVehMoveWaitTimerOffset, 0);
+        writeU8(script.raw, bw::kVehMovePendingPathOffset, 0u);
+        writeU8(script.raw, bw::kVehMoveFinishedOffset, 0u);
+
+        s_ms.origVehTickCalls = 0;
+        s_ms.origVehWaitCalls = 0;
+        s_ms.origVehAdvanceCalls = 0;
+        s_ms.origVehInitSegCalls = 0;
+
+        // First tick registers anchor.
+        bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+
+        // 3 rapid gear flips via H7 + H5 + H5 while vfunc_304() == false -> must NOT call origWait!
+        uint8_t changed = 0u;
+        s_ms.nextBackwardOnSegTransition = 1u;
+        s_ms.nextSegOnTransition = &segs[0];
+        EXPECT(bw::ExecuteVehMoveInitSegHook(script.raw, pfCfg, true, origVehInitSegFn, vehTracker) == 1u);
+        bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+
+        s_ms.nextBackwardOnSegTransition = 0u;
+        EXPECT(bw::ExecuteVehMoveAdvanceHook(script.raw, &changed, pfCfg, true, origVehAdvanceFn, vehTracker) == 1u);
+        bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+
+        s_ms.nextBackwardOnSegTransition = 1u;
+        EXPECT(bw::ExecuteVehMoveAdvanceHook(script.raw, &changed, pfCfg, true, origVehAdvanceFn, vehTracker) == 1u);
+        bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+
+        EXPECT(s_ms.origVehInitSegCalls == 1);
+        EXPECT(s_ms.origVehAdvanceCalls == 2);
+        EXPECT(s_ms.origVehWaitCalls == 0); // Refused unsafe recovery while vfunc_304() == 0!
+        EXPECT(s_ms.origVehTickCalls == 4);
+
+        // Once vfunc_304() returns true, the latched gear-flip recovery MUST fire on the next
+        // eligible tick (not dropped or wasted on cooldown while vfunc_304() was false!).
+        unit.movingFlag = true;
+        writeU32(script.raw, bw::kVehMoveDtAccumOffset, 0u);
+        bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+        EXPECT(s_ms.origVehWaitCalls == 1);
+        EXPECT(s_ms.lastOrigVehWaitTimerObserved == 8000);
+        EXPECT(readU8(script.raw, bw::kVehMovePendingPathOffset) == 1u);
+
+        // 3b. Retail H5 gear-shift braking sequence (stopState = 2, movingFlag = false across
+        //     braking ticks before 0x739900 restores stopState = 0 & movingFlag = true, including
+        //     same-tick H5 transition after 0x739900 clears stopState) MUST preserve recentGearFlips
+        //     and trigger recovery once stopState returns to 0 with vfunc_304() == true!
+        vehTracker.Clear();
+        unit.movingFlag = true;
+        writeU8(unit.raw, bw::kUnitBackwardOffset, 0u);
+        writeI32(script.raw, bw::kVehMoveStopStateOffset, 0);
+        writeI32(script.raw, bw::kVehMoveWaitTimerOffset, 0);
+        writeU8(script.raw, bw::kVehMovePendingPathOffset, 0u);
+        writeU8(script.raw, bw::kVehMoveFinishedOffset, 0u);
+        writeU32(script.raw, bw::kVehMoveDtAccumOffset, 0u);
+        s_ms.origVehTickCalls = 0;
+        s_ms.origVehWaitCalls = 0;
+
+        // Tick 0: register anchor while moving forward (stopState=0, movingFlag=true).
+        bw::ExecuteVehMoveTickHook(script.raw, 40u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+
+        // Flip 1 (0 -> 1): retail H5 sets stopState=2 and vfunc_3A8(0) (movingFlag=false).
+        s_ms.nextBackwardOnSegTransition = 1u;
+        s_ms.nextSegOnTransition = &segs[0];
+        EXPECT(bw::ExecuteVehMoveAdvanceHook(script.raw, &changed, pfCfg, true, origVehAdvanceFn, vehTracker) == 1u);
+        writeI32(script.raw, bw::kVehMoveStopStateOffset, 2);
+        unit.movingFlag = false;
+
+        // 3 braking ticks at stopState=2 (MUST pause window, NOT wipe recentGearFlips!).
+        for (int b = 0; b < 3; ++b) {
+            bw::ExecuteVehMoveTickHook(script.raw, 40u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+        }
+        EXPECT(s_ms.origVehWaitCalls == 0);
+
+        // Same-tick braking completion + H5 flip 2 (1 -> 0): H3 entered with stopState=2 (state.isWaiting=true),
+        // then 0x739900 cleared stopState=0 & restored movingFlag=true, then H4->H5 flipped 1 -> 0 and set stopState=2.
+        s_ms.nextBackwardOnSegTransition = 0u;
+        EXPECT(bw::ExecuteVehMoveAdvanceHook(script.raw, &changed, pfCfg, true, origVehAdvanceFn, vehTracker) == 1u);
+        writeI32(script.raw, bw::kVehMoveStopStateOffset, 2);
+        unit.movingFlag = false;
+
+        for (int b = 0; b < 3; ++b) {
+            bw::ExecuteVehMoveTickHook(script.raw, 40u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+        }
+        EXPECT(s_ms.origVehWaitCalls == 0);
+
+        // Flip 3 (0 -> 1): H5 sets stopState=2, movingFlag=false.
+        s_ms.nextBackwardOnSegTransition = 1u;
+        EXPECT(bw::ExecuteVehMoveAdvanceHook(script.raw, &changed, pfCfg, true, origVehAdvanceFn, vehTracker) == 1u);
+        writeI32(script.raw, bw::kVehMoveStopStateOffset, 2);
+        unit.movingFlag = false;
+
+        // While braking (stopState=2, movingFlag=false), recovery MUST NOT fire yet!
+        for (int b = 0; b < 3; ++b) {
+            bw::ExecuteVehMoveTickHook(script.raw, 40u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+        }
+        EXPECT(s_ms.origVehWaitCalls == 0);
+
+        // Braking completes (stopState=0, movingFlag=true): next H3 tick fires stock recovery immediately!
+        writeI32(script.raw, bw::kVehMoveStopStateOffset, 0);
+        unit.movingFlag = true;
+        writeU32(script.raw, bw::kVehMoveDtAccumOffset, 0u);
+        bw::ExecuteVehMoveTickHook(script.raw, 40u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+        EXPECT(s_ms.origVehWaitCalls == 1);
+        EXPECT(s_ms.lastOrigVehWaitTimerObserved == 8000);
+        EXPECT(readU8(script.raw, bw::kVehMovePendingPathOffset) == 1u);
+
+        // 3c. Obstacle wait (stopState=3, waitTimer>0) pauses progress window without wiping it.
+        vehTracker.Clear();
+        unit.movingFlag = true;
+        writeI32(script.raw, bw::kVehMoveStopStateOffset, 0);
+        writeI32(script.raw, bw::kVehMoveWaitTimerOffset, 0);
+        writeU8(script.raw, bw::kVehMovePendingPathOffset, 0u);
+        writeU32(script.raw, bw::kVehMoveDtAccumOffset, 0u);
+        s_ms.origVehWaitCalls = 0;
+
+        bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker); // register
+        for (int i = 0; i < 25; ++i) { // accumulate 2500ms of zero progress
+            bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+        }
+        EXPECT(s_ms.origVehWaitCalls == 0);
+        // Enter obstacle wait (stopState=3, waitTimer=1) for 10 ticks: window pauses (does NOT trigger or wipe).
+        writeI32(script.raw, bw::kVehMoveStopStateOffset, 3);
+        writeI32(script.raw, bw::kVehMoveWaitTimerOffset, 1);
+        for (int i = 0; i < 10; ++i) {
+            bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+        }
+        EXPECT(s_ms.origVehWaitCalls == 0);
+        // Exit obstacle wait: only 500ms more (5 ticks) needed to reach 3000ms (proving window was paused, not wiped!).
+        writeI32(script.raw, bw::kVehMoveStopStateOffset, 0);
+        writeI32(script.raw, bw::kVehMoveWaitTimerOffset, 0);
+        for (int i = 0; i < 5; ++i) {
+            bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+        }
+        EXPECT(s_ms.origVehWaitCalls == 1);
+
+        // 3d. High-FPS sub-20ms ticks (100 FPS dt=10ms & ~144 FPS dt=7ms):
+        //     Must NOT drop recovery when exact 3000ms/backoff expiry lands on combinedDtAccum < 20!
+        auto runSub20MsWedge = [&](uint32_t dtMs, int32_t totalMs, int32_t expectedTriggers) {
+            vehTracker.Clear();
+            unit.movingFlag = true;
+            writeI32(script.raw, bw::kVehMoveStopStateOffset, 0);
+            writeI32(script.raw, bw::kVehMoveWaitTimerOffset, 0);
+            writeU8(script.raw, bw::kVehMovePendingPathOffset, 0u);
+            writeU32(script.raw, bw::kVehMoveDtAccumOffset, 0u);
+            s_ms.origVehWaitCalls = 0;
+
+            const int32_t frames = totalMs / static_cast<int32_t>(dtMs);
+            for (int32_t f = 0; f < frames; ++f) {
+                // Simulate completed re-route clearing pendingPath after each recovery trigger.
+                if (readU8(script.raw, bw::kVehMovePendingPathOffset) != 0u) {
+                    writeU8(script.raw, bw::kVehMovePendingPathOffset, 0u);
+                }
+                bw::ExecuteVehMoveTickHook(script.raw, dtMs, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+            }
+            EXPECT(s_ms.origVehWaitCalls == expectedTriggers);
+        };
+        // At 100 FPS (dt=10ms), over 20000ms wedged: triggers at ~3010, ~6010, ~11010, ~19010 -> 4 triggers!
+        runSub20MsWedge(10u, 20000, 4);
+        // At ~144 FPS (dt=7ms), over 12000ms wedged: triggers at ~3010, ~6020, ~11030 -> 3 triggers!
+        runSub20MsWedge(7u, 12000, 3);
+
+        // Now verify standard 100ms wedged ticks (register + 29 non-trigger + 30th trigger).
+        unit.movingFlag = true;
+        vehTracker.Clear();
+        writeI32(script.raw, bw::kVehMoveStopStateOffset, 0);
+        writeI32(script.raw, bw::kVehMoveWaitTimerOffset, 0);
+        writeU8(script.raw, bw::kVehMovePendingPathOffset, 0u);
+        s_ms.origVehTickCalls = 0;
+        s_ms.origVehWaitCalls = 0;
+
+        // Initial tick registers anchor at (8, 8).
+        bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+        for (int i = 0; i < 30; ++i) {
+            writeU32(script.raw, bw::kVehMoveDtAccumOffset, 0u);
+            bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, true, origVehTickFn, origVehWaitFn, vehTracker);
+        }
+        EXPECT(s_ms.origVehWaitCalls == 1);
+        EXPECT(s_ms.lastOrigVehWaitTimerObserved == 8000);
+        EXPECT(s_ms.lastOrigVehWaitDtAccumObserved == 100u);
+        EXPECT(readU8(script.raw, bw::kVehMovePendingPathOffset) == 1u);
+        EXPECT(s_ms.origVehTickCalls == 30); // 1 register + 29 non-trigger ticks; 30th tick invoked origWait instead!
+
+        // MP bypass on H3/H5/H7: zero tracker state written.
+        vehTracker.Clear();
+        s_ms.origVehWaitCalls = 0;
+        bw::ExecuteVehMoveTickHook(script.raw, 100u, pfCfg, false, origVehTickFn, origVehWaitFn, vehTracker);
+        bw::ExecuteVehMoveInitSegHook(script.raw, pfCfg, false, origVehInitSegFn, vehTracker);
+        bw::ExecuteVehMoveAdvanceHook(script.raw, &changed, pfCfg, false, origVehAdvanceFn, vehTracker);
+        EXPECT(vehTracker.TrackedCount() == 0u);
+        EXPECT(s_ms.origVehWaitCalls == 0);
+    }
+
+    // 4. Infantry H1 + H2 hook harness:
+    //    - Moving-unit blocker gets exact InfantryYieldRetries (2) short 150ms yields, then single-probe
+    //      vanilla re-route with zero double TryNextSeg calls.
+    //    - Small dtScale with multiple infantry scripts (f1 end-to-end through H1).
+    //    - Clearing on expiry #1 and clearing on expiry #2 both succeed cleanly with zero wipes.
+    //    - Blocker turning static mid-yield immediately falls back to vanilla re-route.
+    //    - Initial static blocker bypasses short yield completely.
+    //    - MP 100% bypass: zero tracker writes, zero extra TryNextSeg calls!
+    {
+        bw::InfantryYieldTracker infTracker;
+        s_ms.activeInfantryCfg = pfCfg;
+        s_ms.activeInfantrySp = true;
+        s_ms.activeInfantryHelpers = rtHelpers;
+        s_ms.activeInfantryTracker = &infTracker;
+
+        FakeSegment infSegs[2]{};
+        infSegs[0].SetEnd(7.5f, 9.5f);
+        FakeUnitPath infPath{};
+        infPath.SetSegments(&infSegs[0], &infSegs[0], &infSegs[1]);
+
+        FakeUnit soldier{};
+        soldier.Init(501u, 6.5f, 9.5f, &infPath, 0, true);
+        FakeCharScript charScript{};
+        charScript.BindUnit(&soldier);
+        writeF32(charScript.raw, bw::kCharMoveDtScaleOffset, 0.25f); // small dtScale!
+        writeI32(charScript.raw, bw::kCharMoveFinishTimerOffset, 0);
+        writeI32(charScript.raw, bw::kCharMoveRetryTimerOffset, 0);
+
+        FakeUnit allyMoving{};
+        allyMoving.Init(502u, 7.5f, 9.5f, nullptr, 0, true);
+        FakeMapObject allyObj{};
+        allyObj.SetUnit(&allyMoving);
+        map.Init(16, 16);
+        map.PlaceDynamic(7, 9, &allyObj);
+
+        EXPECT(bw::IsTargetCellBlockedByMovingUnit(&soldier, &infPath, rtHelpers));
+
+        // 4a. Exhausting 2 short yields under small dtScale (0.25) with 10 other infantry scripts ticking.
+        s_ms.nextCharTryNextResult = 0u;
+        s_ms.retailRetryDelayMs = 380;
+        s_ms.origCharTryNextSegCalls = 0;
+        s_ms.vanillaPathWipeCalls = 0;
+
+        // Initial H2 collision -> overwrites 380ms with 150ms (yield #1).
+        EXPECT(bw::ExecuteCharMoveTryNextSegHook(
+            charScript.raw, pfCfg, true, origCharTryNextFn, rtHelpers, infTracker) == 0u);
+        EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 150);
+        EXPECT(s_ms.origCharTryNextSegCalls == 1);
+        EXPECT(infTracker.TrackedCount() == 1u);
+
+        // Tick 29 frames of dt=20ms (scaledDt = 5ms -> 145ms elapsed, retryTimer = 5ms) with 10 sibling scripts.
+        FakeCharScript siblings[10]{};
+        for (int s = 0; s < 10; ++s) {
+            writeF32(siblings[s].raw, bw::kCharMoveDtScaleOffset, 1.0f);
+        }
+        for (int f = 0; f < 29; ++f) {
+            bw::ExecuteCharMoveTickHook(
+                charScript.raw, 20u, pfCfg, true, origCharTickFn, origCharTryNextFn, rtHelpers, infTracker);
+            for (int s = 0; s < 10; ++s) {
+                bw::ExecuteCharMoveTickHook(
+                    siblings[s].raw, 20u, pfCfg, true, origCharTickFn, origCharTryNextFn, rtHelpers, infTracker);
+            }
+        }
+        EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 5);
+        EXPECT(s_ms.origCharTryNextSegCalls == 1);
+        EXPECT(s_ms.vanillaPathWipeCalls == 0);
+
+        // Frame 30 (Expiry #1): managed probe sees still-moving blocker -> grants yield #2 (150ms), zero wipes!
+        bw::ExecuteCharMoveTickHook(
+            charScript.raw, 20u, pfCfg, true, origCharTickFn, origCharTryNextFn, rtHelpers, infTracker);
+        EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 150);
+        EXPECT(s_ms.origCharTryNextSegCalls == 2);
+        EXPECT(s_ms.vanillaPathWipeCalls == 0);
+        EXPECT(infTracker.TrackedCount() == 1u);
+
+        // Tick 29 more frames (retryTimer -> 5ms).
+        for (int f = 0; f < 29; ++f) {
+            bw::ExecuteCharMoveTickHook(
+                charScript.raw, 20u, pfCfg, true, origCharTickFn, origCharTryNextFn, rtHelpers, infTracker);
+        }
+        EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 5);
+        EXPECT(s_ms.origCharTryNextSegCalls == 2);
+
+        // Frame 60 (Expiry #2, final allowed probe): falls through to retail H1 -> single TryNextSeg probe ->
+        // still blocked -> erases state and triggers vanilla 6CA110 path wipe with ZERO double TryNextSeg calls!
+        bw::ExecuteCharMoveTickHook(
+            charScript.raw, 20u, pfCfg, true, origCharTickFn, origCharTryNextFn, rtHelpers, infTracker);
+        EXPECT(s_ms.origCharTryNextSegCalls == 3); // Exactly 1 probe on expiry #2 (no double call!)
+        EXPECT(s_ms.vanillaPathWipeCalls == 1);
+        EXPECT(infTracker.TrackedCount() == 0u);
+
+        // 4b. Clearing on Expiry #1 -> sets retryTimer=0, OnSegmentSuccess, zero wipes!
+        s_ms.origCharTryNextSegCalls = 0;
+        s_ms.vanillaPathWipeCalls = 0;
+        s_ms.nextCharTryNextResult = 0u;
+        writeF32(charScript.raw, bw::kCharMoveDtScaleOffset, 1.0f);
+        EXPECT(bw::ExecuteCharMoveTryNextSegHook(
+            charScript.raw, pfCfg, true, origCharTryNextFn, rtHelpers, infTracker) == 0u);
+        EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 150);
+        s_ms.nextCharTryNextResult = 1u; // Ally moved out of the way!
+        bw::ExecuteCharMoveTickHook(
+            charScript.raw, 150u, pfCfg, true, origCharTickFn, origCharTryNextFn, rtHelpers, infTracker);
+        EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 0);
+        EXPECT(s_ms.vanillaPathWipeCalls == 0);
+        EXPECT(infTracker.TrackedCount() == 0u);
+
+        // 4c. Moving blocker becomes static before Expiry #1 -> immediate VanillaReroute wipe, no re-insert!
+        s_ms.origCharTryNextSegCalls = 0;
+        s_ms.vanillaPathWipeCalls = 0;
+        s_ms.nextCharTryNextResult = 0u;
+        allyMoving.movingFlag = true;
+        EXPECT(bw::ExecuteCharMoveTryNextSegHook(
+            charScript.raw, pfCfg, true, origCharTryNextFn, rtHelpers, infTracker) == 0u);
+        EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 150);
+        allyMoving.movingFlag = false; // Stopped moving -> static blocker!
+        bw::ExecuteCharMoveTickHook(
+            charScript.raw, 150u, pfCfg, true, origCharTickFn, origCharTryNextFn, rtHelpers, infTracker);
+        EXPECT(s_ms.vanillaPathWipeCalls == 1);
+        EXPECT(infTracker.TrackedCount() == 0u);
+
+        // 4d. Initial static blocker (movingFlag == false) -> untouched retail 380ms timer, zero tracker state!
+        s_ms.vanillaPathWipeCalls = 0;
+        allyMoving.movingFlag = false;
+        EXPECT(!bw::IsTargetCellBlockedByMovingUnit(&soldier, &infPath, rtHelpers));
+        EXPECT(bw::ExecuteCharMoveTryNextSegHook(
+            charScript.raw, pfCfg, true, origCharTryNextFn, rtHelpers, infTracker) == 0u);
+        EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 380);
+        EXPECT(infTracker.TrackedCount() == 0u);
+
+        // 4e. MP 100% bypass: moving blocker in MP leaves retail 380ms timer untouched & zero extra probes!
+        allyMoving.movingFlag = true;
+        s_ms.activeInfantrySp = false;
+        s_ms.origCharTryNextSegCalls = 0;
+        s_ms.vanillaPathWipeCalls = 0;
+        EXPECT(bw::ExecuteCharMoveTryNextSegHook(
+            charScript.raw, pfCfg, false, origCharTryNextFn, rtHelpers, infTracker) == 0u);
+        EXPECT(readI32(charScript.raw, bw::kCharMoveRetryTimerOffset) == 380);
+        EXPECT(infTracker.TrackedCount() == 0u);
+        bw::ExecuteCharMoveTickHook(
+            charScript.raw, 380u, pfCfg, false, origCharTickFn, origCharTryNextFn, rtHelpers, infTracker);
+        EXPECT(s_ms.origCharTryNextSegCalls == 2); // 1 initial H2 + 1 retail expiry H2 (zero extra calls!)
+        EXPECT(s_ms.vanillaPathWipeCalls == 1);
+        EXPECT(infTracker.TrackedCount() == 0u);
+
+        s_ms.activeInfantryTracker = nullptr;
+    }
+
+    // 5. Mission lifecycle teardown integration & config toggle guards.
+    {
+        bw::Config disabledCfg{};
+        disabledCfg.enabled = false;
+        EXPECT(!bw::InstallPathfindingMoveScriptPatch(disabledCfg));
+
+        bw::Config pathDisabledCfg{};
+        pathDisabledCfg.enabled = true;
+        pathDisabledCfg.pathfinding.enabled = false;
+        EXPECT(!bw::InstallPathfindingMoveScriptPatch(pathDisabledCfg));
+
+        // Verify RegisterMissionLifecycleCallback + TrackMissionTick/Ended clears external trackers.
+        static bw::VehicleCoopTracker s_teardownVeh;
+        static bw::InfantryYieldTracker s_teardownInf;
+        s_teardownVeh.Clear();
+        s_teardownInf.Clear();
+
+        auto teardownCb = [](void* prev, void* cur) {
+            if (prev != nullptr && prev != cur) {
+                s_teardownVeh.Clear();
+                s_teardownInf.Clear();
+            }
+        };
+
+        bw::ResetTrackedMission();
+        EXPECT(bw::RegisterMissionLifecycleCallback(teardownCb));
+
+        int dummyMission = 0;
+        bw::TrackMissionTick(&dummyMission);
+        s_teardownVeh.OnTick(0x70010000u, 1u, 1.0f, 1.0f, false, 20, true, false, false, false);
+        s_teardownInf.EvaluateBlockedSegment(0x70020000u, 2u, 0x10u, 0x20u, true, 2, false);
+        EXPECT(s_teardownVeh.TrackedCount() == 1u);
+        EXPECT(s_teardownInf.TrackedCount() == 1u);
+
+        bw::TrackMissionEnded(&dummyMission);
+        EXPECT(s_teardownVeh.TrackedCount() == 0u);
+        EXPECT(s_teardownInf.TrackedCount() == 0u);
+
+        bw::UnregisterMissionLifecycleCallback(teardownCb);
+        bw::ResetTrackedMission();
+    }
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -6553,6 +7507,7 @@ int main() {
     TestSmartAStarCore();
     TestSmartAStarRouterIntegration();
     TestMoveScriptCoopCore();
+    TestPathfindingMoveScriptHooks();
     TestRenderPassPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();

@@ -84,7 +84,8 @@ bool VehicleCoopTracker::OnTick(
     bool isActivelyMoving,
     bool isWaiting,
     bool isPendingPath,
-    bool isFinished
+    bool isFinished,
+    bool canTriggerRecovery
 ) {
     if (scriptKey == 0 || !std::isfinite(posX) || !std::isfinite(posY)) {
         return false;
@@ -214,7 +215,7 @@ bool VehicleCoopTracker::OnTick(
             } else {
                 const bool timeStuck = state.windowElapsedMs >= kVehicleStuckWindowMs;
                 const bool flipStuck = state.recentGearFlips >= kVehicleGearFlipThreshold;
-                if (state.cooldownRemainingMs == 0 && (timeStuck || flipStuck)) {
+                if (state.cooldownRemainingMs == 0 && (timeStuck || flipStuck) && canTriggerRecovery) {
                     state.cooldownRemainingMs = state.backoffMs;
                     state.backoffMs = EscalateBackoffMs(state.backoffMs);
                     state.windowElapsedMs = 0;
@@ -258,7 +259,10 @@ void VehicleCoopTracker::OnSegmentTransition(
 
     VehicleState& state = it->second;
     state.lastSegmentPtr = segmentPtr;
-    if (prevBackward != newBackward && state.anchorValid && !state.isWaiting) {
+    // Retail H5/H7 can run in the same H3 tick right after 0x739900 clears stopState (while
+    // state.isWaiting still reflects H3 entry), so count gear flips whenever anti-oscillation
+    // tracking has a valid anchor on an active move.
+    if (prevBackward != newBackward && state.anchorValid && policy_.antiOscillation) {
         if (state.recentGearFlips < std::numeric_limits<int32_t>::max()) {
             ++state.recentGearFlips;
         }
@@ -491,6 +495,36 @@ void InfantryYieldTracker::OnSegmentSuccess(uintptr_t scriptKey) {
     infantry_.erase(scriptKey);
 }
 
+void InfantryYieldTracker::OnTick(uintptr_t scriptKey, int32_t dtMs) {
+    if (scriptKey == 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint32_t safeDt = dtMs > 0 ? static_cast<uint32_t>(dtMs) : 0u;
+
+    auto clockIt = scriptClocks_.find(scriptKey);
+    uint64_t nextTime = clockMs_;
+    if (clockIt == scriptClocks_.end()) {
+        // First tick observed for this script: anchor to current virtual clock without spiking it.
+        scriptClocks_.emplace(scriptKey, clockMs_);
+    } else {
+        nextTime = std::max(clockIt->second + static_cast<uint64_t>(safeDt), clockMs_);
+        clockIt->second = nextTime;
+        if (nextTime > clockMs_) {
+            clockMs_ = nextTime;
+        }
+    }
+
+    // Keep actively ticking blocked scripts alive even under very small dtScale values.
+    auto infIt = infantry_.find(scriptKey);
+    if (infIt != infantry_.end()) {
+        infIt->second.lastSeenMs = nextTime;
+    }
+
+    EvictStaleEntriesLocked();
+}
+
 void InfantryYieldTracker::AdvanceClock(int32_t dtMs) {
     if (dtMs <= 0) {
         return;
@@ -498,6 +532,27 @@ void InfantryYieldTracker::AdvanceClock(int32_t dtMs) {
     std::lock_guard<std::mutex> lock(mutex_);
     clockMs_ += static_cast<uint64_t>(dtMs);
     EvictStaleEntriesLocked();
+}
+
+bool InfantryYieldTracker::CanAttemptShortYield(
+    uintptr_t scriptKey,
+    int32_t maxYieldRetries
+) const {
+    if (scriptKey == 0) {
+        return false;
+    }
+    const int32_t clampedMaxRetries =
+        std::clamp(maxYieldRetries, kInfantryMaxYieldRetriesMin, kInfantryMaxYieldRetriesMax);
+    if (clampedMaxRetries <= 0) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = infantry_.find(scriptKey);
+    if (it == infantry_.end()) {
+        return false;
+    }
+    return it->second.yieldCount > 0 && it->second.yieldCount < clampedMaxRetries;
 }
 
 InfantryYieldDecision InfantryYieldTracker::EvaluateBlockedSegment(
@@ -534,6 +589,9 @@ InfantryYieldDecision InfantryYieldTracker::EvaluateBlockedSegment(
         state.yieldCount = 0;
     }
     state.lastSeenMs = clockMs_;
+    if (scriptClocks_.find(scriptKey) == scriptClocks_.end()) {
+        scriptClocks_.emplace(scriptKey, clockMs_);
+    }
 
     if (!isRetryExpiryProbe) {
         if (state.yieldCount == 0 && clampedMaxRetries >= 1) {
@@ -558,7 +616,7 @@ InfantryYieldDecision InfantryYieldTracker::EvaluateBlockedSegment(
 }
 
 void InfantryYieldTracker::EvictStaleEntriesLocked() {
-    if (infantry_.empty()) {
+    if (infantry_.empty() && scriptClocks_.empty()) {
         return;
     }
     if (clockMs_ < lastEvictionClockMs_ + kInfantryEvictionSweepIntervalMs) {
@@ -575,11 +633,22 @@ void InfantryYieldTracker::EvictStaleEntriesLocked() {
             ++it;
         }
     }
+
+    for (auto it = scriptClocks_.begin(); it != scriptClocks_.end();) {
+        const uint64_t ageMs =
+            clockMs_ >= it->second ? (clockMs_ - it->second) : 0u;
+        if (ageMs > kInfantryStaleEntryMs) {
+            it = scriptClocks_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void InfantryYieldTracker::Clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     infantry_.clear();
+    scriptClocks_.clear();
     clockMs_ = 0;
     lastEvictionClockMs_ = 0;
 }

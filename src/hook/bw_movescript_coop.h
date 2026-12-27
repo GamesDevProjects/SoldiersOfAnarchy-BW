@@ -79,6 +79,8 @@ public:
     // Updates tracked vehicle kinematics, advances monotonic virtual clock, evicts stale entries,
     // and runs rolling net-progress + gear-flip anti-oscillation stuck detection.
     // Returns true when recovery re-routing should be triggered.
+    // When canTriggerRecovery is false (e.g., sub-20ms dtAccum frame or moving refcount inactive),
+    // stuck state is preserved without arming cooldown/backoff until recovery can actually run.
     bool OnTick(
         uintptr_t scriptKey,
         uint32_t unitId,
@@ -89,7 +91,8 @@ public:
         bool isActivelyMoving,
         bool isWaiting,
         bool isPendingPath,
-        bool isFinished
+        bool isFinished,
+        bool canTriggerRecovery = true
     );
 
     // Records segment gear transitions observed inside H5 (Advance) / H7 (InitSeg) without
@@ -210,8 +213,18 @@ public:
     // Resets/erases tracked yield state when the infantry script successfully advances a segment.
     void OnSegmentSuccess(uintptr_t scriptKey);
 
-    // Advances internal monotonic clock and periodically evicts stale entries (> 15000ms).
+    // Advances internal monotonic clock using per-script deduplication (preventing N-script
+    // drift) and refreshes lastSeenMs for actively ticking blocked scripts.
+    void OnTick(uintptr_t scriptKey, int32_t dtMs);
+
+    // Advances internal monotonic clock directly and periodically evicts stale entries (> 15000ms).
     void AdvanceClock(int32_t dtMs);
+
+    // Returns true when scriptKey currently has an active short-yield entry that still has
+    // remaining short-yield retries (0 < yieldCount < clampedMaxRetries). When false on expiry
+    // (including the final allowed probe where yieldCount == clampedMaxRetries), H1 falls through
+    // directly to retail's single TryNextSeg probe so exhausted retries reroute without double probing.
+    bool CanAttemptShortYield(uintptr_t scriptKey, int32_t maxYieldRetries) const;
 
     // Evaluates a blocked infantry segment transition (H2 initial collision or H1 expiry probe).
     InfantryYieldDecision EvaluateBlockedSegment(
@@ -245,6 +258,7 @@ private:
     uint64_t clockMs_ = 0;
     uint64_t lastEvictionClockMs_ = 0;
     std::unordered_map<uintptr_t, InfantryState> infantry_;
+    std::unordered_map<uintptr_t, uint64_t> scriptClocks_;
 };
 
 } // namespace bw
