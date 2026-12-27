@@ -104,6 +104,7 @@ public:
         bool uploadedHasRootColorKey = false;
         DDCOLORKEY uploadedRootColorKey{};
         bool gpuAuthoritative = false;
+        bool depthSrvUnavailable = false;
 
         void ReleaseAll() noexcept;
     };

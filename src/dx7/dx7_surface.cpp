@@ -491,6 +491,7 @@ void Dx7Surface::GpuCache::ReleaseAll() noexcept {
     uploadedHasRootColorKey = false;
     uploadedRootColorKey = DDCOLORKEY{};
     gpuAuthoritative = false;
+    depthSrvUnavailable = false;
 }
 
 void Dx7Surface::ReleaseGpuResources() noexcept {

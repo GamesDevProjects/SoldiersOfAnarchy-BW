@@ -160,6 +160,9 @@ bool ValidateAndSearchVisibilityList(
         if (cur->prev != prev) {
             return false;
         }
+        if (cur->value == nullptr) {
+            return false;
+        }
         if (cur->value == needle) {
             found = true;
         }
@@ -302,6 +305,9 @@ uint32_t CollectVisibleLootMarkers(
             if (crateBegin == 0u || crateEnd <= crateBegin) {
                 continue;
             }
+            if ((crateBegin % sizeof(void*)) != 0u) {
+                continue;
+            }
             const uintptr_t crateSpan = crateEnd - crateBegin;
             if ((crateSpan % sizeof(void*)) != 0u) {
                 continue;
@@ -401,13 +407,21 @@ bool InstallLootHighlightPatch(const Config& cfg) {
         return false;
     }
 
+    if (dataSection->size < sizeof(void*)) {
+        BW_LOG_ERROR("LootHighlight: .data section is smaller than pointer size.");
+        g_installed.store(false, std::memory_order_release);
+        return false;
+    }
+
     const uintptr_t dataStart = reinterpret_cast<uintptr_t>(dataSection->start);
     const uintptr_t dataEnd = dataStart + dataSection->size;
+    const uintptr_t maxSlotAddr = dataEnd - sizeof(void*);
     const uintptr_t objSlotAddr = static_cast<uintptr_t>(*objLibSlotVa);
     const uintptr_t playerSlotAddr = static_cast<uintptr_t>(*playerLibSlotVa);
 
-    if (objSlotAddr < dataStart || objSlotAddr + sizeof(void*) > dataEnd ||
-        playerSlotAddr < dataStart || playerSlotAddr + sizeof(void*) > dataEnd) {
+    if (dataEnd < dataStart ||
+        objSlotAddr < dataStart || objSlotAddr > maxSlotAddr ||
+        playerSlotAddr < dataStart || playerSlotAddr > maxSlotAddr) {
         BW_LOG_ERROR(
             "LootHighlight: decoded library slots (Obj=0x%08X, Player=0x%08X) lie outside .data [0x%08X, 0x%08X).",
             static_cast<unsigned>(objSlotAddr),

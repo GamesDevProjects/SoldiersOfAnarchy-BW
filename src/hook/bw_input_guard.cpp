@@ -72,11 +72,13 @@ void RecordEditDestroy(void* self) {
 }
 
 void __fastcall HookedEditFocusGain(void* self, void* /*edx*/) {
+    // Register focus gain before invoking original so any reentrant FocusLoss or Destructor
+    // triggered by retail parent/notification callbacks wins cleanly.
+    RecordEditGain(self);
     EditVoidFn orig = g_origEditFocusGain.load(std::memory_order_acquire);
     if (orig) {
         orig(self);
     }
-    RecordEditGain(self);
 }
 
 void __fastcall HookedEditFocusLoss(void* self, void* /*edx*/) {

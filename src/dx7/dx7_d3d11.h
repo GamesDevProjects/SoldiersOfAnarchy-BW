@@ -141,6 +141,7 @@ public:
     }
     bool IsDeviceLost() const noexcept;
     void SimulateDeviceLostForTest() noexcept;
+    void SetForceDepthSrvFailureForTest(bool force) noexcept;
     bool IsMultithreadProtected() const noexcept {
         std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return multithreadProtected_;
@@ -555,6 +556,7 @@ private:
     std::vector<uint8_t> readbackScratch_;
 
     mutable std::atomic<bool> deviceLost_{false};
+    std::atomic<bool> forceDepthSrvFailureForTest_{false};
     std::atomic<DWORD> renderThreadId_{0u};
     bool multithreadProtected_ = false;
     uint32_t lastPresentSyncInterval_ = 0;

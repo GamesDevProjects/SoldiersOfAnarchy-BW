@@ -45,6 +45,8 @@ enum class PassTag : uint32_t {
     LandscapeTerrain = 1u,
 };
 
+inline constexpr uint32_t kBwDx7BridgeAbiVersion = 2u;
+
 inline constexpr uint32_t kDynamicLightTypePoint = 0u;
 inline constexpr uint32_t kDynamicLightTypeSpot = 1u;
 
@@ -55,6 +57,7 @@ inline constexpr uint32_t kMaxSubmittedDynamicLights = 128u;
 inline constexpr uint32_t kMaxSubmittedLootMarkers = 256u;
 
 // Undecorated WINAPI export names exposed by ddraw.dll.
+inline constexpr const char* kExportGetAbiVersion = "bw_dx7_get_abi_version";
 inline constexpr const char* kExportSetSceneMode = "bw_dx7_set_scene_mode";
 inline constexpr const char* kExportSetPassTag = "bw_dx7_set_pass_tag";
 inline constexpr const char* kExportIsCsmActive = "bw_dx7_is_csm_active";
@@ -65,6 +68,7 @@ inline constexpr const char* kExportSubmitLight = "bw_dx7_submit_light";
 inline constexpr const char* kExportSubmitLootMarkers = "bw_dx7_submit_loot_markers";
 
 // Win32 x86 __stdcall (WINAPI) function pointer typedefs for dynamic GetProcAddress resolution.
+using GetAbiVersionFn = uint32_t(WINAPI*)(void);
 using SetSceneModeFn = void(WINAPI*)(uint32_t mode);
 using SetPassTagFn = void(WINAPI*)(uint32_t tag);
 using IsCsmActiveFn = uint32_t(WINAPI*)(void);
@@ -73,6 +77,10 @@ using MarkWorldGeometryEndFn = void(WINAPI*)(void);
 using MarkWorldEndFn = void(WINAPI*)(void);
 using SubmitLightFn = void(WINAPI*)(const BwDx7DynamicLight* light);
 using SubmitLootMarkersFn = void(WINAPI*)(const BwDx7LootMarker* markers, uint32_t count);
+
+constexpr bool IsStage4BridgeAbiCompatible(uint32_t abiVersion) noexcept {
+    return abiVersion >= kBwDx7BridgeAbiVersion;
+}
 
 // Sanitizes raw uint32_t ABI values against valid enum ranges (unknown values map to default).
 constexpr SceneMode SanitizeSceneMode(uint32_t raw) noexcept {

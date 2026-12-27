@@ -261,8 +261,25 @@ HRESULT __fastcall HookedLight27Render(void* self, void* /*edx*/, uint32_t flag)
     if (!orig) {
         return E_FAIL;
     }
+    // Clear alpha byte of [self + 0x54] pre-call: retail writes 0xFFgggggg only when it actively
+    // renders, and early-returns without touching +0x54 when above the >11m ground cutoff.
+    if (self != nullptr) {
+        uint8_t* diffusePtr = static_cast<uint8_t*>(self) + kLight27DiffuseOffset;
+        uint32_t preColor = 0u;
+        std::memcpy(&preColor, diffusePtr, sizeof(preColor));
+        preColor &= 0x00FFFFFFu;
+        std::memcpy(diffusePtr, &preColor, sizeof(preColor));
+    }
+
     const HRESULT hr = orig(self, flag);
     if (!SUCCEEDED(hr) || !self || !IsDynamicLightsSceneActive()) {
+        return hr;
+    }
+
+    const auto* fxBytes = static_cast<const uint8_t*>(self);
+    uint32_t renderedDiffuse = 0u;
+    std::memcpy(&renderedDiffuse, fxBytes + kLight27DiffuseOffset, sizeof(renderedDiffuse));
+    if (((renderedDiffuse >> 24u) & 0xFFu) != 0xFFu) {
         return hr;
     }
 
@@ -272,10 +289,7 @@ HRESULT __fastcall HookedLight27Render(void* self, void* /*edx*/, uint32_t flag)
         return hr;
     }
 
-    const auto* fxBytes = static_cast<const uint8_t*>(self);
-    uint32_t renderedDiffuse = 0u;
     float spotSize = 0.0f;
-    std::memcpy(&renderedDiffuse, fxBytes + kLight27DiffuseOffset, sizeof(renderedDiffuse));
     std::memcpy(&spotSize, fxBytes + kLight27SpotSizeOffset, sizeof(spotSize));
 
     float groundCenter[3]{};
@@ -476,9 +490,9 @@ bool BuildLight27DynamicLight(const Light27HarvestInput& in, BwDx7DynamicLight& 
     }
 
     // Retail ID27::Render writes 0xFFgggggg when brightness >= 0 (actually rendered).
-    // When alpha == 0, ID27::Render skipped drawing (e.g. beam > 11 units above terrain).
+    // Any alpha != 0xFF means ID27::Render skipped drawing (e.g. beam > 11 units above terrain).
     const uint32_t alpha8 = (in.renderedDiffuse >> 24u) & 0xFFu;
-    if (alpha8 == 0u) {
+    if (alpha8 != 0xFFu) {
         return false;
     }
     const float renderedBright = static_cast<float>(in.renderedDiffuse & 0xFFu) / 255.0f;

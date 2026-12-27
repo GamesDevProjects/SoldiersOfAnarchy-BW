@@ -497,6 +497,7 @@ void D3D11Backend::Shutdown() {
     lootOverlayVerts_.clear();
     lootOverlayVerts_.shrink_to_fit();
     deviceLost_.store(false, std::memory_order_release);
+    forceDepthSrvFailureForTest_.store(false, std::memory_order_release);
     renderThreadId_.store(0u, std::memory_order_release);
     {
         std::lock_guard<std::mutex> pacerLock(pacerMutex_);
@@ -523,6 +524,10 @@ bool D3D11Backend::IsDeviceLost() const noexcept {
 void D3D11Backend::SimulateDeviceLostForTest() noexcept {
     deviceLost_.store(true, std::memory_order_release);
     SetBridgeCsmReady(false);
+}
+
+void D3D11Backend::SetForceDepthSrvFailureForTest(bool force) noexcept {
+    forceDepthSrvFailureForTest_.store(force, std::memory_order_release);
 }
 
 void D3D11Backend::SetVSyncOverride(bool enabled, bool vsyncValue) noexcept {
@@ -2492,7 +2497,7 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool
         (gpu.dsv != nullptr) &&
         (gpu.width == w) &&
         (gpu.height == h) &&
-        (!shaderReadable || gpu.srv != nullptr);
+        (!shaderReadable || gpu.srv != nullptr || gpu.depthSrvUnavailable);
     if (hasValidDsv) {
         return gpu.dsv;
     }
@@ -2500,6 +2505,7 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool
     UnbindPipelineViews();
     gpu.ReleaseAll();
 
+    bool depthSrvFailed = false;
     if (shaderReadable) {
         D3D11_TEXTURE2D_DESC depthDesc{};
         depthDesc.Width = w;
@@ -2531,13 +2537,16 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool
                 srvDesc.Texture2D.MostDetailedMip = 0u;
                 srvDesc.Texture2D.MipLevels = 1u;
 
-                hr = device_->CreateShaderResourceView(gpu.depthTexture, &srvDesc, &gpu.srv);
+                hr = forceDepthSrvFailureForTest_.load(std::memory_order_acquire)
+                    ? E_FAIL
+                    : device_->CreateShaderResourceView(gpu.depthTexture, &srvDesc, &gpu.srv);
                 if (SUCCEEDED(hr) && gpu.srv != nullptr) {
                     TrackGpuResourceCreated(1);
                     gpu.deviceTag = device_;
                     gpu.width = w;
                     gpu.height = h;
                     gpu.mipCount = 1u;
+                    gpu.depthSrvUnavailable = false;
                     return gpu.dsv;
                 }
             }
@@ -2550,6 +2559,7 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool
                 static_cast<unsigned>(hr)
             );
             gpu.ReleaseAll();
+            depthSrvFailed = true;
         } else {
             CheckDeviceRemoved(hr);
             BW_LOG_WARN(
@@ -2558,6 +2568,7 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool
                 static_cast<unsigned>(h),
                 static_cast<unsigned>(hr)
             );
+            depthSrvFailed = true;
         }
     }
 
@@ -2604,11 +2615,33 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool
     gpu.width = w;
     gpu.height = h;
     gpu.mipCount = 1u;
+    gpu.depthSrvUnavailable = depthSrvFailed;
     return gpu.dsv;
 }
 
 ID3D11ShaderResourceView* D3D11Backend::EnsureSurfaceDepthSrv(Dx7Surface* surface) {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !surface) {
+        return nullptr;
+    }
+    if (!IsDepthFormat(surface->GetPixelFormatEnum())) {
+        return nullptr;
+    }
+    const uint32_t w = surface->GetWidth();
+    const uint32_t h = surface->GetHeight();
+    if (w == 0u || h == 0u) {
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
+        const Dx7Surface::GpuCache& gpu = surface->GpuCacheRef();
+        if (gpu.deviceTag == device_ &&
+            gpu.width == w &&
+            gpu.height == h &&
+            gpu.depthSrvUnavailable) {
+            return nullptr;
+        }
+    }
     if (!EnsureSurfaceDsv(surface, /*shaderReadable=*/true)) {
         return nullptr;
     }

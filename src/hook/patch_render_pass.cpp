@@ -120,14 +120,26 @@ Dx7BridgeDispatch ResolveDx7BridgeExports(HMODULE ddrawModule) noexcept {
         GetProcAddress(ddrawModule, dx7_bridge::kExportSetPassTag));
     dispatch.shouldSkipStockShadowRtt = reinterpret_cast<dx7_bridge::ShouldSkipStockShadowRttFn>(
         GetProcAddress(ddrawModule, dx7_bridge::kExportShouldSkipStockShadowRtt));
-    dispatch.markWorldGeometryEnd = reinterpret_cast<dx7_bridge::MarkWorldGeometryEndFn>(
-        GetProcAddress(ddrawModule, dx7_bridge::kExportMarkWorldGeometryEnd));
-    dispatch.markWorldEnd = reinterpret_cast<dx7_bridge::MarkWorldEndFn>(
-        GetProcAddress(ddrawModule, dx7_bridge::kExportMarkWorldEnd));
-    dispatch.submitLight = reinterpret_cast<dx7_bridge::SubmitLightFn>(
-        GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitLight));
-    dispatch.submitLootMarkers = reinterpret_cast<dx7_bridge::SubmitLootMarkersFn>(
-        GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitLootMarkers));
+
+    const auto getAbiVersion = reinterpret_cast<dx7_bridge::GetAbiVersionFn>(
+        GetProcAddress(ddrawModule, dx7_bridge::kExportGetAbiVersion));
+    const uint32_t abiVersion = getAbiVersion ? getAbiVersion() : 0u;
+    if (dx7_bridge::IsStage4BridgeAbiCompatible(abiVersion)) {
+        dispatch.markWorldGeometryEnd = reinterpret_cast<dx7_bridge::MarkWorldGeometryEndFn>(
+            GetProcAddress(ddrawModule, dx7_bridge::kExportMarkWorldGeometryEnd));
+        dispatch.markWorldEnd = reinterpret_cast<dx7_bridge::MarkWorldEndFn>(
+            GetProcAddress(ddrawModule, dx7_bridge::kExportMarkWorldEnd));
+        dispatch.submitLight = reinterpret_cast<dx7_bridge::SubmitLightFn>(
+            GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitLight));
+        dispatch.submitLootMarkers = reinterpret_cast<dx7_bridge::SubmitLootMarkersFn>(
+            GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitLootMarkers));
+    } else if (dispatch.HasAnyExport() || getAbiVersion != nullptr) {
+        BW_LOG_WARN(
+            "RenderPass: ddraw.dll bridge ABI version %u < %u; disabling Stage 4 bridge exports while keeping Stage 1-3 active.",
+            static_cast<unsigned>(abiVersion),
+            static_cast<unsigned>(dx7_bridge::kBwDx7BridgeAbiVersion)
+        );
+    }
     return dispatch;
 }
 

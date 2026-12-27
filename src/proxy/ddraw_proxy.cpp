@@ -50,6 +50,10 @@ extern "C" HRESULT WINAPI DirectDrawEnumerateExA(
     return bw::dx7::EnumerateDirectDrawExA(lpCallback, lpContext, dwFlags);
 }
 
+extern "C" uint32_t WINAPI bw_dx7_get_abi_version(void) {
+    return bw::dx7_bridge::kBwDx7BridgeAbiVersion;
+}
+
 extern "C" void WINAPI bw_dx7_set_scene_mode(uint32_t mode) {
     bw::dx7::SetBridgeSceneMode(mode);
 }

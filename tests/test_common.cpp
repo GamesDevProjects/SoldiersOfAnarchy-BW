@@ -4888,7 +4888,13 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
 void TestRenderPassPatchLogic() {
     using namespace bw::dx7_bridge;
 
-    // 1. ABI enum sanitization.
+    // 1. ABI enum sanitization & version compatibility helper.
+    EXPECT(kBwDx7BridgeAbiVersion == 2u);
+    EXPECT(!IsStage4BridgeAbiCompatible(0u));
+    EXPECT(!IsStage4BridgeAbiCompatible(1u));
+    EXPECT(IsStage4BridgeAbiCompatible(kBwDx7BridgeAbiVersion));
+    EXPECT(IsStage4BridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
+
     EXPECT(SanitizeSceneMode(0u) == SceneMode::Unknown);
     EXPECT(SanitizeSceneMode(1u) == SceneMode::Start);
     EXPECT(SanitizeSceneMode(2u) == SceneMode::Bunker);
@@ -5191,6 +5197,74 @@ void TestRenderPassPatchLogic() {
         EXPECT(s_s4.lootCount == 2u);
         s4Client.SubmitLootMarkers(nullptr, 0u);
         EXPECT(s_s4.lootCount == 0u);
+
+        // 4h. Older Stage 1-3 ddraw.dll (no Stage 4 ABI / Stage 4 pointers null): Stage 1-3 exports
+        //     keep working independently while Stage 4 calls remain safe no-ops.
+        {
+            static uint32_t s_v1SceneCalls = 0u;
+            static uint32_t s_v1PassCalls = 0u;
+            s_v1SceneCalls = 0u;
+            s_v1PassCalls = 0u;
+            struct V1Fns {
+                static HMODULE Query() noexcept {
+                    return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x3100u));
+                }
+                static void WINAPI SetScene(uint32_t) { ++s_v1SceneCalls; }
+                static void WINAPI SetPass(uint32_t) { ++s_v1PassCalls; }
+                static uint32_t WINAPI ShouldSkip() { return 1u; }
+                static bw::Dx7BridgeDispatch Resolve(HMODULE) noexcept {
+                    bw::Dx7BridgeDispatch d{};
+                    d.setSceneMode = &SetScene;
+                    d.setPassTag = &SetPass;
+                    d.shouldSkipStockShadowRtt = &ShouldSkip;
+                    return d;
+                }
+            };
+            bw::RenderPassBridgeClient v1Client(&V1Fns::Query, &V1Fns::Resolve);
+            {
+                bw::ScopedSceneMode sScope(v1Client, SceneMode::Mission);
+                bw::ScopedPassTag pScope(v1Client, PassTag::LandscapeTerrain);
+                EXPECT(v1Client.ShouldSkipStockShadowRtt());
+                v1Client.BeginWorldRenderFrame();
+                EXPECT(v1Client.NotifyWorldGeometryEndOnce());
+                EXPECT(v1Client.NotifyWorldEndOnce());
+                v1Client.SubmitLight(&light);
+                v1Client.SubmitLootMarkers(markers, 2u);
+            }
+            EXPECT(s_v1SceneCalls == 2u);
+            EXPECT(s_v1PassCalls == 2u);
+        }
+
+        // 4i. Real sibling ddraw.dll export resolution verifies bw_dx7_get_abi_version >= 2 binds
+        //     all Stage 1-3 and Stage 4 bridge exports.
+        {
+            wchar_t exePath[MAX_PATH]{};
+            const DWORD pathLen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+            if (pathLen > 0u && pathLen < MAX_PATH) {
+                const std::filesystem::path ddrawPath = std::filesystem::path(exePath).parent_path() / L"ddraw.dll";
+                if (std::filesystem::exists(ddrawPath)) {
+                    HMODULE ddrawMod = LoadLibraryW(ddrawPath.c_str());
+                    EXPECT(ddrawMod != nullptr);
+                    if (ddrawMod) {
+                        const auto getAbi = reinterpret_cast<GetAbiVersionFn>(
+                            GetProcAddress(ddrawMod, kExportGetAbiVersion));
+                        EXPECT(getAbi != nullptr);
+                        if (getAbi) {
+                            EXPECT(getAbi() == kBwDx7BridgeAbiVersion);
+                        }
+                        const bw::Dx7BridgeDispatch resolved = bw::ResolveDx7BridgeExports(ddrawMod);
+                        EXPECT(resolved.setSceneMode != nullptr);
+                        EXPECT(resolved.setPassTag != nullptr);
+                        EXPECT(resolved.shouldSkipStockShadowRtt != nullptr);
+                        EXPECT(resolved.markWorldGeometryEnd != nullptr);
+                        EXPECT(resolved.markWorldEnd != nullptr);
+                        EXPECT(resolved.submitLight != nullptr);
+                        EXPECT(resolved.submitLootMarkers != nullptr);
+                        FreeLibrary(ddrawMod);
+                    }
+                }
+            }
+        }
     }
 
     // 5. Independent PreWorldEndCallback (dynamic lights) and PreWorldEndLootCallback (loot highlight).
@@ -8964,9 +9038,13 @@ void TestDynamicLightsHarvestersLogic() {
         upIn.dir[2] = 1.0f;
         EXPECT(!bw::BuildLight27DynamicLight(upIn, light));
 
-        // Unrendered (alpha == 0) rejected.
+        // Unrendered (alpha != 0xFF, including 0x00 and partial alpha) rejected to prevent stale brightness.
         bw::Light27HarvestInput skipIn = in;
         skipIn.renderedDiffuse = 0x00808080u;
+        EXPECT(!bw::BuildLight27DynamicLight(skipIn, light));
+        skipIn.renderedDiffuse = 0x80FFFFFFu;
+        EXPECT(!bw::BuildLight27DynamicLight(skipIn, light));
+        skipIn.renderedDiffuse = 0xFE646464u;
         EXPECT(!bw::BuildLight27DynamicLight(skipIn, light));
     }
 
@@ -9416,6 +9494,18 @@ void TestLootHighlightLogic() {
         mutualCycle.Build({&localPl, &aiPl1});
         mutualCycle.nodes[1].next = &mutualCycle.nodes[0];
         EXPECT(!bw::ValidateAndSearchVisibilityList(&mutualCycle.header, &localPl, found));
+
+        // Null payload node fails closed even when needle appears on an earlier node.
+        SyntheticList nullNodeAfterMatch{};
+        nullNodeAfterMatch.Build({&localPl, nullptr});
+        found = true;
+        EXPECT(!bw::ValidateAndSearchVisibilityList(&nullNodeAfterMatch.header, &localPl, found));
+        EXPECT(!found);
+        EXPECT(!bw::VisibilityListContains(&nullNodeAfterMatch.header, &localPl));
+
+        SyntheticList singleNullNode{};
+        singleNullNode.Build({nullptr});
+        EXPECT(!bw::ValidateAndSearchVisibilityList(&singleNullNode.header, &localPl, found));
     }
 
     // 5. Full synthetic loot filtering matrix.
@@ -9504,6 +9594,26 @@ void TestLootHighlightLogic() {
         FakeLootObj nanPosObj{};
         nanPosObj.InitValid(bw::kLootObjTypeGroundItem, std::numeric_limits<float>::quiet_NaN(), 2.0f, 3.0f, &localPl);
 
+        // Rejected: null payload node in FoW visibility list or exclusion list.
+        FakeLootObj nullNodeVisCrate{};
+        nullNodeVisCrate.InitValid(bw::kLootObjTypeSupplyCrate, 15.0f, 16.0f, 17.0f, &localPl);
+        nullNodeVisCrate.visList.Build({&localPl, nullptr});
+        nullNodeVisCrate.SyncLists();
+
+        FakeLootObj nullNodeExclItem{};
+        nullNodeExclItem.InitValid(bw::kLootObjTypeGroundItem, 15.0f, 16.0f, 17.0f, &localPl);
+        nullNodeExclItem.exclList.Build({&aiPl1, nullptr});
+        nullNodeExclItem.SyncLists();
+
+        // Rejected: unaligned crateBegin on CY2KKIBox [+0x1B0, +0x1B4) even with pointer-multiple span.
+        FakeLootObj unalignedCrate{};
+        unalignedCrate.InitValid(bw::kLootObjTypeSupplyCrate, 18.0f, 19.0f, 20.0f, &localPl);
+        alignas(void*) uint8_t unalignedCrateBuf[sizeof(void*) * 2u]{};
+        const uintptr_t unalignedBegin = reinterpret_cast<uintptr_t>(unalignedCrateBuf) + 1u;
+        const uintptr_t unalignedEnd = unalignedBegin + sizeof(void*);
+        std::memcpy(unalignedCrate.bytes + bw::kLootObjCrateItemsBeginOffset, &unalignedBegin, sizeof(unalignedBegin));
+        std::memcpy(unalignedCrate.bytes + bw::kLootObjCrateItemsEndOffset, &unalignedEnd, sizeof(unalignedEnd));
+
         std::vector<const void*> allObjs = {
             nullptr,
             &emptyCrateZero,
@@ -9522,6 +9632,9 @@ void TestLootHighlightLogic() {
             &corruptVisObj,
             &corruptExclObj,
             &nanPosObj,
+            &nullNodeVisCrate,
+            &nullNodeExclItem,
+            &unalignedCrate,
             &validCrate,
             &validItem,
         };
@@ -9635,6 +9748,41 @@ void TestInputGuardLogic() {
     tracker.Reset();
     EXPECT(!tracker.HasFocusedEdit());
     EXPECT(tracker.FocusedCount() == 0u);
+
+    // 1b. Reentrant FocusGain -> nested FocusLoss / Destructor ordering:
+    //     OnGain runs BEFORE invoking original callback so nested OnLoss / OnDestroy wins cleanly.
+    {
+        auto simulateFocusGain = [&](uintptr_t id, auto&& origCallback) {
+            tracker.OnGain(id);
+            origCallback(id);
+        };
+
+        // Nested FocusLoss inside FocusGain callback leaves tracker unfocused.
+        simulateFocusGain(editA, [&](uintptr_t id) {
+            EXPECT(tracker.HasFocusedEdit());
+            tracker.OnLoss(id);
+        });
+        EXPECT(!tracker.HasFocusedEdit());
+        EXPECT(tracker.FocusedCount() == 0u);
+
+        // Nested Destructor inside FocusGain callback leaves tracker unfocused.
+        simulateFocusGain(editA, [&](uintptr_t id) {
+            EXPECT(tracker.HasFocusedEdit());
+            tracker.OnDestroy(id);
+        });
+        EXPECT(!tracker.HasFocusedEdit());
+        EXPECT(tracker.FocusedCount() == 0u);
+
+        // With another edit already focused, nested gain -> loss only removes the reentrant edit.
+        tracker.OnGain(editB);
+        simulateFocusGain(editA, [&](uintptr_t id) {
+            EXPECT(tracker.FocusedCount() == 2u);
+            tracker.OnLoss(id);
+        });
+        EXPECT(tracker.HasFocusedEdit());
+        EXPECT(tracker.FocusedCount() == 1u);
+        tracker.Reset();
+    }
 
     // 2. Shared Mission/Modal/CEdit hotkey guard predicate.
     bw::MissionHotkeyGuardContext ok{};
