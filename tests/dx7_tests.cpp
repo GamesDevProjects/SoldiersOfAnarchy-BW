@@ -673,9 +673,10 @@ void TestDx7ConfigAndLogging() {
     EXPECT(def.renderer.debugLayer == false);
     EXPECT(def.shadows.enabled == true);
     EXPECT(def.shadows.resolution == 4096u);
-    EXPECT(std::fabs(def.shadows.cascade0Distance - 40.0f) < 0.001f);
-    EXPECT(std::fabs(def.shadows.cascade1Distance - 140.0f) < 0.001f);
-    EXPECT(std::fabs(def.shadows.softness - 1.0f) < 0.001f);
+    EXPECT(std::fabs(def.shadows.cascade0Distance - 18.0f) < 0.001f);
+    EXPECT(std::fabs(def.shadows.cascade1Distance - 55.0f) < 0.001f);
+    EXPECT(std::fabs(def.shadows.cascade2Distance - 135.0f) < 0.001f);
+    EXPECT(std::fabs(def.shadows.softness - 0.65f) < 0.001f);
     EXPECT(std::fabs(def.shadows.strength - 0.85f) < 0.001f);
     EXPECT(def.shadows.skipStockShadowRtt == false);
     EXPECT(def.terrain.microDetail == true);
@@ -698,8 +699,9 @@ void TestDx7ConfigAndLogging() {
         "[Shadows]\n"
         "Enabled = no\n"
         "Resolution = 4096\n"
-        "Cascade0Distance = 55.5\n"
-        "Cascade1Distance = 180.25\n"
+        "Cascade0Distance = 22.5\n"
+        "Cascade1Distance = 75.25\n"
+        "Cascade2Distance = 260.5\n"
         "Softness = 1.5\n"
         "Strength = 0.8\n"
         "SkipStockShadowRtt = 1\n"
@@ -717,8 +719,9 @@ void TestDx7ConfigAndLogging() {
     EXPECT(custom.renderer.debugLayer == true);
     EXPECT(custom.shadows.enabled == false);
     EXPECT(custom.shadows.resolution == 4096u);
-    EXPECT(std::fabs(custom.shadows.cascade0Distance - 55.5f) < 0.001f);
-    EXPECT(std::fabs(custom.shadows.cascade1Distance - 180.25f) < 0.001f);
+    EXPECT(std::fabs(custom.shadows.cascade0Distance - 22.5f) < 0.001f);
+    EXPECT(std::fabs(custom.shadows.cascade1Distance - 75.25f) < 0.001f);
+    EXPECT(std::fabs(custom.shadows.cascade2Distance - 260.5f) < 0.001f);
     EXPECT(std::fabs(custom.shadows.softness - 1.5f) < 0.001f);
     EXPECT(std::fabs(custom.shadows.strength - 0.8f) < 0.001f);
     EXPECT(custom.shadows.skipStockShadowRtt == true);
@@ -738,6 +741,7 @@ void TestDx7ConfigAndLogging() {
         "Resolution=512\n"
         "Cascade0Distance=80.0\n"
         "Cascade1Distance=30.0\n"
+        "Cascade2Distance=20.0\n"
         "Softness=nan\n"
         "Strength=9.9\n"
         "[Terrain]\n"
@@ -752,11 +756,29 @@ void TestDx7ConfigAndLogging() {
     EXPECT(clamped.shadows.resolution == 1024u);
     EXPECT(std::fabs(clamped.shadows.cascade0Distance - 80.0f) < 0.001f);
     EXPECT(clamped.shadows.cascade1Distance >= clamped.shadows.cascade0Distance + 10.0f);
-    EXPECT(std::fabs(clamped.shadows.softness - 1.0f) < 0.001f);
+    EXPECT(clamped.shadows.cascade2Distance >= clamped.shadows.cascade1Distance + 10.0f);
+    EXPECT(std::fabs(clamped.shadows.softness - 0.65f) < 0.001f);
     EXPECT(std::fabs(clamped.shadows.strength - 1.0f) < 0.001f);
     EXPECT(std::fabs(clamped.terrain.microDetailStrength - 0.0f) < 0.001f);
     EXPECT(std::fabs(clamped.terrain.microDetailScale - 1.6f) < 0.001f);
     EXPECT(clamped.terrain.microDetailFadeEnd >= clamped.terrain.microDetailFadeStart + 1.0f);
+
+    // Legacy 2-cascade INI upgrade: Cascade1Distance > default Cascade2Distance without Cascade2Distance
+    // must automatically push Cascade2Distance strictly above Cascade1Distance (c0 < c1 < c2).
+    {
+        const bw::dx7::Dx7Config legacy = bw::dx7::ParseDx7ConfigText(
+            "[Shadows]\nCascade0Distance=40.0\nCascade1Distance=140.0\n");
+        EXPECT(std::fabs(legacy.shadows.cascade0Distance - 40.0f) < 0.001f);
+        EXPECT(std::fabs(legacy.shadows.cascade1Distance - 140.0f) < 0.001f);
+        EXPECT(legacy.shadows.cascade2Distance >= legacy.shadows.cascade1Distance + 10.0f);
+
+        const bw::dx7::Dx7Config legacyMax = bw::dx7::ParseDx7ConfigText(
+            "[Shadows]\nCascade0Distance=500.0\nCascade1Distance=1000.0\n");
+        EXPECT(std::fabs(legacyMax.shadows.cascade0Distance - 500.0f) < 0.001f);
+        EXPECT(std::fabs(legacyMax.shadows.cascade1Distance - 1000.0f) < 0.001f);
+        EXPECT(legacyMax.shadows.cascade2Distance > legacyMax.shadows.cascade1Distance);
+        EXPECT(legacyMax.shadows.cascade2Distance >= 1010.0f);
+    }
 
     // Missing INI must return defaults without creating a partial file.
     const auto tempDir = MakeUniqueTempDir(L"config");
@@ -791,6 +813,7 @@ void TestDx7ConfigAndLogging() {
     EXPECT(logContent.find("DX7 config:") != std::string::npos);
     EXPECT(logContent.find("Anisotropy=8") != std::string::npos);
     EXPECT(logContent.find("Res=4096") != std::string::npos);
+    EXPECT(logContent.find("C2=260.5") != std::string::npos);
     EXPECT(!ContainsEmDash(logContent));
     EXPECT(!ContainsEmDash(bw::dx7::FormatDx7ConfigSummary(diskCfg)));
 
@@ -5899,10 +5922,25 @@ void TestCsmCascadeMathAndTexelSnapping() {
     D3DMATRIX singularOut{};
     EXPECT(!InvertD3DMatrix(zeroMat, singularOut));
 
-    // 3. 2-cascade calculation with default splits (40m / 140m), default 4096 resolution,
-    //    and vertical sun fallback (both Y-up and Z-up).
+    // 3. 3-cascade calculation with default splits (18m / 55m / 135m), default 4096 resolution,
+    //    overlap ranges, and vertical sun fallback (both Y-up and Z-up).
+    static_assert(kCsmCascadeCount == 3u, "CSM must use 3 cascades");
+    {
+        CsmFrameData defFrame{};
+        EXPECT(defFrame.resolution == 4096u);
+        EXPECT(std::fabs(defFrame.splitDistances[0] - 18.0f) < 1.0e-5f);
+        EXPECT(std::fabs(defFrame.splitDistances[1] - 55.0f) < 1.0e-5f);
+        EXPECT(std::fabs(defFrame.splitDistances[2] - 135.0f) < 1.0e-5f);
+        EXPECT(std::fabs(defFrame.softness - 0.65f) < 1.0e-5f);
+        EXPECT(std::fabs(defFrame.strength - 0.85f) < 1.0e-5f);
+    }
+
     ShadowsConfig cfg{};
     EXPECT(cfg.resolution == 4096u);
+    EXPECT(std::fabs(cfg.cascade0Distance - 18.0f) < 1.0e-5f);
+    EXPECT(std::fabs(cfg.cascade1Distance - 55.0f) < 1.0e-5f);
+    EXPECT(std::fabs(cfg.cascade2Distance - 135.0f) < 1.0e-5f);
+    EXPECT(std::fabs(cfg.softness - 0.65f) < 1.0e-5f);
     EXPECT(std::fabs(cfg.strength - 0.85f) < 1.0e-5f);
 
     const D3DVECTOR suns[3] = {
@@ -5914,36 +5952,70 @@ void TestCsmCascadeMathAndTexelSnapping() {
         const CsmFrameData frame = ComputeCsmCascades(viewA, projA, sun, cfg);
         EXPECT(frame.valid);
         EXPECT(frame.resolution == 4096u);
+        EXPECT(std::fabs(frame.softness - 0.65f) < 1.0e-5f);
         EXPECT(std::fabs(frame.strength - 0.85f) < 1.0e-5f);
-        EXPECT(std::fabs(frame.splitDistances[0] - 40.0f) < 1.0e-3f);
-        EXPECT(std::fabs(frame.splitDistances[1] - 140.0f) < 1.0e-3f);
+        EXPECT(std::fabs(frame.splitDistances[0] - 18.0f) < 1.0e-3f);
+        EXPECT(std::fabs(frame.splitDistances[1] - 55.0f) < 1.0e-3f);
+        EXPECT(std::fabs(frame.splitDistances[2] - 135.0f) < 1.0e-3f);
+        EXPECT(std::fabs(frame.cascades[0].splitNear - 1.0f) < 1.0e-3f);
+        EXPECT(std::fabs(frame.cascades[0].splitFar - 18.0f) < 1.0e-3f);
+        EXPECT(std::fabs(frame.cascades[1].splitNear - 18.0f * 0.80f) < 1.0e-3f);
+        EXPECT(std::fabs(frame.cascades[1].splitFar - 55.0f) < 1.0e-3f);
+        EXPECT(std::fabs(frame.cascades[2].splitNear - 55.0f * 0.82f) < 1.0e-3f);
+        EXPECT(std::fabs(frame.cascades[2].splitFar - 135.0f) < 1.0e-3f);
         EXPECT(frame.cascades[0].worldUnitsPerTexel > 0.0f);
         EXPECT(frame.cascades[0].worldUnitsPerTexel < frame.cascades[1].worldUnitsPerTexel);
+        EXPECT(frame.cascades[1].worldUnitsPerTexel < frame.cascades[2].worldUnitsPerTexel);
         EXPECT(std::fabs(frame.cameraWorldPos[0] - 0.0f) < 1.0e-3f);
         EXPECT(std::fabs(frame.cameraWorldPos[1] - 20.0f) < 1.0e-3f);
         EXPECT(std::fabs(frame.cameraWorldPos[2] - (-25.0f)) < 1.0e-3f);
     }
 
-    // 3b. Verify doubling resolution 2048 -> 4096 halves worldUnitsPerTexel, invRes, normalBias, and depthBias.
+    // 3b. Verify doubling resolution 2048 -> 4096 halves worldUnitsPerTexel across all 3 cascades,
+    //     and verify CsmTerrainConstants (b2) packing for splits, texel sizes, softness, and depthBias.
     {
         ShadowsConfig cfg2048 = cfg;
         cfg2048.resolution = 2048u;
         const CsmFrameData f2048 = ComputeCsmCascades(viewA, projA, suns[0], cfg2048);
         const CsmFrameData f4096 = ComputeCsmCascades(viewA, projA, suns[0], cfg);
         EXPECT(f2048.valid && f4096.valid);
-        EXPECT(std::fabs(f4096.cascades[0].worldUnitsPerTexel * 2.0f - f2048.cascades[0].worldUnitsPerTexel) < 1.0e-5f);
-        EXPECT(std::fabs(f4096.cascades[1].worldUnitsPerTexel * 2.0f - f2048.cascades[1].worldUnitsPerTexel) < 1.0e-5f);
+        for (uint32_t c = 0u; c < kCsmCascadeCount; ++c) {
+            EXPECT(std::fabs(f4096.cascades[c].worldUnitsPerTexel * 2.0f - f2048.cascades[c].worldUnitsPerTexel) < 1.0e-5f);
+        }
 
         CsmTerrainConstants cb2048{};
         CsmTerrainConstants cb4096{};
         PopulateCsmTerrainConstants(&f2048, true, false, false, true, cb2048);
         PopulateCsmTerrainConstants(&f4096, true, false, false, true, cb4096);
-        EXPECT(std::fabs(cb4096.cascadeSplits[2] - (1.0f / 4096.0f)) < 1.0e-7f);
-        EXPECT(std::fabs(cb4096.cascadeSplits[2] * 2.0f - cb2048.cascadeSplits[2]) < 1.0e-7f);
-        EXPECT(std::fabs(cb4096.shadowParams[1] * 2.0f - cb2048.shadowParams[1]) < 1.0e-5f);
-        EXPECT(std::fabs(cb4096.shadowParams[2] * 2.0f - cb2048.shadowParams[2]) < 1.0e-5f);
+        EXPECT(std::fabs(cb4096.cascadeSplits[0] - 18.0f) < 1.0e-3f);
+        EXPECT(std::fabs(cb4096.cascadeSplits[1] - 55.0f) < 1.0e-3f);
+        EXPECT(std::fabs(cb4096.cascadeSplits[2] - 135.0f) < 1.0e-3f);
+        EXPECT(std::fabs(cb4096.cascadeSplits[3] - 135.0f * 0.88f) < 1.0e-3f);
+        for (uint32_t c = 0u; c < kCsmCascadeCount; ++c) {
+            EXPECT(std::fabs(cb4096.cascadeTexelSizes[c] - f4096.cascades[c].worldUnitsPerTexel) < 1.0e-6f);
+            EXPECT(std::fabs(cb4096.cascadeTexelSizes[c] * 2.0f - cb2048.cascadeTexelSizes[c]) < 1.0e-5f);
+        }
+        EXPECT(std::fabs(cb4096.cascadeTexelSizes[3] - (1.0f / 4096.0f)) < 1.0e-7f);
+        EXPECT(std::fabs(cb4096.cascadeTexelSizes[3] * 2.0f - cb2048.cascadeTexelSizes[3]) < 1.0e-7f);
+        EXPECT(std::fabs(cb4096.shadowParams[0] - 0.85f) < 1.0e-5f);
+        EXPECT(std::fabs(cb4096.shadowParams[1] - 0.65f) < 1.0e-5f);
+        EXPECT(std::fabs(cb4096.shadowParams[2] - 1.5f) < 1.0e-5f);
         EXPECT(std::fabs(cb4096.shadowParams[3] - (1.0f / 4096.0f)) < 1.0e-7f);
         EXPECT(std::fabs(cb4096.shadowParams[3] * 2.0f - cb2048.shadowParams[3]) < 1.0e-7f);
+    }
+
+    // 3c. Tight frustum fallback keeps all 3 cascades strictly ascending and non-degenerate.
+    {
+        const D3DMATRIX tightProj = MakePerspectiveFovLhForTest(1.0471975f, 1.3333333f, 1.0f, 45.0f);
+        const CsmFrameData fTight = ComputeCsmCascades(viewA, tightProj, suns[0], cfg);
+        EXPECT(fTight.valid);
+        EXPECT(fTight.splitDistances[0] > 1.0f);
+        EXPECT(fTight.splitDistances[0] < fTight.splitDistances[1]);
+        EXPECT(fTight.splitDistances[1] < fTight.splitDistances[2]);
+        EXPECT(fTight.splitDistances[2] <= 45.0f + 1.0e-3f);
+        EXPECT(fTight.cascades[0].worldUnitsPerTexel > 0.0f);
+        EXPECT(fTight.cascades[1].worldUnitsPerTexel > 0.0f);
+        EXPECT(fTight.cascades[2].worldUnitsPerTexel > 0.0f);
     }
 
     // 4. Extended light-space near plane captures tall off-frustum casters behind camera toward sun.
@@ -5952,7 +6024,8 @@ void TestCsmCascadeMathAndTexelSnapping() {
         const CsmFrameData frame = ComputeCsmCascades(viewA, projA, sunDown, cfg, 120.0f);
         EXPECT(frame.valid);
         // Point (0, 100, 0) is far above camera frustum (y=100 vs eye y=20) toward the sun.
-        const D3DMATRIX& lvp = frame.cascades[0].lightViewProj;
+        // Check against Cascade 1 (camera center is at depth ~32, squarely inside C1 [14.4..55]).
+        const D3DMATRIX& lvp = frame.cascades[1].lightViewProj;
         const float lx = 0.0f * lvp.m[0][0] + 100.0f * lvp.m[1][0] + 0.0f * lvp.m[2][0] + lvp.m[3][0];
         const float ly = 0.0f * lvp.m[0][1] + 100.0f * lvp.m[1][1] + 0.0f * lvp.m[2][1] + lvp.m[3][1];
         const float lz = 0.0f * lvp.m[0][2] + 100.0f * lvp.m[1][2] + 0.0f * lvp.m[2][2] + lvp.m[3][2];
@@ -5961,14 +6034,13 @@ void TestCsmCascadeMathAndTexelSnapping() {
         EXPECT(lz >= 0.0f && lz <= 1.0f);
     }
 
-    // 5. Texel snapping eliminates sub-texel shimmer when camera pans.
+    // 5. Texel snapping eliminates sub-texel shimmer on all 3 cascades when camera pans.
     {
         const D3DVECTOR sunAngled{0.4f, -0.85f, 0.33f};
         const D3DMATRIX viewPanned = MakeLookAtLhForTest(0.37f, 20.0f, -24.71f, 0.37f, 0.0f, 0.29f, 0.0f, 1.0f, 0.0f);
         const CsmFrameData f1 = ComputeCsmCascades(viewA, projA, sunAngled, cfg);
         const CsmFrameData f2 = ComputeCsmCascades(viewPanned, projA, sunAngled, cfg);
         EXPECT(f1.valid && f2.valid);
-        EXPECT(std::fabs(f1.cascades[0].worldUnitsPerTexel - f2.cascades[0].worldUnitsPerTexel) < 1.0e-5f);
 
         auto projectToTexel = [&](const CsmCascade& cas, float wx, float wy, float wz, float& outTx, float& outTy) {
             const D3DMATRIX& m = cas.lightViewProj;
@@ -5978,13 +6050,16 @@ void TestCsmCascadeMathAndTexelSnapping() {
             outTy = (-ndcY * 0.5f + 0.5f) * static_cast<float>(cfg.resolution);
         };
 
-        float tx1 = 0.0f, ty1 = 0.0f, tx2 = 0.0f, ty2 = 0.0f;
-        projectToTexel(f1.cascades[0], 3.0f, 0.0f, 2.0f, tx1, ty1);
-        projectToTexel(f2.cascades[0], 3.0f, 0.0f, 2.0f, tx2, ty2);
-        const float dx = tx2 - tx1;
-        const float dy = ty2 - ty1;
-        EXPECT(std::fabs(dx - std::round(dx)) < 1.0e-3f);
-        EXPECT(std::fabs(dy - std::round(dy)) < 1.0e-3f);
+        for (uint32_t c = 0u; c < kCsmCascadeCount; ++c) {
+            EXPECT(std::fabs(f1.cascades[c].worldUnitsPerTexel - f2.cascades[c].worldUnitsPerTexel) < 1.0e-5f);
+            float tx1 = 0.0f, ty1 = 0.0f, tx2 = 0.0f, ty2 = 0.0f;
+            projectToTexel(f1.cascades[c], 3.0f, 0.0f, 2.0f, tx1, ty1);
+            projectToTexel(f2.cascades[c], 3.0f, 0.0f, 2.0f, tx2, ty2);
+            const float dx = tx2 - tx1;
+            const float dy = ty2 - ty1;
+            EXPECT(std::fabs(dx - std::round(dx)) < 1.0e-3f);
+            EXPECT(std::fabs(dy - std::round(dy)) < 1.0e-3f);
+        }
     }
 
     // 6. Degenerate sun direction returns invalid frame.
@@ -6070,9 +6145,10 @@ void TestD3D11WarpCsmRecorderAndShadowPass() {
         ShadowsConfig shadowCfg{};
         shadowCfg.enabled = true;
         shadowCfg.resolution = 1024u;
-        shadowCfg.cascade0Distance = 40.0f;
-        shadowCfg.cascade1Distance = 140.0f;
-        shadowCfg.softness = 1.0f;
+        shadowCfg.cascade0Distance = 18.0f;
+        shadowCfg.cascade1Distance = 55.0f;
+        shadowCfg.cascade2Distance = 135.0f;
+        shadowCfg.softness = 0.65f;
         shadowCfg.strength = 0.85f;
         shadowCfg.skipStockShadowRtt = true;
         backend->SetShadowsConfigOverride(true, shadowCfg);
@@ -6253,8 +6329,8 @@ void TestD3D11WarpCsmRecorderAndShadowPass() {
 
                 EXPECT(IsBridgeCsmReady());
                 EXPECT(backend->GetCsmResolution() == 1024u);
-                EXPECT(backend->GetStats().csmPassesRendered >= 2u);
-                EXPECT(backend->GetStats().csmCasterDraws >= 2u); // 1 opaque caster across 2 cascades
+                EXPECT(backend->GetStats().csmPassesRendered >= 3u);
+                EXPECT(backend->GetStats().csmCasterDraws >= 3u); // 1 opaque caster across 3 cascades
 
                 uint32_t pxShadowX = 0u, pxShadowY = 0u;
                 uint32_t pxLitX = 0u, pxLitY = 0u;
@@ -6584,6 +6660,153 @@ void TestD3D11WarpCsmRecorderAndShadowPass() {
 
                     ClearBridgeShadowConfigOverrideForTest();
                 }
+
+                // --- Test H (S2-14): 3-Cascade Depth Zones (C0 < 18, C1 18..55, C2 55..135) & Clean Fade-Out Past C2 ---
+                // Straight-down camera at exact height H above y=0 ground gives exact viewDepth = H at screen center.
+                // Sun (0.7071, -0.7071, 0) casts shadow from a hovering caster at y=casterY, x in [-2*casterY, -0.5*casterY]
+                // directly onto ground center (0, 0, 0) without occluding the camera-to-center ray, leaving (+litX, 0, 0) lit.
+                {
+                    ResetBridgeState();
+                    SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                    SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+
+                    ShadowsConfig csm3Cfg{};
+                    csm3Cfg.enabled = true;
+                    csm3Cfg.resolution = 1024u;
+                    csm3Cfg.cascade0Distance = 18.0f;
+                    csm3Cfg.cascade1Distance = 55.0f;
+                    csm3Cfg.cascade2Distance = 135.0f;
+                    csm3Cfg.softness = 0.65f;
+                    csm3Cfg.strength = 0.85f;
+                    backend->SetShadowsConfigOverride(true, csm3Cfg);
+
+                    TerrainConfig noDetail{};
+                    noDetail.microDetail = false;
+                    backend->SetTerrainConfigOverride(true, noDetail);
+
+                    const D3DMATRIX wideProj = MakePerspectiveFovLhForTest(1.0471975f, 1.0f, 1.0f, 400.0f);
+
+                    auto renderDepthZone = [&](float camHeight, float casterY, float litWorldX, uint8_t outCenter[4], uint8_t outLit[4]) {
+                        const D3DMATRIX topView = MakeLookAtLhForTest(0.0f, camHeight, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+                        const D3DMATRIX vp = MultiplyD3DMatrix(topView, wideProj);
+
+                        const float groundHalf = std::max(80.0f, camHeight * 1.2f);
+                        const MeshVert112 groundQuad[4] = {
+                            {-groundHalf, 0.0f,  groundHalf, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+                            { groundHalf, 0.0f,  groundHalf, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+                            { groundHalf, 0.0f, -groundHalf, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+                            {-groundHalf, 0.0f, -groundHalf, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+                        };
+
+                        // Caster at x in [-1.8*casterY, -0.5*casterY] casts shadow onto x in [-0.8*casterY, +0.5*casterY],
+                        // covering (0, 0, 0) cleanly while staying strictly to the left of the camera ray to (0, 0, 0).
+                        const float cMinX = -1.8f * casterY;
+                        const float cMaxX = -0.5f * casterY;
+                        const float cHalfZ = 0.8f * casterY;
+                        const MeshVert112 zoneCaster[4] = {
+                            {cMinX, casterY,  cHalfZ, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+                            {cMaxX, casterY,  cHalfZ, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+                            {cMaxX, casterY, -cHalfZ, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+                            {cMinX, casterY, -cHalfZ, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+                        };
+
+                        EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, const_cast<D3DMATRIX*>(&idMat)) == kD3D_OK);
+                        EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_VIEW, const_cast<D3DMATRIX*>(&topView)) == kD3D_OK);
+                        EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, const_cast<D3DMATRIX*>(&wideProj)) == kD3D_OK);
+                        EXPECT(dev->SetMaterial(&whiteMat) == kD3D_OK);
+                        EXPECT(dev->SetLight(0u, &sunLight) == kD3D_OK);
+                        EXPECT(dev->LightEnable(0u, TRUE) == kD3D_OK);
+                        EXPECT(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE) == kD3D_OK);
+                        EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+                        EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE) == kD3D_OK);
+                        EXPECT(dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+                        EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+                        EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE) == kD3D_OK);
+                        EXPECT(dev->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE) == kD3D_OK);
+
+                        EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                        EXPECT(dev->BeginScene() == kD3D_OK);
+
+                        // Ground drawn with bright base texture (240, 240, 240).
+                        EXPECT(dev->SetTexture(0u, terrainBaseTex) == kD3D_OK);
+                        EXPECT(dev->SetTexture(1u, nullptr) == kD3D_OK);
+                        EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_SELECTARG1) == kD3D_OK);
+                        EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                        EXPECT(dev->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+                        EXPECT(dev->DrawIndexedPrimitive(
+                            kD3DPT_TRIANGLELIST, 0x112u, const_cast<MeshVert112*>(groundQuad), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+
+                        // Opaque caster.
+                        EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                        EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+                        EXPECT(dev->DrawIndexedPrimitive(
+                            kD3DPT_TRIANGLELIST, 0x112u, const_cast<MeshVert112*>(zoneCaster), 4u, const_cast<WORD*>(quadIdx), 6u, 0u) == kD3D_OK);
+
+                        EXPECT(dev->EndScene() == kD3D_OK);
+
+                        auto projToPx = [&](float wx, float wz, uint32_t& ox, uint32_t& oy) {
+                            const float cx = wx * vp.m[0][0] + wz * vp.m[2][0] + vp.m[3][0];
+                            const float cy = wx * vp.m[0][1] + wz * vp.m[2][1] + vp.m[3][1];
+                            const float cw = wx * vp.m[0][3] + wz * vp.m[2][3] + vp.m[3][3];
+                            const float nx = cx / cw;
+                            const float ny = cy / cw;
+                            ox = static_cast<uint32_t>(std::clamp((nx * 0.5f + 0.5f) * static_cast<float>(kW), 0.0f, static_cast<float>(kW - 1u)));
+                            oy = static_cast<uint32_t>(std::clamp((0.5f - ny * 0.5f) * static_cast<float>(kH), 0.0f, static_cast<float>(kH - 1u)));
+                        };
+
+                        uint32_t cxPx = 0u, cyPx = 0u, lxPx = 0u, lyPx = 0u;
+                        projToPx(0.0f, 0.0f, cxPx, cyPx);
+                        projToPx(litWorldX, 0.0f, lxPx, lyPx);
+                        EXPECT(readSurfacePx(mainRt, cxPx, cyPx, outCenter));
+                        EXPECT(readSurfacePx(mainRt, lxPx, lyPx, outLit));
+                    };
+
+                    // 1. Cascade 0 (< 18): viewDepth = 10.0
+                    uint8_t pxC0Shad[4]{}, pxC0Lit[4]{};
+                    renderDepthZone(10.0f, 3.0f, 3.0f, pxC0Shad, pxC0Lit);
+                    EXPECT(pxC0Lit[0] >= 225u);
+                    EXPECT(pxC0Shad[0] >= 75u && pxC0Shad[0] <= 125u);
+
+                    // 2. C0 -> C1 blend band ([15.3 .. 18.0]): viewDepth = 16.65
+                    uint8_t pxB01Shad[4]{}, pxB01Lit[4]{};
+                    renderDepthZone(16.65f, 4.5f, 5.0f, pxB01Shad, pxB01Lit);
+                    EXPECT(pxB01Lit[0] >= 225u);
+                    EXPECT(pxB01Shad[0] >= 75u && pxB01Shad[0] <= 125u);
+
+                    // 3. Cascade 1 (18 .. 55): viewDepth = 35.0
+                    uint8_t pxC1Shad[4]{}, pxC1Lit[4]{};
+                    renderDepthZone(35.0f, 8.0f, 10.0f, pxC1Shad, pxC1Lit);
+                    EXPECT(pxC1Lit[0] >= 225u);
+                    EXPECT(pxC1Shad[0] >= 75u && pxC1Shad[0] <= 125u);
+
+                    // 4. C1 -> C2 blend band ([46.75 .. 55.0]): viewDepth = 50.875
+                    uint8_t pxB12Shad[4]{}, pxB12Lit[4]{};
+                    renderDepthZone(50.875f, 12.0f, 15.0f, pxB12Shad, pxB12Lit);
+                    EXPECT(pxB12Lit[0] >= 225u);
+                    EXPECT(pxB12Shad[0] >= 75u && pxB12Shad[0] <= 125u);
+
+                    // 5. Cascade 2 (55 .. 135, before fadeStart=118.8): viewDepth = 90.0
+                    uint8_t pxC2Shad[4]{}, pxC2Lit[4]{};
+                    renderDepthZone(90.0f, 18.0f, 25.0f, pxC2Shad, pxC2Lit);
+                    EXPECT(pxC2Lit[0] >= 225u);
+                    EXPECT(pxC2Shad[0] >= 75u && pxC2Shad[0] <= 125u);
+
+                    // 6. Cascade 2 fade-out band ([118.8 .. 135.0]): viewDepth = 127.0 (~50% faded)
+                    uint8_t pxFadeShad[4]{}, pxFadeLit[4]{};
+                    renderDepthZone(127.0f, 22.0f, 35.0f, pxFadeShad, pxFadeLit);
+                    EXPECT(pxFadeLit[0] >= 225u);
+                    EXPECT(static_cast<int>(pxFadeShad[0]) >= static_cast<int>(pxC2Shad[0]) + 40);
+                    EXPECT(static_cast<int>(pxFadeShad[0]) <= static_cast<int>(pxFadeLit[0]) - 40);
+
+                    // 7. Past Cascade 2 (> 135.0): viewDepth = 150.0 -> 100% cleanly faded out to lit!
+                    uint8_t pxPastC2[4]{}, pxPastC2Lit[4]{};
+                    renderDepthZone(150.0f, 24.0f, 40.0f, pxPastC2, pxPastC2Lit);
+                    EXPECT(pxPastC2Lit[0] >= 225u);
+                    EXPECT(pxPastC2[0] >= 225u);
+                    EXPECT(std::abs(static_cast<int>(pxPastC2[0]) - static_cast<int>(pxPastC2Lit[0])) <= 4);
+
+                    backend->SetTerrainConfigOverride(false, TerrainConfig{});
+                }
             }
 
             if (terrainDstVb) terrainDstVb->Release();
@@ -6609,7 +6832,7 @@ void TestD3D11WarpCsmRecorderAndShadowPass() {
     EXPECT(Dx7VertexBuffer::GetLiveVertexBufferCount() == baselineVbs);
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 
-    // --- Test F: Standalone D3D11Backend CSM Resource Allocation & Zero-RefCount Teardown ---
+    // --- Test F: Standalone D3D11Backend 3-Slice CSM Resource Allocation & Zero-RefCount Teardown ---
     {
         D3D11Backend csmBackend;
         D3D11BackendOptions opts{};
@@ -6621,13 +6844,45 @@ void TestD3D11WarpCsmRecorderAndShadowPass() {
         EXPECT(csmBackend.AreShadowShadersReady());
         EXPECT(csmBackend.EnsureCsmResources(4096u));
         EXPECT(csmBackend.GetCsmResolution() == 4096u);
-        EXPECT(csmBackend.GetCsmSrv() != nullptr);
+        ID3D11ShaderResourceView* csmSrv = csmBackend.GetCsmSrv();
+        EXPECT(csmSrv != nullptr);
+        if (csmSrv != nullptr) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+            csmSrv->GetDesc(&srvDesc);
+            EXPECT(srvDesc.Format == DXGI_FORMAT_R32_FLOAT);
+            EXPECT(srvDesc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY);
+            EXPECT(srvDesc.Texture2DArray.FirstArraySlice == 0u);
+            EXPECT(srvDesc.Texture2DArray.ArraySize == 3u);
+
+            ID3D11Resource* res = nullptr;
+            csmSrv->GetResource(&res);
+            EXPECT(res != nullptr);
+            if (res != nullptr) {
+                ID3D11Texture2D* tex = nullptr;
+                EXPECT(SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))));
+                if (tex != nullptr) {
+                    D3D11_TEXTURE2D_DESC texDesc{};
+                    tex->GetDesc(&texDesc);
+                    EXPECT(texDesc.Width == 4096u);
+                    EXPECT(texDesc.Height == 4096u);
+                    EXPECT(texDesc.ArraySize == 3u);
+                    EXPECT(texDesc.Format == DXGI_FORMAT_R32_TYPELESS);
+                    tex->Release();
+                }
+                res->Release();
+            }
+        }
         EXPECT(csmBackend.BeginCsmCascadePass(0u, 4096u));
         csmBackend.EndCsmCascadePass();
-        EXPECT(csmBackend.BeginCsmCascadePass(1u, 2048u)); // Reallocate cleanly to 2048
+        EXPECT(csmBackend.BeginCsmCascadePass(1u, 4096u));
+        csmBackend.EndCsmCascadePass();
+        EXPECT(csmBackend.BeginCsmCascadePass(2u, 4096u));
+        csmBackend.EndCsmCascadePass();
+        EXPECT(!csmBackend.BeginCsmCascadePass(3u, 4096u)); // Out-of-range slice rejected
+        EXPECT(csmBackend.BeginCsmCascadePass(2u, 2048u)); // Reallocate cleanly to 2048
         EXPECT(csmBackend.GetCsmResolution() == 2048u);
         csmBackend.EndCsmCascadePass();
-        EXPECT(csmBackend.BeginCsmCascadePass(1u, 1024u)); // Reallocate cleanly to 1024
+        EXPECT(csmBackend.BeginCsmCascadePass(2u, 1024u)); // Reallocate cleanly to 1024
         EXPECT(csmBackend.GetCsmResolution() == 1024u);
         csmBackend.EndCsmCascadePass();
         csmBackend.Shutdown();
@@ -7034,8 +7289,9 @@ void TestD3D11WarpTerrainMicroDetailAndFollowupF4() {
 
                     shadowCfg.enabled = true;
                     shadowCfg.resolution = 1024u;
-                    shadowCfg.cascade0Distance = 40.0f;
-                    shadowCfg.cascade1Distance = 140.0f;
+                    shadowCfg.cascade0Distance = 18.0f;
+                    shadowCfg.cascade1Distance = 55.0f;
+                    shadowCfg.cascade2Distance = 135.0f;
                     shadowCfg.strength = 0.85f;
                     backend->SetShadowsConfigOverride(true, shadowCfg);
                     SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
@@ -7837,9 +8093,10 @@ void TestS211AuditLightingCsmCastersAndNyquistDetail() {
             ShadowsConfig shadowCfg{};
             shadowCfg.enabled = true;
             shadowCfg.resolution = 1024u;
-            shadowCfg.cascade0Distance = 40.0f;
-            shadowCfg.cascade1Distance = 140.0f;
-            shadowCfg.softness = 1.0f;
+            shadowCfg.cascade0Distance = 18.0f;
+            shadowCfg.cascade1Distance = 55.0f;
+            shadowCfg.cascade2Distance = 135.0f;
+            shadowCfg.softness = 0.65f;
             shadowCfg.strength = 1.0f; // Full direct-sun shadow to prove ambient+emissive never crush to 0!
             backend->SetShadowsConfigOverride(true, shadowCfg);
 
@@ -8150,9 +8407,10 @@ void TestS211AuditLightingCsmCastersAndNyquistDetail() {
             ShadowsConfig shadowCfg{};
             shadowCfg.enabled = true;
             shadowCfg.resolution = 1024u;
-            shadowCfg.cascade0Distance = 40.0f;
-            shadowCfg.cascade1Distance = 140.0f;
-            shadowCfg.softness = 1.0f;
+            shadowCfg.cascade0Distance = 18.0f;
+            shadowCfg.cascade1Distance = 55.0f;
+            shadowCfg.cascade2Distance = 135.0f;
+            shadowCfg.softness = 0.65f;
             shadowCfg.strength = 0.85f;
             backend->SetShadowsConfigOverride(true, shadowCfg);
 

@@ -1228,7 +1228,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         }
     }
 
-    // Pass 1: Compute 2-cascade light-space bounds and render shadow maps for recorded casters.
+    // Pass 1: Compute 3-cascade light-space bounds and render shadow maps for recorded casters.
     CsmFrameData csmFrame{};
     bool csmActiveForReplay = false;
     const ShadowsConfig shadowsCfg = backend->GetEffectiveShadowsConfig();
@@ -1523,7 +1523,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     }
 
     // Record Mission main-backbuffer draws into the reusable per-frame arena so EndScene()
-    // can render 2-cascade shadow maps before replaying the main color pass in exact order.
+    // can render 3-cascade shadow maps before replaying the main color pass in exact order.
     if (ShouldRecordCurrentPass(backend)) {
         if (GetBridgeSceneMode() == dx7_bridge::SceneMode::Mission) {
             missionPassLatched_ = true;

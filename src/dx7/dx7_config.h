@@ -16,9 +16,10 @@ struct RendererConfig {
 struct ShadowsConfig {
     bool enabled = true;
     uint32_t resolution = 4096; // 1024, 2048, 4096
-    float cascade0Distance = 40.0f;
-    float cascade1Distance = 140.0f;
-    float softness = 1.0f;
+    float cascade0Distance = 18.0f;
+    float cascade1Distance = 55.0f;
+    float cascade2Distance = 135.0f;
+    float softness = 0.65f;
     float strength = 0.85f;
     bool skipStockShadowRtt = false;
 };

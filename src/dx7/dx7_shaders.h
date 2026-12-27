@@ -112,19 +112,22 @@ inline constexpr uint32_t kCsmFlagIsTransformed2D   = 1u << 2;
 inline constexpr uint32_t kCsmFlagMicroDetailEnable = 1u << 3;
 
 struct alignas(16) CsmTerrainConstants {
-    D3DMATRIX lightViewProj[kCsmCascadeCount]; // 128 bytes: Cascade 0 & Cascade 1 world -> light clip
-    float cascadeSplits[4];                    //  16 bytes: x = c0Far, y = c1Far, z = invRes, w = softness
-    float shadowParams[4];                     //  16 bytes: x = strength, y = normalBiasC0, z = normalBiasC1, w = depthBias
+    D3DMATRIX lightViewProj[kCsmCascadeCount]; // 192 bytes: Cascades 0, 1, 2 world -> light clip
+    float cascadeSplits[4];                    //  16 bytes: x = c0Far, y = c1Far, z = c2Far, w = fadeStart
+    float cascadeTexelSizes[4];                //  16 bytes: x = texel0, y = texel1, z = texel2, w = invRes
+    float shadowParams[4];                     //  16 bytes: x = strength, y = softness, z = normalBiasScale, w = depthBias
     float sunDirWorld[4];                      //  16 bytes: xyz = normalized light travel direction, w = 0
     float cameraWorldPos[4];                   //  16 bytes: xyz = camera world pos (s2-9 terrain micro-detail), w = 0
     float terrainParams[4];                    //  16 bytes: x = detailStr, y = normalStr, z = scale, w = 0
     float terrainFadeParams[4];                //  16 bytes: x = fadeStart, y = fadeEnd, z = 0, w = 0
     uint32_t csmFlags[4];                      //  16 bytes: x = kCsmFlag* mask, y = hasNormal, z/w = reserved
 };
-static_assert(sizeof(CsmTerrainConstants) == 240, "CsmTerrainConstants exact size check");
+static_assert(sizeof(CsmTerrainConstants) == 320, "CsmTerrainConstants exact size check");
 static_assert(sizeof(CsmTerrainConstants) % 16 == 0, "CsmTerrainConstants must be 16-byte aligned");
-static_assert(offsetof(CsmTerrainConstants, cascadeSplits) == 128, "CsmTerrainConstants::cascadeSplits offset");
-static_assert(offsetof(CsmTerrainConstants, csmFlags) == 224, "CsmTerrainConstants::csmFlags offset");
+static_assert(offsetof(CsmTerrainConstants, cascadeSplits) == 192, "CsmTerrainConstants::cascadeSplits offset");
+static_assert(offsetof(CsmTerrainConstants, cascadeTexelSizes) == 208, "CsmTerrainConstants::cascadeTexelSizes offset");
+static_assert(offsetof(CsmTerrainConstants, shadowParams) == 224, "CsmTerrainConstants::shadowParams offset");
+static_assert(offsetof(CsmTerrainConstants, csmFlags) == 304, "CsmTerrainConstants::csmFlags offset");
 
 struct alignas(16) ShadowPassConstants {
     D3DMATRIX worldLightViewProj; // 64 bytes: world * cascade.lightViewProj
@@ -500,8 +503,9 @@ inline void PopulateCsmTerrainConstants(
     if (isTransformed2D) flags |= kCsmFlagIsTransformed2D;
 
     if (csm != nullptr && csm->valid) {
-        outCb.lightViewProj[0] = csm->cascades[0].lightViewProj;
-        outCb.lightViewProj[1] = csm->cascades[1].lightViewProj;
+        for (uint32_t c = 0u; c < kCsmCascadeCount; ++c) {
+            outCb.lightViewProj[c] = csm->cascades[c].lightViewProj;
+        }
 
         const float invRes = (csm->resolution > 0u)
             ? (1.0f / static_cast<float>(csm->resolution))
@@ -509,12 +513,17 @@ inline void PopulateCsmTerrainConstants(
 
         outCb.cascadeSplits[0] = csm->splitDistances[0];
         outCb.cascadeSplits[1] = csm->splitDistances[1];
-        outCb.cascadeSplits[2] = invRes;
-        outCb.cascadeSplits[3] = csm->softness;
+        outCb.cascadeSplits[2] = csm->splitDistances[2];
+        outCb.cascadeSplits[3] = std::max(csm->splitDistances[1], csm->splitDistances[2] * 0.88f);
+
+        outCb.cascadeTexelSizes[0] = csm->cascades[0].worldUnitsPerTexel;
+        outCb.cascadeTexelSizes[1] = csm->cascades[1].worldUnitsPerTexel;
+        outCb.cascadeTexelSizes[2] = csm->cascades[2].worldUnitsPerTexel;
+        outCb.cascadeTexelSizes[3] = invRes;
 
         outCb.shadowParams[0] = csm->strength;
-        outCb.shadowParams[1] = 1.5f * csm->cascades[0].worldUnitsPerTexel;
-        outCb.shadowParams[2] = 1.5f * csm->cascades[1].worldUnitsPerTexel;
+        outCb.shadowParams[1] = csm->softness;
+        outCb.shadowParams[2] = 1.5f;
         outCb.shadowParams[3] = invRes;
 
         outCb.sunDirWorld[0] = csm->sunDirection[0];
@@ -669,9 +678,10 @@ cbuffer FfpPsCB : register(b1)
 
 cbuffer CsmTerrainCB : register(b2)
 {
-    row_major float4x4 gLightViewProj[2];
-    float4 gCascadeSplits;     // x = c0Far, y = c1Far, z = invRes, w = softness
-    float4 gShadowParams;      // x = strength, y = normalBiasC0, z = normalBiasC1, w = constDepthBias
+    row_major float4x4 gLightViewProj[3];
+    float4 gCascadeSplits;     // x = c0Far, y = c1Far, z = c2Far, w = fadeStart
+    float4 gCascadeTexelSizes; // x = texel0, y = texel1, z = texel2, w = invRes
+    float4 gShadowParams;      // x = strength, y = softness, z = normalBiasScale, w = constDepthBias
     float4 gSunDirWorld;       // xyz = normalized light travel direction
     float4 gCameraWorldPos;    // xyz = camera world position
     float4 gTerrainParams;     // x = microDetailStrength, y = microNormalStrength, z = scale
@@ -1003,7 +1013,9 @@ void ShadowPSMain(ShadowVSOut i)
 
 float SampleCascadePcf9(uint cascadeIdx, float3 worldPos, float3 unitNormal, float sinTheta)
 {
-    float normalBias = (cascadeIdx == 0u) ? gShadowParams.y : gShadowParams.z;
+    float texelWorld = (cascadeIdx == 0u) ? gCascadeTexelSizes.x
+                     : ((cascadeIdx == 1u) ? gCascadeTexelSizes.y : gCascadeTexelSizes.z);
+    float normalBias = gShadowParams.z * texelWorld;
     float3 biasedPos = worldPos + unitNormal * (normalBias * (0.35f + 0.65f * sinTheta));
     float4 lightClip = mul(float4(biasedPos, 1.0f), gLightViewProj[cascadeIdx]);
     float invW = 1.0f / max(abs(lightClip.w), 1.0e-6f);
@@ -1017,7 +1029,7 @@ float SampleCascadePcf9(uint cascadeIdx, float3 worldPos, float3 unitNormal, flo
         return 1.0f;
     }
 
-    float texelStep = gCascadeSplits.z * gCascadeSplits.w;
+    float texelStep = gCascadeTexelSizes.w * gShadowParams.y;
     float sum = 0.0f;
 #ifdef BW_NO_TEX2DARRAY_CMP
     return 1.0f;
@@ -1040,7 +1052,8 @@ float ComputeCsmVisibility(float3 worldPos, float3 worldNormal, float viewDepth)
 {
     float c0 = gCascadeSplits.x;
     float c1 = gCascadeSplits.y;
-    if (viewDepth >= c1)
+    float c2 = gCascadeSplits.z;
+    if (viewDepth >= c2)
     {
         return 1.0f;
     }
@@ -1050,10 +1063,11 @@ float ComputeCsmVisibility(float3 worldPos, float3 worldNormal, float viewDepth)
     float3 L = -gSunDirWorld.xyz;
     float sinTheta = saturate(1.0f - saturate(dot(N, L)));
 
-    float blendStart = max(0.0f, c0 * 0.85f);
+    float blend0Start = max(0.0f, c0 * 0.85f);
+    float blend1Start = max(c0, c1 * 0.85f);
     float vis = 1.0f;
 
-    if (viewDepth < blendStart)
+    if (viewDepth < blend0Start)
     {
         vis = SampleCascadePcf9(0u, worldPos, N, sinTheta);
     }
@@ -1061,19 +1075,30 @@ float ComputeCsmVisibility(float3 worldPos, float3 worldNormal, float viewDepth)
     {
         float v0 = SampleCascadePcf9(0u, worldPos, N, sinTheta);
         float v1 = SampleCascadePcf9(1u, worldPos, N, sinTheta);
-        float t = saturate((viewDepth - blendStart) / max(1.0e-4f, c0 - blendStart));
+        float t = saturate((viewDepth - blend0Start) / max(1.0e-4f, c0 - blend0Start));
         vis = lerp(v0, v1, t);
     }
-    else
+    else if (viewDepth < blend1Start)
     {
         vis = SampleCascadePcf9(1u, worldPos, N, sinTheta);
     }
+    else if (viewDepth < c1)
+    {
+        float v1 = SampleCascadePcf9(1u, worldPos, N, sinTheta);
+        float v2 = SampleCascadePcf9(2u, worldPos, N, sinTheta);
+        float t = saturate((viewDepth - blend1Start) / max(1.0e-4f, c1 - blend1Start));
+        vis = lerp(v1, v2, t);
+    }
+    else
+    {
+        vis = SampleCascadePcf9(2u, worldPos, N, sinTheta);
+    }
 
-    // Smooth fade-out over the last 10% of Cascade 1 so shadows never pop at c1.
-    float fadeStart = c1 * 0.90f;
+    // Smooth fade-out near Cascade 2 far boundary (fadeStart ~ 0.88*c2 to c2) so shadows never pop.
+    float fadeStart = gCascadeSplits.w;
     if (viewDepth > fadeStart)
     {
-        float fadeT = saturate((viewDepth - fadeStart) / max(1.0e-4f, c1 - fadeStart));
+        float fadeT = saturate((viewDepth - fadeStart) / max(1.0e-4f, c2 - fadeStart));
         vis = lerp(vis, 1.0f, fadeT);
     }
 
@@ -1288,7 +1313,7 @@ float4 FfpPSMain(VSOut i) : SV_Target
         }
     }
 
-    // 2-cascade PCF shadow darkening (ambient-preserving with gentle sky-occlusion) on Mission terrain and 3D objects
+    // 3-cascade PCF shadow darkening (ambient-preserving with gentle sky-occlusion) on Mission terrain and 3D objects
     float csmVis = 1.0f;
     if (csmActive && !isTransformed2D)
     {

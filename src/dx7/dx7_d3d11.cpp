@@ -1113,9 +1113,11 @@ bool D3D11Backend::EnsureCsmResources(uint32_t resolution) {
     }
 
     const uint32_t targetRes = SanitizeCsmResolution(resolution);
-    if (csmTextureArray_ != nullptr && csmSrv_ != nullptr &&
-        csmDsv_[0] != nullptr && csmDsv_[1] != nullptr &&
-        csmResolution_ == targetRes) {
+    bool allDsvsReady = (csmTextureArray_ != nullptr && csmSrv_ != nullptr && csmResolution_ == targetRes);
+    for (uint32_t c = 0u; c < kCsmCascadeCount && allDsvsReady; ++c) {
+        allDsvsReady = (csmDsv_[c] != nullptr);
+    }
+    if (allDsvsReady) {
         return true;
     }
 

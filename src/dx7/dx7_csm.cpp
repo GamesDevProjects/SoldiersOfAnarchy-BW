@@ -248,30 +248,45 @@ CsmFrameData ComputeCsmCascades(
     const uint32_t res = SanitizeCsmResolution(config.resolution);
     const float resF = static_cast<float>(res);
 
-    float cfgC0 = std::isfinite(config.cascade0Distance) ? config.cascade0Distance : 40.0f;
-    float cfgC1 = std::isfinite(config.cascade1Distance) ? config.cascade1Distance : 140.0f;
+    float cfgC0 = std::isfinite(config.cascade0Distance) ? config.cascade0Distance : 18.0f;
+    float cfgC1 = std::isfinite(config.cascade1Distance) ? config.cascade1Distance : 55.0f;
+    float cfgC2 = std::isfinite(config.cascade2Distance) ? config.cascade2Distance : 135.0f;
     cfgC0 = std::clamp(cfgC0, 1.0f, 500.0f);
     cfgC1 = std::clamp(cfgC1, 2.0f, 1000.0f);
     if (cfgC1 < cfgC0 + 1.0f) {
         cfgC1 = cfgC0 + 1.0f;
     }
-
-    // Clamp split distances cleanly against the camera frustum depth span so both cascades
-    // remain non-degenerate even with tight near/far planes in unit tests.
-    float c1Far = std::min(cfgC1, camFarAbs);
-    float c0Far = std::min(cfgC0, c1Far);
-    if (c0Far <= camNearAbs + 1.0e-3f || c0Far >= c1Far - 1.0e-3f) {
-        c0Far = camNearAbs + (c1Far - camNearAbs) * 0.30f;
+    cfgC2 = std::clamp(cfgC2, 3.0f, 1500.0f);
+    if (cfgC2 < cfgC1 + 1.0f) {
+        cfgC2 = cfgC1 + 1.0f;
     }
 
-    // Give Cascade 1 a small overlap behind c0Far so the PS 15% blend band [0.85*c0Far, c0Far]
-    // is always 100% covered by both Cascade 0 and Cascade 1.
+    // Clamp split distances cleanly against the camera frustum depth span so all 3 cascades
+    // remain non-degenerate even with tight near/far planes in unit tests.
+    float c2Far = std::min(cfgC2, camFarAbs);
+    const float depthSpan = c2Far - camNearAbs;
+    if (depthSpan <= 1.0e-3f) {
+        return out;
+    }
+    float c1Far = std::min(cfgC1, c2Far);
+    if (c1Far <= camNearAbs + 1.0e-3f || c1Far >= c2Far - 1.0e-3f) {
+        c1Far = camNearAbs + depthSpan * 0.40f;
+    }
+    float c0Far = std::min(cfgC0, c1Far);
+    if (c0Far <= camNearAbs + 1.0e-3f || c0Far >= c1Far - 1.0e-3f) {
+        c0Far = camNearAbs + (c1Far - camNearAbs) * 0.35f;
+    }
+
+    // Give Cascade 1 and Cascade 2 ~18-20% overlap behind the previous split so the PS 15%
+    // blend bands ([0.85*c0Far, c0Far] and [0.85*c1Far, c1Far]) are 100% covered by both cascades.
     const float c0Near = camNearAbs;
     const float c1Near = std::max(camNearAbs, c0Far * 0.80f);
+    const float c2Near = std::max(camNearAbs, c1Far * 0.82f);
 
     const float sliceRanges[kCsmCascadeCount][2] = {
         {c0Near, c0Far},
         {c1Near, c1Far},
+        {c2Near, c2Far},
     };
 
     // Build an orthonormal left-handed light view basis centered at world origin.
@@ -382,8 +397,9 @@ CsmFrameData ComputeCsmCascades(
     out.cameraWorldPos[2] = invView.m[3][2];
     out.splitDistances[0] = c0Far;
     out.splitDistances[1] = c1Far;
-    out.softness = std::isfinite(config.softness) ? std::clamp(config.softness, 0.25f, 4.0f) : 1.0f;
-    out.strength = std::isfinite(config.strength) ? std::clamp(config.strength, 0.0f, 1.0f) : 0.65f;
+    out.splitDistances[2] = c2Far;
+    out.softness = std::isfinite(config.softness) ? std::clamp(config.softness, 0.25f, 4.0f) : 0.65f;
+    out.strength = std::isfinite(config.strength) ? std::clamp(config.strength, 0.0f, 1.0f) : 0.85f;
     return out;
 }
 

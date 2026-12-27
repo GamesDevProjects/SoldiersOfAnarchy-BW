@@ -194,11 +194,11 @@ public:
     // Updates CsmTerrainCB (b2) via Map(WRITE_DISCARD).
     bool UpdateCsmTerrainConstants(const CsmTerrainConstants& csmCb);
 
-    // Lazily allocates (or reallocates on resolution change) the 2-slice D32_FLOAT CSM
+    // Lazily allocates (or reallocates on resolution change) the 3-slice D32_FLOAT CSM
     // Texture2DArray, per-cascade DSVs, and R32_FLOAT Texture2DArray SRV.
     bool EnsureCsmResources(uint32_t resolution);
 
-    // Shadow pass execution helpers (2 cascades rendered during EndScene before main color replay).
+    // Shadow pass execution helpers (3 cascades rendered during EndScene before main color replay).
     bool BeginCsmCascadePass(uint32_t cascadeIndex, uint32_t resolution);
     bool DrawCsmCaster(
         const FfpState& state,
@@ -411,7 +411,7 @@ private:
     DynamicUploadRing indexRing_;
     D3D11StateCache stateCache_;
 
-    // 2-Cascade CSM shadow pipeline & lazy Texture2DArray (internal; never touch g_liveGpuResourceCount).
+    // 3-Cascade CSM shadow pipeline & lazy Texture2DArray (internal; never touch g_liveGpuResourceCount).
     ID3D11VertexShader* shadowVs_ = nullptr;
     ID3D11PixelShader* shadowPs_ = nullptr;
     ID3D11Buffer* shadowPassCb_ = nullptr;
@@ -422,7 +422,7 @@ private:
 
     uint32_t csmResolution_ = 0u;
     ID3D11Texture2D* csmTextureArray_ = nullptr;
-    ID3D11DepthStencilView* csmDsv_[kCsmCascadeCount]{nullptr, nullptr};
+    ID3D11DepthStencilView* csmDsv_[kCsmCascadeCount]{};
     ID3D11ShaderResourceView* csmSrv_ = nullptr;
 
     bool overrideShadowsConfig_ = false;

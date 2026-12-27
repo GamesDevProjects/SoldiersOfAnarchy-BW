@@ -92,15 +92,20 @@ void SanitizeDx7Config(Dx7Config& cfg) {
     cfg.renderer.anisotropy = SnapAnisotropy(cfg.renderer.anisotropy);
 
     cfg.shadows.resolution = SnapShadowResolution(cfg.shadows.resolution);
-    if (!std::isfinite(cfg.shadows.cascade0Distance)) cfg.shadows.cascade0Distance = 40.0f;
-    if (!std::isfinite(cfg.shadows.cascade1Distance)) cfg.shadows.cascade1Distance = 140.0f;
-    if (!std::isfinite(cfg.shadows.softness)) cfg.shadows.softness = 1.0f;
+    if (!std::isfinite(cfg.shadows.cascade0Distance)) cfg.shadows.cascade0Distance = 18.0f;
+    if (!std::isfinite(cfg.shadows.cascade1Distance)) cfg.shadows.cascade1Distance = 55.0f;
+    if (!std::isfinite(cfg.shadows.cascade2Distance)) cfg.shadows.cascade2Distance = 135.0f;
+    if (!std::isfinite(cfg.shadows.softness)) cfg.shadows.softness = 0.65f;
     if (!std::isfinite(cfg.shadows.strength)) cfg.shadows.strength = 0.85f;
 
     cfg.shadows.cascade0Distance = std::clamp(cfg.shadows.cascade0Distance, 5.0f, 500.0f);
     cfg.shadows.cascade1Distance = std::clamp(cfg.shadows.cascade1Distance, 15.0f, 1000.0f);
     if (cfg.shadows.cascade1Distance < cfg.shadows.cascade0Distance + 10.0f) {
         cfg.shadows.cascade1Distance = std::min(1000.0f, cfg.shadows.cascade0Distance + 10.0f);
+    }
+    cfg.shadows.cascade2Distance = std::clamp(cfg.shadows.cascade2Distance, 25.0f, 1500.0f);
+    if (cfg.shadows.cascade2Distance < cfg.shadows.cascade1Distance + 10.0f) {
+        cfg.shadows.cascade2Distance = std::min(1500.0f, cfg.shadows.cascade1Distance + 10.0f);
     }
     cfg.shadows.softness = std::clamp(cfg.shadows.softness, 0.25f, 4.0f);
     cfg.shadows.strength = std::clamp(cfg.shadows.strength, 0.0f, 1.0f);
@@ -198,6 +203,8 @@ Dx7Config ParseDx7ConfigText(const std::string& text) {
                 cfg.shadows.cascade0Distance = ParseFloat(val, cfg.shadows.cascade0Distance);
             } else if (key == "cascade1distance") {
                 cfg.shadows.cascade1Distance = ParseFloat(val, cfg.shadows.cascade1Distance);
+            } else if (key == "cascade2distance") {
+                cfg.shadows.cascade2Distance = ParseFloat(val, cfg.shadows.cascade2Distance);
             } else if (key == "softness") {
                 cfg.shadows.softness = ParseFloat(val, cfg.shadows.softness);
             } else if (key == "strength") {
@@ -241,7 +248,7 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
     std::snprintf(
         buf, sizeof(buf),
         "Renderer(Anisotropy=%u, VSync=%d, DebugLayer=%d) "
-        "Shadows(Enabled=%d, Res=%u, C0=%.1f, C1=%.1f, Soft=%.2f, Str=%.2f, SkipRtt=%d) "
+        "Shadows(Enabled=%d, Res=%u, C0=%.1f, C1=%.1f, C2=%.1f, Soft=%.2f, Str=%.2f, SkipRtt=%d) "
         "Terrain(MicroDetail=%d, Str=%.2f, Norm=%.2f, Scale=%.2f, Fade=%.1f..%.1f)",
         cfg.renderer.anisotropy,
         cfg.renderer.vsync ? 1 : 0,
@@ -250,6 +257,7 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         cfg.shadows.resolution,
         cfg.shadows.cascade0Distance,
         cfg.shadows.cascade1Distance,
+        cfg.shadows.cascade2Distance,
         cfg.shadows.softness,
         cfg.shadows.strength,
         cfg.shadows.skipStockShadowRtt ? 1 : 0,
