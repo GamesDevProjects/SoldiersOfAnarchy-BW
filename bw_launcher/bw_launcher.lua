@@ -9,7 +9,9 @@ local validation_stamp_path = bw.fs.join(script_dir, ".bw_validated_v1.json")
 local SHA_RU_112178 = "00aa7039e6796d1ccb4368989afcbecc7478e92c9c653b05ef2da657cfbb4393"
 local SHA_EN_112178 = "4dc7e16a58154a01fcae1235dfda98034a6d5ca3491fcd7f47a4d464d3c90bc2"
 local SHA_US_11071_SECUROM = "488e620fb5dc78c3c0b5ce4cbe01954f8e69778cbc2d88fae189664114e05355"
+local SHA_EU_112177_PROTECTCD = "d398d1cb9eaa0b97f9a2bd184df398e79550508d4c1518e84dc9a8711709d682"
 local SOA_112178_SIZE = 4706304
+local MAX_INSPECT_EXE_SIZE = 16 * 1024 * 1024
 
 local REQUIRED_CORE_FILES = {
   "soa.exe",
@@ -45,7 +47,7 @@ local COPY_DIR_SKIP_LIST = {
   "soa_bw.log",
 }
 
-local function is_supported_soa_sha(sha)
+local function is_verified_soa_sha(sha)
   return sha == SHA_RU_112178 or sha == SHA_EN_112178
 end
 
@@ -59,9 +61,11 @@ end
 local function read_validation_stamp()
   local data = bw.config.read_json(validation_stamp_path)
   if type(data) ~= "table" then return nil end
-  if type(data.soa_sha256) ~= "string" or type(data.sizes) ~= "table" then
+  local sha = data.soa_sha256 or data.sha256
+  if type(sha) ~= "string" or type(data.sizes) ~= "table" then
     return nil
   end
+  data.soa_sha256 = string.lower(sha)
   return data
 end
 
@@ -69,7 +73,7 @@ end
 local edition_cache = nil
 local edition_stamp_rev = 0
 
-local function edition_info_from_sha(sha)
+local function edition_info_for(sha, unverified, lang)
   if sha == SHA_RU_112178 then
     return {
       lang = "ru",
@@ -82,11 +86,128 @@ local function edition_info_from_sha(sha)
       edition_en = "Retail EN · v1.1.2.178",
       edition_ru = "Retail EN · v1.1.2.178",
     }
+  elseif unverified then
+    if lang == "ru" then
+      return {
+        lang = "ru",
+        edition_en = "RU · v1.1.2.178 (unverified)",
+        edition_ru = "RU · v1.1.2.178 (непроверенная)",
+      }
+    elseif lang == "en" then
+      return {
+        lang = "en",
+        edition_en = "EN · v1.1.2.178 (unverified)",
+        edition_ru = "EN · v1.1.2.178 (непроверенная)",
+      }
+    end
+    return {
+      lang = nil,
+      edition_en = "Custom · v1.1.2.178",
+      edition_ru = "Нестандартная · v1.1.2.178",
+    }
   end
   return {
     lang = nil,
     edition_en = "Retail v1.1.2.178",
     edition_ru = "Версия v1.1.2.178",
+  }
+end
+
+local function inspect_soa_binary(soa_path, file_size)
+  local sha = bw.hash.sha256_file(soa_path)
+  if type(sha) == "string" then
+    sha = string.lower(sha)
+  else
+    sha = nil
+  end
+
+  if sha == SHA_RU_112178 and file_size == SOA_112178_SIZE then
+    return {
+      status = "ru_112178",
+      sha = sha,
+      size = file_size,
+      lang = "ru",
+      unverified = false,
+    }
+  end
+  if sha == SHA_EN_112178 and file_size == SOA_112178_SIZE then
+    return {
+      status = "en_112178",
+      sha = sha,
+      size = file_size,
+      lang = "en",
+      unverified = false,
+    }
+  end
+  if sha == SHA_US_11071_SECUROM then
+    return {
+      status = "securom",
+      sha = sha,
+      size = file_size,
+      known_v10 = true,
+    }
+  end
+  if sha == SHA_EU_112177_PROTECTCD then
+    return {
+      status = "protectcd",
+      sha = sha,
+      size = file_size,
+      known_112177 = true,
+    }
+  end
+
+  local buf = nil
+  if file_size and file_size <= MAX_INSPECT_EXE_SIZE then
+    buf = bw.bytes.from_file(soa_path)
+    if buf then
+      if buf:find(".cms_t") ~= nil then
+        return {
+          status = "securom",
+          sha = sha,
+          size = file_size,
+          known_v10 = false,
+        }
+      end
+      if buf:find("No product CD found") ~= nil then
+        return {
+          status = "protectcd",
+          sha = sha,
+          size = file_size,
+          known_112177 = false,
+        }
+      end
+    end
+  end
+
+  if file_size ~= SOA_112178_SIZE then
+    return {
+      status = "wrong_size",
+      sha = sha,
+      size = file_size,
+    }
+  end
+
+  if not buf then
+    return {
+      status = "unreadable",
+      sha = sha,
+      size = file_size,
+    }
+  end
+
+  local detected_lang = nil
+  if buf:find("language: russian") ~= nil then
+    detected_lang = "ru"
+  elseif buf:find("language: english") ~= nil then
+    detected_lang = "en"
+  end
+
+  return {
+    status = "unverified_112178",
+    sha = sha,
+    size = file_size,
+    lang = detected_lang,
+    unverified = true,
   }
 end
 
@@ -97,7 +218,7 @@ local function inspect_installed_edition()
       exists = false,
       size = nil,
       stamp_rev = edition_stamp_rev,
-      info = edition_info_from_sha(nil),
+      info = edition_info_for(nil, false, nil),
     }
     return edition_cache.info
   end
@@ -111,18 +232,27 @@ local function inspect_installed_edition()
     return edition_cache.info
   end
 
-  local sha = nil
+  local info = nil
   local stamp = read_validation_stamp()
-  if stamp
-    and is_supported_soa_sha(stamp.soa_sha256)
-    and tonumber(stamp.sizes["soa.exe"]) == size
-  then
-    sha = stamp.soa_sha256
-  else
-    sha = bw.hash.sha256_file(soa_exe)
+  if stamp and tonumber(stamp.sizes["soa.exe"]) == size then
+    if is_verified_soa_sha(stamp.soa_sha256) then
+      info = edition_info_for(stamp.soa_sha256, false, nil)
+    elseif stamp.unverified == true then
+      info = edition_info_for(stamp.soa_sha256, true, stamp.lang)
+    end
   end
 
-  local info = edition_info_from_sha(sha)
+  if not info then
+    local exe_info = inspect_soa_binary(soa_exe, size)
+    if exe_info.status == "ru_112178" or exe_info.status == "en_112178" then
+      info = edition_info_for(exe_info.sha, false, exe_info.lang)
+    elseif exe_info.status == "unverified_112178" then
+      info = edition_info_for(exe_info.sha, true, exe_info.lang)
+    else
+      info = edition_info_for(nil, false, nil)
+    end
+  end
+
   edition_cache = {
     exists = true,
     size = size,
@@ -132,11 +262,21 @@ local function inspect_installed_edition()
   return info
 end
 
-local function write_validation_stamp(sha, sizes)
-  local ok, err = bw.config.write_json(validation_stamp_path, {
+local function write_validation_stamp(sha, sizes, opts)
+  local unverified = (type(opts) == "table" and opts.unverified == true) or false
+  local lang = type(opts) == "table" and opts.lang or nil
+  local info = edition_info_for(sha, unverified, lang)
+  local payload = {
     soa_sha256 = sha,
+    sha256 = sha,
+    size = sizes["soa.exe"],
+    unverified = unverified,
+    lang = info.lang,
+    edition_label = info.edition_en,
+    edition_label_ru = info.edition_ru,
     sizes = sizes,
-  })
+  }
+  local ok, err = bw.config.write_json(validation_stamp_path, payload)
   if not ok then
     bw.ui.log("Failed to write validation stamp: " .. tostring(err))
     return false, err
@@ -146,7 +286,7 @@ local function write_validation_stamp(sha, sizes)
     exists = true,
     size = sizes["soa.exe"],
     stamp_rev = edition_stamp_rev,
-    info = edition_info_from_sha(sha),
+    info = info,
   }
   return true, nil
 end
@@ -171,7 +311,7 @@ local function check_fast_validation()
   end
 
   local stamp = read_validation_stamp()
-  if not stamp or not is_supported_soa_sha(stamp.soa_sha256) then
+  if not stamp then
     return false
   end
 
@@ -182,11 +322,23 @@ local function check_fast_validation()
     end
   end
 
-  return true
+  if is_verified_soa_sha(stamp.soa_sha256) then
+    return true
+  end
+
+  if stamp.unverified == true and #stamp.soa_sha256 == 64 then
+    local actual_sha = bw.hash.sha256_file(bw.fs.join(exe_dir, "soa.exe"))
+    if type(actual_sha) == "string" and string.lower(actual_sha) == stamp.soa_sha256 then
+      return true
+    end
+  end
+
+  return false
 end
 
 local function validate_game_dir(dir)
   local missing = {}
+  local missing_patch_ubn = false
   local sizes = {}
   for i = 1, #REQUIRED_CORE_FILES do
     local name = REQUIRED_CORE_FILES[i]
@@ -197,34 +349,42 @@ local function validate_game_dir(dir)
         sizes[name] = sz
       else
         missing[#missing + 1] = name
+        if name == "1.1.0.71-1.1.1.118.ubn" then
+          missing_patch_ubn = true
+        end
       end
     else
       missing[#missing + 1] = name
+      if name == "1.1.0.71-1.1.1.118.ubn" then
+        missing_patch_ubn = true
+      end
     end
   end
 
-  local sha = nil
-  local soa_status = "missing"
-  local soa_path = bw.fs.join(dir, "soa.exe")
+  local exe_info = {
+    status = "missing",
+    sha = nil,
+    size = 0,
+    lang = nil,
+    unverified = false,
+  }
   if sizes["soa.exe"] then
-    sha = bw.hash.sha256_file(soa_path)
-    if sha == SHA_RU_112178 and sizes["soa.exe"] == SOA_112178_SIZE then
-      soa_status = "ru_112178"
-    elseif sha == SHA_EN_112178 and sizes["soa.exe"] == SOA_112178_SIZE then
-      soa_status = "en_112178"
-    elseif sha == SHA_US_11071_SECUROM then
-      soa_status = "us_11071_securom"
-    else
-      soa_status = "unknown"
-    end
+    exe_info = inspect_soa_binary(bw.fs.join(dir, "soa.exe"), sizes["soa.exe"])
   end
 
-  local is_supported = (soa_status == "ru_112178" or soa_status == "en_112178")
+  local is_verified = (exe_info.status == "ru_112178" or exe_info.status == "en_112178")
+  local is_unverified_compat = (exe_info.status == "unverified_112178" and #missing == 0)
   return {
-    ok = is_supported and (#missing == 0),
-    soa_status = soa_status,
-    sha = sha,
+    ok = is_verified and (#missing == 0),
+    is_unverified_compat = is_unverified_compat,
+    soa_status = exe_info.status,
+    sha = exe_info.sha,
+    soa_size = exe_info.size,
+    detected_lang = exe_info.lang,
+    known_v10 = exe_info.known_v10,
+    known_112177 = exe_info.known_112177,
     missing = missing,
+    missing_patch_ubn = missing_patch_ubn,
     sizes = sizes,
   }
 end
@@ -234,66 +394,137 @@ local function cancel_setup()
   return false
 end
 
-local function show_securom_v10_step(for_selected_source)
+local function show_securom_step(for_selected_source)
+  local actions
   if for_selected_source then
-    local act = bw.ui.wizard_step({
-      kind = "warning",
-      title = {
-        en = "Unsupported v1.0 (SecuROM) Edition",
-        ru = "Неподдерживаемая версия v1.0 (SecuROM)",
-      },
-      body = {
-        en = "The selected copy is Soldiers of Anarchy v1.0 (1.1.0.71) with SecuROM v4 copy protection. Modern Windows blocks its driver and this build is not supported. Please provide a clean v1.1.2.178 build (such as the Russian Russobit-M disc or a clean English v1.1.2.178 install).",
-        ru = "Выбранная копия является версией Soldiers of Anarchy v1.0 (1.1.0.71) с защитой SecuROM v4. Современная Windows блокирует её драйвер, и эта сборка не поддерживается. Укажите чистую версию v1.1.2.178 (например, русский диск Руссобит-М или чистую английскую установку v1.1.2.178).",
-      },
-      actions = {
-        { id = "back", label = { en = "Choose another source", ru = "Выбрать другой источник" }, primary = true },
-        { id = "exit", label = { en = "Exit", ru = "Выход" } },
-      },
-    })
-    if act == "exit" then
-      cancel_setup()
-    end
-    return
+    actions = {
+      { id = "back", label = { en = "Choose another source", ru = "Выбрать другой источник" }, primary = true },
+      { id = "exit", label = { en = "Exit", ru = "Выход" } },
+    }
+  else
+    actions = {
+      { id = "extract", label = { en = "Install from disc or folder", ru = "Установить с диска или из папки" }, primary = true },
+      { id = "exit", label = { en = "Exit", ru = "Выход" } },
+    }
   end
 
   local act = bw.ui.wizard_step({
     kind = "error",
     title = {
-      en = "Unsupported v1.0 (SecuROM) Edition",
-      ru = "Неподдерживаемая версия v1.0 (SecuROM)",
+      en = "Unsupported SecuROM Copy Protection",
+      ru = "Обнаружена защита SecuROM",
     },
     body = {
-      en = "Detected Soldiers of Anarchy v1.0 (1.1.0.71) with SecuROM v4 copy protection in this folder. Modern Windows blocks SecuROM v4 and this build is not supported. Please install a clean v1.1.2.178 build (such as the Russian Russobit-M disc or clean English v1.1.2.178).",
-      ru = "В этой папке найдена версия Soldiers of Anarchy v1.0 (1.1.0.71) с защитой SecuROM v4. Современная Windows блокирует SecuROM v4, и эта сборка не поддерживается. Установите чистую версию v1.1.2.178 (например, с русского диска Руссобит-М или из чистой английской установки v1.1.2.178).",
+      en = "Detected SecuROM copy protection in soa.exe (for example, the original v1.0 / 1.1.0.71 release). Modern Windows blocks legacy SecuROM drivers, and Basov Works does not bypass DRM. A clean v1.1.2.178 build is required (such as the Russian Russobit-M disc or a clean English v1.1.2.178 installation).",
+      ru = "В файле soa.exe обнаружена дисковая защита SecuROM (например, оригинальный релиз v1.0 / 1.1.0.71). Современная Windows блокирует старые драйверы SecuROM, а патч Basov Works не обходит DRM. Требуется чистая сборка v1.1.2.178 (например, русский диск Руссобит-М или чистая английская версия v1.1.2.178).",
     },
-    actions = {
-      { id = "extract", label = { en = "Install from disc or folder", ru = "Установить с диска или из папки" }, primary = true },
-      { id = "exit", label = { en = "Exit", ru = "Выход" } },
-    },
+    actions = actions,
   })
   if act == "exit" then
     cancel_setup()
   end
 end
 
+local function show_protectcd_step(for_selected_source)
+  local actions
+  if for_selected_source then
+    actions = {
+      { id = "back", label = { en = "Choose another source", ru = "Выбрать другой источник" }, primary = true },
+      { id = "exit", label = { en = "Exit", ru = "Выход" } },
+    }
+  else
+    actions = {
+      { id = "extract", label = { en = "Install from disc or folder", ru = "Установить с диска или из папки" }, primary = true },
+      { id = "exit", label = { en = "Exit", ru = "Выход" } },
+    }
+  end
+
+  local act = bw.ui.wizard_step({
+    kind = "error",
+    title = {
+      en = "Unsupported ProtectCD Copy Protection",
+      ru = "Обнаружена защита ProtectCD",
+    },
+    body = {
+      en = "Detected a European release with VOB ProtectCD v5 disc check in soa.exe (for example, v1.1.2.177 or EU v1.1.2.178). Basov Works does not bypass DRM, and this protected executable is not supported. A clean v1.1.2.178 build is required (such as the Russian Russobit-M disc or a clean English v1.1.2.178 installation).",
+      ru = "В файле soa.exe обнаружена европейская версия с дисковой проверкой VOB ProtectCD v5 (например, v1.1.2.177 или европейская v1.1.2.178). Патч Basov Works не обходит DRM, и этот защищённый исполняемый файл не поддерживается. Требуется чистая сборка v1.1.2.178 (например, русский диск Руссобит-М или чистая английская версия v1.1.2.178).",
+    },
+    actions = actions,
+  })
+  if act == "exit" then
+    cancel_setup()
+  end
+end
+
+local function show_unverified_112178_step(res, allow_choose_other)
+  local actions = {
+    {
+      id = "continue",
+      label = { en = "Continue and verify on launch", ru = "Продолжить с проверкой при запуске" },
+      primary = true,
+    },
+  }
+  if allow_choose_other then
+    actions[#actions + 1] = {
+      id = "choose_other",
+      label = { en = "Choose another folder", ru = "Выбрать другую папку" },
+    }
+  end
+  actions[#actions + 1] = {
+    id = "exit",
+    label = { en = "Exit", ru = "Выход" },
+  }
+
+  local short_sha = res.sha and string.sub(res.sha, 1, 12) or "unknown"
+  local act = bw.ui.wizard_step({
+    kind = "warning",
+    title = {
+      en = "Unverified soa.exe build",
+      ru = "Нестандартный файл soa.exe",
+    },
+    body = {
+      en = "Found a soa.exe with an unrecognized checksum (not the verified Russobit-M or English v1.1.2.178 build), but its file size matches (4,706,304 bytes) and no legacy disc protection (SecuROM / ProtectCD) was detected.\n\nWhat happens if you click Continue:\n• Your game files on disk will not be modified: Basov Works patches the game in memory on launch.\n• When you start the game, the patch module will verify all engine signatures inside soa.exe.\n• If your build is compatible, the game will launch normally with all fixes active.\n• If critical code differs, the patch will safely abort launch or skip affected fixes (details are written to bw_patch.log). In that case, a standard v1.1.2.178 build is required.",
+      ru = "Найден файл soa.exe с неизвестной контрольной суммой (это не эталонная копия Руссобит-М и не проверенная английская v1.1.2.178), но размер файла совпадает (4 706 304 байт), а дисковых защит (SecuROM / ProtectCD) не обнаружено.\n\nЧто произойдёт, если нажать «Продолжить»:\n• Файлы игры на диске не изменятся: патч Basov Works работает только в памяти при запуске.\n• При старте игры патч проверит все ключевые сигнатуры движка внутри soa.exe.\n• Если сборка совместима, игра запустится в обычном режиме со всеми исправлениями.\n• Если код игры отличается в критичных местах, патч безопасно прервёт запуск или пропустит часть исправлений (подробности запишутся в bw_patch.log). В этом случае понадобится стандартная копия v1.1.2.178.",
+    },
+    status = {
+      en = string.format("SHA-256: %s... (4,706,304 bytes)", short_sha),
+      ru = string.format("SHA-256: %s... (4 706 304 байт)", short_sha),
+    },
+    actions = actions,
+  })
+  if act == "exit" then
+    cancel_setup()
+  end
+  return act
+end
+
 local function format_validation_issue(res)
   local parts_en = {}
   local parts_ru = {}
 
-  if res.soa_status == "unknown" then
+  if res.soa_status == "wrong_size" then
     local short_sha = res.sha and string.sub(res.sha, 1, 12) or "unknown"
     parts_en[#parts_en + 1] = string.format(
-      "soa.exe does not match a supported clean v1.1.2.178 build (SHA-256: %s...). Supported editions are Russian Russobit-M v1.1.2.178 and English Retail v1.1.2.178.",
+      "Incompatible soa.exe build: file size is %d bytes (expected 4,706,304 bytes for v1.1.2.178, SHA-256: %s...). This executable belongs to a different engine build and is not compatible with Basov Works.",
+      res.soa_size or 0,
       short_sha
     )
     parts_ru[#parts_ru + 1] = string.format(
-      "Файл soa.exe не соответствует поддерживаемой чистой сборке v1.1.2.178 (SHA-256: %s...). Поддерживаются русская версия Руссобит-М v1.1.2.178 и английская Retail v1.1.2.178.",
+      "Несовместимая сборка soa.exe: размер файла %d байт (ожидается 4 706 304 байт для v1.1.2.178, SHA-256: %s...). Этот исполняемый файл относится к другой сборке движка и несовместим с Basov Works.",
+      res.soa_size or 0,
       short_sha
     )
+  elseif res.soa_status == "unreadable" then
+    parts_en[#parts_en + 1] = "Could not read soa.exe to inspect engine compatibility."
+    parts_ru[#parts_ru + 1] = "Не удалось прочитать файл soa.exe для проверки совместимости движка."
   elseif res.soa_status == "missing" then
     parts_en[#parts_en + 1] = "soa.exe is missing or empty."
     parts_ru[#parts_ru + 1] = "Файл soa.exe отсутствует или пуст."
+  end
+
+  if res.missing_patch_ubn then
+    parts_en[#parts_en + 1] = "The patch archive 1.1.0.71-1.1.1.118.ubn is missing: this copy appears unpatched and requires v1.1.2.178."
+    parts_ru[#parts_ru + 1] = "Отсутствует архив патча 1.1.0.71-1.1.1.118.ubn: похоже, игра не обновлена и требует версию v1.1.2.178."
   end
 
   if #res.missing > 0 then
@@ -345,7 +576,33 @@ local function make_progress_callback(verb_en, verb_ru)
   end
 end
 
-local function finalize_after_extraction(stats)
+local function show_completion_step(info, stats)
+  local status = nil
+  if type(stats) == "table" and (stats.files or 0) > 0 then
+    local mb = (stats.bytes or 0) / 1048576
+    status = {
+      en = string.format("Files: %d (%.0f MB)", stats.files, mb),
+      ru = string.format("Файлов: %d (%.0f МБ)", stats.files, mb),
+    }
+  end
+  bw.ui.wizard_step({
+    kind = "info",
+    title = {
+      en = "Game Ready to Play",
+      ru = "Игра готова к запуску",
+    },
+    body = {
+      en = "All game files were copied and verified.\nDetected version: " .. info.edition_en .. ".\nGive it a try, friend!",
+      ru = "Все файлы успешно скопированы и проверены.\nВерсия игры: " .. info.edition_ru .. ".\nПробуй играть, друг!",
+    },
+    status = status,
+    actions = {
+      { id = "continue", label = { en = "Open Launcher", ru = "Перейти в лаунчер" }, primary = true },
+    },
+  })
+end
+
+local function finalize_after_extraction(stats, unverified_accepted)
   edition_cache = nil
   bw.ui.progress(1, 2, {
     en = "Verifying extracted game files...",
@@ -353,36 +610,42 @@ local function finalize_after_extraction(stats)
   })
   local res = validate_game_dir(exe_dir)
   if res.ok then
-    write_validation_stamp(res.sha, res.sizes)
+    write_validation_stamp(res.sha, res.sizes, { unverified = false, lang = res.detected_lang })
     bw.ui.progress(2, 2, {
       en = "Game files verified.",
       ru = "Файлы игры проверены.",
     })
-    local info = edition_info_from_sha(res.sha)
-    local status = nil
-    if type(stats) == "table" and (stats.files or 0) > 0 then
-      local mb = (stats.bytes or 0) / 1048576
-      status = {
-        en = string.format("Files: %d (%.0f MB)", stats.files, mb),
-        ru = string.format("Файлов: %d (%.0f МБ)", stats.files, mb),
-      }
-    end
-    bw.ui.wizard_step({
-      kind = "info",
-      title = {
-        en = "Game Ready to Play",
-        ru = "Игра готова к запуску",
-      },
-      body = {
-        en = "All game files were copied and verified.\nDetected version: " .. info.edition_en .. ".\nGive it a try, friend!",
-        ru = "Все файлы успешно скопированы и проверены.\nВерсия игры: " .. info.edition_ru .. ".\nПробуй играть, друг!",
-      },
-      status = status,
-      actions = {
-        { id = "continue", label = { en = "Open Launcher", ru = "Перейти в лаунчер" }, primary = true },
-      },
-    })
+    local info = edition_info_for(res.sha, false, res.detected_lang)
+    show_completion_step(info, stats)
     return true
+  end
+
+  if res.is_unverified_compat then
+    local accepted = unverified_accepted
+    if not accepted then
+      local act = show_unverified_112178_step(res, true)
+      accepted = (act == "continue")
+    end
+    if accepted then
+      write_validation_stamp(res.sha, res.sizes, { unverified = true, lang = res.detected_lang })
+      bw.ui.progress(2, 2, {
+        en = "Game files ready for launch verification.",
+        ru = "Файлы игры подготовлены к проверке при запуске.",
+      })
+      local info = edition_info_for(res.sha, true, res.detected_lang)
+      show_completion_step(info, stats)
+      return true
+    end
+    return false
+  end
+
+  if res.soa_status == "securom" then
+    show_securom_step(true)
+    return false
+  end
+  if res.soa_status == "protectcd" then
+    show_protectcd_step(true)
+    return false
   end
 
   local msg = format_validation_issue(res)
@@ -438,12 +701,12 @@ local function extract_ig2_archive(setup_exe)
   end
   bw.ui.log(string.format("IG2 extraction finished: %d files, %d bytes, %d skipped",
     stats.files or 0, stats.bytes or 0, stats.skipped or 0))
-  return finalize_after_extraction(stats)
+  return finalize_after_extraction(stats, false)
 end
 
-local function copy_validated_game_dir(src_dir)
+local function copy_validated_game_dir(src_dir, unverified_accepted)
   if normalize_dir_key(src_dir) == normalize_dir_key(exe_dir) then
-    return finalize_after_extraction(nil)
+    return finalize_after_extraction(nil, unverified_accepted)
   end
 
   bw.ui.log("Copying clean v1.1.2.178 files from: " .. tostring(src_dir))
@@ -479,7 +742,48 @@ local function copy_validated_game_dir(src_dir)
   end
   bw.ui.log(string.format("Directory copy finished: %d files, %d bytes, %d skipped",
     stats.files or 0, stats.bytes or 0, stats.skipped or 0))
-  return finalize_after_extraction(stats)
+  return finalize_after_extraction(stats, unverified_accepted)
+end
+
+local function handle_selected_game_folder(folder_path)
+  bw.ui.progress(1, 2, {
+    en = "Validating selected folder...",
+    ru = "Проверка выбранной папки...",
+  })
+  local res = validate_game_dir(folder_path)
+  if res.ok then
+    return copy_validated_game_dir(folder_path, false)
+  elseif res.is_unverified_compat then
+    local act = show_unverified_112178_step(res, true)
+    if act == "continue" then
+      return copy_validated_game_dir(folder_path, true)
+    end
+    return false
+  elseif res.soa_status == "securom" then
+    show_securom_step(true)
+    return false
+  elseif res.soa_status == "protectcd" then
+    show_protectcd_step(true)
+    return false
+  else
+    local msg = format_validation_issue(res)
+    local act = bw.ui.wizard_step({
+      kind = "error",
+      title = {
+        en = "Selected Folder Is Not Compatible",
+        ru = "Выбранная папка не подходит",
+      },
+      body = msg,
+      actions = {
+        { id = "back", label = { en = "Choose another source", ru = "Выбрать другой источник" }, primary = true },
+        { id = "exit", label = { en = "Exit", ru = "Выход" } },
+      },
+    })
+    if act == "exit" then
+      cancel_setup()
+    end
+    return false
+  end
 end
 
 local function run_setup_wizard()
@@ -492,14 +796,26 @@ local function run_setup_wizard()
     })
     local res = validate_game_dir(exe_dir)
     if res.ok then
-      write_validation_stamp(res.sha, res.sizes)
+      write_validation_stamp(res.sha, res.sizes, { unverified = false, lang = res.detected_lang })
       bw.ui.progress(2, 2, {
         en = "Game files verified.",
         ru = "Файлы игры проверены.",
       })
       return
-    elseif res.soa_status == "us_11071_securom" then
-      show_securom_v10_step(false)
+    elseif res.is_unverified_compat then
+      local act = show_unverified_112178_step(res, false)
+      if act == "continue" then
+        write_validation_stamp(res.sha, res.sizes, { unverified = true, lang = res.detected_lang })
+        bw.ui.progress(2, 2, {
+          en = "Game files ready for launch verification.",
+          ru = "Файлы игры подготовлены к проверке при запуске.",
+        })
+        return
+      end
+    elseif res.soa_status == "securom" then
+      show_securom_step(false)
+    elseif res.soa_status == "protectcd" then
+      show_protectcd_step(false)
     else
       local msg = format_validation_issue(res)
       local act = bw.ui.wizard_step({
@@ -567,8 +883,8 @@ local function run_setup_wizard()
           ru = "Требуются файлы игры",
         },
         body = {
-          en = "Game files not found. Insert your licensed Soldiers of Anarchy disc, or select setup.exe / an installed v1.1.2.178 folder.",
-          ru = "Файлы игры не найдены. Вставьте лицензионный диск «Солдаты анархии», либо выберите установщик setup.exe или папку с установленной версией v1.1.2.178.",
+          en = "Game files not found. Insert your licensed Russobit-M disc (or mount a backup disc image in Windows) for automatic extraction, or select setup.exe / an already installed clean v1.1.2.178 folder (recommended for English v1.1.2.178, since original Western discs carry SecuROM / ProtectCD protection).",
+          ru = "Файлы игры не найдены. Вставьте лицензионный диск Руссобит-М (или смонтируйте его резервный образ в Windows): лаунчер обнаружит привод автоматически. Для английской версии v1.1.2.178 выберите папку с уже установленной рабочей игрой.",
         },
         status = {
           en = "Waiting for disc in drive...",
@@ -642,64 +958,12 @@ local function run_setup_wizard()
             return
           end
         elseif bw.fs.is_file(picked_soa) then
-          bw.ui.progress(1, 2, {
-            en = "Validating selected folder...",
-            ru = "Проверка выбранной папки...",
-          })
-          local res = validate_game_dir(picked)
-          if res.soa_status == "us_11071_securom" then
-            show_securom_v10_step(true)
-          elseif not res.ok then
-            local msg = format_validation_issue(res)
-            local act = bw.ui.wizard_step({
-              kind = "warning",
-              title = {
-                en = "Selected Folder Is Not Supported",
-                ru = "Выбранная папка не подходит",
-              },
-              body = msg,
-              actions = {
-                { id = "back", label = { en = "Choose another folder", ru = "Выбрать другую папку" }, primary = true },
-                { id = "exit", label = { en = "Exit", ru = "Выход" } },
-              },
-            })
-            if act == "exit" then
-              cancel_setup()
-            end
-          else
-            if copy_validated_game_dir(picked) then
-              return
-            end
+          if handle_selected_game_folder(picked) then
+            return
           end
         elseif bw.fs.is_file(nested_soa) then
-          bw.ui.progress(1, 2, {
-            en = "Inspecting selected folder...",
-            ru = "Проверка выбранной папки...",
-          })
-          local res = validate_game_dir(nested_dir)
-          if res.soa_status == "us_11071_securom" then
-            show_securom_v10_step(true)
-          elseif res.ok then
-            if copy_validated_game_dir(nested_dir) then
-              return
-            end
-          else
-            local msg = format_validation_issue(res)
-            local act = bw.ui.wizard_step({
-              kind = "warning",
-              title = {
-                en = "Selected Folder Is Not Supported",
-                ru = "Выбранная папка не подходит",
-              },
-              body = msg,
-              actions = {
-                { id = "back", label = { en = "Choose another folder", ru = "Выбрать другую папку" }, primary = true },
-                { id = "exit", label = { en = "Exit", ru = "Выход" } },
-              },
-            })
-            if act == "exit" then
-              cancel_setup()
-            end
+          if handle_selected_game_folder(nested_dir) then
+            return
           end
         else
           local act = bw.ui.wizard_step({
@@ -1316,7 +1580,7 @@ return {
             label = { en = "Object LOD", ru = "LOD объектов" },
             desc = {
               en = "Simplifies distant units, buildings, and trees into lower-detail models. Off keeps maximum detail.",
-              ru = "Упрощает модели техники, бойцов, зданий и деревьев на расстоянии. Выкл — всегда максимальная детализация.",
+              ru = "Упрощает модели техники, бойцов, зданий и деревьев на расстоянии. Выкл: всегда максимальная детализация.",
             },
             default = false,
           },
@@ -1326,7 +1590,7 @@ return {
             label = { en = "Terrain LOD", ru = "LOD ландшафта" },
             desc = {
               en = "Simplifies distant terrain geometry into coarser polygons. Off keeps maximum terrain detail.",
-              ru = "Упрощает сетку рельефа на расстоянии. Выкл — всегда максимальная детализация ландшафта.",
+              ru = "Упрощает сетку рельефа на расстоянии. Выкл: всегда максимальная детализация ландшафта.",
             },
             default = false,
           },
