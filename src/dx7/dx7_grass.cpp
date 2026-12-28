@@ -451,18 +451,13 @@ bool Dx7GrassPass::Initialize(ID3D11Device* device, D3D_FEATURE_LEVEL featureLev
     if (!CompileGrassShaderBlob("GrassVSMain", "vs_4_0", kGrassDefines, &vsBlob)) {
         return false;
     }
-    // Compile GrassPSMain as ps_4_0 on all feature levels when possible, falling back to
-    // ps_4_1 on FL 10_1+ only if Texture2DArray.SampleCmpLevelZero requires 4_1.
-    bool psCompiled = false;
-    if (supportsPs41) {
-        psCompiled = CompileGrassShaderBlob("GrassPSMain", "ps_4_0", kGrassDefines, &psBlob);
-        if (!psCompiled) {
-            psCompiled = CompileGrassShaderBlob("GrassPSMain", "ps_4_1", kGrassDefines, &psBlob);
-        }
-    } else {
-        psCompiled = CompileGrassShaderBlob("GrassPSMain", "ps_4_0", kGrass100Defines, &psBlob);
-    }
-    if (!psCompiled) {
+    // Mirror CreateFfpPipeline() directly: Texture2DArray::SampleCmpLevelZero requires ps_4_1
+    // on FL 10_1+, while FL 10_0 compiles directly as ps_4_0 with BW_NO_TEX2DARRAY_CMP.
+    if (!CompileGrassShaderBlob(
+            "GrassPSMain",
+            supportsPs41 ? "ps_4_1" : "ps_4_0",
+            supportsPs41 ? kGrassDefines : kGrass100Defines,
+            &psBlob)) {
         SafeReleaseGrass(vsBlob);
         return false;
     }
@@ -723,6 +718,9 @@ bool Dx7GrassPass::Execute(
     if (input.fogEnable && input.fogMode != 0u) {
         grassFlags |= kGrassFlagFogEnable;
     }
+    if (input.rangeFog) {
+        grassFlags |= kGrassFlagRangeFog;
+    }
     if (input.terrainCfg.grassInteractive && activeBenderCount > 0u) {
         grassFlags |= kGrassFlagInteractive;
     }
@@ -850,15 +848,18 @@ bool Dx7GrassPass::Execute(
         totalTufts += instanceCount;
     }
 
-    // Cleanly unbind all VS/PS SRVs, CBs, shaders, and OM views so subsequent passes see clean state.
+    // Cleanly unbind all VS/PS SRVs, CBs, samplers, shaders, and OM views so subsequent passes see clean state.
     ID3D11ShaderResourceView* nullVsSrvs[2] = {nullptr, nullptr};
     ID3D11ShaderResourceView* nullPsSrvs[3] = {nullptr, nullptr, nullptr};
     ID3D11Buffer* nullVsCbs[2] = {nullptr, nullptr};
     ID3D11Buffer* nullPsCbs[4] = {nullptr, nullptr, nullptr, nullptr};
+    ID3D11SamplerState* nullSampler = nullptr;
     context->VSSetShaderResources(0u, 2u, nullVsSrvs);
     context->PSSetShaderResources(0u, 3u, nullPsSrvs);
     context->VSSetConstantBuffers(0u, 2u, nullVsCbs);
     context->PSSetConstantBuffers(0u, 4u, nullPsCbs);
+    context->VSSetSamplers(0u, 1u, &nullSampler);
+    context->PSSetSamplers(2u, 1u, &nullSampler);
     context->VSSetShader(nullptr, nullptr, 0u);
     context->PSSetShader(nullptr, nullptr, 0u);
     context->OMSetRenderTargets(0u, nullptr, nullptr);

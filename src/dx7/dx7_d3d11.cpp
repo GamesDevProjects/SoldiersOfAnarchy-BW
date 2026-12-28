@@ -1222,6 +1222,15 @@ bool D3D11Backend::CreateDeviceAndContext(const D3D11BackendOptions& options) {
         D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0,
     };
+    static constexpr D3D_FEATURE_LEVEL kFeatureLevel100Only[] = {
+        D3D_FEATURE_LEVEL_10_0,
+    };
+
+    const D3D_FEATURE_LEVEL* const requestedLevels =
+        options.forceFeatureLevel100 ? kFeatureLevel100Only : kFeatureLevels;
+    const UINT requestedCount = options.forceFeatureLevel100
+        ? 1u
+        : static_cast<UINT>(sizeof(kFeatureLevels) / sizeof(kFeatureLevels[0]));
 
     auto tryCreate = [&](D3D_DRIVER_TYPE driverType, UINT flags) -> HRESULT {
         D3D_FEATURE_LEVEL createdFl = D3D_FEATURE_LEVEL_11_0;
@@ -1230,15 +1239,15 @@ bool D3D11Backend::CreateDeviceAndContext(const D3D11BackendOptions& options) {
             driverType,
             nullptr,
             flags,
-            kFeatureLevels,
-            static_cast<UINT>(sizeof(kFeatureLevels) / sizeof(kFeatureLevels[0])),
+            requestedLevels,
+            requestedCount,
             D3D11_SDK_VERSION,
             &device_,
             &createdFl,
             &context_
         );
         // On older runtimes without FL 11.1 support, E_INVALIDARG may be returned for the 11.1 entry.
-        if (hr == E_INVALIDARG) {
+        if (hr == E_INVALIDARG && !options.forceFeatureLevel100) {
             hr = D3D11CreateDevice(
                 nullptr,
                 driverType,

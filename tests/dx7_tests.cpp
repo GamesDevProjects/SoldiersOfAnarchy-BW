@@ -13840,11 +13840,18 @@ void TestStage5GpuGrassHelpersAndWarp() {
     // 2. Headless WARP End-to-End GPU Grass Pipeline Tests (REQ-3 & REQ-5).
     ResetBridgeState();
 
+    const auto grassInitLogDir = MakeUniqueTempDir(L"grass_fl101_init");
+    const auto grassInitLogPath = grassInitLogDir / L"grass_fl101_init.log";
+    bw::Logger::Init(grassInitLogPath.wstring());
+
     IDirectDraw7* dd = nullptr;
     EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
     auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
     EXPECT(ddImpl != nullptr);
     if (!ddImpl) {
+        bw::Logger::Shutdown();
+        std::error_code ec;
+        std::filesystem::remove_all(grassInitLogDir, ec);
         if (dd) dd->Release();
         return;
     }
@@ -13855,7 +13862,17 @@ void TestStage5GpuGrassHelpersAndWarp() {
     opts.vsyncValue = false;
     ddImpl->ConfigureD3D11Backend(opts);
     D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    bw::Logger::Shutdown();
+    {
+        const std::string initLog = ReadTextFile(grassInitLogPath);
+        EXPECT(initLog.find("[ERROR]") == std::string::npos);
+        EXPECT(initLog.find("D3DCompile(bw_dx7_grass.hlsl") == std::string::npos);
+        EXPECT(!ContainsEmDash(initLog));
+        std::error_code ec;
+        std::filesystem::remove_all(grassInitLogDir, ec);
+    }
     EXPECT(backend != nullptr && backend->IsInitialized());
+    EXPECT(backend != nullptr && backend->GetFeatureLevel() >= D3D_FEATURE_LEVEL_10_1);
     EXPECT(backend != nullptr && backend->AreGrassShadersReady());
 
     constexpr uint32_t kW = 128u;
@@ -13986,6 +14003,17 @@ void TestStage5GpuGrassHelpersAndWarp() {
             {-4.0f, -2.0f, 2.5f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
             {-6.0f, -2.0f, 2.5f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
         };
+        // Wide overhead occluder at z=8.5 (strictly above camera z=7.5 looking downward, so invisible
+        // to the camera while casting a crisp Cascade-0 shadow right over the center grass at (0,0,0)
+        // along sun travel direction (0.35, 0.45, -0.82)).
+        const CasterV112 overheadOccluder[6] = {
+            {-7.6f, -8.7f, 8.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+            { 0.4f, -8.7f, 8.5f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+            { 0.4f, -0.7f, 8.5f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+            {-7.6f, -8.7f, 8.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+            { 0.4f, -0.7f, 8.5f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+            {-7.6f, -0.7f, 8.5f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+        };
 
         // Z-up RTS camera at (0, -9.5, 7.5) looking at (0, 0, 0) with up (0, 0, 1).
         auto makeLookAtZUp = [](float ex, float ey, float ez, float tx, float ty, float tz) -> D3DMATRIX {
@@ -14050,7 +14078,8 @@ void TestStage5GpuGrassHelpersAndWarp() {
             float simTimeSec,
             const std::vector<BwDx7GrassBender>& benders,
             bool submitDynLight,
-            std::vector<uint8_t>& outRgba
+            std::vector<uint8_t>& outRgba,
+            bool useOverheadOccluder = false
         ) {
             backend->SetShadowsConfigOverride(true, sc);
             backend->SetGraphicsConfigOverride(true, gc);
@@ -14108,10 +14137,11 @@ void TestStage5GpuGrassHelpersAndWarp() {
             devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
             devIface->SetTexture(0u, nullptr);
             devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+            const CasterV112* activeCaster = useOverheadOccluder ? overheadOccluder : casterQuad;
             EXPECT(devIface->DrawPrimitive(
                 kD3DPT_TRIANGLELIST,
                 0x112u,
-                const_cast<CasterV112*>(casterQuad),
+                const_cast<CasterV112*>(activeCaster),
                 6u,
                 0u
             ) == kD3D_OK);
@@ -14300,6 +14330,68 @@ void TestStage5GpuGrassHelpersAndWarp() {
             EXPECT(countDiffPixels(imgT0a, imgInteractiveOff, 1) == 0u);
         }
 
+        // --- WARP Test 4: FL 10_1+ CSM Shadow Darkening on Grass Under Overhead Occluder ---
+        {
+            ShadowsConfig scOff{};
+            scOff.enabled = false;
+            ShadowsConfig scCsm{};
+            scCsm.enabled = true;
+            scCsm.resolution = 1024u;
+            scCsm.strength = 0.85f;
+            GraphicsConfig gcOff{};
+            gcOff.ssao = false;
+            gcOff.fxaa = false;
+            gcOff.dynamicLights = false;
+            gcOff.adaptiveFog = false;
+
+            TerrainConfig tcOff{};
+            tcOff.microDetail = false;
+            tcOff.grassQuality = 0u;
+            TerrainConfig tcDense = tcOff;
+            tcDense.grassQuality = 3u;
+            tcDense.grassHeight = 0.65f;
+            tcDense.grassDensity = 2.0f;
+
+            std::vector<uint8_t> imgTerrainNoCsm, imgGrassNoCsm, imgTerrainCsm, imgGrassCsm;
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcOff,   0.0f, {}, false, imgTerrainNoCsm, true);
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcDense, 0.0f, {}, false, imgGrassNoCsm,   true);
+            renderScene(SceneMode::Mission, base1OliveTex, scCsm, gcOff, tcOff,   0.0f, {}, false, imgTerrainCsm,   true);
+            renderScene(SceneMode::Mission, base1OliveTex, scCsm, gcOff, tcDense, 0.0f, {}, false, imgGrassCsm,     true);
+
+            // Inspect grass blade pixels (pixels where grass visibly overwrote unshadowed terrain)
+            // inside the shadowed center region [32..96) x [32..96).
+            uint32_t grassPixelsInShadowBox = 0u;
+            uint32_t darkenedGrassPixels = 0u;
+            double lumNoCsmSum = 0.0;
+            double lumWithCsmSum = 0.0;
+            for (uint32_t y = 32u; y < 96u; ++y) {
+                for (uint32_t x = 32u; x < 96u; ++x) {
+                    const size_t off = (static_cast<size_t>(y) * kW + x) * 4u;
+                    const int dR = std::abs(static_cast<int>(imgGrassNoCsm[off + 0u]) - static_cast<int>(imgTerrainNoCsm[off + 0u]));
+                    const int dG = std::abs(static_cast<int>(imgGrassNoCsm[off + 1u]) - static_cast<int>(imgTerrainNoCsm[off + 1u]));
+                    const int dB = std::abs(static_cast<int>(imgGrassNoCsm[off + 2u]) - static_cast<int>(imgTerrainNoCsm[off + 2u]));
+                    if (dR >= 8 || dG >= 8 || dB >= 8) {
+                        ++grassPixelsInShadowBox;
+                        const double lumOff = 0.299 * imgGrassNoCsm[off + 0u] + 0.587 * imgGrassNoCsm[off + 1u] + 0.114 * imgGrassNoCsm[off + 2u];
+                        const double lumOn  = 0.299 * imgGrassCsm[off + 0u]   + 0.587 * imgGrassCsm[off + 1u]   + 0.114 * imgGrassCsm[off + 2u];
+                        lumNoCsmSum += lumOff;
+                        lumWithCsmSum += lumOn;
+                        if (lumOn + 6.0 < lumOff) {
+                            ++darkenedGrassPixels;
+                        }
+                    }
+                }
+            }
+            EXPECT(grassPixelsInShadowBox > 200u);
+            EXPECT(darkenedGrassPixels > 150u);
+            if (grassPixelsInShadowBox > 0u) {
+                const double meanDrop = (lumNoCsmSum - lumWithCsmSum) / static_cast<double>(grassPixelsInShadowBox);
+                EXPECT(meanDrop > 10.0);
+            }
+            // Grass must still visibly render over shadowed terrain (not disappear under CSM).
+            EXPECT(countDiffPixels(imgTerrainCsm, imgGrassCsm, 4) > 150u);
+        }
+
         backend->SetShadowsConfigOverride(false, ShadowsConfig{});
         backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
         backend->SetTerrainConfigOverride(false, TerrainConfig{});
@@ -14319,6 +14411,291 @@ void TestStage5GpuGrassHelpersAndWarp() {
     ResetBridgeState();
     EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+
+    // 3. Headless WARP Feature Level 10_0 (ps_4_0 + BW_NO_TEX2DARRAY_CMP) Init & Rendering Test (S5-04 f1).
+    {
+        ResetBridgeState();
+        const auto fl100LogDir = MakeUniqueTempDir(L"grass_fl100_init");
+        const auto fl100LogPath = fl100LogDir / L"grass_fl100_init.log";
+        bw::Logger::Init(fl100LogPath.wstring());
+
+        IDirectDraw7* dd100 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd100), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        auto* dd100Impl = static_cast<Dx7DirectDraw*>(dd100);
+        EXPECT(dd100Impl != nullptr);
+        if (dd100Impl) {
+            D3D11BackendOptions opts100{};
+            opts100.forceWarp = true;
+            opts100.overrideVSync = true;
+            opts100.vsyncValue = false;
+            opts100.forceFeatureLevel100 = true;
+            dd100Impl->ConfigureD3D11Backend(opts100);
+
+            D3D11Backend* be100 = dd100Impl->EnsureD3D11Backend();
+            bw::Logger::Shutdown();
+            {
+                const std::string log100 = ReadTextFile(fl100LogPath);
+                EXPECT(log100.find("[ERROR]") == std::string::npos);
+                EXPECT(log100.find("D3DCompile(bw_dx7_grass.hlsl") == std::string::npos);
+                EXPECT(log100.find("featureLevel=10.0") != std::string::npos);
+                EXPECT(!ContainsEmDash(log100));
+                std::error_code ec;
+                std::filesystem::remove_all(fl100LogDir, ec);
+            }
+
+            EXPECT(be100 != nullptr && be100->IsInitialized());
+            EXPECT(be100 != nullptr && be100->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0);
+            EXPECT(be100 != nullptr && be100->AreFfpShadersReady());
+            EXPECT(be100 != nullptr && be100->AreGrassShadersReady());
+
+            IDirect3D7* d3d100 = nullptr;
+            EXPECT(dd100->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d100)) == kDD_OK);
+
+            IDirectDrawSurface7* rt100Iface = nullptr;
+            IDirectDrawSurface7* z100Iface = nullptr;
+            EXPECT(dd100->CreateSurface(&rtDesc, &rt100Iface, nullptr) == kDD_OK);
+            EXPECT(dd100->CreateSurface(&zDesc, &z100Iface, nullptr) == kDD_OK);
+            EXPECT(rt100Iface && z100Iface && rt100Iface->AddAttachedSurface(z100Iface) == kDD_OK);
+            auto* rt100 = Dx7Surface::FromInterface(rt100Iface);
+
+            // Olive terrain texture (87, 87, 41) for FL 10_0 device.
+            DDSURFACEDESC2 td100{};
+            td100.dwSize = sizeof(td100);
+            td100.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            td100.ddsCaps.dwCaps = kDDSCAPS_TEXTURE;
+            td100.dwWidth = 16u;
+            td100.dwHeight = 16u;
+            td100.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+            IDirectDrawSurface7* olive100 = nullptr;
+            EXPECT(dd100->CreateSurface(&td100, &olive100, nullptr) == kDD_OK);
+            if (olive100) {
+                DDSURFACEDESC2 ld{};
+                ld.dwSize = sizeof(ld);
+                if (olive100->Lock(nullptr, &ld, kDDLOCK_WAIT, nullptr) == kDD_OK && ld.lpSurface) {
+                    const DWORD argb = 0xFF000000u | (87u << 16u) | (87u << 8u) | 41u;
+                    auto* dst = static_cast<uint8_t*>(ld.lpSurface);
+                    for (uint32_t y = 0u; y < 16u; ++y) {
+                        auto* row = reinterpret_cast<DWORD*>(dst + static_cast<size_t>(y) * ld.lPitch);
+                        for (uint32_t x = 0u; x < 16u; ++x) {
+                            row[x] = argb;
+                        }
+                    }
+                    olive100->Unlock(nullptr);
+                }
+            }
+
+            IDirect3DDevice7* dev100 = nullptr;
+            EXPECT(d3d100 && rt100Iface &&
+                   d3d100->CreateDevice(kIID_IDirect3DTnLHalDevice, rt100Iface, &dev100) == kD3D_OK);
+
+            if (be100 && dev100 && rt100 && olive100) {
+                struct TerrainV252 {
+                    float x, y, z;
+                    float nx, ny, nz;
+                    DWORD diffuse;
+                    float u0, v0;
+                    float u1, v1;
+                };
+                std::vector<TerrainV252> verts100;
+                std::vector<uint16_t> idxs100;
+                for (int gy = 0; gy <= 4; ++gy) {
+                    for (int gx = 0; gx <= 4; ++gx) {
+                        const float fx = static_cast<float>(gx) / 4.0f;
+                        const float fy = static_cast<float>(gy) / 4.0f;
+                        TerrainV252 v{};
+                        v.x = -8.0f + fx * 16.0f;
+                        v.y = -8.0f + fy * 16.0f;
+                        v.z = 0.0f;
+                        v.nx = 0.0f; v.ny = 0.0f; v.nz = 1.0f;
+                        v.diffuse = 0xFFFFFFFFu;
+                        v.u0 = fx; v.v0 = fy;
+                        v.u1 = fx; v.v1 = fy;
+                        verts100.push_back(v);
+                    }
+                }
+                for (int gy = 0; gy < 4; ++gy) {
+                    for (int gx = 0; gx < 4; ++gx) {
+                        const uint16_t i0 = static_cast<uint16_t>(gy * 5 + gx);
+                        const uint16_t i1 = static_cast<uint16_t>(i0 + 1u);
+                        const uint16_t i2 = static_cast<uint16_t>(i0 + 5u);
+                        const uint16_t i3 = static_cast<uint16_t>(i2 + 1u);
+                        idxs100.push_back(i0); idxs100.push_back(i1); idxs100.push_back(i2);
+                        idxs100.push_back(i1); idxs100.push_back(i3); idxs100.push_back(i2);
+                    }
+                }
+                struct CasterV112 {
+                    float x, y, z;
+                    float nx, ny, nz;
+                    float u, v;
+                };
+                const CasterV112 occluder100[6] = {
+                    {-7.6f, -8.7f, 8.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+                    { 0.4f, -8.7f, 8.5f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+                    { 0.4f, -0.7f, 8.5f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+                    {-7.6f, -8.7f, 8.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+                    { 0.4f, -0.7f, 8.5f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+                    {-7.6f, -0.7f, 8.5f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+                };
+
+                D3DMATRIX idMat = MakeIdentityD3DMatrix();
+                float zx = 0.0f, zy = 9.5f, zz = -7.5f;
+                const float zInv = 1.0f / std::sqrt(zx * zx + zy * zy + zz * zz);
+                zx *= zInv; zy *= zInv; zz *= zInv;
+                float xx = -zy, xy = zx, xz = 0.0f;
+                const float xInv = 1.0f / std::sqrt(xx * xx + xy * xy + xz * xz);
+                xx *= xInv; xy *= xInv; xz *= xInv;
+                const float yx = zy * xz - zz * xy;
+                const float yy = zz * xx - zx * xz;
+                const float yz = zx * xy - zy * xx;
+                D3DMATRIX view100 = MakeIdentityD3DMatrix();
+                view100.m[0][0] = xx; view100.m[0][1] = yx; view100.m[0][2] = zx;
+                view100.m[1][0] = xy; view100.m[1][1] = yy; view100.m[1][2] = zy;
+                view100.m[2][0] = xz; view100.m[2][1] = yz; view100.m[2][2] = zz;
+                view100.m[3][0] = -(0.0f * xx - 9.5f * xy + 7.5f * xz);
+                view100.m[3][1] = -(0.0f * yx - 9.5f * yy + 7.5f * yz);
+                view100.m[3][2] = -(0.0f * zx - 9.5f * zy + 7.5f * zz);
+                D3DMATRIX proj100{};
+                const float yScale = 1.0f / std::tan(3.14159265f / 6.0f);
+                proj100.m[0][0] = yScale;
+                proj100.m[1][1] = yScale;
+                proj100.m[2][2] = 100.0f / (100.0f - 0.5f);
+                proj100.m[2][3] = 1.0f;
+                proj100.m[3][2] = (-0.5f * 100.0f) / (100.0f - 0.5f);
+                const D3DVIEWPORT7 vp100{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+                auto render100 = [&](bool csmOn, uint32_t grassQ, std::vector<uint8_t>& outRgba) {
+                    ShadowsConfig sc{};
+                    sc.enabled = csmOn;
+                    sc.resolution = 1024u;
+                    sc.strength = 0.85f;
+                    GraphicsConfig gc{};
+                    gc.ssao = false;
+                    gc.fxaa = false;
+                    gc.dynamicLights = false;
+                    gc.adaptiveFog = false;
+                    TerrainConfig tc{};
+                    tc.microDetail = false;
+                    tc.grassQuality = grassQ;
+                    tc.grassHeight = 0.55f;
+                    tc.grassDensity = 1.5f;
+
+                    be100->SetShadowsConfigOverride(true, sc);
+                    be100->SetGraphicsConfigOverride(true, gc);
+                    be100->SetTerrainConfigOverride(true, tc);
+                    SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                    SetBridgeSimTime(0.0f);
+
+                    dev100->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+                    dev100->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view100);
+                    dev100->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj100);
+                    dev100->SetViewport(const_cast<D3DVIEWPORT7*>(&vp100));
+                    dev100->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+                    dev100->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+                    dev100->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                    dev100->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+                    dev100->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+                    dev100->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+                    dev100->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF666666u);
+
+                    D3DLIGHT7 sun{};
+                    sun.dltType = kD3DLIGHT_DIRECTIONAL;
+                    sun.dcvDiffuse = {0.85f, 0.82f, 0.74f, 1.0f};
+                    sun.dcvAmbient = {0.20f, 0.22f, 0.22f, 1.0f};
+                    sun.dvDirection = {0.35f, 0.45f, -0.82f};
+                    dev100->SetLight(0u, &sun);
+                    dev100->LightEnable(0u, TRUE);
+
+                    EXPECT(dev100->BeginScene() == kD3D_OK);
+                    EXPECT(dev100->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF182028u, 1.0f, 0u) == kD3D_OK);
+
+                    SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+                    dev100->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+                    dev100->SetTexture(0u, olive100);
+                    dev100->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE);
+                    dev100->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE);
+                    dev100->SetTextureStageState(0u, kD3DTSS_COLORARG2, kD3DTA_DIFFUSE);
+                    dev100->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+                    EXPECT(dev100->DrawIndexedPrimitive(
+                        kD3DPT_TRIANGLELIST,
+                        0x252u,
+                        verts100.data(),
+                        static_cast<DWORD>(verts100.size()),
+                        idxs100.data(),
+                        static_cast<DWORD>(idxs100.size()),
+                        0u
+                    ) == kD3D_OK);
+
+                    SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+                    dev100->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
+                    dev100->SetTexture(0u, nullptr);
+                    dev100->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+                    EXPECT(dev100->DrawPrimitive(
+                        kD3DPT_TRIANGLELIST,
+                        0x112u,
+                        const_cast<CasterV112*>(occluder100),
+                        6u,
+                        0u
+                    ) == kD3D_OK);
+
+                    MarkBridgeWorldGeometryEnd();
+                    MarkBridgeWorldEnd();
+                    EXPECT(dev100->EndScene() == kD3D_OK);
+
+                    uint32_t rw = 0u, rh = 0u;
+                    EXPECT(be100->ReadbackTexture2D(rt100->GetGpuTexture(), 0u, outRgba, rw, rh));
+                    EXPECT(rw == kW && rh == kH);
+                };
+
+                const uint64_t passes100Before = be100->GetStats().grassPassesRendered;
+                std::vector<uint8_t> img100NoGrass, img100GrassNoCsm, img100GrassCsm;
+                render100(true,  0u, img100NoGrass);
+                render100(false, 3u, img100GrassNoCsm);
+                render100(true,  3u, img100GrassCsm);
+
+                EXPECT(be100->GetStats().grassPassesRendered == passes100Before + 2u);
+                EXPECT(be100->GetStats().grassTuftsSubmitted > 0u);
+
+                auto countDiff = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, int threshold) -> uint32_t {
+                    if (a.size() != b.size()) return 0u;
+                    uint32_t diff = 0u;
+                    for (size_t i = 0u; i + 3u < a.size(); i += 4u) {
+                        if (std::abs(static_cast<int>(a[i + 0u]) - static_cast<int>(b[i + 0u])) >= threshold ||
+                            std::abs(static_cast<int>(a[i + 1u]) - static_cast<int>(b[i + 1u])) >= threshold ||
+                            std::abs(static_cast<int>(a[i + 2u]) - static_cast<int>(b[i + 2u])) >= threshold) {
+                            ++diff;
+                        }
+                    }
+                    return diff;
+                };
+                // FL 10_0 ps_4_0 grass renders visibly onto olive terrain and gracefully returns
+                // csmVis=1.0f under BW_NO_TEX2DARRAY_CMP without artifacts or darkening glitches.
+                EXPECT(countDiff(img100NoGrass, img100GrassCsm, 6) > 200u);
+                EXPECT(countDiff(img100GrassNoCsm, img100GrassCsm, 2) == 0u);
+
+                be100->SetShadowsConfigOverride(false, ShadowsConfig{});
+                be100->SetGraphicsConfigOverride(false, GraphicsConfig{});
+                be100->SetTerrainConfigOverride(false, TerrainConfig{});
+            }
+
+            if (dev100) dev100->Release();
+            if (olive100) olive100->Release();
+            if (z100Iface) z100Iface->Release();
+            if (rt100Iface) rt100Iface->Release();
+            if (d3d100) d3d100->Release();
+            if (be100) {
+                be100->Shutdown();
+                EXPECT(be100->GetLastShutdownDeviceRefCount() == 0u);
+            }
+            dd100->Release();
+        } else {
+            bw::Logger::Shutdown();
+            std::error_code ec;
+            std::filesystem::remove_all(fl100LogDir, ec);
+        }
+        ResetBridgeState();
+        EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+        EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+    }
 }
 
 } // namespace

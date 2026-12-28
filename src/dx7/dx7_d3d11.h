@@ -27,6 +27,7 @@ struct D3D11BackendOptions {
     bool debugLayer = false;
     bool overrideVSync = false;
     bool vsyncValue = true;
+    bool forceFeatureLevel100 = false;
 };
 
 struct D3D11SurfaceSyncStats {

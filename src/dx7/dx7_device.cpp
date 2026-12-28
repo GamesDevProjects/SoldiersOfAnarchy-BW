@@ -2084,12 +2084,12 @@ void Dx7Direct3DDevice::ExecuteRecordedGrassPass(
             }
             float globalAmb[4]{};
             UnpackD3DColorRgba(sunState->renderStates[kD3DRENDERSTATE_AMBIENT], globalAmb);
-            const float dr = std::max(0.0f, sun.dcvDiffuse.r);
-            const float dg = std::max(0.0f, sun.dcvDiffuse.g);
-            const float db = std::max(0.0f, sun.dcvDiffuse.b);
-            const float ar = std::max(0.0f, globalAmb[0] + sun.dcvAmbient.r);
-            const float ag = std::max(0.0f, globalAmb[1] + sun.dcvAmbient.g);
-            const float ab = std::max(0.0f, globalAmb[2] + sun.dcvAmbient.b);
+            const float dr = std::isfinite(sun.dcvDiffuse.r) ? std::max(0.0f, sun.dcvDiffuse.r) : 0.0f;
+            const float dg = std::isfinite(sun.dcvDiffuse.g) ? std::max(0.0f, sun.dcvDiffuse.g) : 0.0f;
+            const float db = std::isfinite(sun.dcvDiffuse.b) ? std::max(0.0f, sun.dcvDiffuse.b) : 0.0f;
+            const float ar = std::isfinite(sun.dcvAmbient.r) ? std::max(0.0f, globalAmb[0] + sun.dcvAmbient.r) : globalAmb[0];
+            const float ag = std::isfinite(sun.dcvAmbient.g) ? std::max(0.0f, globalAmb[1] + sun.dcvAmbient.g) : globalAmb[1];
+            const float ab = std::isfinite(sun.dcvAmbient.b) ? std::max(0.0f, globalAmb[2] + sun.dcvAmbient.b) : globalAmb[2];
             if ((dr + dg + db + ar + ag + ab) > 0.05f) {
                 input.sunDiffuse[0] = dr;
                 input.sunDiffuse[1] = dg;
@@ -2121,6 +2121,7 @@ void Dx7Direct3DDevice::ExecuteRecordedGrassPass(
                 float fogRgba[4]{};
                 UnpackD3DColorRgba(fs.renderStates[kD3DRENDERSTATE_FOGCOLOR], fogRgba);
                 input.fogEnable = true;
+                input.rangeFog = (fs.renderStates[kD3DRENDERSTATE_RANGEFOGENABLE] != 0u);
                 input.fogMode = fogMode;
                 input.fogColor[0] = fogRgba[0];
                 input.fogColor[1] = fogRgba[1];

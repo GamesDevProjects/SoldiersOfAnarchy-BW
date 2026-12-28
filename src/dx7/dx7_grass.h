@@ -24,6 +24,7 @@ inline constexpr uint32_t kGrassFlagCsmActive     = 1u << 0;
 inline constexpr uint32_t kGrassFlagDynamicLights = 1u << 1;
 inline constexpr uint32_t kGrassFlagFogEnable     = 1u << 2;
 inline constexpr uint32_t kGrassFlagInteractive   = 1u << 3;
+inline constexpr uint32_t kGrassFlagRangeFog      = 1u << 4;
 
 struct GrassQualityPreset {
     float baseDensity = 0.0f;    // base tufts per m^2
@@ -92,6 +93,7 @@ struct GrassFrameInput {
     float sunDiffuse[3]{0.60f, 0.58f, 0.52f};
     float sunAmbient[3]{0.48f, 0.50f, 0.48f};
     bool fogEnable = false;
+    bool rangeFog = false;
     uint32_t fogMode = 0u;
     float fogColor[3]{0.0f, 0.0f, 0.0f};
     float fogStart = 0.0f;

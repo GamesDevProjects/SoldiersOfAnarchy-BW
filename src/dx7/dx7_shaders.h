@@ -1674,6 +1674,7 @@ static const uint GRASS_FLAG_CSM_ACTIVE     = 1u << 0;
 static const uint GRASS_FLAG_DYNAMIC_LIGHTS = 1u << 1;
 static const uint GRASS_FLAG_FOG_ENABLE     = 1u << 2;
 static const uint GRASS_FLAG_INTERACTIVE    = 1u << 3;
+static const uint GRASS_FLAG_RANGE_FOG      = 1u << 4;
 
 struct GrassVSOut
 {
@@ -1983,7 +1984,8 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
     o.tileAlbedo = tileAlbedo;
     o.fowRgb = fowRgb;
     o.bladeMeta = float4(t, dryness, wildFactor, shadeJitter);
-    o.depthFog = float2(abs(viewPos.z), length(viewPos.xyz));
+    float fogDist = ((grassFlags & GRASS_FLAG_RANGE_FOG) != 0u) ? length(viewPos.xyz) : abs(viewPos.z);
+    o.depthFog = float2(abs(viewPos.z), fogDist);
     return o;
 }
 
