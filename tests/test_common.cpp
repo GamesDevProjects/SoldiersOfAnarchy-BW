@@ -15,6 +15,7 @@
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_dynamic_lights.h"
 #include "hook/patch_live_log.h"
+#include "hook/patch_lod.h"
 #include "hook/patch_loot_highlight.h"
 #include "hook/patch_missing_sounds.h"
 #include "hook/patch_mission5b_voice.h"
@@ -618,6 +619,15 @@ void TestConfigParser() {
     EXPECT(written.find("DynamicLights=1") != std::string::npos);
     EXPECT(written.find("DynamicLightIntensity=1.0") != std::string::npos);
     EXPECT(written.find("AdaptiveFog=1") != std::string::npos);
+    EXPECT(written.find("ObjectLod=0") != std::string::npos);
+    EXPECT(written.find("TerrainLod=0") != std::string::npos);
+    EXPECT(loaded.graphics.objectLod == false);
+    EXPECT(loaded.graphics.terrainLod == false);
+    {
+        const bw::Config lodOn = bw::ParseConfigText("[Graphics]\nObjectLod = 1\nTerrainLod = true\n");
+        EXPECT(lodOn.graphics.objectLod == true);
+        EXPECT(lodOn.graphics.terrainLod == true);
+    }
     EXPECT(written.find("[Controls]") != std::string::npos);
     EXPECT(written.find("ControlPreset=modern") != std::string::npos);
     EXPECT(written.find("LootHighlight=1") != std::string::npos);
@@ -10853,6 +10863,56 @@ void TestActivePauseOverlayLogic() {
     }
 }
 
+void TestLodPatchLogic() {
+    // 1. Far fade-out alpha curve matches retail 90%..100% outermost LOD band.
+    EXPECT(std::fabs(bw::ComputeObjectRenderLodFadeAlpha(0.0f, 1000.0f) - 1.0f) < 1e-6f);
+    EXPECT(std::fabs(bw::ComputeObjectRenderLodFadeAlpha(900.0f, 1000.0f) - 1.0f) < 1e-5f);
+    EXPECT(std::fabs(bw::ComputeObjectRenderLodFadeAlpha(950.0f, 1000.0f) - 0.5f) < 1e-5f);
+    EXPECT(std::fabs(bw::ComputeObjectRenderLodFadeAlpha(1000.0f, 1000.0f) - 0.0f) < 1e-5f);
+    EXPECT(std::fabs(bw::ComputeObjectRenderLodFadeAlpha(1200.0f, 1000.0f) - 0.0f) < 1e-6f);
+
+    // 2. SelectMaxDetailObjectLod keeps highest-detail mesh (_h) across the full visible range
+    // while preserving far draw-distance culling and smooth fade-out near outermost maxDist.
+    int meshH = 1, meshM = 2, meshL = 3;
+    const bw::ObjectLodEntry entries[3] = {
+        {30.0f, &meshH},
+        {70.0f, &meshM},
+        {1000.0f, &meshL},
+    };
+    float alpha = 0.0f;
+    EXPECT(bw::SelectMaxDetailObjectLod(entries, entries + 3, 15.0f, &alpha) == &meshH);
+    EXPECT(std::fabs(alpha - 1.0f) < 1e-6f);
+    EXPECT(bw::SelectMaxDetailObjectLod(entries, entries + 3, 150.0f, &alpha) == &meshH);
+    EXPECT(std::fabs(alpha - 1.0f) < 1e-6f);
+    EXPECT(bw::SelectMaxDetailObjectLod(entries, entries + 3, 950.0f, &alpha) == &meshH);
+    EXPECT(std::fabs(alpha - 0.5f) < 1e-5f);
+    EXPECT(bw::SelectMaxDetailObjectLod(entries, entries + 3, 1000.1f, &alpha) == nullptr);
+    EXPECT(std::fabs(alpha - 1.0f) < 1e-6f);
+    EXPECT(bw::SelectMaxDetailObjectLod(nullptr, nullptr, 10.0f, &alpha) == nullptr);
+    EXPECT(bw::SelectMaxDetailObjectLod(entries, entries, 10.0f, &alpha) == nullptr);
+
+    // 3. VerifyTerrainLodFldSite validates exact `D9 05 <disp32>` instruction bytes.
+    const uint8_t validFld[6] = {0xD9u, 0x05u, 0x3Cu, 0xD1u, 0x7Bu, 0x00u};
+    EXPECT(bw::VerifyTerrainLodFldSite(validFld, sizeof(validFld), bw::kTerrainLodStockRdataVa));
+    EXPECT(!bw::VerifyTerrainLodFldSite(validFld, 5u, bw::kTerrainLodStockRdataVa));
+    EXPECT(!bw::VerifyTerrainLodFldSite(validFld, sizeof(validFld), 0x007BD140u));
+    const uint8_t wrongOp[6] = {0xD8u, 0x05u, 0x3Cu, 0xD1u, 0x7Bu, 0x00u};
+    EXPECT(!bw::VerifyTerrainLodFldSite(wrongOp, sizeof(wrongOp), bw::kTerrainLodStockRdataVa));
+
+    // 4. VerifyTerrainTileBakeLimitSite validates `mov dword ptr [esi+0x0C18], 4`.
+    const uint8_t validBakeMov[10] = {
+        0xC7u, 0x86u, 0x18u, 0x0Cu, 0x00u, 0x00u,
+        0x04u, 0x00u, 0x00u, 0x00u,
+    };
+    EXPECT(bw::VerifyTerrainTileBakeLimitSite(validBakeMov, sizeof(validBakeMov)));
+    EXPECT(!bw::VerifyTerrainTileBakeLimitSite(validBakeMov, 9u));
+    uint8_t wrongBakeLimit[10] = {
+        0xC7u, 0x86u, 0x18u, 0x0Cu, 0x00u, 0x00u,
+        0x0Au, 0x00u, 0x00u, 0x00u,
+    };
+    EXPECT(!bw::VerifyTerrainTileBakeLimitSite(wrongBakeLimit, sizeof(wrongBakeLimit)));
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -10904,6 +10964,7 @@ int main() {
     TestRenderPassPatchLogic();
     TestDynamicLightsHarvestersLogic();
     TestLootHighlightLogic();
+    TestLodPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();
     TestWidescreenLayoutLogic();

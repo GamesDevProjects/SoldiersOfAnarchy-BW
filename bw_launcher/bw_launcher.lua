@@ -958,6 +958,8 @@ local function write_settings_to_ini(values)
   ini_set(ini, "Graphics", "Fxaa", values.fxaa and "1" or "0")
   ini_set(ini, "Terrain", "MicroDetail", values.terrain_detail and "1" or "0")
   ini_set(ini, "Graphics", "AdaptiveFog", values.adaptive_fog and "1" or "0")
+  ini_set(ini, "Graphics", "ObjectLod", values.object_lod and "1" or "0")
+  ini_set(ini, "Graphics", "TerrainLod", values.terrain_lod and "1" or "0")
 
   -- Gameplay tab
   local cp = tostring(values.control_preset or "modern")
@@ -1053,6 +1055,8 @@ local function load_settings_from_ini(defaults)
   out.fxaa = parse_bool(ini_get(ini, "Graphics", "Fxaa"), out.fxaa)
   out.terrain_detail = parse_bool(ini_get(ini, "Terrain", "MicroDetail"), out.terrain_detail)
   out.adaptive_fog = parse_bool(ini_get(ini, "Graphics", "AdaptiveFog"), out.adaptive_fog)
+  out.object_lod = parse_bool(ini_get(ini, "Graphics", "ObjectLod"), out.object_lod)
+  out.terrain_lod = parse_bool(ini_get(ini, "Graphics", "TerrainLod"), out.terrain_lod)
 
   -- Gameplay tab
   local cp = ini_get(ini, "Controls", "ControlPreset")
@@ -1305,6 +1309,26 @@ return {
               ru = "Отодвигает дальний туман при высоком подъёме камеры, сохраняя читаемость карты.",
             },
             default = true,
+          },
+          {
+            id = "object_lod",
+            kind = "toggle",
+            label = { en = "Object LOD", ru = "LOD объектов" },
+            desc = {
+              en = "Simplifies distant units, buildings, and trees into lower-detail models. Off keeps maximum detail.",
+              ru = "Упрощает модели техники, бойцов, зданий и деревьев на расстоянии. Выкл — всегда максимальная детализация.",
+            },
+            default = false,
+          },
+          {
+            id = "terrain_lod",
+            kind = "toggle",
+            label = { en = "Terrain LOD", ru = "LOD ландшафта" },
+            desc = {
+              en = "Simplifies distant terrain geometry into coarser polygons. Off keeps maximum terrain detail.",
+              ru = "Упрощает сетку рельефа на расстоянии. Выкл — всегда максимальная детализация ландшафта.",
+            },
+            default = false,
           },
         },
       },

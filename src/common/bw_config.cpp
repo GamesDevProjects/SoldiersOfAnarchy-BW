@@ -223,6 +223,8 @@ constexpr const char* kDefaultIni =
     "DynamicLights=1\n"
     "DynamicLightIntensity=1.0\n"
     "AdaptiveFog=1\n"
+    "ObjectLod=0\n"
+    "TerrainLod=0\n"
     "\n"
     "[Controls]\n"
     "ControlPreset=modern\n"
@@ -384,6 +386,10 @@ Config ParseConfigText(const std::string& text) {
                 cfg.graphics.dynamicLightIntensity = ParseFloat(val, cfg.graphics.dynamicLightIntensity);
             } else if (key == "adaptivefog") {
                 cfg.graphics.adaptiveFog = ParseBool(val, cfg.graphics.adaptiveFog);
+            } else if (key == "objectlod") {
+                cfg.graphics.objectLod = ParseBool(val, cfg.graphics.objectLod);
+            } else if (key == "terrainlod") {
+                cfg.graphics.terrainLod = ParseBool(val, cfg.graphics.terrainLod);
             }
         } else if (section == "controls") {
             if (key == "controlpreset") {

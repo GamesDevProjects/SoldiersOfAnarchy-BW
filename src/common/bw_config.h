@@ -44,6 +44,8 @@ struct GraphicsConfig {
     bool dynamicLights = true;
     float dynamicLightIntensity = 1.0f; // clamped 0.0..2.5
     bool adaptiveFog = true;
+    bool objectLod = false;             // false = LOD disabled (max detail); true = stock 2002 LOD switching
+    bool terrainLod = false;            // false = terrain LOD disabled (max detail); true = stock 2002 terrain LOD
 };
 
 struct ControlsConfig {
