@@ -164,6 +164,26 @@ int ScaleCreateFontHeight(
 // and returns the original IAT slot virtual address.
 std::optional<uint32_t> VerifyCreateFontMovSite(const uint8_t* movBytes, size_t availableBytes);
 
+// Exact byte length of the CDXFont::FormatLine glyph X-origin instruction sequence (0x00631ED5).
+inline constexpr size_t kFontGlyphXOriginPatchSize = 31u;
+
+// Validates the stock 31-byte glyph X-origin sequence (fild originX; sub esp,8; fadd cursorX;
+// fdiv scaleX; fstp; call floor; fmul scaleX; fstp) and produces the 31-byte fixed sequence
+// (sub esp,8; fld cursorX; fdiv scaleX; fstp; call floor; fiadd originX; fmul scaleX; fstp)
+// with the floor rel32 adjusted by +3 bytes to preserve the exact call target on RU & EN builds.
+bool BuildFontGlyphXOriginPatch(
+    const uint8_t* origBytes,
+    size_t availableBytes,
+    std::array<uint8_t, kFontGlyphXOriginPatchSize>& outPatched
+);
+
+// Installs the standalone CDXFont::FormatLine glyph X-origin unit-mismatch fix (runs at any
+// resolution > 800x600, regardless of WidescreenHud setting).
+bool InstallFontGlyphSpacingFix();
+
+// Restores the original 31 bytes of CDXFont::FormatLine.
+void UninstallFontGlyphSpacingFix();
+
 // Validates "6A 02" (push D3DCLEAR_ZBUFFER) at RENDER_CLEAR_CALL + 0x11.
 bool VerifyRenderClearPushSite(const uint8_t* pushBytes, size_t availableBytes);
 

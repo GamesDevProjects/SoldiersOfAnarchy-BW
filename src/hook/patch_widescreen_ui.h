@@ -10,6 +10,11 @@
 namespace bw {
 
 // Verified UIObject / CUIContainer struct offsets (identical in RU & EN v1.1.2.178).
+inline constexpr size_t kUiAnimVelXOffset = 0x04u;
+inline constexpr size_t kUiAnimVelYOffset = 0x08u;
+inline constexpr size_t kUiAnimRemainingMsOffset = 0x0Cu;
+inline constexpr size_t kUiAnimTargetXOffset = 0x10u;
+inline constexpr size_t kUiAnimTargetYOffset = 0x14u;
 inline constexpr size_t kUiParentOffset = 0x40u;
 inline constexpr size_t kUiLocalXOffset = 0x5Cu;
 inline constexpr size_t kUiLocalYOffset = 0x60u;
@@ -140,6 +145,40 @@ bool AdjustDragItemSetPos(
     uintptr_t dragInitSetPosRet,
     uintptr_t dragMoveSetPosRet,
     const DesignSpace& ds
+);
+
+// Replaces the hardcoded 600.0f Y coordinate passed to UIObject::SetPos by MovieStripeOut
+// (0x004E33A0 -> ret 0x004E33B2) with ds.h when widescreen DesignSpace is active.
+bool AdjustMovieStripeOutSetPos(
+    float& y,
+    uintptr_t returnAddress,
+    uintptr_t movieStripeOutRet,
+    const DesignSpace& ds
+);
+
+// Computes corrected slide-animation starting position for UIObject::StartSlideAnim modes
+// that hardcode 800/600 in retail (mode 1: from right, mode 3: from bottom, mode 5: out bottom),
+// using the parent container's actual dimensions instead of stock 800x600.
+// Returns false when mode is unaffected or container dimensions match stock 800x600.
+bool ComputeSlideAnimStartPos(
+    uint32_t mode,
+    float targetX,
+    float targetY,
+    float objWidth,
+    float objHeight,
+    float containerW,
+    float containerH,
+    UiVec2& outStart
+);
+
+// Rebases an active UIObject::StartSlideAnim (modes 1/3/5) onto its parent container's
+// dimensions (dw x dh in Mission, 800x600 in centered 4:3 screens) immediately after
+// original StartSlideAnim runs, updating start pos via virtual SetPos and recalculating velX/velY.
+bool RebaseSlideAnimToParentBounds(
+    void* obj,
+    uint32_t mode,
+    uint32_t durationMs,
+    int32_t remainingBefore
 );
 
 // Installs Slice 3B Parts 1 & 2 hooks (4:3 menu centering, root clipping expansion, Mission overlays,

@@ -337,7 +337,7 @@ void InitDx7Runtime(HMODULE dllModule) {
     g_activeConfig = LoadDx7Config(baseDir + L"\\soa_bw.ini");
     g_runtimeInitialized = true;
 
-    BW_LOG_INFO("Soldiers of Anarchy: Basov Works D3D11 Renderer (ddraw.dll) initialized");
+    BW_LOG_INFO("Soldiers of Anarchy: Basov Works D3D11 Renderer v1.0.0 (ddraw.dll) initialized");
     LogDx7ConfigSummary(g_activeConfig);
 }
 

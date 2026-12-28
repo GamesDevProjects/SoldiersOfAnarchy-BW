@@ -12,7 +12,7 @@ if(DEFINED ENV{VCToolsInstallDir} AND NOT CMAKE_C_COMPILER AND NOT CMAKE_CXX_COM
     endif()
 endif()
 
-project(SoldiersOfAnarchyBW VERSION 0.1.0 LANGUAGES C CXX)
+project(SoldiersOfAnarchyBW VERSION 1.0.0 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR

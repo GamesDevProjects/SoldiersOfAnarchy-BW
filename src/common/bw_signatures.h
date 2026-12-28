@@ -383,6 +383,34 @@ inline constexpr SignatureSpec kRenderClearCall{
 inline constexpr uintptr_t kRenderClearPushOpcodeOffset = 0x11u;
 inline constexpr uintptr_t kRenderClearFlagsByteOffset = 0x12u;
 
+// Font glyph X-origin unit-mismatch fix (CDXFont::FormatLine 0x00631ED5, 31 bytes, RU & EN).
+inline constexpr SignatureSpec kFontGlyphXOrigin{
+    "FONT_GLYPH_X_ORIGIN",
+    ".text",
+    "DB 43 10 83 EC 08 D8 84 24 88 00 00 00 D8 76 74 DD 1C 24 E8 ?? ?? ?? ?? D8 4E 74 D9 5C 24 38"
+};
+
+// Cutscene bottom letterbox bar (MovieStripeIn/Out 0x004E330B/0x004E339A) & UIObject::StartSlideAnim (0x0069AC90).
+inline constexpr SignatureSpec kMovieStripeInBottom{
+    "MOVIE_STRIPE_IN_BOTTOM",
+    ".text",
+    "A1 ?? ?? ?? ?? 8B 88 84 02 00 00 8B 80 80 02 00 00 51 D9 40 70 8B 11 D8 2D 54 69 7C 00 D9 1C 24 6A 00 FF 52 0C"
+};
+
+inline constexpr SignatureSpec kMovieStripeOutBottom{
+    "MOVIE_STRIPE_OUT_BOTTOM",
+    ".text",
+    "8B 0D ?? ?? ?? ?? 68 00 00 16 44 6A 00 8B 89 84 02 00 00 8B 11 FF 52 0C"
+};
+inline constexpr uintptr_t kMovieStripeOutBottomCallOffset = 0x15u;
+inline constexpr uintptr_t kMovieStripeOutBottomReturnOffset = 0x18u;
+
+inline constexpr SignatureSpec kUiStartSlideAnim{
+    "UI_START_SLIDE_ANIM",
+    ".text",
+    "83 EC 08 56 8B F1 8B 06 FF 50 4C 84 C0 0F 85 DD 00 00 00 8B 46 60 8B 4C 24 14 8B 56 5C 89 46 14"
+};
+
 // Stage 1 Slice 3B Parts 1 & 2 (REQ-10b 4:3 Menu Centering, Root Clipping, Overlays & Drag-and-Drop)
 
 inline constexpr SignatureSpec kContainerInit{

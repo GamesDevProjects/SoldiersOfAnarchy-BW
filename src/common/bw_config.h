@@ -60,8 +60,10 @@ struct PathfindingConfig {
 struct Config {
     bool enabled = true;
     bool liveLog = true;
-    bool skipIntro = true;
+    bool skipIntro = false;
     DisplayMode displayMode = DisplayMode::Borderless;
+    int resolutionWidth = 0;            // 0 = auto native desktop; else 640..16384
+    int resolutionHeight = 0;           // 0 = auto native desktop; else 480..16384
     bool borderlessWindow = true;
     bool keepFocus = true;
     bool fixRefusedFrames = true;

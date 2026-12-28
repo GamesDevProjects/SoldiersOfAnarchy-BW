@@ -23,6 +23,7 @@ using ContainerInitFn = void(__thiscall*)(void* root);
 using ContainerRenderFn = HRESULT(__thiscall*)(void* root, UiRectF* clip);
 using UiSetPosFn = void(__thiscall*)(void* obj, float x, float y);
 using UiSetSizeFn = void(__thiscall*)(void* obj, float w, float h);
+using UiStartSlideAnimFn = void(__thiscall*)(void* obj, uint32_t mode, uint32_t durationMs);
 
 std::atomic<bool> g_installed{false};
 
@@ -33,22 +34,30 @@ std::atomic<uintptr_t> g_missionOverlay268Ret{0};
 std::atomic<uintptr_t> g_dragLayerSizeRet{0};
 std::atomic<uintptr_t> g_dragInitSetPosRet{0};
 std::atomic<uintptr_t> g_dragMoveSetPosRet{0};
+std::atomic<uintptr_t> g_movieStripeOutBottomRet{0};
 
 void* g_containerInitTarget = nullptr;
 void* g_containerRenderTarget = nullptr;
 void* g_uiSetSizeTarget = nullptr;
 void* g_uiSetPosTarget = nullptr;
+void* g_uiStartSlideAnimTarget = nullptr;
 
 std::atomic<ContainerInitFn> g_origContainerInit{nullptr};
 std::atomic<ContainerRenderFn> g_origContainerRender{nullptr};
 std::atomic<UiSetSizeFn> g_origUiSetSize{nullptr};
 std::atomic<UiSetPosFn> g_origUiSetPos{nullptr};
+std::atomic<UiStartSlideAnimFn> g_origUiStartSlideAnim{nullptr};
 
 template <typename T>
 T ReadField(const void* base, size_t offset) {
     T val{};
     std::memcpy(&val, static_cast<const uint8_t*>(base) + offset, sizeof(T));
     return val;
+}
+
+template <typename T>
+void WriteField(void* base, size_t offset, const T& val) {
+    std::memcpy(static_cast<uint8_t*>(base) + offset, &val, sizeof(T));
 }
 
 void InvokeVirtualSetPos(void* obj, float x, float y) {
@@ -142,6 +151,13 @@ void __fastcall HookedUiSetPos(void* obj, void* /*edx*/, float x, float y) {
     }
 
     const uintptr_t retAddr = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    const DesignSpace& ds = GetActiveDesignSpace();
+    AdjustMovieStripeOutSetPos(
+        y,
+        retAddr,
+        g_movieStripeOutBottomRet.load(std::memory_order_acquire),
+        ds
+    );
     AdjustDragItemSetPos(
         obj,
         x,
@@ -149,9 +165,23 @@ void __fastcall HookedUiSetPos(void* obj, void* /*edx*/, float x, float y) {
         retAddr,
         g_dragInitSetPosRet.load(std::memory_order_acquire),
         g_dragMoveSetPosRet.load(std::memory_order_acquire),
-        GetActiveDesignSpace()
+        ds
     );
     orig(obj, x, y);
+}
+
+void __fastcall HookedUiStartSlideAnim(void* obj, void* /*edx*/, uint32_t mode, uint32_t durationMs) {
+    UiStartSlideAnimFn orig = g_origUiStartSlideAnim.load(std::memory_order_acquire);
+    if (!orig) {
+        return;
+    }
+
+    const int32_t remainingBefore = obj ? ReadField<int32_t>(obj, kUiAnimRemainingMsOffset) : 1;
+    orig(obj, mode, durationMs);
+
+    if (obj && IsWidescreenDesignSpace(GetActiveDesignSpace())) {
+        RebaseSlideAnimToParentBounds(obj, mode, durationMs, remainingBefore);
+    }
 }
 
 void StoreResolvedRootSite(ResolvedRootInitSites& sites, RootScreenKind kind, uintptr_t retAddr) {
@@ -364,6 +394,110 @@ bool AdjustDragItemSetPos(
     return true;
 }
 
+bool AdjustMovieStripeOutSetPos(
+    float& y,
+    uintptr_t returnAddress,
+    uintptr_t movieStripeOutRet,
+    const DesignSpace& ds
+) {
+    if (returnAddress == 0 || movieStripeOutRet == 0 || returnAddress != movieStripeOutRet) {
+        return false;
+    }
+    if (!IsWidescreenDesignSpace(ds)) {
+        return false;
+    }
+    y = ds.h;
+    return true;
+}
+
+bool ComputeSlideAnimStartPos(
+    uint32_t mode,
+    float targetX,
+    float targetY,
+    float objWidth,
+    float objHeight,
+    float containerW,
+    float containerH,
+    UiVec2& outStart
+) {
+    (void)objWidth;
+    if (!std::isfinite(targetX) || !std::isfinite(targetY) ||
+        !std::isfinite(objHeight) ||
+        !std::isfinite(containerW) || !std::isfinite(containerH) ||
+        containerW <= 0.0f || containerH <= 0.0f) {
+        return false;
+    }
+    if (containerW == kStockDesignWidth && containerH == kStockDesignHeight) {
+        return false;
+    }
+
+    switch (mode) {
+        case 1u: // Slide in from right edge (retail hardcoded 800.0f)
+            outStart = UiVec2{containerW, targetY};
+            return true;
+        case 3u: // Slide in from bottom edge (retail hardcoded 600.0f)
+            outStart = UiVec2{targetX, containerH};
+            return true;
+        case 5u: // Slide out from bottom edge (retail hardcoded 600.0f - height)
+            outStart = UiVec2{targetX, containerH - objHeight};
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool RebaseSlideAnimToParentBounds(
+    void* obj,
+    uint32_t mode,
+    uint32_t durationMs,
+    int32_t remainingBefore
+) {
+    if (!obj || remainingBefore > 0 || durationMs == 0u) {
+        return false;
+    }
+    if (mode != 1u && mode != 3u && mode != 5u) {
+        return false;
+    }
+
+    const int32_t remainingAfter = ReadField<int32_t>(obj, kUiAnimRemainingMsOffset);
+    if (remainingAfter <= 0 || static_cast<uint32_t>(remainingAfter) != durationMs) {
+        return false;
+    }
+
+    void* root = ReadField<void*>(obj, kUiParentOffset);
+    if (!root) {
+        return false;
+    }
+    for (int depth = 0; depth < 16; ++depth) {
+        void* const nextParent = ReadField<void*>(root, kUiParentOffset);
+        if (!nextParent || nextParent == root) {
+            break;
+        }
+        root = nextParent;
+    }
+
+    const float containerW = ReadField<float>(root, kUiWidthOffset);
+    const float containerH = ReadField<float>(root, kUiHeightOffset);
+    const float targetX = ReadField<float>(obj, kUiAnimTargetXOffset);
+    const float targetY = ReadField<float>(obj, kUiAnimTargetYOffset);
+    const float objW = ReadField<float>(obj, kUiWidthOffset);
+    const float objH = ReadField<float>(obj, kUiHeightOffset);
+
+    UiVec2 startPos{};
+    if (!ComputeSlideAnimStartPos(mode, targetX, targetY, objW, objH, containerW, containerH, startPos)) {
+        return false;
+    }
+
+    InvokeVirtualSetPos(obj, startPos.x, startPos.y);
+
+    const float localX = ReadField<float>(obj, kUiLocalXOffset);
+    const float localY = ReadField<float>(obj, kUiLocalYOffset);
+    const float denom = static_cast<float>(remainingAfter);
+    WriteField<float>(obj, kUiAnimVelXOffset, (targetX - localX) / denom);
+    WriteField<float>(obj, kUiAnimVelYOffset, (targetY - localY) / denom);
+    return true;
+}
+
 bool InstallWidescreenUiPatch(const Config& cfg) {
     if (!cfg.widescreenHud) {
         BW_LOG_INFO("WidescreenUi: disabled via soa_bw.ini ([Display] WidescreenHud=0).");
@@ -404,12 +538,16 @@ bool InstallWidescreenUiPatch(const Config& cfg) {
         ScanModuleSectionUnique(exeBase, sig::kDragInitSetPos.section, sig::kDragInitSetPos.pattern);
     const auto dragMoveSetPosAddr =
         ScanModuleSectionUnique(exeBase, sig::kDragMoveSetPos.section, sig::kDragMoveSetPos.pattern);
+    const auto movieStripeOutAddr =
+        ScanModuleSectionUnique(exeBase, sig::kMovieStripeOutBottom.section, sig::kMovieStripeOutBottom.pattern);
+    const auto uiStartSlideAnimAddr =
+        ScanModuleSectionUnique(exeBase, sig::kUiStartSlideAnim.section, sig::kUiStartSlideAnim.pattern);
 
     if (!containerInitAddr || !rootRenderAddr || !hardcodedClipAddr || !uiSetPosAddr ||
         !uiSetSizeAddr || !overlay264Addr || !overlay268Addr || !dragLayerSizeAddr ||
-        !dragInitSetPosAddr || !dragMoveSetPosAddr) {
+        !dragInitSetPosAddr || !dragMoveSetPosAddr || !movieStripeOutAddr || !uiStartSlideAnimAddr) {
         BW_LOG_WARN(
-            "WidescreenUi: failed to resolve signatures (INIT=%d, RENDER=%d, CLIP=%d, POS=%d, SIZE=%d, O264=%d, O268=%d, DL=%d, DI=%d, DM=%d).",
+            "WidescreenUi: failed to resolve signatures (INIT=%d, RENDER=%d, CLIP=%d, POS=%d, SIZE=%d, O264=%d, O268=%d, DL=%d, DI=%d, DM=%d, MSO=%d, SLIDE=%d).",
             containerInitAddr.has_value() ? 1 : 0,
             rootRenderAddr.has_value() ? 1 : 0,
             hardcodedClipAddr.has_value() ? 1 : 0,
@@ -419,7 +557,9 @@ bool InstallWidescreenUiPatch(const Config& cfg) {
             overlay268Addr.has_value() ? 1 : 0,
             dragLayerSizeAddr.has_value() ? 1 : 0,
             dragInitSetPosAddr.has_value() ? 1 : 0,
-            dragMoveSetPosAddr.has_value() ? 1 : 0
+            dragMoveSetPosAddr.has_value() ? 1 : 0,
+            movieStripeOutAddr.has_value() ? 1 : 0,
+            uiStartSlideAnimAddr.has_value() ? 1 : 0
         );
         g_installed.store(false, std::memory_order_release);
         return false;
@@ -467,6 +607,7 @@ bool InstallWidescreenUiPatch(const Config& cfg) {
     g_dragLayerSizeRet.store(*dragLayerSizeAddr + sig::kDragLayerSizeReturnOffset, std::memory_order_release);
     g_dragInitSetPosRet.store(*dragInitSetPosAddr + sig::kDragInitSetPosReturnOffset, std::memory_order_release);
     g_dragMoveSetPosRet.store(*dragMoveSetPosAddr + sig::kDragMoveSetPosReturnOffset, std::memory_order_release);
+    g_movieStripeOutBottomRet.store(*movieStripeOutAddr + sig::kMovieStripeOutBottomReturnOffset, std::memory_order_release);
 
     auto installHook = [](uintptr_t addr, void* detour, void*& targetSlot, auto& origAtomic, const char* label) -> bool {
         void* const target = reinterpret_cast<void*>(addr);
@@ -491,17 +632,19 @@ bool InstallWidescreenUiPatch(const Config& cfg) {
     if (!installHook(*containerInitAddr, reinterpret_cast<void*>(&HookedContainerInit), g_containerInitTarget, g_origContainerInit, "CUIContainer::Init") ||
         !installHook(*rootRenderAddr, reinterpret_cast<void*>(&HookedContainerRender), g_containerRenderTarget, g_origContainerRender, "CUIContainer::Render") ||
         !installHook(*uiSetSizeAddr, reinterpret_cast<void*>(&HookedUiSetSize), g_uiSetSizeTarget, g_origUiSetSize, "UIObject::SetSize") ||
-        !installHook(*uiSetPosAddr, reinterpret_cast<void*>(&HookedUiSetPos), g_uiSetPosTarget, g_origUiSetPos, "UIObject::SetPos")) {
+        !installHook(*uiSetPosAddr, reinterpret_cast<void*>(&HookedUiSetPos), g_uiSetPosTarget, g_origUiSetPos, "UIObject::SetPos") ||
+        !installHook(*uiStartSlideAnimAddr, reinterpret_cast<void*>(&HookedUiStartSlideAnim), g_uiStartSlideAnimTarget, g_origUiStartSlideAnim, "UIObject::StartSlideAnim")) {
         UninstallWidescreenUiPatch();
         return false;
     }
 
     BW_LOG_INFO(
-        "WidescreenUi: active (Init=0x%08X, Render=0x%08X, SetSize=0x%08X, SetPos=0x%08X, 5 root init sites verified).",
+        "WidescreenUi: active (Init=0x%08X, Render=0x%08X, SetSize=0x%08X, SetPos=0x%08X, SlideAnim=0x%08X, 5 root init sites verified).",
         static_cast<unsigned>(*containerInitAddr),
         static_cast<unsigned>(*rootRenderAddr),
         static_cast<unsigned>(*uiSetSizeAddr),
-        static_cast<unsigned>(*uiSetPosAddr)
+        static_cast<unsigned>(*uiSetPosAddr),
+        static_cast<unsigned>(*uiStartSlideAnimAddr)
     );
     return true;
 }
@@ -520,6 +663,7 @@ void UninstallWidescreenUiPatch() {
         origAtomic.store(nullptr, std::memory_order_release);
     };
 
+    removeHook(g_uiStartSlideAnimTarget, g_origUiStartSlideAnim);
     removeHook(g_uiSetPosTarget, g_origUiSetPos);
     removeHook(g_uiSetSizeTarget, g_origUiSetSize);
     removeHook(g_containerRenderTarget, g_origContainerRender);
@@ -532,6 +676,7 @@ void UninstallWidescreenUiPatch() {
     g_dragLayerSizeRet.store(0, std::memory_order_release);
     g_dragInitSetPosRet.store(0, std::memory_order_release);
     g_dragMoveSetPosRet.store(0, std::memory_order_release);
+    g_movieStripeOutBottomRet.store(0, std::memory_order_release);
 }
 
 } // namespace bw

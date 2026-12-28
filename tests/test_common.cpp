@@ -173,7 +173,7 @@ void TestConfigParser() {
     EXPECT(defaults.fixRefusedFrames == true);
     EXPECT(defaults.widescreenHud == true);
     EXPECT(defaults.hudScale == bw::HudScale::Large);
-    EXPECT(defaults.skipIntro == true);
+    EXPECT(defaults.skipIntro == false);
     EXPECT(defaults.activePause == true);
     EXPECT(defaults.fixMissingSounds == true);
     EXPECT(defaults.fixMission5bVoice == true);
@@ -228,7 +228,7 @@ void TestConfigParser() {
         "FixRefusedFrames = 0\n"
         "WidescreenHud = 0\n"
         "[QoL]\n"
-        "SkipIntro = false\n"
+        "SkipIntro = true\n"
         "ActivePause = on\n"
         "FixMissingSounds = 1\n";
 
@@ -241,7 +241,7 @@ void TestConfigParser() {
     EXPECT(cfg.keepFocus == true);
     EXPECT(cfg.fixRefusedFrames == false);
     EXPECT(cfg.widescreenHud == false);
-    EXPECT(cfg.skipIntro == false);
+    EXPECT(cfg.skipIntro == true);
     EXPECT(cfg.activePause == true);
     EXPECT(cfg.fixMissingSounds == true);
 
@@ -567,7 +567,7 @@ void TestConfigParser() {
     }
 
     // Verify LoadConfig writes DisplayMode=borderless (without redundant BorderlessWindow),
-    // FixRefusedFrames=1, SkipIntro=1, FixMissingSounds=1, LiveLog=1, and [Camera] defaults.
+    // FixRefusedFrames=1, SkipIntro=0, FixMissingSounds=1, LiveLog=1, and [Camera] defaults.
     const auto dir = MakeUniqueTempDir(L"cfg");
     const auto iniPath = dir / L"soa_bw.ini";
     const bw::Config loaded = bw::LoadConfig(iniPath.wstring());
@@ -576,7 +576,7 @@ void TestConfigParser() {
     EXPECT(loaded.borderlessWindow == true);
     EXPECT(loaded.keepFocus == true);
     EXPECT(loaded.fixRefusedFrames == true);
-    EXPECT(loaded.skipIntro == true);
+    EXPECT(loaded.skipIntro == false);
     EXPECT(loaded.fixMissingSounds == true);
     EXPECT(loaded.cameraExpandLimits == true);
     EXPECT(std::fabs(loaded.cameraMinHeight - 1.5f) < 1e-6f);
@@ -591,7 +591,7 @@ void TestConfigParser() {
     EXPECT(written.find("FixRefusedFrames=1") != std::string::npos);
     EXPECT(written.find("WidescreenHud=1") != std::string::npos);
     EXPECT(written.find("HudScale=large") != std::string::npos);
-    EXPECT(written.find("SkipIntro=1") != std::string::npos);
+    EXPECT(written.find("SkipIntro=0") != std::string::npos);
     EXPECT(written.find("ActivePause=1") != std::string::npos);
     EXPECT(written.find("FixMissingSounds=1") != std::string::npos);
     EXPECT(written.find("FixMission5bVoice=1") != std::string::npos);
@@ -836,6 +836,49 @@ void TestWindowFocusLogic() {
     stockCfg.displayMode = bw::DisplayMode::Fullscreen;
     stockCfg.keepFocus = false;
     EXPECT(!bw::InstallWindowFocusPatch(stockCfg));
+
+    // 8. ResolutionWidth/ResolutionHeight parsing, UTF-8 BOM handling, and target resolution resolution.
+    {
+        const std::string bomIni =
+            "\xEF\xBB\xBF[Display]\n"
+            "DisplayMode=windowed\n"
+            "ResolutionWidth=1920\n"
+            "ResolutionHeight=1080\n";
+        const bw::Config parsed = bw::ParseConfigText(bomIni);
+        EXPECT(parsed.displayMode == bw::DisplayMode::Windowed);
+        EXPECT(parsed.resolutionWidth == 1920);
+        EXPECT(parsed.resolutionHeight == 1080);
+
+        // Partial/invalid dimensions normalize cleanly to 0x0 (auto desktop).
+        const bw::Config partial = bw::ParseConfigText(
+            "[Display]\nResolutionWidth=1920\nResolutionHeight=0\n");
+        EXPECT(partial.resolutionWidth == 0);
+        EXPECT(partial.resolutionHeight == 0);
+
+        const bw::Config tiny = bw::ParseConfigText(
+            "[Display]\nResolutionWidth=320\nResolutionHeight=240\n");
+        EXPECT(tiny.resolutionWidth == 0);
+        EXPECT(tiny.resolutionHeight == 0);
+
+        int32_t outW = 0;
+        int32_t outH = 0;
+        EXPECT(bw::ResolveTargetDisplayResolution(2560, 1440, primary1920, outW, outH));
+        EXPECT(outW == 2560 && outH == 1440);
+
+        EXPECT(bw::ResolveTargetDisplayResolution(0, 0, primary1920, outW, outH));
+        EXPECT(outW == 1920 && outH == 1080);
+
+        const bw::MonitorMetrics emptyMetrics{};
+        EXPECT(!bw::ResolveTargetDisplayResolution(0, 0, emptyMetrics, outW, outH));
+
+        EXPECT(bw::HasLegacyOptionsDialogFlag(L"soa.exe -o"));
+        EXPECT(bw::HasLegacyOptionsDialogFlag(L"\"C:\\Games\\SoA\\soa.exe\" /O"));
+        EXPECT(bw::HasLegacyOptionsDialogFlag(L"soa.exe   -o   -extra"));
+        EXPECT(!bw::HasLegacyOptionsDialogFlag(L"\"C:\\Games -o\\soa.exe\""));
+        EXPECT(!bw::HasLegacyOptionsDialogFlag(L"soa.exe -other"));
+        EXPECT(!bw::HasLegacyOptionsDialogFlag(L"soa.exe"));
+        EXPECT(!bw::HasLegacyOptionsDialogFlag(nullptr));
+    }
 }
 
 void TestDdrawFrameLogic() {
@@ -2151,7 +2194,53 @@ void TestWidescreenCoreLogic() {
         EXPECT(!bw::ShouldInstallWidescreenDependents(disabledCfg, false));
     }
 
-    // 8. Config toggle: WidescreenHud=0 installs nothing.
+    // 8. BuildFontGlyphXOriginPatch: exact 31-byte transform preserving floor rel32 (+3 delta).
+    {
+        // Stock RU bytes at 0x00631ED5 (floor rel32 = +0x001291CE -> target 0x0075B0BB).
+        const uint8_t stockRu[31] = {
+            0xDBu, 0x43u, 0x10u,
+            0x83u, 0xECu, 0x08u,
+            0xD8u, 0x84u, 0x24u, 0x88u, 0x00u, 0x00u, 0x00u,
+            0xD8u, 0x76u, 0x74u,
+            0xDDu, 0x1Cu, 0x24u,
+            0xE8u, 0xCEu, 0x91u, 0x12u, 0x00u,
+            0xD8u, 0x4Eu, 0x74u,
+            0xD9u, 0x5Cu, 0x24u, 0x38u,
+        };
+        std::array<uint8_t, bw::kFontGlyphXOriginPatchSize> patched{};
+        EXPECT(bw::BuildFontGlyphXOriginPatch(stockRu, sizeof(stockRu), patched));
+        // Verify head: sub esp,8; fld [esp+0x88]; fdiv [esi+0x74]; fstp [esp]; call <rel32+3>
+        EXPECT(patched[0] == 0x83u && patched[1] == 0xECu && patched[2] == 0x08u);
+        EXPECT(patched[3] == 0xD9u && patched[4] == 0x84u && patched[5] == 0x24u && patched[6] == 0x88u);
+        EXPECT(patched[16] == 0xE8u);
+        int32_t newRel32 = 0;
+        std::memcpy(&newRel32, patched.data() + 17u, sizeof(newRel32));
+        EXPECT(newRel32 == 0x001291D1); // 0x00631EE5 + 5 + 0x001291D1 == 0x0075B0BB
+        // Verify fiadd [ebx+0x10] after call floor, followed by fmul [esi+0x74]; fstp [esp+0x38]
+        EXPECT(patched[21] == 0xDAu && patched[22] == 0x43u && patched[23] == 0x10u);
+        EXPECT(patched[24] == 0xD8u && patched[25] == 0x4Eu && patched[26] == 0x74u);
+        EXPECT(patched[27] == 0xD9u && patched[28] == 0x5Cu && patched[29] == 0x24u && patched[30] == 0x38u);
+
+        // Negative rel32 also preserves exact target.
+        uint8_t negStock[31];
+        std::memcpy(negStock, stockRu, sizeof(stockRu));
+        const int32_t negRel = -0x100;
+        std::memcpy(negStock + 20u, &negRel, sizeof(negRel));
+        EXPECT(bw::BuildFontGlyphXOriginPatch(negStock, sizeof(negStock), patched));
+        int32_t negNewRel = 0;
+        std::memcpy(&negNewRel, patched.data() + 17u, sizeof(negNewRel));
+        EXPECT(negNewRel == -0xFD);
+
+        // Reject null, short buffer, or corrupted byte.
+        EXPECT(!bw::BuildFontGlyphXOriginPatch(nullptr, 31, patched));
+        EXPECT(!bw::BuildFontGlyphXOriginPatch(stockRu, 30, patched));
+        uint8_t badStock[31];
+        std::memcpy(badStock, stockRu, sizeof(stockRu));
+        badStock[0] = 0x90u;
+        EXPECT(!bw::BuildFontGlyphXOriginPatch(badStock, sizeof(badStock), patched));
+    }
+
+    // 9. Config toggle: WidescreenHud=0 installs nothing.
     bw::Config disabledCfg{};
     disabledCfg.widescreenHud = false;
     EXPECT(!bw::InstallWidescreenCorePatch(disabledCfg));
@@ -2562,7 +2651,88 @@ void TestWidescreenUiLogic() {
         EXPECT(!bw::AdjustDragItemSetPos(nullptr, gx, gy, kRetDragInit, kRetDragInit, kRetDragMove, dsMed));
     }
 
-    // 9. Config toggle: WidescreenHud=0 installs nothing.
+    // 9. AdjustMovieStripeOutSetPos: replaces hardcoded 600.0f with ds.h for MovieStripeOut return site.
+    {
+        bw::DesignSpace dsSmall{};
+        bw::UpdateDesignSpace(dsSmall, 3840, 2160, bw::HudScale::Small, true); // 1600x900
+        bw::DesignSpace dsStock{};
+        bw::ResetDesignSpace(dsStock);
+
+        constexpr uintptr_t kRetMovieOut = 0x004E33B2u;
+        float y = 600.0f;
+        EXPECT(bw::AdjustMovieStripeOutSetPos(y, kRetMovieOut, kRetMovieOut, dsSmall));
+        EXPECT(std::fabs(y - 900.0f) < 1e-5f);
+
+        // Non-matching caller or 4:3 leaves y untouched.
+        float y2 = 600.0f;
+        EXPECT(!bw::AdjustMovieStripeOutSetPos(y2, kRetMovieOut + 4u, kRetMovieOut, dsSmall));
+        EXPECT(std::fabs(y2 - 600.0f) < 1e-5f);
+        EXPECT(!bw::AdjustMovieStripeOutSetPos(y2, kRetMovieOut, kRetMovieOut, dsStock));
+        EXPECT(std::fabs(y2 - 600.0f) < 1e-5f);
+    }
+
+    // 10. ComputeSlideAnimStartPos & RebaseSlideAnimToParentBounds (cutscene bars & Mission panels).
+    {
+        bw::UiVec2 start{};
+        // Mode 1 (from right), Mode 3 (from bottom), Mode 5 (out to bottom) on 1600x900 Mission root.
+        EXPECT(bw::ComputeSlideAnimStartPos(1u, 1200.0f, 50.0f, 300.0f, 100.0f, 1600.0f, 900.0f, start));
+        EXPECT(std::fabs(start.x - 1600.0f) < 1e-5f && std::fabs(start.y - 50.0f) < 1e-5f);
+
+        EXPECT(bw::ComputeSlideAnimStartPos(3u, 0.0f, 840.0f, 1600.0f, 60.0f, 1600.0f, 900.0f, start));
+        EXPECT(std::fabs(start.x - 0.0f) < 1e-5f && std::fabs(start.y - 900.0f) < 1e-5f);
+
+        EXPECT(bw::ComputeSlideAnimStartPos(5u, 0.0f, 900.0f, 1600.0f, 60.0f, 1600.0f, 900.0f, start));
+        EXPECT(std::fabs(start.x - 0.0f) < 1e-5f && std::fabs(start.y - 840.0f) < 1e-5f);
+
+        // Modes 0, 2, 4 and stock 800x600 container are untouched.
+        EXPECT(!bw::ComputeSlideAnimStartPos(0u, 0.0f, 0.0f, 100.0f, 60.0f, 1600.0f, 900.0f, start));
+        EXPECT(!bw::ComputeSlideAnimStartPos(2u, 0.0f, 0.0f, 1600.0f, 60.0f, 1600.0f, 900.0f, start));
+        EXPECT(!bw::ComputeSlideAnimStartPos(4u, 0.0f, -60.0f, 1600.0f, 60.0f, 1600.0f, 900.0f, start));
+        EXPECT(!bw::ComputeSlideAnimStartPos(3u, 0.0f, 540.0f, 800.0f, 60.0f, 800.0f, 600.0f, start));
+
+        // End-to-end RebaseSlideAnimToParentBounds for MovieStripeIn (mode 3, 250ms) and Out (mode 5, 250ms).
+        FakeUiNode missionRoot{};
+        missionRoot.vtable = kFakeVtable;
+        WriteFakeUiField<float>(missionRoot, bw::kUiWidthOffset, 1600.0f);
+        WriteFakeUiField<float>(missionRoot, bw::kUiHeightOffset, 900.0f);
+
+        FakeUiNode movieCut2{};
+        movieCut2.vtable = kFakeVtable;
+        WriteFakeUiField<void*>(movieCut2, bw::kUiParentOffset, &missionRoot);
+        WriteFakeUiField<float>(movieCut2, bw::kUiWidthOffset, 1600.0f);
+        WriteFakeUiField<float>(movieCut2, bw::kUiHeightOffset, 60.0f);
+
+        // Simulate state right after orig StartSlideAnim(mode=3, 250ms) for target (0, 840):
+        // orig put it at (0, 600) with remaining=250.
+        WriteFakeUiField<int32_t>(movieCut2, bw::kUiAnimRemainingMsOffset, 250);
+        WriteFakeUiField<float>(movieCut2, bw::kUiAnimTargetXOffset, 0.0f);
+        WriteFakeUiField<float>(movieCut2, bw::kUiAnimTargetYOffset, 840.0f);
+        WriteFakeUiField<float>(movieCut2, bw::kUiLocalXOffset, 0.0f);
+        WriteFakeUiField<float>(movieCut2, bw::kUiLocalYOffset, 600.0f);
+
+        EXPECT(bw::RebaseSlideAnimToParentBounds(&movieCut2, 3u, 250u, 0));
+        EXPECT(movieCut2.setPosCalls == 1);
+        EXPECT(std::fabs(movieCut2.lastX - 0.0f) < 1e-5f);
+        EXPECT(std::fabs(movieCut2.lastY - 900.0f) < 1e-5f);
+        EXPECT(std::fabs(ReadFakeUiField<float>(movieCut2, bw::kUiAnimVelXOffset) - 0.0f) < 1e-6f);
+        EXPECT(std::fabs(ReadFakeUiField<float>(movieCut2, bw::kUiAnimVelYOffset) - (-60.0f / 250.0f)) < 1e-6f);
+
+        // Simulate MovieStripeOut (mode=5, 250ms) for target (0, 900):
+        WriteFakeUiField<int32_t>(movieCut2, bw::kUiAnimRemainingMsOffset, 250);
+        WriteFakeUiField<float>(movieCut2, bw::kUiAnimTargetYOffset, 900.0f);
+        WriteFakeUiField<float>(movieCut2, bw::kUiLocalYOffset, 540.0f);
+        EXPECT(bw::RebaseSlideAnimToParentBounds(&movieCut2, 5u, 250u, 0));
+        EXPECT(std::fabs(movieCut2.lastY - 840.0f) < 1e-5f);
+        EXPECT(std::fabs(ReadFakeUiField<float>(movieCut2, bw::kUiAnimVelYOffset) - (60.0f / 250.0f)) < 1e-6f);
+
+        // Guard: already animating (remainingBefore > 0) or centered 4:3 Bunker root (800x600) is no-op.
+        EXPECT(!bw::RebaseSlideAnimToParentBounds(&movieCut2, 3u, 250u, 100));
+        WriteFakeUiField<float>(missionRoot, bw::kUiWidthOffset, 800.0f);
+        WriteFakeUiField<float>(missionRoot, bw::kUiHeightOffset, 600.0f);
+        EXPECT(!bw::RebaseSlideAnimToParentBounds(&movieCut2, 3u, 250u, 0));
+    }
+
+    // 11. Config toggle: WidescreenHud=0 installs nothing.
     bw::Config disabledCfg{};
     disabledCfg.widescreenHud = false;
     EXPECT(!bw::InstallWidescreenUiPatch(disabledCfg));
@@ -3893,7 +4063,28 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                 ++verifiedX87Count;
             }
         }
-        EXPECT(verifiedX87Count == 145u);
+        EXPECT(verifiedX87Count == 146u);
+
+        // 1b. Font glyph X-origin bug site (CDXFont::FormatLine 0x00631ED5):
+        //     unique match + BuildFontGlyphXOriginPatch preserves exact floor target.
+        const auto fontGlyphVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kFontGlyphXOrigin.pattern);
+        EXPECT(fontGlyphVa.has_value());
+        if (fontGlyphVa) {
+            const size_t idx = static_cast<size_t>(*fontGlyphVa - textBaseVa);
+            EXPECT(idx + bw::kFontGlyphXOriginPatchSize <= textSec->bytes.size());
+            if (idx + bw::kFontGlyphXOriginPatchSize <= textSec->bytes.size()) {
+                const uint8_t* const orig = textSec->bytes.data() + idx;
+                std::array<uint8_t, bw::kFontGlyphXOriginPatchSize> patched{};
+                EXPECT(bw::BuildFontGlyphXOriginPatch(orig, bw::kFontGlyphXOriginPatchSize, patched));
+
+                const auto origTarget = bw::DecodeRel32CallTarget(
+                    orig + 19u, 5u, static_cast<uintptr_t>(*fontGlyphVa + 19u));
+                const auto patchedTarget = bw::DecodeRel32CallTarget(
+                    patched.data() + 16u, 5u, static_cast<uintptr_t>(*fontGlyphVa + 16u));
+                EXPECT(origTarget.has_value() && patchedTarget.has_value());
+                EXPECT(*origTarget == *patchedTarget);
+            }
+        }
 
         // 2. All 4 HandleMessage -> EventDispatcher call sites decode directly to EVENT_DISPATCHER.
         const auto handleMsgVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMessageHandlerMinimize1.pattern);
@@ -4064,6 +4255,38 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
             bw::sig::kDragMoveSetPosReturnOffset,
             0xFFu, 0x52u, 0x0Cu
         );
+
+        // 3. Verify MovieStripeOut bottom bar SetPos site (0x004E339A) and UIObject::StartSlideAnim (0x0069AC90).
+        const auto movieOutVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMovieStripeOutBottom.pattern);
+        const auto startSlideVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kUiStartSlideAnim.pattern);
+        EXPECT(movieOutVa.has_value());
+        EXPECT(startSlideVa.has_value());
+        verifyVtableCall3(
+            movieOutVa,
+            bw::sig::kMovieStripeOutBottomCallOffset,
+            bw::sig::kMovieStripeOutBottomReturnOffset,
+            0xFFu, 0x52u, 0x0Cu
+        );
+        if (startSlideVa) {
+            // Confirm hardcoded 600/800 constants inside UIObject::StartSlideAnim modes 5/3/1.
+            const size_t baseIdx = static_cast<size_t>(*startSlideVa - textBaseVa);
+            EXPECT(baseIdx + 0xB0u <= textSec->bytes.size());
+            if (baseIdx + 0xB0u <= textSec->bytes.size()) {
+                // +0x5D (0x69ACED): D8 2D 54 69 7C 00 -> fsubr dword ptr [0x007C6954] (600.0f)
+                EXPECT(bw::VerifyX87Disp32Instruction(
+                    textSec->bytes.data() + baseIdx + 0x5Du, 6u, 0xD8u, 0x2Du, 0x007C6954u));
+                // +0x82 (0x69AD12): C7 44 24 04 00 00 16 44 -> mov [esp+4], 600.0f
+                EXPECT(textSec->bytes[baseIdx + 0x86u] == 0x00u &&
+                       textSec->bytes[baseIdx + 0x87u] == 0x00u &&
+                       textSec->bytes[baseIdx + 0x88u] == 0x16u &&
+                       textSec->bytes[baseIdx + 0x89u] == 0x44u);
+                // +0xA5 (0x69AD35): C7 44 24 08 00 00 48 44 -> mov [esp+8], 800.0f
+                EXPECT(textSec->bytes[baseIdx + 0xA9u] == 0x00u &&
+                       textSec->bytes[baseIdx + 0xAAu] == 0x00u &&
+                       textSec->bytes[baseIdx + 0xABu] == 0x48u &&
+                       textSec->bytes[baseIdx + 0xACu] == 0x44u);
+            }
+        }
     }
 
     // Verify Slice 3B Part 3 (REQ-10c): MISSION_LAYOUT_LOAD_CALL 1:1 signature and

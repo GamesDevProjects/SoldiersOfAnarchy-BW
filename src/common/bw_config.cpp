@@ -121,6 +121,20 @@ constexpr float kGraphicsDynamicLightIntensityMax = 2.5f;
 constexpr int kControlsLootKeyMin = 1;
 constexpr int kControlsLootKeyMax = 254;
 
+constexpr int kDisplayResolutionMinW = 640;
+constexpr int kDisplayResolutionMinH = 480;
+constexpr int kDisplayResolutionMax = 16384;
+
+void SanitizeDisplayConfig(Config& cfg) {
+    if (cfg.resolutionWidth < kDisplayResolutionMinW ||
+        cfg.resolutionHeight < kDisplayResolutionMinH ||
+        cfg.resolutionWidth > kDisplayResolutionMax ||
+        cfg.resolutionHeight > kDisplayResolutionMax) {
+        cfg.resolutionWidth = 0;
+        cfg.resolutionHeight = 0;
+    }
+}
+
 void SanitizeGraphicsConfig(GraphicsConfig& g) {
     g.maxFps = std::clamp(g.maxFps, kGraphicsMaxFpsMin, kGraphicsMaxFpsMax);
     if (!std::isfinite(g.ssaoStrength)) g.ssaoStrength = 0.55f;
@@ -179,13 +193,15 @@ constexpr const char* kDefaultIni =
     "\n"
     "[Display]\n"
     "DisplayMode=borderless\n"
+    "ResolutionWidth=0\n"
+    "ResolutionHeight=0\n"
     "KeepFocus=1\n"
     "FixRefusedFrames=1\n"
     "WidescreenHud=1\n"
     "HudScale=large\n"
     "\n"
     "[QoL]\n"
-    "SkipIntro=1\n"
+    "SkipIntro=0\n"
     "ActivePause=1\n"
     "FixMissingSounds=1\n"
     "FixMission5bVoice=1\n"
@@ -268,8 +284,18 @@ Config ParseConfigText(const std::string& text) {
     std::istringstream iss(text);
     std::string line;
     std::string section;
+    bool firstLine = true;
 
     while (std::getline(iss, line)) {
+        if (firstLine) {
+            firstLine = false;
+            if (line.size() >= 3 &&
+                static_cast<unsigned char>(line[0]) == 0xEF &&
+                static_cast<unsigned char>(line[1]) == 0xBB &&
+                static_cast<unsigned char>(line[2]) == 0xBF) {
+                line.erase(0, 3);
+            }
+        }
         const auto commentPos = line.find_first_of(";#");
         if (commentPos != std::string::npos) {
             line.erase(commentPos);
@@ -298,6 +324,10 @@ Config ParseConfigText(const std::string& text) {
                     cfg.displayMode = *parsed;
                     hasDisplayMode = true;
                 }
+            } else if (key == "resolutionwidth") {
+                cfg.resolutionWidth = ParseInt(val, cfg.resolutionWidth);
+            } else if (key == "resolutionheight") {
+                cfg.resolutionHeight = ParseInt(val, cfg.resolutionHeight);
             } else if (key == "borderlesswindow") {
                 cfg.borderlessWindow = ParseBool(val, cfg.borderlessWindow);
                 hasBorderlessWindow = true;
@@ -382,6 +412,7 @@ Config ParseConfigText(const std::string& text) {
         cfg.displayMode = cfg.borderlessWindow ? DisplayMode::Borderless : DisplayMode::Fullscreen;
     }
     cfg.borderlessWindow = (cfg.displayMode == DisplayMode::Borderless);
+    SanitizeDisplayConfig(cfg);
     SanitizeCameraConfig(cfg);
     SanitizeGraphicsConfig(cfg.graphics);
     SanitizeControlsConfig(cfg.controls);

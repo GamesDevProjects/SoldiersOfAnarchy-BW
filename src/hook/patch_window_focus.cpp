@@ -374,6 +374,156 @@ MonitorMetrics QueryPrimaryMonitorMetrics() {
     return MonitorMetrics{fallbackMonitor, fallbackMonitor};
 }
 
+bool ResolveTargetDisplayResolution(
+    int32_t cfgWidth,
+    int32_t cfgHeight,
+    const MonitorMetrics& metrics,
+    int32_t& outWidth,
+    int32_t& outHeight
+) {
+    outWidth = 0;
+    outHeight = 0;
+
+    if (cfgWidth >= 640 && cfgHeight >= 480 &&
+        cfgWidth <= kMaxValidDimension && cfgHeight <= kMaxValidDimension) {
+        outWidth = cfgWidth;
+        outHeight = cfgHeight;
+        return true;
+    }
+
+    const int32_t monW = metrics.monitor.right - metrics.monitor.left;
+    const int32_t monH = metrics.monitor.bottom - metrics.monitor.top;
+    if (monW >= 640 && monH >= 480 &&
+        monW <= kMaxValidDimension && monH <= kMaxValidDimension) {
+        outWidth = monW;
+        outHeight = monH;
+        return true;
+    }
+
+    return false;
+}
+
+bool HasLegacyOptionsDialogFlag(const wchar_t* cmdLine) {
+    if (!cmdLine) {
+        return false;
+    }
+    const wchar_t* p = cmdLine;
+    bool inQuotes = false;
+    bool tokenStart = true;
+    while (*p != L'\0') {
+        const wchar_t ch = *p;
+        if (ch == L'"') {
+            inQuotes = !inQuotes;
+            tokenStart = false;
+            ++p;
+            continue;
+        }
+        if (!inQuotes && (ch == L' ' || ch == L'\t')) {
+            tokenStart = true;
+            ++p;
+            continue;
+        }
+        if (!inQuotes && tokenStart && (ch == L'-' || ch == L'/')) {
+            const wchar_t next = p[1];
+            const wchar_t after = (next != L'\0') ? p[2] : L'\0';
+            if ((next == L'o' || next == L'O') &&
+                (after == L'\0' || after == L' ' || after == L'\t')) {
+                return true;
+            }
+        }
+        tokenStart = false;
+        ++p;
+    }
+    return false;
+}
+
+bool SyncRegistryDisplayResolution(const Config& cfg) {
+    if (HasLegacyOptionsDialogFlag(GetCommandLineW())) {
+        BW_LOG_INFO("WindowFocus: skipping registry display resolution sync because -o flag is set.");
+        return false;
+    }
+
+    const MonitorMetrics metrics = QueryPrimaryMonitorMetrics();
+    int32_t targetW = 0;
+    int32_t targetH = 0;
+    if (!ResolveTargetDisplayResolution(
+            cfg.resolutionWidth, cfg.resolutionHeight, metrics, targetW, targetH)) {
+        BW_LOG_WARN("WindowFocus: unable to determine valid target display resolution for registry sync.");
+        return false;
+    }
+
+    HKEY hKey = nullptr;
+    const LONG openRes = RegCreateKeyExA(
+        HKEY_CURRENT_USER,
+        kSettingsRegSubKey,
+        0,
+        nullptr,
+        0,
+        KEY_QUERY_VALUE | KEY_SET_VALUE,
+        nullptr,
+        &hKey,
+        nullptr
+    );
+    if (openRes != ERROR_SUCCESS || !hKey) {
+        BW_LOG_WARN("WindowFocus: RegCreateKeyExA failed during display sync (err=%ld).", openRes);
+        return false;
+    }
+
+    DWORD curW = 0;
+    DWORD curH = 0;
+    DWORD curBpp = 0;
+    DWORD typeW = 0;
+    DWORD typeH = 0;
+    DWORD typeBpp = 0;
+    DWORD sizeW = sizeof(curW);
+    DWORD sizeH = sizeof(curH);
+    DWORD sizeBpp = sizeof(curBpp);
+
+    const bool hasW =
+        RegQueryValueExA(hKey, "DisplayModeWidth", nullptr, &typeW, reinterpret_cast<LPBYTE>(&curW), &sizeW) == ERROR_SUCCESS &&
+        typeW == REG_DWORD;
+    const bool hasH =
+        RegQueryValueExA(hKey, "DisplayModeHeight", nullptr, &typeH, reinterpret_cast<LPBYTE>(&curH), &sizeH) == ERROR_SUCCESS &&
+        typeH == REG_DWORD;
+    const bool hasBpp =
+        RegQueryValueExA(hKey, "DisplayModeBPP", nullptr, &typeBpp, reinterpret_cast<LPBYTE>(&curBpp), &sizeBpp) == ERROR_SUCCESS &&
+        typeBpp == REG_DWORD;
+
+    const DWORD wantW = static_cast<DWORD>(targetW);
+    const DWORD wantH = static_cast<DWORD>(targetH);
+    const DWORD wantBpp = 32u;
+
+    bool updated = false;
+    if (!hasW || curW != wantW) {
+        if (RegSetValueExA(hKey, "DisplayModeWidth", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&wantW), sizeof(wantW)) == ERROR_SUCCESS) {
+            updated = true;
+        }
+    }
+    if (!hasH || curH != wantH) {
+        if (RegSetValueExA(hKey, "DisplayModeHeight", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&wantH), sizeof(wantH)) == ERROR_SUCCESS) {
+            updated = true;
+        }
+    }
+    if (!hasBpp || curBpp != wantBpp) {
+        if (RegSetValueExA(hKey, "DisplayModeBPP", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&wantBpp), sizeof(wantBpp)) == ERROR_SUCCESS) {
+            updated = true;
+        }
+    }
+
+    RegCloseKey(hKey);
+
+    if (updated) {
+        BW_LOG_INFO(
+            "WindowFocus: synced registry display mode to %ux%ux%u (source=%s).",
+            static_cast<unsigned>(wantW),
+            static_cast<unsigned>(wantH),
+            static_cast<unsigned>(wantBpp),
+            (cfg.resolutionWidth > 0 && cfg.resolutionHeight > 0) ? "soa_bw.ini" : "desktop_auto"
+        );
+    }
+    return true;
+}
+
 WindowCreateParams ComputeWindowCreateParams(
     DisplayMode mode,
     const WindowCreateParams& input,

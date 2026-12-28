@@ -26,6 +26,7 @@ constexpr uint8_t kOpD9 = 0xD9u;
 constexpr uint8_t kModFmul = 0x0Du;  // D8 0D: fmul dword ptr [disp32]
 constexpr uint8_t kModFcomp = 0x1Du; // D8 1D: fcomp dword ptr [disp32]
 constexpr uint8_t kModFsub = 0x25u;  // D8 25: fsub dword ptr [disp32]
+constexpr uint8_t kModFsubr = 0x2Du; // D8 2D: fsubr dword ptr [disp32]
 constexpr uint8_t kModFdivr = 0x3Du; // D8 3D: fdivr dword ptr [disp32]
 constexpr uint8_t kModFld = 0x05u;   // D9 05: fld dword ptr [disp32]
 
@@ -250,7 +251,11 @@ constexpr std::array<X87OperandSite, 2> kInitializeFontsScaleSites{{
     {0x0060u, kOpD8, kModFdivr, DesignSpaceField::W},
 }};
 
-constexpr std::array<WidescreenX87Group, 22> kAllX87Groups{{
+constexpr std::array<X87OperandSite, 1> kMovieStripeInBottomSites{{
+    {0x0017u, kOpD8, kModFsubr, DesignSpaceField::H},
+}};
+
+constexpr std::array<WidescreenX87Group, 23> kAllX87Groups{{
     {"SET_CURSOR_AXIS", &sig::kSetCursorAxis, 0, kSetCursorAxisSites.data(), kSetCursorAxisSites.size()},
     {"UI_RECT_TRANSFORM", &sig::kUiRectTransform, 0, kUiRectTransformSites.data(), kUiRectTransformSites.size()},
     {"DXUI_CURSORS", &sig::kDxuiCursors, 0, kDxuiCursorsSites.data(), kDxuiCursorsSites.size()},
@@ -273,6 +278,7 @@ constexpr std::array<WidescreenX87Group, 22> kAllX87Groups{{
     {"SELECTION_BOX_HIT", &sig::kSelectionBoxHit, 0, kSelectionBoxHitSites.data(), kSelectionBoxHitSites.size()},
     {"OBJECT_UI_PROJECT", &sig::kObjectUiProject, 0, kObjectUiProjectSites.data(), kObjectUiProjectSites.size()},
     {"INITIALIZE_FONTS", &sig::kInitializeFonts, 0, kInitializeFontsScaleSites.data(), kInitializeFontsScaleSites.size()},
+    {"MOVIE_STRIPE_IN_BOTTOM", &sig::kMovieStripeInBottom, 0, kMovieStripeInBottomSites.data(), kMovieStripeInBottomSites.size()},
 }};
 
 // ---------------------------------------------------------------------------
@@ -300,6 +306,10 @@ std::atomic<uint32_t> g_origCreateFontIatSlotVa{0};
 
 uintptr_t g_renderClearFlagsAddr = 0;
 bool g_renderClearPatched = false;
+
+std::atomic<bool> g_fontGlyphFixInstalled{false};
+uintptr_t g_fontGlyphFixAddr = 0;
+std::array<uint8_t, kFontGlyphXOriginPatchSize> g_fontGlyphFixOrigBytes{};
 
 template <typename T>
 T ReadField(const void* base, size_t offset) {
@@ -637,6 +647,136 @@ std::optional<uint32_t> VerifyCreateFontMovSite(const uint8_t* movBytes, size_t 
         return std::nullopt;
     }
     return iatSlotVa;
+}
+
+bool BuildFontGlyphXOriginPatch(
+    const uint8_t* origBytes,
+    size_t availableBytes,
+    std::array<uint8_t, kFontGlyphXOriginPatchSize>& outPatched
+) {
+    if (!origBytes || availableBytes < kFontGlyphXOriginPatchSize) {
+        return false;
+    }
+
+    // Expected stock 31-byte sequence at CDXFont::FormatLine + 0x2F5 (0x00631ED5):
+    //   00: DB 43 10                   fild dword ptr [ebx + 0x10]
+    //   03: 83 EC 08                   sub esp, 8
+    //   06: D8 84 24 88 00 00 00       fadd dword ptr [esp + 0x88]
+    //   0D: D8 76 74                   fdiv dword ptr [esi + 0x74]
+    //   10: DD 1C 24                   fstp qword ptr [esp]
+    //   13: E8 <rel32>                 call floor
+    //   18: D8 4E 74                   fmul dword ptr [esi + 0x74]
+    //   1B: D9 5C 24 38                fstp dword ptr [esp + 0x38]
+    static constexpr uint8_t kPrefix[20] = {
+        0xDBu, 0x43u, 0x10u,
+        0x83u, 0xECu, 0x08u,
+        0xD8u, 0x84u, 0x24u, 0x88u, 0x00u, 0x00u, 0x00u,
+        0xD8u, 0x76u, 0x74u,
+        0xDDu, 0x1Cu, 0x24u,
+        0xE8u,
+    };
+    static constexpr uint8_t kSuffix[7] = {
+        0xD8u, 0x4Eu, 0x74u,
+        0xD9u, 0x5Cu, 0x24u, 0x38u,
+    };
+
+    if (std::memcmp(origBytes, kPrefix, sizeof(kPrefix)) != 0 ||
+        std::memcmp(origBytes + 24u, kSuffix, sizeof(kSuffix)) != 0) {
+        return false;
+    }
+
+    int32_t origRel32 = 0;
+    std::memcpy(&origRel32, origBytes + 20u, sizeof(origRel32));
+    const int64_t newRel32Signed = static_cast<int64_t>(origRel32) + 3;
+    if (newRel32Signed < static_cast<int64_t>(INT32_MIN) ||
+        newRel32Signed > static_cast<int64_t>(INT32_MAX)) {
+        return false;
+    }
+    const int32_t newRel32 = static_cast<int32_t>(newRel32Signed);
+
+    // Patched 31-byte sequence:
+    //   00: 83 EC 08                   sub esp, 8
+    //   03: D9 84 24 88 00 00 00       fld dword ptr [esp + 0x88]
+    //   0A: D8 76 74                   fdiv dword ptr [esi + 0x74]
+    //   0D: DD 1C 24                   fstp qword ptr [esp]
+    //   10: E8 <rel32 + 3>             call floor
+    //   15: DA 43 10                   fiadd dword ptr [ebx + 0x10]
+    //   18: D8 4E 74                   fmul dword ptr [esi + 0x74]
+    //   1B: D9 5C 24 38                fstp dword ptr [esp + 0x38]
+    static constexpr uint8_t kPatchedHead[17] = {
+        0x83u, 0xECu, 0x08u,
+        0xD9u, 0x84u, 0x24u, 0x88u, 0x00u, 0x00u, 0x00u,
+        0xD8u, 0x76u, 0x74u,
+        0xDDu, 0x1Cu, 0x24u,
+        0xE8u,
+    };
+    static constexpr uint8_t kPatchedTail[10] = {
+        0xDAu, 0x43u, 0x10u,
+        0xD8u, 0x4Eu, 0x74u,
+        0xD9u, 0x5Cu, 0x24u, 0x38u,
+    };
+
+    std::memcpy(outPatched.data(), kPatchedHead, sizeof(kPatchedHead));
+    std::memcpy(outPatched.data() + 17u, &newRel32, sizeof(newRel32));
+    std::memcpy(outPatched.data() + 21u, kPatchedTail, sizeof(kPatchedTail));
+    return true;
+}
+
+bool InstallFontGlyphSpacingFix() {
+    bool expected = false;
+    if (!g_fontGlyphFixInstalled.compare_exchange_strong(expected, true)) {
+        return true;
+    }
+
+    void* const exeBase = GetModuleHandleW(nullptr);
+    const auto siteAddr = ScanModuleSectionUnique(
+        exeBase, sig::kFontGlyphXOrigin.section, sig::kFontGlyphXOrigin.pattern);
+    if (!siteAddr) {
+        BW_LOG_WARN("FontSpacingFix: failed to resolve FONT_GLYPH_X_ORIGIN signature.");
+        g_fontGlyphFixInstalled.store(false, std::memory_order_release);
+        return false;
+    }
+
+    const auto* origPtr = reinterpret_cast<const uint8_t*>(*siteAddr);
+    std::array<uint8_t, kFontGlyphXOriginPatchSize> origCopy{};
+    std::memcpy(origCopy.data(), origPtr, origCopy.size());
+
+    std::array<uint8_t, kFontGlyphXOriginPatchSize> patchedBytes{};
+    if (!BuildFontGlyphXOriginPatch(origCopy.data(), origCopy.size(), patchedBytes)) {
+        BW_LOG_WARN(
+            "FontSpacingFix: byte verification failed at 0x%08X.",
+            static_cast<unsigned>(*siteAddr)
+        );
+        g_fontGlyphFixInstalled.store(false, std::memory_order_release);
+        return false;
+    }
+
+    if (!WriteMemory(*siteAddr, patchedBytes.data(), patchedBytes.size())) {
+        BW_LOG_ERROR(
+            "FontSpacingFix: WriteMemory failed at 0x%08X.",
+            static_cast<unsigned>(*siteAddr)
+        );
+        g_fontGlyphFixInstalled.store(false, std::memory_order_release);
+        return false;
+    }
+
+    g_fontGlyphFixOrigBytes = origCopy;
+    g_fontGlyphFixAddr = *siteAddr;
+    BW_LOG_INFO(
+        "FontSpacingFix: active at 0x%08X (fixed gmptGlyphOrigin.x unit mismatch in CDXFont::FormatLine).",
+        static_cast<unsigned>(*siteAddr)
+    );
+    return true;
+}
+
+void UninstallFontGlyphSpacingFix() {
+    if (!g_fontGlyphFixInstalled.exchange(false)) {
+        return;
+    }
+    if (g_fontGlyphFixAddr != 0) {
+        WriteMemory(g_fontGlyphFixAddr, g_fontGlyphFixOrigBytes.data(), g_fontGlyphFixOrigBytes.size());
+        g_fontGlyphFixAddr = 0;
+    }
 }
 
 bool VerifyRenderClearPushSite(const uint8_t* pushBytes, size_t availableBytes) {
