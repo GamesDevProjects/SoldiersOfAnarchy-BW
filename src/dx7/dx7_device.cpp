@@ -562,12 +562,14 @@ Dx7Direct3DDevice::Dx7Direct3DDevice(
 
 Dx7Direct3DDevice::~Dx7Direct3DDevice() {
     ClearBridgeBoundaryCallback(this);
+#ifdef BW_ENABLE_CAPTURE_AB
     if (ddraw_) {
         D3D11Backend* backend = ddraw_->GetD3D11Backend();
         if (backend) {
             backend->GetCaptureController().StopVideoRecording(backend);
         }
     }
+#endif
     ClearRecordedFrame();
     ResetScenePostProcessState();
     missionPassLatched_ = false;
@@ -722,16 +724,19 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
         BeginBridgeFrame();
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
         D3D11Backend* backend = ddraw_ ? ddraw_->GetD3D11Backend() : nullptr;
-        if (backend != nullptr) {
-            backend->GetCaptureController().PollHotkeys(backend->GetEffectiveCaptureConfig());
-        }
-        const bool liveVanilla = IsLiveVanillaPreviewActive(backend);
-        const bool shadowsUnavailable =
+        bool shadowsUnavailable =
             (backend == nullptr) ||
             backend->IsDeviceLost() ||
             !backend->AreShadowShadersReady() ||
-            !backend->GetEffectiveShadowsConfig().enabled ||
-            liveVanilla;
+            !backend->GetEffectiveShadowsConfig().enabled;
+#ifdef BW_ENABLE_CAPTURE_AB
+        if (backend != nullptr) {
+            backend->GetCaptureController().PollHotkeys(backend->GetEffectiveCaptureConfig());
+        }
+        if (IsLiveVanillaPreviewActive(backend)) {
+            shadowsUnavailable = true;
+        }
+#endif
         const dx7_bridge::SceneMode mode = GetBridgeSceneMode();
         const bool explicitNonMission =
             (mode != dx7_bridge::SceneMode::Mission && mode != dx7_bridge::SceneMode::Unknown);
@@ -758,6 +763,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
     HRESULT result = kD3D_OK;
     D3D11Backend* backend = ddraw_ ? ddraw_->EnsureD3D11Backend() : nullptr;
 
+#ifdef BW_ENABLE_CAPTURE_AB
     auto finalizeMainSceneCaptureGuards = [&]() noexcept {
         if (renderTarget_ != mainBackbuffer_ || !backend) {
             return;
@@ -785,6 +791,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
             capCtrl.StopVideoRecording(backend->IsDeviceLost() ? nullptr : backend);
         }
     };
+#endif
 
     if (!recordedCommands_.empty()) {
         if (!backend) {
@@ -803,7 +810,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
             return kDDERR_GENERIC;
         }
         if (backend->IsDeviceLost()) {
+#ifdef BW_ENABLE_CAPTURE_AB
             finalizeMainSceneCaptureGuards();
+#endif
             ClearRecordedFrame();
             ResetScenePostProcessState();
             SetBridgeCsmReady(false);
@@ -818,14 +827,20 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
             deviceTurnCv_.notify_all();
             return kDDERR_SURFACELOST;
         }
+#ifdef BW_ENABLE_CAPTURE_AB
         result = FlushRecordedFrame(backend, /*isEndOfScene=*/true, IsLiveVanillaPreviewActive(backend));
+#else
+        result = FlushRecordedFrame(backend, /*isEndOfScene=*/true);
+#endif
     } else if (renderTarget_ == mainBackbuffer_) {
         if (!csmRenderedThisScene_) {
             SetBridgeCsmReady(false);
         }
     }
 
+#ifdef BW_ENABLE_CAPTURE_AB
     finalizeMainSceneCaptureGuards();
+#endif
 
     inScene_ = false;
     sceneOwnerThreadId_ = 0u;
@@ -906,7 +921,11 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
     // flush the recorded batch immediately onto mainBackbuffer_ before binding the new RTT.
     if (newRt != renderTarget_ && inScene_ && !recordedCommands_.empty()) {
         ++midSceneFlushes_;
+#ifdef BW_ENABLE_CAPTURE_AB
         const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false, IsLiveVanillaPreviewActive(backend));
+#else
+        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+#endif
         if (FAILED(flushHr)) {
             return flushHr;
         }
@@ -1109,7 +1128,11 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Clear(
     }
 
     if (renderTarget_ == mainBackbuffer_ && !recordedCommands_.empty()) {
+#ifdef BW_ENABLE_CAPTURE_AB
         const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false, IsLiveVanillaPreviewActive(backend));
+#else
+        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+#endif
         if (FAILED(flushHr)) {
             return flushHr;
         }
@@ -1374,12 +1397,14 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::PreLoad(IDirectDrawSurface7* lpddsT
 // Per-Frame Draw Recorder, CSM Replay & Draw Execution
 // ---------------------------------------------------------------------------
 
+#ifdef BW_ENABLE_CAPTURE_AB
 bool Dx7Direct3DDevice::IsLiveVanillaPreviewActive(D3D11Backend* backend) const noexcept {
     if (!backend) {
         return false;
     }
     return backend->GetCaptureController().IsLiveVanillaPreview(backend->GetEffectiveCaptureConfig());
 }
+#endif
 
 bool Dx7Direct3DDevice::ShouldRecordCurrentPass(D3D11Backend* backend) const noexcept {
     if (!inScene_ || !renderTarget_ || renderTarget_ != mainBackbuffer_ || worldEndFlushedInScene_) {
@@ -1408,10 +1433,14 @@ bool Dx7Direct3DDevice::ShouldRecordCurrentPass(D3D11Backend* backend) const noe
         gfxCfg.dynamicLights ||
         gfxCfg.ssao ||
         gfxCfg.fxaa;
+#ifdef BW_ENABLE_CAPTURE_AB
     const bool captureWanted =
         isWorldMode &&
         backend->GetEffectiveCaptureConfig().enabled;
     return csmWanted || stage4Wanted || captureWanted;
+#else
+    return csmWanted || stage4Wanted;
+#endif
 }
 
 void Dx7Direct3DDevice::RefreshCapturedSunFromLiveState(bool clearIfDisabled) noexcept {
@@ -1501,6 +1530,7 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
             self->worldEndCmdIndex_ = static_cast<uint32_t>(self->recordedCommands_.size());
             D3D11Backend* backend = self->ddraw_ ? self->ddraw_->EnsureD3D11Backend() : nullptr;
             if (backend && !backend->IsDeviceLost()) {
+#ifdef BW_ENABLE_CAPTURE_AB
                 const Dx7CaptureConfig capCfg = backend->GetEffectiveCaptureConfig();
                 Dx7CaptureController& capCtrl = backend->GetCaptureController();
                 const dx7_bridge::SceneMode curMode = GetBridgeSceneMode();
@@ -1659,6 +1689,19 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                         self->ExecuteWorldEndPostPasses(backend);
                     }
                 }
+#else
+                HRESULT flushHr = kD3D_OK;
+                if (!self->recordedCommands_.empty()) {
+                    flushHr = self->FlushRecordedFrame(
+                        backend,
+                        /*isEndOfScene=*/false,
+                        /*vanillaOverride=*/false
+                    );
+                }
+                if (SUCCEEDED(flushHr)) {
+                    self->ExecuteWorldEndPostPasses(backend);
+                }
+#endif
             }
         }
         self->worldEndFlushedInScene_ = true;
@@ -2516,6 +2559,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     }
 
     // Immediate path: non-Mission scenes (Bunker, Start, Editor), Shadows=0, or RTT targets.
+#ifdef BW_ENABLE_CAPTURE_AB
     const bool liveVanillaImmediate =
         (renderTarget_ == mainBackbuffer_) && IsLiveVanillaPreviewActive(backend);
     if (renderTarget_ == mainBackbuffer_ && !recordedCommands_.empty()) {
@@ -2524,6 +2568,14 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
             return flushHr;
         }
     }
+#else
+    if (renderTarget_ == mainBackbuffer_ && !recordedCommands_.empty()) {
+        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+        if (FAILED(flushHr)) {
+            return flushHr;
+        }
+    }
+#endif
 
     ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(renderTarget_);
     if (!rtv) {
@@ -2540,7 +2592,11 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     const CsmTerrainConstants* immediateCsmCb = nullptr;
     CsmTerrainConstants localCsmCb{};
     bool immediateTerrainDraw = false;
+#ifdef BW_ENABLE_CAPTURE_AB
     if (renderTarget_ == mainBackbuffer_ && !liveVanillaImmediate) {
+#else
+    if (renderTarget_ == mainBackbuffer_) {
+#endif
         immediateTerrainDraw = ClassifyTerrainDraw(
             renderTarget_, mainBackbuffer_, layout, fvf, fromProcessVerticesLink
         );
@@ -2576,6 +2632,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
 
     const bool isMissionImmediate =
         (GetBridgeSceneMode() == dx7_bridge::SceneMode::Mission);
+#ifdef BW_ENABLE_CAPTURE_AB
     const float fogDensityOverride = liveVanillaImmediate
         ? -1.0f
         : ComputeDrawAdaptiveFogDensityOverride(
@@ -2587,6 +2644,19 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
               layout.isTransformed,
               backend->GetEffectiveGraphicsConfig().adaptiveFog
           );
+    const uint32_t immediateAnisoOverride = liveVanillaImmediate ? 1u : 0u;
+#else
+    const float fogDensityOverride = ComputeDrawAdaptiveFogDensityOverride(
+        drawState,
+        hasCapturedSun_,
+        capturedSunDir_,
+        isMissionImmediate,
+        renderTarget_ == mainBackbuffer_,
+        layout.isTransformed,
+        backend->GetEffectiveGraphicsConfig().adaptiveFog
+    );
+    const uint32_t immediateAnisoOverride = 0u;
+#endif
 
     const HRESULT drawHr = SubmitNormalizedDrawToBackend(
         backend,
@@ -2602,7 +2672,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         submitIndexCount,
         immediateCsmCb,
         fogDensityOverride,
-        liveVanillaImmediate ? 1u : 0u,
+        immediateAnisoOverride,
         /*markGpuAuthoritative=*/true
     );
     if (SUCCEEDED(drawHr) &&

@@ -24,6 +24,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(BW_ENABLE_CAPTURE_AB "Enable Dual-Pass Before/After showcase capture tool (disable for public releases)" ON)
+
 # Self-contained Win32 x86 binaries with no external VC++ redistributable dependency.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
@@ -177,8 +179,6 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_guids.h
     src/dx7/dx7_config.h
     src/dx7/dx7_config.cpp
-    src/dx7/dx7_capture.h
-    src/dx7/dx7_capture.cpp
     src/dx7/dx7_bridge.h
     src/dx7/dx7_bridge.cpp
     src/dx7/dx7_formats.h
@@ -202,7 +202,15 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_ddraw.cpp
 )
 target_include_directories(bw_dx7_core PUBLIC src)
-target_link_libraries(bw_dx7_core PUBLIC bw_common d3d11 dxgi d3dcompiler user32 gdi32 windowscodecs ole32)
+target_link_libraries(bw_dx7_core PUBLIC bw_common d3d11 dxgi d3dcompiler user32 gdi32)
+if(BW_ENABLE_CAPTURE_AB)
+    target_sources(bw_dx7_core PRIVATE
+        src/dx7/dx7_capture.h
+        src/dx7/dx7_capture.cpp
+    )
+    target_link_libraries(bw_dx7_core PUBLIC windowscodecs ole32)
+    target_compile_definitions(bw_dx7_core PUBLIC BW_ENABLE_CAPTURE_AB=1)
+endif()
 bw_configure_target(bw_dx7_core)
 
 # ---------------------------------------------------------------------------

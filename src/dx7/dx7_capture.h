@@ -1,5 +1,7 @@
 #pragma once
 
+#ifdef BW_ENABLE_CAPTURE_AB
+
 #include "dx7/dx7_config.h"
 
 #include <atomic>
@@ -288,3 +290,5 @@ private:
 };
 
 } // namespace bw::dx7
+
+#endif // BW_ENABLE_CAPTURE_AB

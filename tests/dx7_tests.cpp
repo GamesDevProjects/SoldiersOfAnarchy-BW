@@ -2,7 +2,9 @@
 #include "common/bw_logger.h"
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_bridge.h"
+#ifdef BW_ENABLE_CAPTURE_AB
 #include "dx7/dx7_capture.h"
+#endif
 #include "dx7/dx7_config.h"
 #include "dx7/dx7_d3d.h"
 #include "dx7/dx7_d3d11.h"
@@ -855,6 +857,13 @@ void TestDx7ConfigAndLogging() {
     EXPECT(logContent.find("Graphics(MaxFps=144") != std::string::npos);
     EXPECT(!ContainsEmDash(logContent));
     EXPECT(!ContainsEmDash(bw::dx7::FormatDx7ConfigSummary(diskCfg)));
+#ifndef BW_ENABLE_CAPTURE_AB
+    // When capture is compiled out, a [Capture] section in INI must be ignored cleanly.
+    const bw::dx7::Dx7Config ignoredCapCfg = bw::dx7::ParseDx7ConfigText(
+        "[Capture]\nEnabled=1\nFfmpegPath=ffmpeg.exe\n[Renderer]\nAnisotropy=4\n");
+    EXPECT(ignoredCapCfg.renderer.anisotropy == 4u);
+    EXPECT(bw::dx7::FormatDx7ConfigSummary(ignoredCapCfg).find("Capture(") == std::string::npos);
+#endif
 
     std::error_code ec;
     std::filesystem::remove_all(tempDir, ec);
@@ -12187,6 +12196,7 @@ void TestStage4FullIntegrationWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+#ifdef BW_ENABLE_CAPTURE_AB
 void TestCaptureConfigIniParsingAndClamping() {
     using namespace bw::dx7;
 
@@ -12194,7 +12204,7 @@ void TestCaptureConfigIniParsingAndClamping() {
     const Dx7Config defCfg = ParseDx7ConfigText("[Renderer]\nAnisotropy=16\n");
     EXPECT(!defCfg.capture.enabled);
     EXPECT(defCfg.capture.outputDir == L"captures");
-    EXPECT(defCfg.capture.ffmpegPath == L"E:\\Projects\\media-tools\\ace-flash\\bin\\ffmpeg.exe");
+    EXPECT(defCfg.capture.ffmpegPath == L"ffmpeg.exe");
     EXPECT(defCfg.capture.toggleVanillaKey == 120);
     EXPECT(defCfg.capture.screenshotKey == 121);
     EXPECT(defCfg.capture.videoKey == 122);
@@ -13511,6 +13521,7 @@ void TestCaptureDownsampleAndAsyncStagingRingWarp() {
     EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
+#endif // BW_ENABLE_CAPTURE_AB
 
 } // namespace
 
@@ -13853,6 +13864,7 @@ int main() {
     TestStage4LootOverlayProjectionAndWarp();
     TestStage4ForcedDepthSrvFailureWarp();
     TestStage4FullIntegrationWarp();
+#ifdef BW_ENABLE_CAPTURE_AB
     TestCaptureConfigIniParsingAndClamping();
     TestCaptureWicPngRoundTrip();
     TestCaptureDualPassWorldEndAndStatusDotWarp();
@@ -13860,6 +13872,7 @@ int main() {
     TestCapturePairedFrameQueueBackpressure();
     TestCaptureF10MenuNonCarryoverAndMissionF11GatingWarp();
     TestCaptureDownsampleAndAsyncStagingRingWarp();
+#endif
     TestPauseBannerAndTacticalOverlayWarp();
 
     if (g_failures != 0) {

@@ -7,7 +7,9 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#ifdef BW_ENABLE_CAPTURE_AB
 #include <filesystem>
+#endif
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -96,6 +98,7 @@ float ParseFloat(const std::string& v, float fallback) {
     return parsed;
 }
 
+#ifdef BW_ENABLE_CAPTURE_AB
 std::wstring ParseWidePath(const std::string& v, const std::wstring& fallback) {
     std::string trimmed = Trim(v);
     if (trimmed.size() >= 2 && trimmed.front() == '"' && trimmed.back() == '"') {
@@ -145,6 +148,7 @@ std::wstring ParseWidePath(const std::string& v, const std::wstring& fallback) {
     }
     return out;
 }
+#endif
 
 uint32_t SnapAnisotropy(uint32_t value) {
     if (value <= 1u) return 1u;
@@ -203,17 +207,19 @@ void SanitizeDx7Config(Dx7Config& cfg) {
     cfg.graphics.ssaoStrength = std::clamp(cfg.graphics.ssaoStrength, 0.0f, 1.5f);
     cfg.graphics.dynamicLightIntensity = std::clamp(cfg.graphics.dynamicLightIntensity, 0.0f, 2.5f);
 
+#ifdef BW_ENABLE_CAPTURE_AB
     if (cfg.capture.outputDir.empty()) {
         cfg.capture.outputDir = L"captures";
     }
     if (cfg.capture.ffmpegPath.empty()) {
-        cfg.capture.ffmpegPath = L"E:\\Projects\\media-tools\\ace-flash\\bin\\ffmpeg.exe";
+        cfg.capture.ffmpegPath = L"ffmpeg.exe";
     }
     cfg.capture.toggleVanillaKey = std::clamp(cfg.capture.toggleVanillaKey, 1, 254);
     cfg.capture.screenshotKey = std::clamp(cfg.capture.screenshotKey, 1, 254);
     cfg.capture.videoKey = std::clamp(cfg.capture.videoKey, 1, 254);
     cfg.capture.videoHeight = std::clamp(cfg.capture.videoHeight, 480, 2160);
     cfg.capture.videoFps = std::clamp(cfg.capture.videoFps, 15, 120);
+#endif
 }
 
 std::wstring ExtractDirectoryFromModule(HMODULE moduleHandle) {
@@ -248,6 +254,7 @@ std::wstring GetDx7BaseDirectory() {
     return ResolveDx7BaseDirectory(nullptr);
 }
 
+#ifdef BW_ENABLE_CAPTURE_AB
 std::wstring ResolveDx7CaptureOutputDir(const Dx7CaptureConfig& cfg, const std::wstring& baseDir) {
     const std::wstring raw = cfg.outputDir.empty() ? L"captures" : cfg.outputDir;
     const std::filesystem::path rawPath(raw);
@@ -257,6 +264,7 @@ std::wstring ResolveDx7CaptureOutputDir(const Dx7CaptureConfig& cfg, const std::
     const std::wstring effectiveBase = baseDir.empty() ? GetDx7BaseDirectory() : baseDir;
     return (std::filesystem::path(effectiveBase) / rawPath).lexically_normal().wstring();
 }
+#endif
 
 Dx7Config ParseDx7ConfigText(const std::string& text) {
     Dx7Config cfg{};
@@ -350,6 +358,7 @@ Dx7Config ParseDx7ConfigText(const std::string& text) {
             } else if (key == "adaptivefog") {
                 cfg.graphics.adaptiveFog = ParseBool(val, cfg.graphics.adaptiveFog);
             }
+#ifdef BW_ENABLE_CAPTURE_AB
         } else if (section == "capture") {
             if (key == "enabled") {
                 cfg.capture.enabled = ParseBool(val, cfg.capture.enabled);
@@ -368,6 +377,7 @@ Dx7Config ParseDx7ConfigText(const std::string& text) {
             } else if (key == "videofps") {
                 cfg.capture.videoFps = ParseInt(val, cfg.capture.videoFps);
             }
+#endif
         }
     }
 
@@ -392,8 +402,12 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         "Renderer(Anisotropy=%u, VSync=%d, DebugLayer=%d) "
         "Shadows(Enabled=%d, Res=%u, C0=%.1f, C1=%.1f, C2=%.1f, Soft=%.2f, Str=%.2f, SkipRtt=%d) "
         "Terrain(MicroDetail=%d, Str=%.2f, Norm=%.2f, Scale=%.2f, Fade=%.1f..%.1f) "
+#ifdef BW_ENABLE_CAPTURE_AB
         "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d) "
         "Capture(Enabled=%d, ToggleKey=%d, ShotKey=%d, VideoKey=%d, Video=%dp@%dfps)",
+#else
+        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d)",
+#endif
         cfg.renderer.anisotropy,
         cfg.renderer.vsync ? 1 : 0,
         cfg.renderer.debugLayer ? 1 : 0,
@@ -417,13 +431,16 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         cfg.graphics.ssaoStrength,
         cfg.graphics.dynamicLights ? 1 : 0,
         cfg.graphics.dynamicLightIntensity,
-        cfg.graphics.adaptiveFog ? 1 : 0,
+        cfg.graphics.adaptiveFog ? 1 : 0
+#ifdef BW_ENABLE_CAPTURE_AB
+        ,
         cfg.capture.enabled ? 1 : 0,
         cfg.capture.toggleVanillaKey,
         cfg.capture.screenshotKey,
         cfg.capture.videoKey,
         cfg.capture.videoHeight,
         cfg.capture.videoFps
+#endif
     );
     return std::string(buf);
 }

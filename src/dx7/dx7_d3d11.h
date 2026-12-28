@@ -1,7 +1,10 @@
 #pragma once
 
 #include "dx7/dx7_abi.h"
+#include "dx7/dx7_config.h"
+#ifdef BW_ENABLE_CAPTURE_AB
 #include "dx7/dx7_capture.h"
+#endif
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
 
@@ -189,15 +192,18 @@ public:
                lootOverlayInputLayout_ != nullptr && lootOverlayBs_ != nullptr &&
                vertexRing_.IsValid();
     }
+#ifdef BW_ENABLE_CAPTURE_AB
     bool AreCaptureDownsampleShadersReady() const noexcept {
         return captureDownVs_ != nullptr && captureDownPs_ != nullptr &&
                captureDownCb_ != nullptr && linearSampler_ != nullptr &&
                presentRs_ != nullptr && presentDss_ != nullptr && presentBs_ != nullptr;
     }
+#endif
     uint32_t GetSsaoTargetWidth() const noexcept { return ssaoWidth_; }
     uint32_t GetSsaoTargetHeight() const noexcept { return ssaoHeight_; }
     uint32_t GetFxaaScratchWidth() const noexcept { return fxaaWidth_; }
     uint32_t GetFxaaScratchHeight() const noexcept { return fxaaHeight_; }
+#ifdef BW_ENABLE_CAPTURE_AB
     uint32_t GetCaptureScratchWidth() const noexcept { return captureScratchWidth_; }
     uint32_t GetCaptureScratchHeight() const noexcept { return captureScratchHeight_; }
     uint32_t GetCaptureRingWidth() const noexcept { return captureRingWidth_; }
@@ -205,12 +211,15 @@ public:
     ID3D11Texture2D* GetCaptureScratchColorTexture() const noexcept { return captureScratchColorTex_; }
     ID3D11RenderTargetView* GetCaptureScratchRtv() const noexcept { return captureScratchRtv_; }
     ID3D11DepthStencilView* GetCaptureScratchDsv() const noexcept { return captureScratchDsv_; }
+#endif
     uint32_t GetCsmResolution() const noexcept { return csmResolution_; }
     ID3D11ShaderResourceView* GetCsmSrv() const noexcept { return csmSrv_; }
     const std::string& GetAdapterName() const noexcept { return adapterName_; }
 
+#ifdef BW_ENABLE_CAPTURE_AB
     Dx7CaptureController& GetCaptureController() noexcept { return captureController_; }
     const Dx7CaptureController& GetCaptureController() const noexcept { return captureController_; }
+#endif
 
     ID3D11VertexShader* GetFfpVertexShader() const noexcept { return ffpVs_; }
     ID3D11PixelShader* GetFfpPixelShader() const noexcept { return ffpPs_; }
@@ -336,6 +345,7 @@ public:
     void SetGraphicsConfigOverride(bool enabled, const GraphicsConfig& cfg) noexcept;
     GraphicsConfig GetEffectiveGraphicsConfig() const noexcept;
 
+#ifdef BW_ENABLE_CAPTURE_AB
     void SetCaptureConfigOverride(bool enabled, const Dx7CaptureConfig& cfg) noexcept;
     Dx7CaptureConfig GetEffectiveCaptureConfig() const noexcept;
 
@@ -383,6 +393,7 @@ public:
         uint32_t& outWidth,
         uint32_t& outHeight
     );
+#endif
 
     // Creates or resizes the DXGI swapchain for the given HWND and target dimensions.
     bool EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, bool exclusiveFullscreen);
@@ -537,6 +548,7 @@ private:
     void ReleasePostProcessTargets() noexcept;
     void ReleasePostProcessPipeline();
     void ReleaseCsmResources() noexcept;
+#ifdef BW_ENABLE_CAPTURE_AB
     void DrawCaptureStatusDotIfNeeded() noexcept;
     bool DownsampleTextureToRtvLocked(
         ID3D11Texture2D* srcTex,
@@ -549,6 +561,7 @@ private:
         std::vector<uint8_t>& outVanillaRgba,
         std::vector<uint8_t>& outBwRgba
     );
+#endif
     bool EnsureSsaoTargets(uint32_t vpWidth, uint32_t vpHeight);
     bool EnsureFxaaScratch(uint32_t width, uint32_t height);
     bool EnsurePauseBannerTexture(uint32_t language, uint32_t targetHeight);
@@ -661,6 +674,7 @@ private:
     ID3D11Texture2D* fxaaScratchTex_ = nullptr;
     ID3D11ShaderResourceView* fxaaScratchSrv_ = nullptr;
 
+#ifdef BW_ENABLE_CAPTURE_AB
     // Dual-pass capture scratch targets for Pass A (Vanilla replay) (internal; never touch g_liveGpuResourceCount).
     uint32_t captureScratchWidth_ = 0u;
     uint32_t captureScratchHeight_ = 0u;
@@ -684,6 +698,7 @@ private:
     ID3D11Texture2D* captureRingStagingB_[kCaptureAsyncRingSize]{};
     bool captureRingHasData_[kCaptureAsyncRingSize]{};
     uint32_t captureRingWriteSlot_ = 0u;
+#endif
 
     bool overrideShadowsConfig_ = false;
     ShadowsConfig shadowsConfigOverride_{};
@@ -691,10 +706,12 @@ private:
     TerrainConfig terrainConfigOverride_{};
     bool overrideGraphicsConfig_ = false;
     GraphicsConfig graphicsConfigOverride_{};
+#ifdef BW_ENABLE_CAPTURE_AB
     bool overrideCaptureConfig_ = false;
     Dx7CaptureConfig captureConfigOverride_{};
 
     Dx7CaptureController captureController_;
+#endif
 
     mutable std::recursive_mutex contextMutex_;
     std::mutex pacerMutex_;

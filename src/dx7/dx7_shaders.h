@@ -2153,6 +2153,7 @@ float4 LootOverlayPSMain(LootVSOut i) : SV_Target
 }
 )HLSL";
 
+#ifdef BW_ENABLE_CAPTURE_AB
 // ---------------------------------------------------------------------------
 // Capture Downsample Pass (Fullscreen Box/Bilinear Filter -> R8G8B8A8_UNORM)
 // ---------------------------------------------------------------------------
@@ -2207,5 +2208,6 @@ float4 CaptureDownsamplePSMain(DownVSOut i) : SV_Target
     return float4(rgb, 1.0f);
 }
 )HLSL";
+#endif // BW_ENABLE_CAPTURE_AB
 
 } // namespace bw::dx7

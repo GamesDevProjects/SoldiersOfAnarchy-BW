@@ -43,23 +43,27 @@ struct GraphicsConfig {
     bool adaptiveFog = true;
 };
 
+#ifdef BW_ENABLE_CAPTURE_AB
 struct Dx7CaptureConfig {
     bool enabled = false;
     std::wstring outputDir = L"captures";
-    std::wstring ffmpegPath = L"E:\\Projects\\media-tools\\ace-flash\\bin\\ffmpeg.exe";
+    std::wstring ffmpegPath = L"ffmpeg.exe";
     int toggleVanillaKey = VK_F9;       // 120, clamped 1..254
     int screenshotKey = VK_F10;         // 121, clamped 1..254
     int videoKey = VK_F11;              // 122, clamped 1..254
     int videoHeight = 1440;             // clamped 480..2160
     int videoFps = 60;                  // clamped 15..120
 };
+#endif
 
 struct Dx7Config {
     RendererConfig renderer{};
     ShadowsConfig shadows{};
     TerrainConfig terrain{};
     GraphicsConfig graphics{};
+#ifdef BW_ENABLE_CAPTURE_AB
     Dx7CaptureConfig capture{};
+#endif
 };
 
 // Resolves the directory containing the given module (or host executable if null).
@@ -68,8 +72,10 @@ std::wstring ResolveDx7BaseDirectory(HMODULE moduleHandle);
 // Returns the cached base directory initialized by InitDx7Runtime (or host exe dir if uninitialized).
 std::wstring GetDx7BaseDirectory();
 
+#ifdef BW_ENABLE_CAPTURE_AB
 // Resolves cfg.outputDir relative to baseDir (or GetDx7BaseDirectory() when empty) unless absolute.
 std::wstring ResolveDx7CaptureOutputDir(const Dx7CaptureConfig& cfg, const std::wstring& baseDir = L"");
+#endif
 
 // Parses [Renderer], [Shadows], [Terrain], [Graphics], and [Capture] sections from INI text.
 Dx7Config ParseDx7ConfigText(const std::string& text);

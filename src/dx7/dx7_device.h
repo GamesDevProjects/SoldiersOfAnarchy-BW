@@ -185,7 +185,9 @@ private:
     void WaitForDeviceTurnLocked(std::unique_lock<std::mutex>& lock, DWORD curTid);
 
     bool ShouldRecordCurrentPass(D3D11Backend* backend) const noexcept;
+#ifdef BW_ENABLE_CAPTURE_AB
     bool IsLiveVanillaPreviewActive(D3D11Backend* backend) const noexcept;
+#endif
     void RefreshCapturedSunFromLiveState(bool clearIfDisabled) noexcept;
     void CaptureMainSceneCamera(const FfpState& drawState, bool isTerrainDraw, bool isCasterCandidate) noexcept;
     uint32_t AppendToRecordedArena(const void* data, uint32_t byteSize, uint32_t alignment);

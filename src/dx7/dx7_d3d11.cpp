@@ -475,15 +475,19 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
 }
 
 void D3D11Backend::Shutdown() {
+#ifdef BW_ENABLE_CAPTURE_AB
     // Drain remaining async staging slots & finalize video recording while device/context
     // are still alive, then drain and join screenshot worker outside contextMutex_.
     captureController_.StopVideoRecording(this);
     captureController_.Shutdown();
+#endif
 
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     SetBridgeCsmReady(false);
+#ifdef BW_ENABLE_CAPTURE_AB
     ReleaseCaptureAsyncRing();
     ReleaseCaptureScratchTargets();
+#endif
     ReleaseSwapChain();
     ReleasePostProcessPipeline();
     ReleaseFfpPipeline();
@@ -610,6 +614,7 @@ GraphicsConfig D3D11Backend::GetEffectiveGraphicsConfig() const noexcept {
     return GetDx7Config().graphics;
 }
 
+#ifdef BW_ENABLE_CAPTURE_AB
 void D3D11Backend::SetCaptureConfigOverride(bool enabled, const Dx7CaptureConfig& cfg) noexcept {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     overrideCaptureConfig_ = enabled;
@@ -1133,6 +1138,7 @@ void D3D11Backend::DrawCaptureStatusDotIfNeeded() noexcept {
         0u
     );
 }
+#endif // BW_ENABLE_CAPTURE_AB
 
 void D3D11Backend::PacePresentFrame(int maxFps) noexcept {
     std::lock_guard<std::mutex> lock(pacerMutex_);
@@ -1958,6 +1964,7 @@ bool D3D11Backend::CreatePostProcessPipeline() {
         return false;
     }
 
+#ifdef BW_ENABLE_CAPTURE_AB
     // Capture downsample fullscreen shader & constant buffer (SM 4.0).
     ID3DBlob* downVsBlob = nullptr;
     ID3DBlob* downPsBlob = nullptr;
@@ -2014,6 +2021,7 @@ bool D3D11Backend::CreatePostProcessPipeline() {
         BW_LOG_ERROR("CreateBuffer(CaptureDownsampleCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
         return false;
     }
+#endif
 
     return true;
 }
@@ -2036,9 +2044,11 @@ void D3D11Backend::ReleasePostProcessTargets() noexcept {
 
 void D3D11Backend::ReleasePostProcessPipeline() {
     ReleasePostProcessTargets();
+#ifdef BW_ENABLE_CAPTURE_AB
     SafeRelease(captureDownCb_);
     SafeRelease(captureDownPs_);
     SafeRelease(captureDownVs_);
+#endif
     SafeRelease(lootOverlayBs_);
     SafeRelease(lootOverlayInputLayout_);
     SafeRelease(lootOverlayPs_);
@@ -2781,7 +2791,9 @@ void D3D11Backend::ReleaseSwapChain() {
     if (context_) {
         context_->OMSetRenderTargets(0, nullptr, nullptr);
     }
+#ifdef BW_ENABLE_CAPTURE_AB
     ReleaseCaptureScratchTargets();
+#endif
     SafeRelease(backBufferRtv_);
     if (swapChain_) {
         ExitFullscreenIfActive();
@@ -2876,9 +2888,11 @@ bool D3D11Backend::EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, b
             return false;
         }
 
+#ifdef BW_ENABLE_CAPTURE_AB
         if (swapChainWidth_ != width || swapChainHeight_ != height) {
             ReleaseCaptureScratchTargets();
         }
+#endif
         swapChainWidth_ = width;
         swapChainHeight_ = height;
         ++stats_.resizeCalls;
@@ -4665,18 +4679,24 @@ HRESULT D3D11Backend::PresentSurface(
         const BwDx7PauseBannerState pauseBanner = GetBridgePauseBanner();
         RenderPauseBannerToTarget(backBufferRtv_, swapChainWidth_, swapChainHeight_, pauseBanner);
 
+#ifdef BW_ENABLE_CAPTURE_AB
         // Render post-HUD corner status dot (red = recording, amber = F9 vanilla preview)
         // strictly on the final presented backbuffer so it never enters captured frames.
         DrawCaptureStatusDotIfNeeded();
+#endif
 
         const UINT syncInterval = GetEffectiveVSync() ? 1u : 0u;
         lastPresentSyncInterval_ = syncInterval;
+#ifdef BW_ENABLE_CAPTURE_AB
         const Dx7CaptureConfig capCfg = GetEffectiveCaptureConfig();
         if (captureController_.IsVideoRecording(capCfg)) {
             maxFps = std::clamp(capCfg.videoFps, 15, 120);
         } else {
             maxFps = GetEffectiveGraphicsConfig().maxFps;
         }
+#else
+        maxFps = GetEffectiveGraphicsConfig().maxFps;
+#endif
         lastPresentMaxFps_ = maxFps;
 
         const HRESULT hr = swapChain_->Present(syncInterval, 0u);
