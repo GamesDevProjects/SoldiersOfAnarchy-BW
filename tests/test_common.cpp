@@ -11,6 +11,7 @@
 #include "hook/bw_runtime.h"
 #include "hook/bw_smart_astar.h"
 #include "hook/patch_active_pause.h"
+#include "hook/patch_blast_cutout.h"
 #include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_dynamic_lights.h"
@@ -5250,6 +5251,57 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                 EXPECT(selRetIdx < textSec->bytes.size() && textSec->bytes[selRetIdx] == 0xC3u);
             }
         }
+    }
+
+    // Verify Stage 5.6 (REQ-3): all 7 explosion/fire ::Tick and SaveMission/LoadMission AoB
+    // signatures resolve 1:1 uniquely at exact expected RU == EN VAs, with verified x86 ret sizes.
+    {
+        struct ExpectedStage56Sig {
+            const bw::sig::SignatureSpec* spec;
+            uint32_t expectedVa;
+            uint32_t retVa;
+            uint8_t retImm8;
+        };
+        const ExpectedStage56Sig expectedStage56[7] = {
+            {&bw::sig::kFxEx01Tick,        0x0068C5A0u, 0x0068C72Fu, 0x04u},
+            {&bw::sig::kFxExpPart01Tick,   0x0068CB20u, 0x0068D0C3u, 0x04u},
+            {&bw::sig::kFxShellHitTick,    0x006936D0u, 0x0069395Au, 0x04u},
+            {&bw::sig::kFxFireShape01Tick, 0x0068F7E0u, 0x0068F95Fu, 0x04u},
+            {&bw::sig::kFxFire01Tick,      0x0068EA10u, 0x0068ED88u, 0x04u},
+            {&bw::sig::kMissionLoad,       0x005EB670u, 0x005EC0B3u, 0x14u},
+            {&bw::sig::kMissionSave,       0x005EC0C0u, 0x005EC2B6u, 0x10u},
+        };
+
+        std::set<uint32_t> stage56Vas;
+        for (const ExpectedStage56Sig& item : expectedStage56) {
+            const auto count = bw::CountPeFileSectionMatches(*textSec, item.spec->pattern);
+            const auto va = bw::ScanPeFileSectionUnique(*textSec, item.spec->pattern);
+            if (!count || *count != 1u || !va || *va != item.expectedVa) {
+                std::fprintf(
+                    stderr,
+                    "FAIL: [%s] Stage 5.6 signature %s expected unique VA 0x%08X, got count=%s VA=0x%08X\n",
+                    buildLabel,
+                    item.spec->name,
+                    static_cast<unsigned>(item.expectedVa),
+                    count ? std::to_string(*count).c_str() : "invalid",
+                    va ? static_cast<unsigned>(*va) : 0u
+                );
+                ++g_failures;
+                continue;
+            }
+            EXPECT(stage56Vas.insert(*va).second);
+
+            // Verify exact `ret imm16` (`C2 <imm8> 00`) stack cleanup in both RU and EN binaries.
+            EXPECT(item.retVa >= textBaseVa);
+            const size_t retIdx = static_cast<size_t>(item.retVa - textBaseVa);
+            EXPECT(retIdx + 3u <= textSec->bytes.size());
+            if (retIdx + 3u <= textSec->bytes.size()) {
+                EXPECT(textSec->bytes[retIdx] == 0xC2u);
+                EXPECT(textSec->bytes[retIdx + 1u] == item.retImm8);
+                EXPECT(textSec->bytes[retIdx + 2u] == 0x00u);
+            }
+        }
+        EXPECT(stage56Vas.size() == 7u);
     }
 
     // Sanity-check .data section scanning on real retail builds.
@@ -11532,6 +11584,330 @@ void TestStage6PbrBridgeAndConfig() {
     }
 }
 
+void TestStage56BlastCutoutLogic() {
+    // 1. Msvc6StringByVal ABI & SEH-safe extraction.
+    {
+        static_assert(sizeof(bw::Msvc6StringByVal) == 16, "Msvc6StringByVal size");
+        static_assert(std::is_trivially_copyable_v<bw::Msvc6StringByVal>, "POD");
+        static_assert(std::is_standard_layout_v<bw::Msvc6StringByVal>, "standard layout");
+
+        const char* validStr = "SaveGames\\QuickSave.sav";
+        bw::Msvc6StringByVal good{0u, validStr, static_cast<uint32_t>(std::strlen(validStr)), 32u};
+        std::string extracted = "stale";
+        EXPECT(bw::ExtractMsvc6StringSafe(good, extracted));
+        EXPECT(extracted == "SaveGames\\QuickSave.sav");
+
+        // Null pointer rejected and clears output.
+        bw::Msvc6StringByVal nullStr{0u, nullptr, 10u, 16u};
+        EXPECT(!bw::ExtractMsvc6StringSafe(nullStr, extracted));
+        EXPECT(extracted.empty());
+
+        // Empty length rejected.
+        bw::Msvc6StringByVal emptyStr{0u, validStr, 0u, 16u};
+        extracted = "stale";
+        EXPECT(!bw::ExtractMsvc6StringSafe(emptyStr, extracted));
+        EXPECT(extracted.empty());
+
+        // Exact max boundary (4096) succeeds; 4097 rejected.
+        std::string maxBuf(bw::kMsvc6StringMaxLen, 'a');
+        bw::Msvc6StringByVal maxStr{0u, maxBuf.c_str(), bw::kMsvc6StringMaxLen, bw::kMsvc6StringMaxLen};
+        EXPECT(bw::ExtractMsvc6StringSafe(maxStr, extracted));
+        EXPECT(extracted.size() == bw::kMsvc6StringMaxLen);
+
+        bw::Msvc6StringByVal overStr{0u, maxBuf.c_str(), bw::kMsvc6StringMaxLen + 1u, bw::kMsvc6StringMaxLen + 1u};
+        EXPECT(!bw::ExtractMsvc6StringSafe(overStr, extracted));
+        EXPECT(extracted.empty());
+
+        // Unreadable pointer safely caught by SEH without crashing.
+        bw::Msvc6StringByVal badPtr{0u, reinterpret_cast<const char*>(static_cast<uintptr_t>(0x100u)), 16u, 32u};
+        EXPECT(!bw::ExtractMsvc6StringSafe(badPtr, extracted));
+        EXPECT(extracted.empty());
+    }
+
+    // 2. ResolveSidecarPathW: relative, absolute, normalization, and traversal rejection.
+    {
+        const std::wstring baseDir = L"C:\\Games\\SoA";
+        const std::wstring baseDirSlash = L"C:\\Games\\SoA\\";
+
+        EXPECT(bw::ResolveSidecarPathW("SaveGames\\QuickSave.sav", baseDir) ==
+               L"C:\\Games\\SoA\\SaveGames\\QuickSave.sav.bwscorch");
+        EXPECT(bw::ResolveSidecarPathW("SaveGames\\QuickSave.sav", baseDirSlash) ==
+               L"C:\\Games\\SoA\\SaveGames\\QuickSave.sav.bwscorch");
+        EXPECT(bw::ResolveSidecarPathW("./SaveGames/Slot 1.sav", baseDir) ==
+               L"C:\\Games\\SoA\\SaveGames\\Slot 1.sav.bwscorch");
+        EXPECT(bw::ResolveSidecarPathW("SaveGames\\QuickSave.sav", L"") ==
+               L"SaveGames\\QuickSave.sav.bwscorch");
+
+        // Absolute paths stay intact regardless of baseDir.
+        EXPECT(bw::ResolveSidecarPathW("D:\\MySaves\\mission03.sav", baseDir) ==
+               L"D:\\MySaves\\mission03.sav.bwscorch");
+        EXPECT(bw::ResolveSidecarPathW("D:/MySaves/mission03.sav", baseDir) ==
+               L"D:\\MySaves\\mission03.sav.bwscorch");
+        EXPECT(bw::ResolveSidecarPathW("\\\\server\\share\\s1.sav", baseDir) ==
+               L"\\\\server\\share\\s1.sav.bwscorch");
+
+        // Empty, whitespace, directory-only, embedded NUL, and ".." traversal paths rejected.
+        EXPECT(bw::ResolveSidecarPathW("", baseDir).empty());
+        EXPECT(bw::ResolveSidecarPathW("   \t ", baseDir).empty());
+        EXPECT(bw::ResolveSidecarPathW("SaveGames\\", baseDir).empty());
+        EXPECT(bw::ResolveSidecarPathW("..", baseDir).empty());
+        EXPECT(bw::ResolveSidecarPathW("..\\evil.sav", baseDir).empty());
+        EXPECT(bw::ResolveSidecarPathW("SaveGames\\..\\..\\evil.sav", baseDir).empty());
+        EXPECT(bw::ResolveSidecarPathW("SaveGames/../evil.sav", baseDir).empty());
+        EXPECT(bw::ResolveSidecarPathW("SaveGames\\sub\\..", baseDir).empty());
+        EXPECT(bw::ResolveSidecarPathW("C:relative_drive.sav", baseDir).empty());
+        EXPECT(bw::ResolveSidecarPathW("SaveGames\\evil.sav:stream", baseDir).empty());
+        EXPECT(bw::ResolveSidecarPathW("\\root_relative.sav", baseDir).empty());
+        EXPECT(bw::ResolveSidecarPathW(std::string_view("a.sav\0b.sav", 11u), baseDir).empty());
+    }
+
+    // 3. BlastFxTracker: explosion dedup per (fxPtr, startTime), fire movement+interval throttle,
+    //    wraparound handling, bounded eviction, and Reset().
+    {
+        bw::BlastFxTracker tracker;
+        const void* const ex1 = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x10001000u));
+        const void* const fire1 = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x20002000u));
+
+        // Invalid inputs rejected.
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Ex01, nullptr, 100u, 150u, 10.0f, 20.0f));
+        EXPECT(!tracker.ShouldStamp(
+            bw::BlastFxKind::Ex01, ex1, 100u, 150u, std::numeric_limits<float>::quiet_NaN(), 20.0f));
+
+        // Explosion stamps once per (fxPtr, startTime), skips duplicates, re-allows on new startTime.
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::Ex01, ex1, 1000u, 1016u, 50.0f, 60.0f));
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Ex01, ex1, 1000u, 1032u, 50.0f, 60.0f));
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Ex01, ex1, 1000u, 1500u, 55.0f, 65.0f));
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::Ex01, ex1, 2000u, 2016u, 55.0f, 65.0f));
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Ex01, ex1, 2000u, 2032u, 55.0f, 65.0f));
+
+        // Fire stamps on first active tick (monotonic curTime within a single active lifetime).
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::Fire01, fire1, 500u, 516u, 100.0f, 100.0f));
+        // Movement >= 0.75m but < 250ms elapsed skipped.
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Fire01, fire1, 500u, 700u, 101.0f, 100.0f));
+        // Stationary fire skipped even after >= 250ms.
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Fire01, fire1, 500u, 900u, 100.0f, 100.0f));
+        // Movement < 0.75m skipped even after >= 250ms.
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Fire01, fire1, 500u, 1000u, 100.70f, 100.0f));
+        // Movement >= 0.75m AND >= 250ms elapsed re-stamps!
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::Fire01, fire1, 500u, 1050u, 100.80f, 100.0f));
+        // Immediately after re-stamp, same spot is throttled again.
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Fire01, fire1, 500u, 1400u, 100.80f, 100.0f));
+
+        // Wraparound timer handling on FireShape01:
+        const void* const fireWrap = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x20003000u));
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::FireShape01, fireWrap, 1u, 0xFFFFFFF0u, 10.0f, 10.0f));
+        // 32ms across wrap (0xFFFFFFF0 -> 0x00000010): throttled despite >= 0.75m move.
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::FireShape01, fireWrap, 1u, 0x00000010u, 12.0f, 10.0f));
+        // 512ms across wrap (0xFFFFFFF0 -> 0x000001F0): allowed when moved >= 0.75m.
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::FireShape01, fireWrap, 1u, 0x000001F0u, 12.0f, 10.0f));
+
+        // Recycled fire with new startTime re-stamps immediately.
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::FireShape01, fireWrap, 2u, 0x000001F5u, 12.0f, 10.0f));
+
+        // Retail LIFO heap recycling with identical static startTime == 0:
+        // (a) Explicit Remove(fxPtr) on expiry allows immediate re-stamp for both explosions & fires.
+        const void* const recycledEx = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x20004000u));
+        const void* const recycledFire = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x20005000u));
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::Ex01, recycledEx, 0u, 16u, 30.0f, 40.0f));
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Ex01, recycledEx, 0u, 32u, 30.0f, 40.0f));
+        const size_t sizeBeforeRemove = tracker.Size();
+        tracker.Remove(recycledEx);
+        EXPECT(tracker.Size() + 1u == sizeBeforeRemove);
+        // Safe no-ops for null / absent pointers.
+        tracker.Remove(nullptr);
+        tracker.Remove(recycledEx);
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::Ex01, recycledEx, 0u, 16u, 30.0f, 40.0f));
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Ex01, recycledEx, 0u, 32u, 30.0f, 40.0f));
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Ex01, recycledEx, 0u, 48u, 30.0f, 40.0f));
+
+        // (b) Non-wraparound curTime rewind (48 -> 16) with identical startTime == 0 detects
+        //     recycled/restarted explosion even without explicit Remove.
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::Ex01, recycledEx, 0u, 16u, 35.0f, 45.0f));
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Ex01, recycledEx, 0u, 32u, 35.0f, 45.0f));
+
+        // (c) Recycled Fire01 with identical startTime == 0 via Remove and via curTime rewind
+        //     stamps immediately even within < 0.75m and < 250ms of the previous instance.
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::Fire01, recycledFire, 0u, 16u, 70.0f, 80.0f));
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Fire01, recycledFire, 0u, 400u, 70.1f, 80.0f));
+        tracker.Remove(recycledFire);
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::Fire01, recycledFire, 0u, 16u, 70.1f, 80.0f));
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Fire01, recycledFire, 0u, 200u, 70.2f, 80.0f));
+        // curTime rewind (200 -> 16) without explicit Remove resets fire entry & stamps immediately.
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::Fire01, recycledFire, 0u, 16u, 70.2f, 80.0f));
+        EXPECT(!tracker.ShouldStamp(bw::BlastFxKind::Fire01, recycledFire, 0u, 32u, 70.2f, 80.0f));
+
+        // Reset clears all entries and allows previous explosion to stamp again.
+        tracker.Reset();
+        EXPECT(tracker.Size() == 0u);
+        EXPECT(tracker.ShouldStamp(bw::BlastFxKind::Ex01, ex1, 1000u, 1016u, 50.0f, 60.0f));
+
+        // Bounded eviction caps size at kBlastFxTrackerMaxEntries (4096) even with interleaved Remove calls.
+        tracker.Reset();
+        for (size_t i = 0u; i < bw::kBlastFxTrackerMaxEntries + 64u; ++i) {
+            const void* ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x30000000u + i * 16u));
+            EXPECT(tracker.ShouldStamp(bw::BlastFxKind::ShellHit, ptr, 10u, 20u, 1.0f, 2.0f));
+            if ((i % 256u) == 128u) {
+                const void* prevPtr = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x30000000u + (i - 1u) * 16u));
+                tracker.Remove(prevPtr);
+            }
+        }
+        EXPECT(tracker.Size() == bw::kBlastFxTrackerMaxEntries);
+    }
+
+    // 4. ComputeBlastStamp: per-class radii/flags, fallbacks, radiusScale, and aerial attenuation.
+    {
+        BwDx7BlastStamp st{};
+
+        // Ex01 with fallback effectSize (0 -> 1.5): baseRadius = 1.35 + 1.5*1.15 = 3.075.
+        EXPECT(bw::ComputeBlastStamp(
+            bw::BlastFxKind::Ex01, 40.0f, 80.0f, 10.0f, 10.0f, 0.0f, 1.0f, 777u, st));
+        EXPECT(std::fabs(st.pos[0] - 40.0f) < 1e-5f);
+        EXPECT(std::fabs(st.pos[1] - 80.0f) < 1e-5f);
+        EXPECT(std::fabs(st.radius - 3.075f) < 1e-4f);
+        EXPECT(std::fabs(st.strength - 1.00f) < 1e-5f);
+        EXPECT(st.seed == 777u);
+        EXPECT(st.flags == 0u);
+
+        // ExpPart01 with size=2.0 -> 1.20 + 1.90 = 3.10, strength 0.95, flags 0.
+        EXPECT(bw::ComputeBlastStamp(
+            bw::BlastFxKind::ExpPart01, 1.0f, 2.0f, 5.0f, 5.0f, 2.0f, 1.0f, 11u, st));
+        EXPECT(std::fabs(st.radius - 3.10f) < 1e-4f);
+        EXPECT(std::fabs(st.strength - 0.95f) < 1e-5f);
+        EXPECT(st.flags == 0u);
+
+        // ShellHit with fallback NaN -> size=1.0 -> 0.95 + 0.85 = 1.80, strength 0.90.
+        EXPECT(bw::ComputeBlastStamp(
+            bw::BlastFxKind::ShellHit, 1.0f, 2.0f, 5.0f, 5.0f,
+            std::numeric_limits<float>::quiet_NaN(), 1.0f, 12u, st));
+        EXPECT(std::fabs(st.radius - 1.80f) < 1e-4f);
+        EXPECT(std::fabs(st.strength - 0.90f) < 1e-5f);
+        EXPECT(st.flags == 0u);
+
+        // FireShape01 with size=1.0 -> 1.80, strength 0.85, fire flag set.
+        EXPECT(bw::ComputeBlastStamp(
+            bw::BlastFxKind::FireShape01, 1.0f, 2.0f, 5.0f, 5.0f, 1.0f, 1.0f, 13u, st));
+        EXPECT(std::fabs(st.radius - 1.80f) < 1e-4f);
+        EXPECT(std::fabs(st.strength - 0.85f) < 1e-5f);
+        EXPECT(st.flags == bw::dx7_bridge::kBlastStampFlagFire);
+
+        // Fire01 with size=1.0 -> 1.60, strength 0.80, fire flag set.
+        EXPECT(bw::ComputeBlastStamp(
+            bw::BlastFxKind::Fire01, 1.0f, 2.0f, 5.0f, 5.0f, 1.0f, 1.0f, 14u, st));
+        EXPECT(std::fabs(st.radius - 1.60f) < 1e-4f);
+        EXPECT(std::fabs(st.strength - 0.80f) < 1e-5f);
+        EXPECT(st.flags == bw::dx7_bridge::kBlastStampFlagFire);
+
+        // radiusScale scaling (2.0x) and upper clamp (10.0 -> 3.0x).
+        EXPECT(bw::ComputeBlastStamp(
+            bw::BlastFxKind::ShellHit, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 2.0f, 15u, st));
+        EXPECT(std::fabs(st.radius - 3.60f) < 1e-4f);
+
+        EXPECT(bw::ComputeBlastStamp(
+            bw::BlastFxKind::ShellHit, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 10.0f, 16u, st));
+        EXPECT(std::fabs(st.radius - 5.40f) < 1e-4f);
+
+        // Below-ground z < groundZ clamps heightAbove to 0 (no amplification).
+        EXPECT(bw::ComputeBlastStamp(
+            bw::BlastFxKind::ShellHit, 0.0f, 0.0f, 3.0f, 10.0f, 1.0f, 1.0f, 17u, st));
+        EXPECT(std::fabs(st.radius - 1.80f) < 1e-4f);
+        EXPECT(std::fabs(st.strength - 0.90f) < 1e-5f);
+
+        // Aerial attenuation: mid-air (heightAbove = baseRadius * 0.7 -> atten = 0.5).
+        // Ex01 size=2.0 -> baseRadius = 1.35 + 2.30 = 3.65, heightAbove = 3.65 * 0.7 = 2.555.
+        EXPECT(bw::ComputeBlastStamp(
+            bw::BlastFxKind::Ex01, 0.0f, 0.0f, 12.555f, 10.0f, 2.0f, 1.0f, 18u, st));
+        EXPECT(std::fabs(st.radius - 1.825f) < 1e-3f);
+        EXPECT(std::fabs(st.strength - 0.50f) < 1e-3f);
+
+        // High airburst (heightAbove >= baseRadius * 1.4) cleanly culled.
+        EXPECT(!bw::ComputeBlastStamp(
+            bw::BlastFxKind::Ex01, 0.0f, 0.0f, 25.0f, 10.0f, 2.0f, 1.0f, 19u, st));
+
+        // Near-cutoff airburst failing finalRadius < 0.35 or strength*atten < 0.10 culled.
+        EXPECT(!bw::ComputeBlastStamp(
+            bw::BlastFxKind::Fire01, 0.0f, 0.0f, 12.1f, 10.0f, 1.0f, 1.0f, 20u, st));
+
+        // Non-finite position rejected.
+        EXPECT(!bw::ComputeBlastStamp(
+            bw::BlastFxKind::Ex01, std::numeric_limits<float>::infinity(), 0.0f, 0.0f, 0.0f, 1.5f, 1.0f, 21u, st));
+    }
+
+    // 5. BlastLifecycleCoordinator: LoadMission(isSavegame) vs OnMissionStartFinal & MissionLifecycle handshake.
+    {
+        bw::BlastLifecycleCoordinator coord;
+        void* const m1 = reinterpret_cast<void*>(static_cast<uintptr_t>(0x41000000u));
+        void* const m2 = reinterpret_cast<void*>(static_cast<uintptr_t>(0x42000000u));
+
+        // Savegame load with valid sidecar preserves across trailing OnMissionStartFinal AND initial mission enter.
+        coord.BeginLoad(true);
+        EXPECT(!coord.IsSkipNextMissionStartClearArmed());
+        coord.EndLoad(m1, true, true);
+        EXPECT(coord.IsSkipNextMissionStartClearArmed());
+
+        // Trailing OnMissionStartFinal consumes skipNextMissionStartClear and preserves sidecar.
+        EXPECT(!coord.ShouldClearOnMissionStartFinal(m1));
+        EXPECT(!coord.IsSkipNextMissionStartClearArmed());
+
+        // First Mission::Tick transition (nullptr -> m1) also preserves the loaded sidecar once.
+        EXPECT(!coord.ShouldClearOnMissionLifecycle(nullptr, m1));
+
+        // Subsequent in-place OnMissionStartFinal (no savegame load) clears normally.
+        EXPECT(coord.ShouldClearOnMissionStartFinal(m1));
+
+        // Mission exit (m1 -> nullptr) always clears.
+        EXPECT(coord.ShouldClearOnMissionLifecycle(m1, nullptr));
+        // No-op same-mission call does not clear.
+        EXPECT(!coord.ShouldClearOnMissionLifecycle(m1, m1));
+
+        // Fresh mission load (isSavegame == 0) never skips clear even if sidecarLoaded flag were passed.
+        coord.BeginLoad(false);
+        coord.EndLoad(m1, true, true);
+        EXPECT(!coord.IsSkipNextMissionStartClearArmed());
+        EXPECT(coord.ShouldClearOnMissionStartFinal(m1));
+        EXPECT(coord.ShouldClearOnMissionLifecycle(nullptr, m1));
+
+        // Savegame load where sidecar was missing (sidecarLoaded == false) clears cleanly.
+        coord.BeginLoad(true);
+        coord.EndLoad(m1, true, false);
+        EXPECT(!coord.IsSkipNextMissionStartClearArmed());
+        EXPECT(coord.ShouldClearOnMissionStartFinal(m1));
+
+        // Failed savegame load never skips clear.
+        coord.BeginLoad(true);
+        coord.EndLoad(m1, false, true);
+        EXPECT(!coord.IsSkipNextMissionStartClearArmed());
+        EXPECT(coord.ShouldClearOnMissionStartFinal(m1));
+
+        // Mission exit while armed always clears and disarms skipNextMissionStartClear.
+        coord.BeginLoad(true);
+        coord.EndLoad(m1, true, true);
+        EXPECT(coord.IsSkipNextMissionStartClearArmed());
+        EXPECT(coord.ShouldClearOnMissionLifecycle(m1, nullptr));
+        EXPECT(!coord.IsSkipNextMissionStartClearArmed());
+        EXPECT(coord.ShouldClearOnMissionStartFinal(m1));
+
+        // Switching directly to a DIFFERENT mission (m2 != m1) while armed clears and disarms.
+        coord.BeginLoad(true);
+        coord.EndLoad(m1, true, true);
+        EXPECT(coord.ShouldClearOnMissionLifecycle(m1, m2));
+        EXPECT(!coord.IsSkipNextMissionStartClearArmed());
+
+        // Reset disarms everything.
+        coord.BeginLoad(true);
+        coord.EndLoad(m1, true, true);
+        coord.Reset();
+        EXPECT(!coord.IsSkipNextMissionStartClearArmed());
+        EXPECT(coord.ShouldClearOnMissionStartFinal(m1));
+    }
+
+    // 6. Disabled global config prevents installation cleanly.
+    {
+        bw::Config disabledCfg{};
+        disabledCfg.enabled = false;
+        EXPECT(!bw::InstallBlastCutoutPatch(disabledCfg));
+    }
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -11585,6 +11961,7 @@ int main() {
     TestLootHighlightLogic();
     TestGrassBridgeLogic();
     TestStage6PbrBridgeAndConfig();
+    TestStage56BlastCutoutLogic();
     TestLodPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();

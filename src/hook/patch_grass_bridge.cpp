@@ -5,6 +5,7 @@
 #include "common/bw_signatures.h"
 #include "hook/bw_runtime.h"
 #include "hook/patch_active_pause.h"
+#include "hook/patch_blast_cutout.h"
 #include "hook/patch_render_pass.h"
 
 #include <MinHook.h>
@@ -149,6 +150,7 @@ void __fastcall HookedLandscapeTick(void* landscape, void* /*edx*/, uint32_t dt)
     const bool activePaused = IsActivePauseEngaged();
     const uint32_t effectiveDt = EffectiveLandscapeDeltaMs(dt, activePaused);
     g_simClock.Advance(landscape, dt, activePaused);
+    NotifyBlastCutoutLandscapeObserved(landscape);
     LandscapeTickFn orig = g_origLandscapeTick.load(std::memory_order_acquire);
     if (orig) {
         orig(landscape, effectiveDt);
@@ -269,6 +271,7 @@ const void* GetObservedLandscapeWorld() noexcept {
 
 void HandleGrassBridgeMissionStartFinal(void* mission) noexcept {
     NotifyActivePauseMissionStartFinal(mission);
+    NotifyBlastCutoutMissionStartFinal(mission);
     ResetMissionSimTime();
     RenderPassBridgeClient& bridge = GetRenderPassBridgeClient();
     bridge.SetSimTime(0.0f);

@@ -5,6 +5,7 @@
 #include "common/bw_signatures.h"
 #include "hook/bw_input_guard.h"
 #include "hook/patch_active_pause.h"
+#include "hook/patch_blast_cutout.h"
 #include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_dynamic_lights.h"
@@ -317,6 +318,7 @@ void Runtime::Initialize() {
     InstallDynamicLightsPatch(g_config);
     InstallLootHighlightPatch(g_config);
     InstallGrassBridgePatch(g_config);
+    InstallBlastCutoutPatch(g_config);
     InstallPbrBridgePatch(g_config);
     InstallLodPatch(g_config);
     InstallPathfindingRouterPatch(g_config);
@@ -351,6 +353,7 @@ void Runtime::Shutdown() {
     UninstallPathfindingRouterPatch();
     UninstallLodPatch();
     UninstallPbrBridgePatch();
+    UninstallBlastCutoutPatch();
     UninstallGrassBridgePatch();
     UninstallLootHighlightPatch();
     UninstallDynamicLightsPatch();

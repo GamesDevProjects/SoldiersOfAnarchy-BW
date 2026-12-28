@@ -133,6 +133,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_loot_highlight.cpp
     src/hook/patch_grass_bridge.h
     src/hook/patch_grass_bridge.cpp
+    src/hook/patch_blast_cutout.h
+    src/hook/patch_blast_cutout.cpp
     src/hook/patch_pbr_bridge.h
     src/hook/patch_pbr_bridge.cpp
     src/hook/patch_lod.h

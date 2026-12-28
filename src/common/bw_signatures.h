@@ -887,6 +887,49 @@ inline constexpr SignatureSpec kMesh3dClone{
     "6A FF 68 ?? ?? 7A 00 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 0C 55 56 8B F1 6A 54 C7 44 24 0C 00 00 00 00 E8 ?? B6 12 00 83"
 };
 
+// Stage 5.6 Dynamic Blast/Fire Grass Cutout & Sidecar Save/Load Hooks (verified 1:1 unique RU == EN v1.1.2.178):
+inline constexpr SignatureSpec kFxEx01Tick{
+    "FX_EX01_TICK",
+    ".text",
+    "A0 ?? ?? ?? ?? 56 A8 20 57 8B F1 74 33 68 ?? ?? ?? ?? 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 08 50 68 98 00 00 00"
+};
+
+inline constexpr SignatureSpec kFxExpPart01Tick{
+    "FX_EXPPART01_TICK",
+    ".text",
+    "55 8B EC 83 E4 F8 81 EC 44 01 00 00 A0 ?? ?? ?? ?? 53 B3 20 56 84 C3 57 8B F1 74 33 68 ?? ?? ?? ?? 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 08 50 68 19 01 00 00"
+};
+
+inline constexpr SignatureSpec kFxShellHitTick{
+    "FX_SHELLHIT_TICK",
+    ".text",
+    "A0 ?? ?? ?? ?? 83 EC 14 53 B3 20 56 57 84 C3 8B F1 74 30 68 ?? ?? ?? ?? 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 08 50 6A 19 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 04 50 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 10 8B 46 38 8B 4E 3C 3B C1 76 09 3B 46 40 0F 86 22 02 00 00"
+};
+
+inline constexpr SignatureSpec kFxFireShape01Tick{
+    "FX_FIRESHAPE01_TICK",
+    ".text",
+    "A0 ?? ?? ?? ?? 56 A8 20 8B F1 74 33 68 ?? ?? ?? ?? 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 08 50 68 D0 00 00 00"
+};
+
+inline constexpr SignatureSpec kFxFire01Tick{
+    "FX_FIRE01_TICK",
+    ".text",
+    "A0 ?? ?? ?? ?? 83 EC 14 53 B3 20 55 56 84 C3 57 8B F1 74 69 68 ?? ?? ?? ?? 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 08 50 6A 1A"
+};
+
+inline constexpr SignatureSpec kMissionLoad{
+    "MISSION_LOAD",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 70 53 55 8B E9 56 57 89 6C 24 18 8D BD A0 00 00 00"
+};
+
+inline constexpr SignatureSpec kMissionSave{
+    "MISSION_SAVE",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 4C 53 56 57 8B F1 33 DB 8D 4C 24 10 89 5C 24 60"
+};
+
 // Decodes the 32-bit global CY2KKIObjectLibrary* slot VA from a kObjectLibrarySlot match.
 inline std::optional<uint32_t> DecodeObjectLibrarySlotVa(
     const uint8_t* matchBytes,
@@ -928,7 +971,7 @@ inline std::optional<uint32_t> DecodePlayerLibrarySlotVa(
 
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 124> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 131> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -1053,6 +1096,13 @@ inline constexpr std::array<SignatureSpec, 124> kAllSignatures{{
     kMesh3dDtor,
     kMesh3dRender,
     kMesh3dClone,
+    kFxEx01Tick,
+    kFxExpPart01Tick,
+    kFxShellHitTick,
+    kFxFireShape01Tick,
+    kFxFire01Tick,
+    kMissionLoad,
+    kMissionSave,
 }};
 
 } // namespace bw::sig
