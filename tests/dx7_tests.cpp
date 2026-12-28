@@ -12755,6 +12755,734 @@ void TestCaptureDualPassWorldEndAndStatusDotWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestCaptureVideoDimensionsAndFfmpegCommandLine() {
+    using namespace bw::dx7;
+
+    // 1. Even-dimension aspect-preserving calculation (ComputeCaptureVideoDimensions).
+    uint32_t w = 0u, h = 0u;
+
+    // 4K -> 1440p and 4K -> 1080p and 4K -> 720p
+    ComputeCaptureVideoDimensions(3840u, 2160u, 1440u, w, h);
+    EXPECT(w == 2560u && h == 1440u);
+    ComputeCaptureVideoDimensions(3840u, 2160u, 1080u, w, h);
+    EXPECT(w == 1920u && h == 1080u);
+    ComputeCaptureVideoDimensions(3840u, 2160u, 720u, w, h);
+    EXPECT(w == 1280u && h == 720u);
+
+    // Upscaling prevented when srcH <= targetMaxHeight
+    ComputeCaptureVideoDimensions(1920u, 1080u, 1440u, w, h);
+    EXPECT(w == 1920u && h == 1080u);
+    ComputeCaptureVideoDimensions(1280u, 720u, 1440u, w, h);
+    EXPECT(w == 1280u && h == 720u);
+    ComputeCaptureVideoDimensions(2560u, 1440u, 1440u, w, h);
+    EXPECT(w == 2560u && h == 1440u);
+
+    // Odd source dimensions rounded down to even >= 2 when not downscaling
+    ComputeCaptureVideoDimensions(1921u, 1081u, 1440u, w, h);
+    EXPECT(w == 1920u && h == 1080u && (w % 2u == 0u) && (h % 2u == 0u));
+    ComputeCaptureVideoDimensions(3u, 3u, 1440u, w, h);
+    EXPECT(w == 2u && h == 2u);
+    ComputeCaptureVideoDimensions(1u, 1u, 1440u, w, h);
+    EXPECT(w == 2u && h == 2u);
+
+    // Aspect-preserving even rounding when downscaling (including odd inputs & ultrawide)
+    ComputeCaptureVideoDimensions(2561u, 1441u, 1440u, w, h);
+    EXPECT(w == 2560u && h == 1440u && (w % 2u == 0u) && (h % 2u == 0u));
+    ComputeCaptureVideoDimensions(1366u, 768u, 720u, w, h);
+    EXPECT(w == 1280u && h == 720u && (w % 2u == 0u) && (h % 2u == 0u));
+    ComputeCaptureVideoDimensions(3440u, 1440u, 1080u, w, h);
+    EXPECT(w == 2580u && h == 1080u && (w % 2u == 0u) && (h % 2u == 0u));
+    ComputeCaptureVideoDimensions(640u, 512u, 480u, w, h);
+    EXPECT(w == 600u && h == 480u);
+
+    // Zero inputs return 0x0
+    ComputeCaptureVideoDimensions(0u, 1080u, 1080u, w, h);
+    EXPECT(w == 0u && h == 0u);
+    ComputeCaptureVideoDimensions(1920u, 0u, 1080u, w, h);
+    EXPECT(w == 0u && h == 0u);
+
+    // 2. FFmpeg command-line construction (NVENC primary + libx264 fallback + quoted paths with spaces).
+    const std::wstring exeWithSpaces = L"C:\\Program Files\\FFmpeg Tool\\bin\\ffmpeg.exe";
+    const std::wstring outWithSpaces = L"D:\\My Captures\\clip_20261228_120000_before_vanilla.mp4";
+
+    const std::wstring nvencCmd = BuildFfmpegCommandLine(
+        exeWithSpaces, 2560u, 1440u, 60u, VideoEncoderMode::Nvenc, outWithSpaces
+    );
+    EXPECT(nvencCmd.find(L"\"C:\\Program Files\\FFmpeg Tool\\bin\\ffmpeg.exe\"") == 0u);
+    EXPECT(nvencCmd.find(L"-y -hide_banner -loglevel warning -f rawvideo -pixel_format rgba -video_size 2560x1440 -framerate 60 -i pipe:0") != std::wstring::npos);
+    EXPECT(nvencCmd.find(L"-c:v h264_nvenc -preset p4 -rc vbr -cq 16 -b:v 0 -pix_fmt yuv420p -movflags +faststart") != std::wstring::npos);
+    EXPECT(nvencCmd.find(L"\"D:\\My Captures\\clip_20261228_120000_before_vanilla.mp4\"") != std::wstring::npos);
+    EXPECT(nvencCmd.find(L"libx264") == std::wstring::npos);
+
+    const std::wstring x264Cmd = BuildFfmpegCommandLine(
+        exeWithSpaces, 1920u, 1080u, 30u, VideoEncoderMode::Libx264, outWithSpaces
+    );
+    EXPECT(x264Cmd.find(L"\"C:\\Program Files\\FFmpeg Tool\\bin\\ffmpeg.exe\"") == 0u);
+    EXPECT(x264Cmd.find(L"-y -hide_banner -loglevel warning -f rawvideo -pixel_format rgba -video_size 1920x1080 -framerate 30 -i pipe:0") != std::wstring::npos);
+    EXPECT(x264Cmd.find(L"-c:v libx264 -preset veryfast -crf 16 -pix_fmt yuv420p -movflags +faststart") != std::wstring::npos);
+    EXPECT(x264Cmd.find(L"\"D:\\My Captures\\clip_20261228_120000_before_vanilla.mp4\"") != std::wstring::npos);
+    EXPECT(x264Cmd.find(L"h264_nvenc") == std::wstring::npos);
+
+    // 3. FFmpeg executable path resolution (fallback to PATH when configured path does not exist).
+    Dx7CaptureConfig missingCfg{};
+    missingCfg.ffmpegPath = L"Z:\\NonExistentFolder\\definitely_missing_ffmpeg.exe";
+    EXPECT(ResolveFfmpegExecutablePath(missingCfg) == L"ffmpeg.exe");
+
+    const std::filesystem::path tempDir = MakeUniqueTempDir(L"ffmpeg_resolve");
+    const std::filesystem::path fakeExe = tempDir / L"ffmpeg.exe";
+    {
+        std::ofstream ofs(fakeExe, std::ios::binary);
+        ofs << "stub";
+    }
+    Dx7CaptureConfig existingCfg{};
+    existingCfg.ffmpegPath = fakeExe.wstring();
+    EXPECT(ResolveFfmpegExecutablePath(existingCfg) == fakeExe.wstring());
+
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+}
+
+void TestCapturePairedFrameQueueBackpressure() {
+    using namespace bw::dx7;
+
+    // 1. Deterministic FIFO ordering and drop-both backpressure invariant.
+    PairedFrameQueue q(3u);
+    constexpr size_t kFrameBytes = 16u;
+
+    auto makeTaggedPair = [&](uint8_t tag) {
+        VideoFramePair p{};
+        p.width = 2u;
+        p.height = 2u;
+        p.vanillaRgba = q.AcquireBuffer(kFrameBytes);
+        p.bwRgba = q.AcquireBuffer(kFrameBytes);
+        std::fill(p.vanillaRgba.begin(), p.vanillaRgba.end(), tag);
+        std::fill(p.bwRgba.begin(), p.bwRgba.end(), static_cast<uint8_t>(tag + 100u));
+        return p;
+    };
+
+    EXPECT(q.Push(makeTaggedPair(1u)));
+    EXPECT(q.Push(makeTaggedPair(2u)));
+    EXPECT(q.Push(makeTaggedPair(3u)));
+    // Queue is now full (3/3): incoming pairs 4 and 5 must drop BOTH A and B together!
+    EXPECT(!q.Push(makeTaggedPair(4u)));
+    EXPECT(!q.Push(makeTaggedPair(5u)));
+
+    const PairedFrameQueueStats stFull = q.GetStats();
+    EXPECT(stFull.capacity == 3u);
+    EXPECT(stFull.currentSize == 3u);
+    EXPECT(stFull.pushedPairs == 3u);
+    EXPECT(stFull.droppedPairs == 2u);
+
+    // Close queue and verify clean drain returns all 3 queued pairs in exact FIFO order.
+    q.Close();
+    uint64_t writtenA = 0u;
+    uint64_t writtenB = 0u;
+    std::vector<uint8_t> poppedTags;
+    VideoFramePair popped{};
+    while (q.PopWait(popped)) {
+        EXPECT(popped.vanillaRgba.size() == kFrameBytes && popped.bwRgba.size() == kFrameBytes);
+        EXPECT(popped.bwRgba[0] == static_cast<uint8_t>(popped.vanillaRgba[0] + 100u));
+        poppedTags.push_back(popped.vanillaRgba[0]);
+        ++writtenA;
+        ++writtenB;
+        q.RecycleBuffer(std::move(popped.vanillaRgba));
+        q.RecycleBuffer(std::move(popped.bwRgba));
+    }
+    EXPECT(writtenA == 3u && writtenB == 3u && writtenA == writtenB);
+    EXPECT(poppedTags.size() == 3u && poppedTags[0] == 1u && poppedTags[1] == 2u && poppedTags[2] == 3u);
+    EXPECT(q.GetStats().poppedPairs == 3u);
+
+    // 2. Concurrent producer/consumer backpressure stress: writtenA == writtenB and strict lockstep tags.
+    q.Reset(4u);
+    constexpr uint32_t kTotalProduced = 48u;
+    uint64_t mtWrittenA = 0u;
+    uint64_t mtWrittenB = 0u;
+    bool mtOrderOk = true;
+    uint8_t lastTag = 0u;
+
+    std::thread consumer([&]() {
+        VideoFramePair p{};
+        while (q.PopWait(p)) {
+            const uint8_t tagA = p.vanillaRgba.empty() ? 0u : p.vanillaRgba[0];
+            const uint8_t tagB = p.bwRgba.empty() ? 0u : p.bwRgba[0];
+            if (tagB != static_cast<uint8_t>(tagA + 100u) || tagA <= lastTag) {
+                mtOrderOk = false;
+            }
+            lastTag = tagA;
+            ++mtWrittenA;
+            ++mtWrittenB;
+            q.RecycleBuffer(std::move(p.vanillaRgba));
+            q.RecycleBuffer(std::move(p.bwRgba));
+            if ((mtWrittenA % 3u) == 0u) {
+                Sleep(1u); // Force backpressure drops
+            }
+        }
+    });
+
+    for (uint32_t i = 1u; i <= kTotalProduced; ++i) {
+        (void)q.Push(makeTaggedPair(static_cast<uint8_t>(i)));
+    }
+    q.Close();
+    consumer.join();
+
+    const PairedFrameQueueStats stMt = q.GetStats();
+    EXPECT(mtOrderOk);
+    EXPECT(mtWrittenA == mtWrittenB);
+    EXPECT(mtWrittenA == stMt.pushedPairs);
+    EXPECT(stMt.pushedPairs + stMt.droppedPairs == kTotalProduced);
+    EXPECT(stMt.poppedPairs == stMt.pushedPairs);
+}
+
+void TestCaptureF10MenuNonCarryoverAndMissionF11GatingWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    const std::filesystem::path tempDir = MakeUniqueTempDir(L"cap_f10_f11_gating");
+
+    ResetBridgeState();
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"BwDx7CaptureGatingWnd";
+    RegisterClassW(&wc);
+    constexpr uint32_t kW = 128u;
+    constexpr uint32_t kH = 128u;
+    HWND hwnd = CreateWindowExW(
+        0u, wc.lpszClassName, L"CaptureGatingTest", WS_POPUP,
+        0, 0, static_cast<int>(kW), static_cast<int>(kH),
+        nullptr, nullptr, wc.hInstance, nullptr
+    );
+    EXPECT(hwnd != nullptr);
+
+    IDirectDraw7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    if (!ddImpl || !hwnd) {
+        if (dd) dd->Release();
+        if (hwnd) DestroyWindow(hwnd);
+        std::error_code ec;
+        std::filesystem::remove_all(tempDir, ec);
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    if (backend) {
+        EXPECT(backend->EnsureSwapChain(hwnd, kW, kH, false));
+    }
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    DDSURFACEDESC2 rtDesc{};
+    rtDesc.dwSize = sizeof(rtDesc);
+    rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+    rtDesc.dwWidth = kW;
+    rtDesc.dwHeight = kH;
+    rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* mainRtIface = nullptr;
+    EXPECT(dd->CreateSurface(&rtDesc, &mainRtIface, nullptr) == kDD_OK);
+    auto* mainRt = Dx7Surface::FromInterface(mainRtIface);
+
+    IDirect3DDevice7* devIface = nullptr;
+    EXPECT(d3d && mainRtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRtIface, &devIface) == kD3D_OK);
+
+    if (backend && devIface && mainRt) {
+        struct GuiVert {
+            float sx, sy, sz, rhw;
+            DWORD diffuse;
+        };
+        constexpr DWORD kGuiFvf = kD3DFVF_XYZRHW | kD3DFVF_DIFFUSE;
+        const GuiVert fullQuad[6] = {
+            {0.0f, 0.0f, 0.5f, 1.0f, 0xFF336699u},
+            {static_cast<float>(kW), 0.0f, 0.5f, 1.0f, 0xFF336699u},
+            {static_cast<float>(kW), static_cast<float>(kH), 0.5f, 1.0f, 0xFF336699u},
+            {0.0f, 0.0f, 0.5f, 1.0f, 0xFF336699u},
+            {static_cast<float>(kW), static_cast<float>(kH), 0.5f, 1.0f, 0xFF336699u},
+            {0.0f, static_cast<float>(kH), 0.5f, 1.0f, 0xFF336699u},
+        };
+
+        GraphicsConfig gc{};
+        gc.maxFps = 0;
+        gc.ssao = false;
+        gc.fxaa = false;
+        gc.dynamicLights = false;
+        backend->SetGraphicsConfigOverride(true, gc);
+
+        Dx7CaptureConfig capCfg{};
+        capCfg.enabled = true;
+        capCfg.outputDir = tempDir.wstring();
+        capCfg.videoHeight = 480;
+        capCfg.videoFps = 60;
+        backend->SetCaptureConfigOverride(true, capCfg);
+
+        auto renderNonWorldFrame = [&](SceneMode mode) {
+            SetBridgeSceneMode(static_cast<uint32_t>(mode));
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF102030u, 1.0f, 0u) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(fullQuad), 6u, 0u) == kD3D_OK);
+            EXPECT(devIface->EndScene() == kD3D_OK);
+        };
+
+        // Simulates live soa.exe RenderFrame order: BeginScene runs under SceneMode::Unknown,
+        // then HookedMissionRender pushes SceneMode::Mission, draws + fires WorldEnd, pops to Unknown,
+        // then EndScene runs under SceneMode::Unknown.
+        auto renderLiveStyleMissionFrame = [&]() {
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF204060u, 1.0f, 0u) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(fullQuad), 6u, 0u) == kD3D_OK);
+            MarkBridgeWorldEnd();
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+            EXPECT(devIface->EndScene() == kD3D_OK);
+        };
+
+        Dx7CaptureController& capCtrl = backend->GetCaptureController();
+
+        // 1. CAP-01 f1 Regression: F10 armed in Main Menu is cleared at EndScene and NEVER carries over to Mission.
+        capCtrl.RequestScreenshot();
+        EXPECT(capCtrl.HasPendingScreenshot(capCfg));
+        renderNonWorldFrame(SceneMode::Start);
+        EXPECT(!capCtrl.HasPendingScreenshot(capCfg));
+
+        renderLiveStyleMissionFrame();
+        capCtrl.WaitForPendingWrites();
+        EXPECT(capCtrl.GetStats().screenshotsWritten == 0u);
+        EXPECT(capCtrl.GetStats().dualPassCaptures == 0u);
+
+        // 2. F10 armed in Bunker without WorldEnd is also cleared at EndScene and does not carry over.
+        capCtrl.RequestScreenshot();
+        renderNonWorldFrame(SceneMode::Bunker);
+        EXPECT(!capCtrl.HasPendingScreenshot(capCfg));
+        renderLiveStyleMissionFrame();
+        capCtrl.WaitForPendingWrites();
+        EXPECT(capCtrl.GetStats().screenshotsWritten == 0u);
+
+        // 3. F10 armed right before BeginScene during an active Mission (even while SceneMode is Unknown
+        // at BeginScene, matching live soa.exe) MUST still capture cleanly!
+        capCtrl.RequestScreenshot();
+        renderLiveStyleMissionFrame();
+        capCtrl.WaitForPendingWrites();
+        EXPECT(capCtrl.GetStats().screenshotsWritten == 1u);
+
+        // 4. F11 armed in Main Menu or Bunker is strictly ignored and does not carry over to Mission.
+        std::atomic<uint32_t> sinkPairs{0u};
+        capCtrl.SetVideoFrameSinkForTest([&](const VideoFramePair&) {
+            sinkPairs.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        });
+
+        capCtrl.RequestVideoToggle();
+        renderNonWorldFrame(SceneMode::Start);
+        EXPECT(!capCtrl.IsVideoRecording(capCfg));
+        renderLiveStyleMissionFrame();
+        EXPECT(!capCtrl.IsVideoRecording(capCfg));
+
+        // Bunker with WorldEnd must also refuse F11 start.
+        capCtrl.RequestVideoToggle();
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+        EXPECT(devIface->BeginScene() == kD3D_OK);
+        EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF182838u, 1.0f, 0u) == kD3D_OK);
+        MarkBridgeWorldEnd();
+        EXPECT(devIface->EndScene() == kD3D_OK);
+        EXPECT(!capCtrl.IsVideoRecording(capCfg));
+
+        // 5. F11 pressed right before BeginScene in active Mission starts recording,
+        // engages VideoFps QPC pacer in PresentSurface, and auto-stops + drains on leaving Mission!
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+        EXPECT(backend->GetLastPresentMaxFps() == 0);
+
+        capCtrl.RequestVideoToggle();
+        renderLiveStyleMissionFrame();
+        EXPECT(capCtrl.IsVideoRecording(capCfg));
+
+        // While recording is active, PresentSurface paces at cfg.videoFps (60) over MaxFps=0.
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+        EXPECT(backend->GetLastPresentMaxFps() == 60);
+
+        // Leaving Mission into Main Menu auto-stops recording, drains the 1 in-flight frame,
+        // and restores MaxFps=0 on PresentSurface.
+        renderNonWorldFrame(SceneMode::Start);
+        EXPECT(!capCtrl.IsVideoRecording(capCfg));
+        EXPECT(sinkPairs.load(std::memory_order_acquire) == 1u);
+
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+        EXPECT(backend->GetLastPresentMaxFps() == 0);
+
+        capCtrl.SetVideoFrameSinkForTest(nullptr);
+        backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (mainRtIface) mainRtIface->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    DestroyWindow(hwnd);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    ResetBridgeState();
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
+void TestCaptureDownsampleAndAsyncStagingRingWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    ResetBridgeState();
+
+    IDirectDraw7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    EXPECT(ddImpl != nullptr);
+    if (!ddImpl) {
+        if (dd) dd->Release();
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized() && backend->AreCaptureDownsampleShadersReady());
+
+    // Part A: Direct BGRA -> RGBA channel-order swizzle & 2x GPU downsample verification.
+    if (backend) {
+        D3D11_TEXTURE2D_DESC bgraDesc{};
+        bgraDesc.Width = 16u;
+        bgraDesc.Height = 16u;
+        bgraDesc.MipLevels = 1u;
+        bgraDesc.ArraySize = 1u;
+        bgraDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        bgraDesc.SampleDesc.Count = 1u;
+        bgraDesc.Usage = D3D11_USAGE_DEFAULT;
+        bgraDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        // BGRA byte layout: B=16, G=128, R=240, A=64 -> GPU downsample into R8G8B8A8_UNORM must yield RGBA=(240, 128, 16, 255).
+        std::vector<uint8_t> initA(16u * 16u * 4u);
+        std::vector<uint8_t> initB(16u * 16u * 4u);
+        for (size_t i = 0u; i < 16u * 16u; ++i) {
+            initA[i * 4u + 0u] = 16u;  initA[i * 4u + 1u] = 128u; initA[i * 4u + 2u] = 240u; initA[i * 4u + 3u] = 64u;
+            initB[i * 4u + 0u] = 220u; initB[i * 4u + 1u] = 90u;  initB[i * 4u + 2u] = 30u;  initB[i * 4u + 3u] = 32u;
+        }
+        D3D11_SUBRESOURCE_DATA sdA{initA.data(), 16u * 4u, 0u};
+        D3D11_SUBRESOURCE_DATA sdB{initB.data(), 16u * 4u, 0u};
+        ID3D11Texture2D* texA = nullptr;
+        ID3D11Texture2D* texB = nullptr;
+        EXPECT(SUCCEEDED(backend->GetDevice()->CreateTexture2D(&bgraDesc, &sdA, &texA)));
+        EXPECT(SUCCEEDED(backend->GetDevice()->CreateTexture2D(&bgraDesc, &sdB, &texB)));
+        if (texA && texB) {
+            std::vector<uint8_t> rbA, rbB;
+            bool hasRb = true;
+            EXPECT(backend->SubmitCaptureVideoRingPair(texA, texB, 8u, 8u, rbA, rbB, hasRb));
+            EXPECT(!hasRb); // Frame 0 primes slot 0
+
+            uint32_t dw = 0u, dh = 0u;
+            EXPECT(backend->DrainNextCaptureVideoRingPair(rbA, rbB, dw, dh));
+            EXPECT(dw == 8u && dh == 8u && rbA.size() == 8u * 8u * 4u && rbB.size() == 8u * 8u * 4u);
+            if (rbA.size() == 8u * 8u * 4u && rbB.size() == 8u * 8u * 4u) {
+                EXPECT(PixelNear(rbA.data(), 240u, 128u, 16u, 255u, 2u));
+                EXPECT(PixelNear(rbB.data(), 30u, 90u, 220u, 255u, 2u));
+            }
+            EXPECT(!backend->DrainNextCaptureVideoRingPair(rbA, rbB, dw, dh));
+            backend->ReleaseCaptureAsyncRing();
+        }
+        if (texA) texA->Release();
+        if (texB) texB->Release();
+    }
+
+    // Part B: 4 consecutive Dual-Pass Mission frames at 640x512 -> GPU downsample to 600x480
+    // via 3-slot async staging ring + post-WorldEnd magenta HUD + Loot Overlay exclusion.
+    constexpr uint32_t kSrcW = 640u;
+    constexpr uint32_t kSrcH = 512u;
+    constexpr uint32_t kCapW = 600u;
+    constexpr uint32_t kCapH = 480u;
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    DDSURFACEDESC2 rtDesc{};
+    rtDesc.dwSize = sizeof(rtDesc);
+    rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+    rtDesc.dwWidth = kSrcW;
+    rtDesc.dwHeight = kSrcH;
+    rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* mainRtIface = nullptr;
+    EXPECT(dd->CreateSurface(&rtDesc, &mainRtIface, nullptr) == kDD_OK);
+    auto* mainRt = Dx7Surface::FromInterface(mainRtIface);
+
+    DDSURFACEDESC2 zDesc{};
+    zDesc.dwSize = sizeof(zDesc);
+    zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+    zDesc.dwWidth = kSrcW;
+    zDesc.dwHeight = kSrcH;
+    zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+    IDirectDrawSurface7* mainZIface = nullptr;
+    EXPECT(dd->CreateSurface(&zDesc, &mainZIface, nullptr) == kDD_OK);
+    EXPECT(mainRtIface && mainZIface && mainRtIface->AddAttachedSurface(mainZIface) == kDD_OK);
+
+    IDirect3DDevice7* devIface = nullptr;
+    EXPECT(d3d && mainRtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRtIface, &devIface) == kD3D_OK);
+
+    if (backend && devIface && mainRt) {
+        struct WorldVert {
+            float x, y, z;
+            float nx, ny, nz;
+            DWORD diffuse;
+        };
+        struct GuiVert {
+            float sx, sy, sz, rhw;
+            DWORD diffuse;
+        };
+        constexpr DWORD kWorldFvf = kD3DFVF_XYZ | kD3DFVF_NORMAL | kD3DFVF_DIFFUSE;
+        constexpr DWORD kGuiFvf = kD3DFVF_XYZRHW | kD3DFVF_DIFFUSE;
+
+        constexpr float kBaseZ = 100.0f;
+        D3DMATRIX idMat = MakeIdentityD3DMatrix();
+        D3DMATRIX view = MakeIdentityD3DMatrix();
+        view.m[0][0] = 1.0f; view.m[0][1] = 0.0f; view.m[0][2] = 0.0f; view.m[0][3] = 0.0f;
+        view.m[1][0] = 0.0f; view.m[1][1] = 0.0f; view.m[1][2] = 1.0f; view.m[1][3] = 0.0f;
+        view.m[2][0] = 0.0f; view.m[2][1] = 1.0f; view.m[2][2] = 0.0f; view.m[2][3] = 0.0f;
+        view.m[3][0] = 0.0f; view.m[3][1] = -kBaseZ; view.m[3][2] = 5.0f; view.m[3][3] = 1.0f;
+
+        D3DMATRIX proj{};
+        const float zNear = 1.0f;
+        const float zFar = 100.0f;
+        proj.m[0][0] = 1.0f;
+        proj.m[1][1] = 1.0f;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+        const D3DVIEWPORT7 mainVp{0u, 0u, kSrcW, kSrcH, 0.0f, 1.0f};
+
+        // Dark 3D wall in bottom-right illuminated by warm DynamicLight in Pass B only.
+        const WorldVert darkWall[6] = {
+            { 0.0f, 2.0f, kBaseZ - 6.0f, 0.0f, -1.0f, 0.0f, 0xFF242424u},
+            { 0.0f, 2.0f, kBaseZ - 1.5f, 0.0f, -1.0f, 0.0f, 0xFF242424u},
+            { 6.0f, 2.0f, kBaseZ - 1.5f, 0.0f, -1.0f, 0.0f, 0xFF242424u},
+            { 0.0f, 2.0f, kBaseZ - 6.0f, 0.0f, -1.0f, 0.0f, 0xFF242424u},
+            { 6.0f, 2.0f, kBaseZ - 1.5f, 0.0f, -1.0f, 0.0f, 0xFF242424u},
+            { 6.0f, 2.0f, kBaseZ - 6.0f, 0.0f, -1.0f, 0.0f, 0xFF242424u},
+        };
+
+        // Bright magenta post-WorldEnd 2D HUD quad [20..140, 20..140] (must never leak into video streams).
+        const GuiVert magentaHud[6] = {
+            { 20.0f,  20.0f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {140.0f,  20.0f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {140.0f, 140.0f, 0.1f, 1.0f, 0xFFFF00FFu},
+            { 20.0f,  20.0f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {140.0f, 140.0f, 0.1f, 1.0f, 0xFFFF00FFu},
+            { 20.0f, 140.0f, 0.1f, 1.0f, 0xFFFF00FFu},
+        };
+
+        const BwDx7LootMarker kMarkers[1] = {
+            {{0.4166667f, 0.0f, kBaseZ + 1.25f}, kLootMarkerKindCrate},
+        };
+
+        ShadowsConfig sc{};
+        sc.enabled = false;
+        backend->SetShadowsConfigOverride(true, sc);
+
+        GraphicsConfig gc{};
+        gc.ssao = false;
+        gc.fxaa = true;
+        gc.dynamicLights = true;
+        gc.dynamicLightIntensity = 1.4f;
+        gc.adaptiveFog = false;
+        backend->SetGraphicsConfigOverride(true, gc);
+
+        Dx7CaptureConfig capCfg{};
+        capCfg.enabled = true;
+        capCfg.videoHeight = 480; // 640x512 -> 600x480
+        capCfg.videoFps = 60;
+        backend->SetCaptureConfigOverride(true, capCfg);
+
+        struct CapturedSummary {
+            uint32_t width = 0u;
+            uint32_t height = 0u;
+            uint8_t bgBlueA = 0u;
+            uint8_t bgBlueB = 0u;
+            uint8_t alphaA = 0u;
+            uint8_t alphaB = 0u;
+            uint8_t wallRedA = 0u;
+            uint8_t wallRedB = 0u;
+            uint8_t wallBlueB = 0u;
+            uint32_t magentaA = 0u;
+            uint32_t magentaB = 0u;
+            bool differs = false;
+        };
+
+        std::mutex sinkMutex;
+        std::vector<CapturedSummary> captured;
+        Dx7CaptureController& capCtrl = backend->GetCaptureController();
+        capCtrl.SetVideoFrameSinkForTest([&](const VideoFramePair& pair) {
+            CapturedSummary s{};
+            s.width = pair.width;
+            s.height = pair.height;
+            const size_t expected = static_cast<size_t>(pair.width) * pair.height * 4u;
+            if (pair.vanillaRgba.size() == expected && pair.bwRgba.size() == expected && pair.width > 10u && pair.height > 10u) {
+                // Background pixel in top-right (away from HUD & wall) encodes frame index in blue channel.
+                const size_t bgOff = (static_cast<size_t>(20u) * pair.width + (pair.width - 20u)) * 4u;
+                s.bgBlueA = pair.vanillaRgba[bgOff + 2u];
+                s.bgBlueB = pair.bwRgba[bgOff + 2u];
+                s.alphaA = pair.vanillaRgba[bgOff + 3u];
+                s.alphaB = pair.bwRgba[bgOff + 3u];
+
+                // Wall sample in bottom-right quadrant (~72% x, ~78% y).
+                const uint32_t wx = (pair.width * 72u) / 100u;
+                const uint32_t wy = (pair.height * 78u) / 100u;
+                const size_t wallOff = (static_cast<size_t>(wy) * pair.width + wx) * 4u;
+                s.wallRedA = pair.vanillaRgba[wallOff + 0u];
+                s.wallRedB = pair.bwRgba[wallOff + 0u];
+                s.wallBlueB = pair.bwRgba[wallOff + 2u];
+
+                for (size_t i = 0u; i < expected; i += 4u) {
+                    if (pair.vanillaRgba[i + 0u] > 235u && pair.vanillaRgba[i + 1u] < 20u && pair.vanillaRgba[i + 2u] > 235u) {
+                        ++s.magentaA;
+                    }
+                    if (pair.bwRgba[i + 0u] > 235u && pair.bwRgba[i + 1u] < 20u && pair.bwRgba[i + 2u] > 235u) {
+                        ++s.magentaB;
+                    }
+                }
+                s.differs = (std::memcmp(pair.vanillaRgba.data(), pair.bwRgba.data(), expected) != 0);
+            }
+            std::lock_guard<std::mutex> lock(sinkMutex);
+            captured.push_back(s);
+            return true;
+        });
+
+        // Arm F11 toggle before Frame 0 so Frame 0 immediately starts Mission recording.
+        capCtrl.RequestVideoToggle();
+
+        const uint8_t frameBlueMarkers[4] = {40u, 90u, 140u, 190u};
+        for (uint32_t f = 0u; f < 4u; ++f) {
+            const DWORD clearColor = 0xFF203000u | static_cast<DWORD>(frameBlueMarkers[f]);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+            devIface->SetViewport(const_cast<D3DVIEWPORT7*>(&mainVp));
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+            devIface->SetTexture(0u, nullptr);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, clearColor, 1.0f, 0u) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kWorldFvf, const_cast<WorldVert*>(darkWall), 6u, 0u) == kD3D_OK);
+
+            BwDx7DynamicLight warmLight{};
+            warmLight.type = kDynamicLightTypePoint;
+            warmLight.sourceId = 9100u;
+            warmLight.pos[0] = 3.0f;
+            warmLight.pos[1] = 0.5f;
+            warmLight.pos[2] = kBaseZ - 3.75f;
+            warmLight.radius = 8.0f;
+            warmLight.color[0] = 1.0f;
+            warmLight.color[1] = 0.50f;
+            warmLight.color[2] = 0.10f;
+            warmLight.intensity = 1.6f;
+            SubmitBridgeLight(&warmLight);
+            SubmitBridgeLootMarkers(kMarkers, 1u);
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+
+            // Post-WorldEnd bright magenta 2D HUD quad (must appear ONLY on live mainRt, never in video).
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_FALSE);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(magentaHud), 6u, 0u) == kD3D_OK);
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            // Verify 2-frame pipeline prime: 0 pairs queued after frames 0 & 1,
+            // 1 pair queued after frame 2, 2 pairs queued after frame 3.
+            const uint64_t expectedQueued = (f < 2u) ? 0u : static_cast<uint64_t>(f - 1u);
+            EXPECT(capCtrl.GetStats().videoPairsQueued == expectedQueued);
+        }
+
+        // Verify live mainRt DID receive the magenta HUD.
+        {
+            std::vector<uint8_t> liveImg;
+            uint32_t lw = 0u, lh = 0u;
+            EXPECT(backend->ReadbackTexture2D(mainRt->GetGpuTexture(), 0u, liveImg, lw, lh));
+            EXPECT(lw == kSrcW && lh == kSrcH);
+            const size_t hudOff = (static_cast<size_t>(60u) * kSrcW + 60u) * 4u;
+            EXPECT(liveImg[hudOff + 0u] > 240u && liveImg[hudOff + 1u] < 15u && liveImg[hudOff + 2u] > 240u);
+        }
+
+        // Stop recording: drains remaining 2 in-flight staging slots in FIFO order and joins writer thread.
+        capCtrl.StopVideoRecording(backend);
+        EXPECT(!capCtrl.IsVideoRecording(capCfg));
+        EXPECT(capCtrl.GetStats().videoPairsQueued == 4u);
+        EXPECT(capCtrl.GetStats().videoPairsWritten == 4u);
+        EXPECT(capCtrl.GetStats().videoPairsDropped == 0u);
+
+        {
+            std::lock_guard<std::mutex> lock(sinkMutex);
+            EXPECT(captured.size() == 4u);
+            for (size_t i = 0u; i < captured.size(); ++i) {
+                const CapturedSummary& s = captured[i];
+                EXPECT(s.width == kCapW && s.height == kCapH);
+                EXPECT(s.alphaA == 255u && s.alphaB == 255u);
+                EXPECT(s.magentaA == 0u && s.magentaB == 0u);
+                EXPECT(s.differs);
+                // Pass A wall stays dark neutral; Pass B wall is warmly lit by DynamicLight.
+                EXPECT(s.wallRedA < 55u);
+                EXPECT(s.wallRedB > 75u && s.wallRedB > s.wallBlueB + 25u);
+                // Exact FIFO chronological order (Frames 0, 1, 2, 3) preserved through prime + drain.
+                EXPECT(std::abs(static_cast<int>(s.bgBlueA) - static_cast<int>(frameBlueMarkers[i])) <= 2);
+                EXPECT(std::abs(static_cast<int>(s.bgBlueB) - static_cast<int>(frameBlueMarkers[i])) <= 2);
+            }
+        }
+
+        capCtrl.SetVideoFrameSinkForTest(nullptr);
+        backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (mainZIface) mainZIface->Release();
+    if (mainRtIface) mainRtIface->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    ResetBridgeState();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -12976,6 +13704,10 @@ int main() {
     TestCaptureConfigIniParsingAndClamping();
     TestCaptureWicPngRoundTrip();
     TestCaptureDualPassWorldEndAndStatusDotWarp();
+    TestCaptureVideoDimensionsAndFfmpegCommandLine();
+    TestCapturePairedFrameQueueBackpressure();
+    TestCaptureF10MenuNonCarryoverAndMissionF11GatingWarp();
+    TestCaptureDownsampleAndAsyncStagingRingWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

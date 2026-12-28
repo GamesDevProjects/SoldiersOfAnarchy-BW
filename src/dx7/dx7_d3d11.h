@@ -185,12 +185,19 @@ public:
                lootOverlayInputLayout_ != nullptr && lootOverlayBs_ != nullptr &&
                vertexRing_.IsValid();
     }
+    bool AreCaptureDownsampleShadersReady() const noexcept {
+        return captureDownVs_ != nullptr && captureDownPs_ != nullptr &&
+               captureDownCb_ != nullptr && linearSampler_ != nullptr &&
+               presentRs_ != nullptr && presentDss_ != nullptr && presentBs_ != nullptr;
+    }
     uint32_t GetSsaoTargetWidth() const noexcept { return ssaoWidth_; }
     uint32_t GetSsaoTargetHeight() const noexcept { return ssaoHeight_; }
     uint32_t GetFxaaScratchWidth() const noexcept { return fxaaWidth_; }
     uint32_t GetFxaaScratchHeight() const noexcept { return fxaaHeight_; }
     uint32_t GetCaptureScratchWidth() const noexcept { return captureScratchWidth_; }
     uint32_t GetCaptureScratchHeight() const noexcept { return captureScratchHeight_; }
+    uint32_t GetCaptureRingWidth() const noexcept { return captureRingWidth_; }
+    uint32_t GetCaptureRingHeight() const noexcept { return captureRingHeight_; }
     ID3D11Texture2D* GetCaptureScratchColorTexture() const noexcept { return captureScratchColorTex_; }
     ID3D11RenderTargetView* GetCaptureScratchRtv() const noexcept { return captureScratchRtv_; }
     ID3D11DepthStencilView* GetCaptureScratchDsv() const noexcept { return captureScratchDsv_; }
@@ -303,6 +310,10 @@ public:
         std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return lastPresentSyncInterval_;
     }
+    int GetLastPresentMaxFps() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return lastPresentMaxFps_;
+    }
     ULONG GetLastShutdownDeviceRefCount() const noexcept { return lastShutdownDeviceRefCount_; }
     D3D11SurfaceSyncStats GetStats() const noexcept {
         std::lock_guard<std::recursive_mutex> lock(contextMutex_);
@@ -337,6 +348,37 @@ public:
     );
 
     void ReleaseCaptureScratchTargets() noexcept;
+
+    // 3-slot async D3D11 staging ring buffer for zero-stall dual-pass video capture.
+    static constexpr uint32_t kCaptureAsyncRingSize = 3u;
+
+    // Lazily allocates (or reallocates on dimension change) the GPU downsample RTs and
+    // 3-slot paired D3D11_USAGE_STAGING textures (R8G8B8A8_UNORM, captureW x captureH).
+    bool EnsureCaptureAsyncRing(uint32_t captureW, uint32_t captureH);
+    void ReleaseCaptureAsyncRing() noexcept;
+
+    // GPU-downsamples vanillaTex -> downA and bwTex -> downB, copies into the active staging
+    // ring slot, and once the 2-frame prime completes, reads back the oldest ready slot
+    // (written 2 frames earlier) into compact RGBA8 buffers outVanillaRgba / outBwRgba.
+    // Preserves caller vector capacities so recycled buffer pools incur zero heap churn.
+    bool SubmitCaptureVideoRingPair(
+        ID3D11Texture2D* vanillaTex,
+        ID3D11Texture2D* bwTex,
+        uint32_t captureW,
+        uint32_t captureH,
+        std::vector<uint8_t>& outVanillaRgba,
+        std::vector<uint8_t>& outBwRgba,
+        bool& outHasReadback
+    );
+
+    // Drains the oldest remaining in-flight slot from the 3-slot async staging ring in exact
+    // FIFO order. Returns false once the ring is empty (or if device lost).
+    bool DrainNextCaptureVideoRingPair(
+        std::vector<uint8_t>& outVanillaRgba,
+        std::vector<uint8_t>& outBwRgba,
+        uint32_t& outWidth,
+        uint32_t& outHeight
+    );
 
     // Creates or resizes the DXGI swapchain for the given HWND and target dimensions.
     bool EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, bool exclusiveFullscreen);
@@ -470,6 +512,17 @@ private:
     void ReleasePostProcessPipeline();
     void ReleaseCsmResources() noexcept;
     void DrawCaptureStatusDotIfNeeded() noexcept;
+    bool DownsampleTextureToRtvLocked(
+        ID3D11Texture2D* srcTex,
+        ID3D11RenderTargetView* dstRtv,
+        uint32_t dstW,
+        uint32_t dstH
+    );
+    bool MapCaptureRingSlotLocked(
+        uint32_t slotIndex,
+        std::vector<uint8_t>& outVanillaRgba,
+        std::vector<uint8_t>& outBwRgba
+    );
     bool EnsureSsaoTargets(uint32_t vpWidth, uint32_t vpHeight);
     bool EnsureFxaaScratch(uint32_t width, uint32_t height);
     bool CreateBackBufferRtv();
@@ -572,8 +625,24 @@ private:
     uint32_t captureScratchHeight_ = 0u;
     ID3D11Texture2D* captureScratchColorTex_ = nullptr;
     ID3D11RenderTargetView* captureScratchRtv_ = nullptr;
+    ID3D11ShaderResourceView* captureScratchSrv_ = nullptr;
     ID3D11Texture2D* captureScratchDepthTex_ = nullptr;
     ID3D11DepthStencilView* captureScratchDsv_ = nullptr;
+
+    // Dual-pass video capture GPU downsample pass & 3-slot async staging ring (internal).
+    ID3D11VertexShader* captureDownVs_ = nullptr;
+    ID3D11PixelShader* captureDownPs_ = nullptr;
+    ID3D11Buffer* captureDownCb_ = nullptr;
+    uint32_t captureRingWidth_ = 0u;
+    uint32_t captureRingHeight_ = 0u;
+    ID3D11Texture2D* captureDownTexA_ = nullptr;
+    ID3D11RenderTargetView* captureDownRtvA_ = nullptr;
+    ID3D11Texture2D* captureDownTexB_ = nullptr;
+    ID3D11RenderTargetView* captureDownRtvB_ = nullptr;
+    ID3D11Texture2D* captureRingStagingA_[kCaptureAsyncRingSize]{};
+    ID3D11Texture2D* captureRingStagingB_[kCaptureAsyncRingSize]{};
+    bool captureRingHasData_[kCaptureAsyncRingSize]{};
+    uint32_t captureRingWriteSlot_ = 0u;
 
     bool overrideShadowsConfig_ = false;
     ShadowsConfig shadowsConfigOverride_{};
@@ -599,6 +668,7 @@ private:
     std::atomic<DWORD> renderThreadId_{0u};
     bool multithreadProtected_ = false;
     uint32_t lastPresentSyncInterval_ = 0;
+    int lastPresentMaxFps_ = 0;
     ULONG lastShutdownDeviceRefCount_ = 0;
     D3D11SurfaceSyncStats stats_{};
 };

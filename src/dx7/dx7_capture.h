@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -17,12 +18,119 @@ namespace bw::dx7 {
 
 class D3D11Backend;
 
+enum class VideoEncoderMode : uint8_t {
+    Nvenc = 0u,
+    Libx264 = 1u,
+};
+
 struct CaptureStats {
     uint64_t screenshotsQueued = 0;
     uint64_t screenshotsWritten = 0;
     uint64_t screenshotsFailed = 0;
     uint64_t screenshotsDropped = 0;
     uint64_t dualPassCaptures = 0;
+    uint64_t videoSessionsStarted = 0;
+    uint64_t videoPairsQueued = 0;
+    uint64_t videoPairsWritten = 0;
+    uint64_t videoPairsDropped = 0;
+    uint64_t videoEncoderFallbacks = 0;
+};
+
+struct VideoFramePair {
+    std::vector<uint8_t> vanillaRgba;
+    std::vector<uint8_t> bwRgba;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+};
+
+struct PairedFrameQueueStats {
+    size_t capacity = 0u;
+    size_t currentSize = 0u;
+    uint64_t pushedPairs = 0u;
+    uint64_t poppedPairs = 0u;
+    uint64_t droppedPairs = 0u;
+};
+
+// Computes aspect-preserving even video capture dimensions (>= 2) required by H.264 yuv420p.
+// When srcH <= targetMaxHeight, keeps srcW x srcH rounded down to even (>= 2) without upscaling.
+// Otherwise scales proportionally to targetMaxHeight and rounds both dimensions to even (>= 2).
+void ComputeCaptureVideoDimensions(
+    uint32_t srcW,
+    uint32_t srcH,
+    uint32_t targetMaxHeight,
+    uint32_t& outW,
+    uint32_t& outH
+) noexcept;
+
+// Resolves ffmpeg.exe path: returns cfg.ffmpegPath if it exists as a regular file,
+// otherwise falls back to "ffmpeg.exe" on PATH.
+std::wstring ResolveFfmpegExecutablePath(const Dx7CaptureConfig& cfg);
+
+// Builds the exact ffmpeg.exe command line for rawvideo RGBA stdin piping into H.264 MP4
+// (video-only, no audio), supporting h264_nvenc primary and libx264 fallback encoders.
+std::wstring BuildFfmpegCommandLine(
+    const std::wstring& ffmpegExe,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    VideoEncoderMode encoderMode,
+    const std::wstring& outputPath
+);
+
+// Bounded thread-safe locked-pair frame queue with recycled RGBA buffer pool.
+// Under backpressure (queue full), BOTH frames of the incoming pair are dropped together
+// and returned to the pool, guaranteeing identical frame counts and zero drift between A and B.
+class PairedFrameQueue final {
+public:
+    static constexpr size_t kDefaultCapacity = 12u;
+
+    explicit PairedFrameQueue(size_t capacity = kDefaultCapacity);
+    ~PairedFrameQueue() = default;
+
+    PairedFrameQueue(const PairedFrameQueue&) = delete;
+    PairedFrameQueue& operator=(const PairedFrameQueue&) = delete;
+
+    // Resets queue state, counters, and recycled buffer pool for a new recording session.
+    void Reset(size_t newCapacity = 0u);
+
+    // Acquires a recycled RGBA buffer (sized to byteCount) to avoid per-frame heap churn.
+    std::vector<uint8_t> AcquireBuffer(size_t byteCount);
+
+    // Returns a consumed RGBA buffer to the bounded free pool.
+    void RecycleBuffer(std::vector<uint8_t>&& buf) noexcept;
+
+    // Non-blocking locked-pair push. Drops BOTH frames together if full or closed.
+    bool Push(VideoFramePair&& pair);
+
+    // Waits up to timeoutMs for queue space (used while draining final in-flight GPU slots on stop),
+    // dropping BOTH frames together if still full or closed.
+    bool PushWait(VideoFramePair&& pair, uint32_t timeoutMs);
+
+    // Blocks until a pair is available or the queue is closed and empty.
+    // Continues draining remaining pairs after Close() until empty.
+    bool PopWait(VideoFramePair& outPair);
+
+    // Signals no more pairs will be pushed and wakes all waiting consumers/producers.
+    void Close() noexcept;
+
+    // Drops and recycles any remaining queued pairs (e.g. on fatal encoder abort).
+    void ClearRemaining() noexcept;
+
+    PairedFrameQueueStats GetStats() const noexcept;
+
+private:
+    void RecyclePairLocked(VideoFramePair& pair) noexcept;
+
+    mutable std::mutex mutex_;
+    std::condition_variable notEmptyCv_;
+    std::condition_variable notFullCv_;
+    size_t capacity_ = kDefaultCapacity;
+    bool closed_ = false;
+    std::deque<VideoFramePair> queue_;
+    std::vector<std::vector<uint8_t>> freeBuffers_;
+    uint64_t pushedPairs_ = 0u;
+    uint64_t poppedPairs_ = 0u;
+    uint64_t droppedPairs_ = 0u;
 };
 
 // Encodes tightly-packed RGBA8 pixels into a lossless PNG via Windows WIC.
@@ -44,9 +152,11 @@ bool ReadPngToRgba8Wic(
 );
 
 // Manages [Capture] hotkeys (F9 live Vanilla preview, F10 dual-pass PNG screenshot,
-// F11 video recording toggle hook) and asynchronous background WIC PNG writing.
+// F11 synchronized dual-pass FFmpeg video recording) and background encoder workers.
 class Dx7CaptureController final {
 public:
+    using VideoFrameSinkFn = std::function<bool(const VideoFramePair& pair)>;
+
     Dx7CaptureController() = default;
     ~Dx7CaptureController();
 
@@ -59,24 +169,41 @@ public:
 
     bool IsLiveVanillaPreview(const Dx7CaptureConfig& cfg) const noexcept;
     bool IsVideoRecording(const Dx7CaptureConfig& cfg) const noexcept;
+    bool HasPendingScreenshot(const Dx7CaptureConfig& cfg) const noexcept;
     bool HasPendingDualPassCapture(const Dx7CaptureConfig& cfg) const noexcept;
 
-    // Programmatic state/trigger helpers (for hotkeys, future video encoder, and unit tests).
+    // Programmatic state/trigger helpers (for hotkeys, scene gating, and unit tests).
     void SetLiveVanillaPreview(bool enabled) noexcept;
     void RequestScreenshot() noexcept;
+    void ClearPendingScreenshot() noexcept;
+    void RequestVideoToggle() noexcept;
+    bool ConsumePendingVideoToggle() noexcept;
+    void ClearPendingVideoToggle() noexcept;
     void SetVideoRecordingForTest(bool active) noexcept;
+    void SetVideoFrameSinkForTest(VideoFrameSinkFn sink);
+
+    // Starts/stops synchronized dual video recording (Mission-only, gated by caller).
+    bool StartVideoRecording(
+        D3D11Backend* backend,
+        const Dx7CaptureConfig& cfg,
+        uint32_t srcW,
+        uint32_t srcH
+    ) noexcept;
+    void StopVideoRecording(D3D11Backend* backend) noexcept;
 
     // Consumes pending screenshot / active video frame demand at WorldEnd.
     // Returns true when dual-pass replay should execute this frame.
     bool ConsumeDualPassCaptureDemand(
         const Dx7CaptureConfig& cfg,
         bool& outWantScreenshot,
-        bool& outWantVideoFrame
+        bool& outWantVideoFrame,
+        bool allowVideo = true
     ) noexcept;
 
-    // Reads back Pass A (Vanilla scratch) and Pass B (BW backbuffer) textures at WorldEnd
-    // (strictly after FXAA, before Loot Overlay and 2D HUD/cursor) and dispatches lossless
-    // WIC PNG encoding onto the background worker thread.
+    // Captures Pass A (Vanilla scratch) and Pass B (BW backbuffer) textures at WorldEnd
+    // (strictly after FXAA, before Loot Overlay and 2D HUD/cursor): dispatches WIC PNG
+    // encoding when wantScreenshot is true, and submits GPU-downsampled pairs through the
+    // 3-slot async staging ring to the dual FFmpeg writer when wantVideoFrame is true.
     bool CaptureDualPassWorldEnd(
         D3D11Backend* backend,
         const Dx7CaptureConfig& cfg,
@@ -84,14 +211,15 @@ public:
         ID3D11Texture2D* bwTex,
         bool wantScreenshot,
         bool wantVideoFrame
-    );
+    ) noexcept;
 
     void GetLastSavedScreenshotPaths(std::wstring& outVanillaPath, std::wstring& outBwPath) const;
+    void GetLastSavedVideoPaths(std::wstring& outVanillaPath, std::wstring& outBwPath) const;
 
     // Blocks until all queued background PNG writes finish.
     void WaitForPendingWrites();
 
-    // Drains queued PNG writes and joins the background worker thread cleanly.
+    // Stops any active video recording, drains queued PNG writes, and joins all workers cleanly.
     void Shutdown();
 
     CaptureStats GetStats() const noexcept;
@@ -107,8 +235,20 @@ private:
         uint32_t height = 0u;
     };
 
+    struct VideoSessionParams {
+        std::wstring ffmpegExe;
+        std::wstring outputDir;
+        std::wstring vanillaPath;
+        std::wstring bwPath;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t fps = 60u;
+        VideoFrameSinkFn testSink;
+    };
+
     void EnsureWorkerStartedLocked();
     void WorkerThreadMain();
+    void VideoWriterThreadMain(VideoSessionParams params);
     void OnVideoToggleHotkeyPressed() noexcept;
 
     static constexpr size_t kMaxQueuedScreenshotPairs = 3u;
@@ -119,6 +259,7 @@ private:
 
     std::atomic<bool> liveVanillaPreview_{false};
     std::atomic<bool> pendingScreenshot_{false};
+    std::atomic<bool> pendingVideoToggle_{false};
     std::atomic<bool> videoRecording_{false};
     std::atomic<uint32_t> shotSequence_{0u};
 
@@ -130,6 +271,16 @@ private:
     bool workerRunning_ = false;
     bool stopWorker_ = false;
     bool workerBusy_ = false;
+
+    mutable std::mutex videoMutex_;
+    std::thread videoWriterThread_;
+    bool videoSessionActive_ = false;
+    uint32_t videoCaptureW_ = 0u;
+    uint32_t videoCaptureH_ = 0u;
+    std::wstring lastVideoVanillaPath_;
+    std::wstring lastVideoBwPath_;
+    VideoFrameSinkFn videoTestSink_;
+    PairedFrameQueue videoQueue_{PairedFrameQueue::kDefaultCapacity};
 
     std::wstring lastVanillaPath_;
     std::wstring lastBwPath_;

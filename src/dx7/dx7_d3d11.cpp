@@ -458,11 +458,14 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
 }
 
 void D3D11Backend::Shutdown() {
-    // Drain and join capture worker outside contextMutex_.
+    // Drain remaining async staging slots & finalize video recording while device/context
+    // are still alive, then drain and join screenshot worker outside contextMutex_.
+    captureController_.StopVideoRecording(this);
     captureController_.Shutdown();
 
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     SetBridgeCsmReady(false);
+    ReleaseCaptureAsyncRing();
     ReleaseCaptureScratchTargets();
     ReleaseSwapChain();
     ReleasePostProcessPipeline();
@@ -611,6 +614,7 @@ void D3D11Backend::ReleaseCaptureScratchTargets() noexcept {
     }
     SafeRelease(captureScratchDsv_);
     SafeRelease(captureScratchDepthTex_);
+    SafeRelease(captureScratchSrv_);
     SafeRelease(captureScratchRtv_);
     SafeRelease(captureScratchColorTex_);
     captureScratchWidth_ = 0u;
@@ -624,6 +628,7 @@ bool D3D11Backend::EnsureCaptureScratchTargets(uint32_t width, uint32_t height) 
     }
     if (captureScratchColorTex_ != nullptr &&
         captureScratchRtv_ != nullptr &&
+        captureScratchSrv_ != nullptr &&
         captureScratchDepthTex_ != nullptr &&
         captureScratchDsv_ != nullptr &&
         captureScratchWidth_ == width &&
@@ -659,6 +664,14 @@ bool D3D11Backend::EnsureCaptureScratchTargets(uint32_t width, uint32_t height) 
     if (FAILED(hr) || !captureScratchRtv_) {
         CheckDeviceRemoved(hr);
         BW_LOG_ERROR("EnsureCaptureScratchTargets CreateRenderTargetView failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        ReleaseCaptureScratchTargets();
+        return false;
+    }
+
+    hr = device_->CreateShaderResourceView(captureScratchColorTex_, nullptr, &captureScratchSrv_);
+    if (FAILED(hr) || !captureScratchSrv_) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR("EnsureCaptureScratchTargets CreateShaderResourceView failed (hr=0x%08X)", static_cast<unsigned>(hr));
         ReleaseCaptureScratchTargets();
         return false;
     }
@@ -738,6 +751,322 @@ bool D3D11Backend::PrepareCaptureScratchFromBackbuffer(
     }
 
     return true;
+}
+
+void D3D11Backend::ReleaseCaptureAsyncRing() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (context_) {
+        UnbindPipelineViews();
+    }
+    for (uint32_t i = 0u; i < kCaptureAsyncRingSize; ++i) {
+        SafeRelease(captureRingStagingA_[i]);
+        SafeRelease(captureRingStagingB_[i]);
+        captureRingHasData_[i] = false;
+    }
+    SafeRelease(captureDownRtvA_);
+    SafeRelease(captureDownTexA_);
+    SafeRelease(captureDownRtvB_);
+    SafeRelease(captureDownTexB_);
+    captureRingWidth_ = 0u;
+    captureRingHeight_ = 0u;
+    captureRingWriteSlot_ = 0u;
+}
+
+bool D3D11Backend::EnsureCaptureAsyncRing(uint32_t captureW, uint32_t captureH) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || captureW < 2u || captureH < 2u) {
+        return false;
+    }
+
+    bool allReady = (captureDownTexA_ != nullptr && captureDownRtvA_ != nullptr &&
+                     captureDownTexB_ != nullptr && captureDownRtvB_ != nullptr &&
+                     captureRingWidth_ == captureW && captureRingHeight_ == captureH);
+    for (uint32_t i = 0u; i < kCaptureAsyncRingSize && allReady; ++i) {
+        allReady = (captureRingStagingA_[i] != nullptr && captureRingStagingB_[i] != nullptr);
+    }
+    if (allReady) {
+        return true;
+    }
+
+    ReleaseCaptureAsyncRing();
+
+    D3D11_TEXTURE2D_DESC rtDesc{};
+    rtDesc.Width = captureW;
+    rtDesc.Height = captureH;
+    rtDesc.MipLevels = 1u;
+    rtDesc.ArraySize = 1u;
+    rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtDesc.SampleDesc.Count = 1u;
+    rtDesc.SampleDesc.Quality = 0u;
+    rtDesc.Usage = D3D11_USAGE_DEFAULT;
+    rtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    auto createDownRt = [&](ID3D11Texture2D*& outTex, ID3D11RenderTargetView*& outRtv) -> bool {
+        HRESULT hr = device_->CreateTexture2D(&rtDesc, nullptr, &outTex);
+        if (FAILED(hr) || !outTex) {
+            CheckDeviceRemoved(hr);
+            return false;
+        }
+        hr = device_->CreateRenderTargetView(outTex, nullptr, &outRtv);
+        if (FAILED(hr) || !outRtv) {
+            CheckDeviceRemoved(hr);
+            return false;
+        }
+        return true;
+    };
+
+    if (!createDownRt(captureDownTexA_, captureDownRtvA_) ||
+        !createDownRt(captureDownTexB_, captureDownRtvB_)) {
+        BW_LOG_ERROR("EnsureCaptureAsyncRing failed allocating downsample RTs (%ux%u)",
+                     static_cast<unsigned>(captureW),
+                     static_cast<unsigned>(captureH));
+        ReleaseCaptureAsyncRing();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC stgDesc{};
+    stgDesc.Width = captureW;
+    stgDesc.Height = captureH;
+    stgDesc.MipLevels = 1u;
+    stgDesc.ArraySize = 1u;
+    stgDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    stgDesc.SampleDesc.Count = 1u;
+    stgDesc.SampleDesc.Quality = 0u;
+    stgDesc.Usage = D3D11_USAGE_STAGING;
+    stgDesc.BindFlags = 0u;
+    stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    for (uint32_t i = 0u; i < kCaptureAsyncRingSize; ++i) {
+        HRESULT hr = device_->CreateTexture2D(&stgDesc, nullptr, &captureRingStagingA_[i]);
+        if (FAILED(hr) || !captureRingStagingA_[i]) {
+            CheckDeviceRemoved(hr);
+            BW_LOG_ERROR("EnsureCaptureAsyncRing CreateTexture2D(stagingA[%u]) failed (hr=0x%08X)",
+                         static_cast<unsigned>(i),
+                         static_cast<unsigned>(hr));
+            ReleaseCaptureAsyncRing();
+            return false;
+        }
+        hr = device_->CreateTexture2D(&stgDesc, nullptr, &captureRingStagingB_[i]);
+        if (FAILED(hr) || !captureRingStagingB_[i]) {
+            CheckDeviceRemoved(hr);
+            BW_LOG_ERROR("EnsureCaptureAsyncRing CreateTexture2D(stagingB[%u]) failed (hr=0x%08X)",
+                         static_cast<unsigned>(i),
+                         static_cast<unsigned>(hr));
+            ReleaseCaptureAsyncRing();
+            return false;
+        }
+        captureRingHasData_[i] = false;
+    }
+
+    captureRingWidth_ = captureW;
+    captureRingHeight_ = captureH;
+    captureRingWriteSlot_ = 0u;
+    BW_LOG_INFO("Capture async staging ring allocated: %ux%u x %u paired slots (R8G8B8A8_UNORM)",
+                static_cast<unsigned>(captureRingWidth_),
+                static_cast<unsigned>(captureRingHeight_),
+                static_cast<unsigned>(kCaptureAsyncRingSize));
+    return true;
+}
+
+bool D3D11Backend::DownsampleTextureToRtvLocked(
+    ID3D11Texture2D* srcTex,
+    ID3D11RenderTargetView* dstRtv,
+    uint32_t dstW,
+    uint32_t dstH
+) {
+    if (!IsInitialized() || IsDeviceLost() || !AreCaptureDownsampleShadersReady() ||
+        !srcTex || !dstRtv || dstW == 0u || dstH == 0u) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    srcTex->GetDesc(&srcDesc);
+    if ((srcDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+         srcDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) ||
+        (srcDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0u) {
+        return false;
+    }
+
+    ID3D11ShaderResourceView* srcSrv = nullptr;
+    ID3D11ShaderResourceView* ownedSrv = nullptr;
+    if (srcTex == captureScratchColorTex_ && captureScratchSrv_ != nullptr) {
+        srcSrv = captureScratchSrv_;
+    } else {
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = srcDesc.Format;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MostDetailedMip = 0u;
+        srvDesc.Texture2D.MipLevels = 1u;
+        const HRESULT srvHr = device_->CreateShaderResourceView(srcTex, &srvDesc, &ownedSrv);
+        if (FAILED(srvHr) || !ownedSrv) {
+            CheckDeviceRemoved(srvHr);
+            return false;
+        }
+        srcSrv = ownedSrv;
+    }
+
+    UnbindPipelineViews();
+
+    CaptureDownsampleConstants cb{};
+    if (srcDesc.Width != dstW || srcDesc.Height != dstH) {
+        cb.sampleOffset[0] = 0.25f / static_cast<float>(dstW);
+        cb.sampleOffset[1] = 0.25f / static_cast<float>(dstH);
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT mapHr = context_->Map(captureDownCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+    if (FAILED(mapHr) || !mapped.pData) {
+        CheckDeviceRemoved(mapHr);
+        SafeRelease(ownedSrv);
+        return false;
+    }
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    context_->Unmap(captureDownCb_, 0u);
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = 0.0f;
+    vp.TopLeftY = 0.0f;
+    vp.Width = static_cast<float>(dstW);
+    vp.Height = static_cast<float>(dstH);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    context_->OMSetRenderTargets(1u, &dstRtv, nullptr);
+    context_->RSSetViewports(1u, &vp);
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(presentDss_, 0u);
+    context_->OMSetBlendState(presentBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(captureDownVs_, nullptr, 0u);
+    context_->PSSetShader(captureDownPs_, nullptr, 0u);
+    context_->PSSetConstantBuffers(0u, 1u, &captureDownCb_);
+    context_->PSSetSamplers(0u, 1u, &linearSampler_);
+    context_->PSSetShaderResources(0u, 1u, &srcSrv);
+    context_->Draw(3u, 0u);
+
+    UnbindPipelineViews();
+    SafeRelease(ownedSrv);
+    return true;
+}
+
+bool D3D11Backend::MapCaptureRingSlotLocked(
+    uint32_t slotIndex,
+    std::vector<uint8_t>& outVanillaRgba,
+    std::vector<uint8_t>& outBwRgba
+) {
+    if (slotIndex >= kCaptureAsyncRingSize ||
+        !captureRingStagingA_[slotIndex] ||
+        !captureRingStagingB_[slotIndex] ||
+        captureRingWidth_ == 0u ||
+        captureRingHeight_ == 0u) {
+        return false;
+    }
+
+    const size_t rowBytes = static_cast<size_t>(captureRingWidth_) * 4u;
+    const size_t totalBytes = rowBytes * static_cast<size_t>(captureRingHeight_);
+
+    auto copyStagingToCompact = [&](ID3D11Texture2D* stagingTex, std::vector<uint8_t>& outBuf) -> bool {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT hr = context_->Map(stagingTex, 0u, D3D11_MAP_READ, 0u, &mapped);
+        if (FAILED(hr) || !mapped.pData) {
+            CheckDeviceRemoved(hr);
+            return false;
+        }
+        outBuf.resize(totalBytes);
+        const auto* srcBytes = static_cast<const uint8_t*>(mapped.pData);
+        if (mapped.RowPitch == rowBytes) {
+            std::memcpy(outBuf.data(), srcBytes, totalBytes);
+        } else {
+            for (uint32_t y = 0u; y < captureRingHeight_; ++y) {
+                std::memcpy(
+                    outBuf.data() + static_cast<size_t>(y) * rowBytes,
+                    srcBytes + static_cast<size_t>(y) * mapped.RowPitch,
+                    rowBytes
+                );
+            }
+        }
+        context_->Unmap(stagingTex, 0u);
+        return true;
+    };
+
+    return copyStagingToCompact(captureRingStagingA_[slotIndex], outVanillaRgba) &&
+           copyStagingToCompact(captureRingStagingB_[slotIndex], outBwRgba);
+}
+
+bool D3D11Backend::SubmitCaptureVideoRingPair(
+    ID3D11Texture2D* vanillaTex,
+    ID3D11Texture2D* bwTex,
+    uint32_t captureW,
+    uint32_t captureH,
+    std::vector<uint8_t>& outVanillaRgba,
+    std::vector<uint8_t>& outBwRgba,
+    bool& outHasReadback
+) {
+    outHasReadback = false;
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !AreCaptureDownsampleShadersReady() ||
+        !vanillaTex || !bwTex || captureW < 2u || captureH < 2u) {
+        return false;
+    }
+
+    if (!EnsureCaptureAsyncRing(captureW, captureH)) {
+        return false;
+    }
+
+    if (!DownsampleTextureToRtvLocked(vanillaTex, captureDownRtvA_, captureW, captureH) ||
+        !DownsampleTextureToRtvLocked(bwTex, captureDownRtvB_, captureW, captureH)) {
+        return false;
+    }
+
+    const uint32_t writeSlot = captureRingWriteSlot_;
+    context_->CopyResource(captureRingStagingA_[writeSlot], captureDownTexA_);
+    context_->CopyResource(captureRingStagingB_[writeSlot], captureDownTexB_);
+    captureRingHasData_[writeSlot] = true;
+
+    const uint32_t readSlot = (writeSlot + 1u) % kCaptureAsyncRingSize;
+    captureRingWriteSlot_ = readSlot;
+
+    if (captureRingHasData_[readSlot]) {
+        const bool mappedOk = MapCaptureRingSlotLocked(readSlot, outVanillaRgba, outBwRgba);
+        captureRingHasData_[readSlot] = false;
+        if (!mappedOk) {
+            return false;
+        }
+        outHasReadback = true;
+    }
+    return true;
+}
+
+bool D3D11Backend::DrainNextCaptureVideoRingPair(
+    std::vector<uint8_t>& outVanillaRgba,
+    std::vector<uint8_t>& outBwRgba,
+    uint32_t& outWidth,
+    uint32_t& outHeight
+) {
+    outWidth = 0u;
+    outHeight = 0u;
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || captureRingWidth_ == 0u || captureRingHeight_ == 0u) {
+        return false;
+    }
+
+    for (uint32_t step = 0u; step < kCaptureAsyncRingSize; ++step) {
+        const uint32_t slot = (captureRingWriteSlot_ + step) % kCaptureAsyncRingSize;
+        if (!captureRingHasData_[slot]) {
+            continue;
+        }
+        const bool mappedOk = MapCaptureRingSlotLocked(slot, outVanillaRgba, outBwRgba);
+        captureRingHasData_[slot] = false;
+        if (!mappedOk) {
+            return false;
+        }
+        outWidth = captureRingWidth_;
+        outHeight = captureRingHeight_;
+        return true;
+    }
+    return false;
 }
 
 void D3D11Backend::DrawCaptureStatusDotIfNeeded() noexcept {
@@ -1555,6 +1884,63 @@ bool D3D11Backend::CreatePostProcessPipeline() {
         return false;
     }
 
+    // Capture downsample fullscreen shader & constant buffer (SM 4.0).
+    ID3DBlob* downVsBlob = nullptr;
+    ID3DBlob* downPsBlob = nullptr;
+    if (!CompileShaderBlob(
+            kCaptureDownsampleHlslSource,
+            "bw_dx7_capture_downsample.hlsl",
+            "CaptureDownsampleVSMain",
+            "vs_4_0",
+            &downVsBlob)) {
+        return false;
+    }
+    if (!CompileShaderBlob(
+            kCaptureDownsampleHlslSource,
+            "bw_dx7_capture_downsample.hlsl",
+            "CaptureDownsamplePSMain",
+            "ps_4_0",
+            &downPsBlob)) {
+        SafeRelease(downVsBlob);
+        return false;
+    }
+
+    hr = device_->CreateVertexShader(
+        downVsBlob->GetBufferPointer(),
+        downVsBlob->GetBufferSize(),
+        nullptr,
+        &captureDownVs_
+    );
+    SafeRelease(downVsBlob);
+    if (FAILED(hr) || !captureDownVs_) {
+        SafeRelease(downPsBlob);
+        BW_LOG_ERROR("CreateVertexShader(CaptureDownsample) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(
+        downPsBlob->GetBufferPointer(),
+        downPsBlob->GetBufferSize(),
+        nullptr,
+        &captureDownPs_
+    );
+    SafeRelease(downPsBlob);
+    if (FAILED(hr) || !captureDownPs_) {
+        BW_LOG_ERROR("CreatePixelShader(CaptureDownsample) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_BUFFER_DESC downCbDesc{};
+    downCbDesc.ByteWidth = sizeof(CaptureDownsampleConstants);
+    downCbDesc.Usage = D3D11_USAGE_DYNAMIC;
+    downCbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    downCbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    hr = device_->CreateBuffer(&downCbDesc, nullptr, &captureDownCb_);
+    if (FAILED(hr) || !captureDownCb_) {
+        BW_LOG_ERROR("CreateBuffer(CaptureDownsampleCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
     return true;
 }
 
@@ -1576,6 +1962,9 @@ void D3D11Backend::ReleasePostProcessTargets() noexcept {
 
 void D3D11Backend::ReleasePostProcessPipeline() {
     ReleasePostProcessTargets();
+    SafeRelease(captureDownCb_);
+    SafeRelease(captureDownPs_);
+    SafeRelease(captureDownVs_);
     SafeRelease(lootOverlayBs_);
     SafeRelease(lootOverlayInputLayout_);
     SafeRelease(lootOverlayPs_);
@@ -3587,7 +3976,13 @@ HRESULT D3D11Backend::PresentSurface(
 
         const UINT syncInterval = GetEffectiveVSync() ? 1u : 0u;
         lastPresentSyncInterval_ = syncInterval;
-        maxFps = GetEffectiveGraphicsConfig().maxFps;
+        const Dx7CaptureConfig capCfg = GetEffectiveCaptureConfig();
+        if (captureController_.IsVideoRecording(capCfg)) {
+            maxFps = std::clamp(capCfg.videoFps, 15, 120);
+        } else {
+            maxFps = GetEffectiveGraphicsConfig().maxFps;
+        }
+        lastPresentMaxFps_ = maxFps;
 
         const HRESULT hr = swapChain_->Present(syncInterval, 0u);
         ++stats_.presentCalls;

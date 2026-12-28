@@ -2122,4 +2122,59 @@ float4 LootOverlayPSMain(LootVSOut i) : SV_Target
 }
 )HLSL";
 
+// ---------------------------------------------------------------------------
+// Capture Downsample Pass (Fullscreen Box/Bilinear Filter -> R8G8B8A8_UNORM)
+// ---------------------------------------------------------------------------
+
+struct alignas(16) CaptureDownsampleConstants {
+    float sampleOffset[4]; // xy = UV box-filter offset (0.25 / dstSize when scaling, 0 at 1:1), zw = unused
+};
+static_assert(sizeof(CaptureDownsampleConstants) == 16, "CaptureDownsampleConstants must be 16-byte aligned");
+
+inline constexpr const char kCaptureDownsampleHlslSource[] = R"HLSL(
+// Soldiers of Anarchy: Basov Works - Clean-Room Capture Downsample Shader (SM 4.0)
+
+cbuffer CaptureDownsampleCB : register(b0)
+{
+    float4 gDownsampleOffset; // xy = UV half-pixel box offset (0 when 1:1)
+};
+
+Texture2D    gDownSrcTex  : register(t0);
+SamplerState gDownLinSamp : register(s0);
+
+struct DownVSOut
+{
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+DownVSOut CaptureDownsampleVSMain(uint vid : SV_VertexID)
+{
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    DownVSOut o;
+    o.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+    o.uv = uv;
+    return o;
+}
+
+float4 CaptureDownsamplePSMain(DownVSOut i) : SV_Target
+{
+    float2 off = gDownsampleOffset.xy;
+    float3 rgb;
+    if (off.x > 0.0f || off.y > 0.0f)
+    {
+        float3 c0 = gDownSrcTex.SampleLevel(gDownLinSamp, saturate(i.uv + float2(-off.x, -off.y)), 0.0f).rgb;
+        float3 c1 = gDownSrcTex.SampleLevel(gDownLinSamp, saturate(i.uv + float2( off.x, -off.y)), 0.0f).rgb;
+        float3 c2 = gDownSrcTex.SampleLevel(gDownLinSamp, saturate(i.uv + float2(-off.x,  off.y)), 0.0f).rgb;
+        float3 c3 = gDownSrcTex.SampleLevel(gDownLinSamp, saturate(i.uv + float2( off.x,  off.y)), 0.0f).rgb;
+        rgb = 0.25f * (c0 + c1 + c2 + c3);
+    }
+    else
+    {
+        rgb = gDownSrcTex.SampleLevel(gDownLinSamp, i.uv, 0.0f).rgb;
+    }
+    return float4(rgb, 1.0f);
+}
+)HLSL";
+
 } // namespace bw::dx7

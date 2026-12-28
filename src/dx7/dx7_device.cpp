@@ -459,6 +459,12 @@ Dx7Direct3DDevice::Dx7Direct3DDevice(
 
 Dx7Direct3DDevice::~Dx7Direct3DDevice() {
     ClearBridgeBoundaryCallback(this);
+    if (ddraw_) {
+        D3D11Backend* backend = ddraw_->GetD3D11Backend();
+        if (backend) {
+            backend->GetCaptureController().StopVideoRecording(backend);
+        }
+    }
     ClearRecordedFrame();
     ResetScenePostProcessState();
     missionPassLatched_ = false;
@@ -649,6 +655,34 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
     HRESULT result = kD3D_OK;
     D3D11Backend* backend = ddraw_ ? ddraw_->EnsureD3D11Backend() : nullptr;
 
+    auto finalizeMainSceneCaptureGuards = [&]() noexcept {
+        if (renderTarget_ != mainBackbuffer_ || !backend) {
+            return;
+        }
+        const Dx7CaptureConfig capCfg = backend->GetEffectiveCaptureConfig();
+        Dx7CaptureController& capCtrl = backend->GetCaptureController();
+        const dx7_bridge::SceneMode endMode = GetBridgeSceneMode();
+        const bool wasMissionScene =
+            (endMode == dx7_bridge::SceneMode::Mission) ||
+            (missionPassLatched_ && endMode == dx7_bridge::SceneMode::Unknown);
+
+        // CAP-01 f1: clear unconsumed F10 screenshot requests when no Mission WorldEnd ran
+        // so menu/non-world keypresses never trigger a delayed screenshot on Mission load.
+        // Also enforce CAP-02 Mission-only F11 gating and auto-stop when leaving Mission.
+        if (!worldEndSeenInScene_ || !wasMissionScene) {
+            capCtrl.ClearPendingScreenshot();
+            if (capCtrl.ConsumePendingVideoToggle()) {
+                BW_LOG_INFO("Capture: F11 video recording ignored outside active Mission");
+            }
+            if (capCtrl.IsVideoRecording(capCfg)) {
+                BW_LOG_INFO("Capture: left active Mission; stopping dual video recording");
+                capCtrl.StopVideoRecording(backend->IsDeviceLost() ? nullptr : backend);
+            }
+        } else if (capCtrl.IsVideoRecording(capCfg) && capCtrl.ConsumePendingVideoToggle()) {
+            capCtrl.StopVideoRecording(backend->IsDeviceLost() ? nullptr : backend);
+        }
+    };
+
     if (!recordedCommands_.empty()) {
         if (!backend) {
             ClearRecordedFrame();
@@ -666,6 +700,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
             return kDDERR_GENERIC;
         }
         if (backend->IsDeviceLost()) {
+            finalizeMainSceneCaptureGuards();
             ClearRecordedFrame();
             ResetScenePostProcessState();
             SetBridgeCsmReady(false);
@@ -686,6 +721,8 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
             SetBridgeCsmReady(false);
         }
     }
+
+    finalizeMainSceneCaptureGuards();
 
     inScene_ = false;
     sceneOwnerThreadId_ = 0u;
@@ -1364,22 +1401,55 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                 const Dx7CaptureConfig capCfg = backend->GetEffectiveCaptureConfig();
                 Dx7CaptureController& capCtrl = backend->GetCaptureController();
                 const dx7_bridge::SceneMode curMode = GetBridgeSceneMode();
-                const bool isWorldFlush =
+                const bool isMissionFlush =
                     (curMode == dx7_bridge::SceneMode::Mission) ||
+                    (self->missionPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
+                const bool isWorldFlush =
+                    isMissionFlush ||
                     (curMode == dx7_bridge::SceneMode::Bunker) ||
                     (self->worldPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
 
+                // Gate F11 dual video recording strictly to active Mission scenes:
+                // stop cleanly when leaving Mission, and toggle cleanly at Mission WorldEnd.
+                if (!isMissionFlush) {
+                    if (capCtrl.IsVideoRecording(capCfg)) {
+                        BW_LOG_INFO("Capture: non-Mission WorldEnd; stopping dual video recording");
+                        capCtrl.StopVideoRecording(backend);
+                    }
+                    if (capCtrl.ConsumePendingVideoToggle()) {
+                        BW_LOG_INFO("Capture: F11 video recording ignored outside active Mission");
+                    }
+                } else if (capCfg.enabled && capCtrl.ConsumePendingVideoToggle()) {
+                    if (capCtrl.IsVideoRecording(capCfg)) {
+                        capCtrl.StopVideoRecording(backend);
+                    } else {
+                        (void)capCtrl.StartVideoRecording(
+                            backend,
+                            capCfg,
+                            self->renderTarget_->GetWidth(),
+                            self->renderTarget_->GetHeight()
+                        );
+                    }
+                }
+
+                const bool wantShotDemand = isWorldFlush && capCtrl.HasPendingScreenshot(capCfg);
+                const bool wantVideoDemand = isMissionFlush && capCtrl.IsVideoRecording(capCfg);
+
                 const bool canDualPassCapture =
                     capCfg.enabled &&
-                    isWorldFlush &&
                     !self->hasFlushedThisScene_ &&
                     !self->recordedCommands_.empty() &&
-                    capCtrl.HasPendingDualPassCapture(capCfg);
+                    (wantShotDemand || wantVideoDemand);
 
                 if (canDualPassCapture) {
                     bool wantScreenshot = false;
                     bool wantVideoFrame = false;
-                    capCtrl.ConsumeDualPassCaptureDemand(capCfg, wantScreenshot, wantVideoFrame);
+                    capCtrl.ConsumeDualPassCaptureDemand(
+                        capCfg,
+                        wantScreenshot,
+                        wantVideoFrame,
+                        /*allowVideo=*/isMissionFlush
+                    );
 
                     const uint32_t rtW = self->renderTarget_->GetWidth();
                     const uint32_t rtH = self->renderTarget_->GetHeight();
