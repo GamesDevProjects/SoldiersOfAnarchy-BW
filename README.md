@@ -37,6 +37,7 @@ Both builds are detected automatically at runtime via signature resolution, with
 - **Dynamic Point & Spot Lighting:** real-time illumination on terrain and units from explosions, fires, muzzle flashes, flamethrowers, and light emitters.
 - **Depth SSAO & 3D-Only FXAA:** subtle contact occlusion under vehicles and structures plus edge anti-aliasing applied strictly to the 3D scene so 2D HUD fonts and icons stay razor sharp.
 - **Terrain Micro-Detail & Adaptive Camera Fog:** crisp procedural surface micro-detail on close-up ground textures, 16x anisotropic filtering, and height-adaptive fog that stays readable when zoomed high.
+- **Procedural 3D GPU Grass:** post-apocalyptic procedural grass blades rendered directly on the GPU with pause-aware wind sway, 3-cascade shadow reception, dynamic lighting, and interactive bending under infantry and vehicles (zero external texture assets; configurable via `Off / Low / Medium / High` in the launcher).
 - **VSync & Optional Frame Rate Limiter:** steady frame pacing via high-precision QPC timer.
 
 ### Display, Widescreen & Stability (`version.dll`)
@@ -75,6 +76,8 @@ When **Control Preset: Modern** is active (default, switchable back to Classic i
 ## Configuration (`soa_bw.ini`)
 
 All common options are available directly inside `bw_launcher.exe` under **Settings** (`Display`, `Graphics`, `Gameplay`). Advanced tuning parameters (such as `SsaoStrength`, `DynamicLightIntensity`, `CameraMaxHeight`, `CameraFastMultiplier`, `RouterStepsPerTick`, and `VehicleWaitTimeoutMs`) can also be customized in `soa_bw.ini` next to `soa.exe`; saving settings from the launcher preserves your custom values.
+
+Procedural grass parameters under `[Terrain]` (`GrassQuality`, `GrassHeight=0.40`, `GrassDensity`, `GrassDistance`, `GrassWind`, `GrassCrackTufts`, and `GrassInteractive`) support live INI hot-reload (~500 ms) so you can adjust height, density, wind, or crack tufts in-mission without restarting the game.
 
 ## Building from Source
 

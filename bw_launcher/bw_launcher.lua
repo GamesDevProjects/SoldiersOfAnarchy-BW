@@ -1221,6 +1221,13 @@ local function write_settings_to_ini(values)
   ini_set(ini, "Graphics", "DynamicLights", values.dynamic_lights and "1" or "0")
   ini_set(ini, "Graphics", "Fxaa", values.fxaa and "1" or "0")
   ini_set(ini, "Terrain", "MicroDetail", values.terrain_detail and "1" or "0")
+
+  local gq = tostring(values.grass_quality or "3")
+  if gq ~= "0" and gq ~= "1" and gq ~= "2" and gq ~= "3" then
+    gq = "3"
+  end
+  ini_set(ini, "Terrain", "GrassQuality", gq)
+
   ini_set(ini, "Graphics", "AdaptiveFog", values.adaptive_fog and "1" or "0")
   ini_set(ini, "Graphics", "ObjectLod", values.object_lod and "1" or "0")
   ini_set(ini, "Graphics", "TerrainLod", values.terrain_lod and "1" or "0")
@@ -1318,6 +1325,21 @@ local function load_settings_from_ini(defaults)
   out.dynamic_lights = parse_bool(ini_get(ini, "Graphics", "DynamicLights"), out.dynamic_lights)
   out.fxaa = parse_bool(ini_get(ini, "Graphics", "Fxaa"), out.fxaa)
   out.terrain_detail = parse_bool(ini_get(ini, "Terrain", "MicroDetail"), out.terrain_detail)
+
+  local gq_raw = ini_get(ini, "Terrain", "GrassQuality")
+  if gq_raw ~= nil then
+    local gq_int = string.match(gq_raw, "^%s*([+-]?%d+)%s*$")
+    local gq_num = gq_int and tonumber(gq_int) or nil
+    if gq_num ~= nil then
+      if gq_num < 0 then
+        gq_num = 0
+      elseif gq_num > 3 then
+        gq_num = 3
+      end
+      out.grass_quality = tostring(math.floor(gq_num))
+    end
+  end
+
   out.adaptive_fog = parse_bool(ini_get(ini, "Graphics", "AdaptiveFog"), out.adaptive_fog)
   out.object_lod = parse_bool(ini_get(ini, "Graphics", "ObjectLod"), out.object_lod)
   out.terrain_lod = parse_bool(ini_get(ini, "Graphics", "TerrainLod"), out.terrain_lod)
@@ -1384,11 +1406,11 @@ return {
     description = {
       en = {
         "Clean-room restoration by Alexander Basov's workshop (Basov Works). Runs directly on top of your retail Soldiers of Anarchy v1.1.2.178 installation (English or Russian Russobit-M) without modifying original files on disk.",
-        "Includes a native Direct3D 11 renderer with cascaded shadows, dynamic lighting, SSAO, FXAA, and terrain micro-detail, plus widescreen HUD support, Smart A* pathfinding, tactical active pause, modern WASD controls, and original sound/voice bug fixes.",
+        "Includes a native Direct3D 11 renderer with cascaded shadows, dynamic lighting, SSAO, FXAA, terrain micro-detail, and procedural 3D grass, plus widescreen HUD support, Smart A* pathfinding, tactical active pause, modern WASD controls, and original sound/voice bug fixes.",
       },
       ru = {
         "Чистая реставрация от мастерской Александра Басова (Basov Works). Работает напрямую поверх установленной копии Soldiers of Anarchy v1.1.2.178 (русской версии Руссобит-М или английской) без изменения исходных файлов на диске.",
-        "Включает собственный рендер Direct3D 11 с каскадными тенями, динамическим освещением, SSAO, FXAA и микродетализацией ландшафта, поддержку широких экранов, новый поиск пути Smart A*, тактическую активную паузу, современное управление WASD и исправления пропавших звуков и реплик.",
+        "Включает собственный рендер Direct3D 11 с каскадными тенями, динамическим освещением, SSAO, FXAA, микродетализацией ландшафта и процедурной 3D-травой, поддержку широких экранов, новый поиск пути Smart A*, тактическую активную паузу, современное управление WASD и исправления пропавших звуков и реплик.",
       },
     },
   },
@@ -1410,13 +1432,13 @@ return {
       },
       features = {
         en = {
-          "Native Direct3D 11 renderer with cascaded shadows, SSAO, dynamic lighting, terrain micro-detail, and FXAA",
+          "Native Direct3D 11 renderer with cascaded shadows, SSAO, dynamic lighting, terrain micro-detail, procedural 3D grass, and FXAA",
           "Unstretched widescreen HUD with centered 4:3 classic menus, borderless window, and auto resolution",
           "Single-player Smart A* pathfinding and cooperative deadlock breaking for squads and vehicles",
           "Tactical active pause, expanded camera zoom, modern WASD preset, Alt loot highlight, and restored audio",
         },
         ru = {
-          "Нативный рендер Direct3D 11: каскадные тени, SSAO, динамический свет, детализация земли и FXAA",
+          "Нативный рендер Direct3D 11: каскадные тени, SSAO, динамический свет, детализация земли, 3D-трава и FXAA",
           "Широкоформатный HUD без растяжения, центрированные 4:3 меню, окно без рамки и авторазрешение",
           "Новый поиск пути Smart A* и разводка пробок техники и пехоты в одиночной игре",
           "Тактическая активная пауза, расширенная камера, WASD-управление, подсветка лута по Alt и фиксы звука",
@@ -1563,6 +1585,22 @@ return {
               ru = "Добавляет чёткую процедурную фактуру поверхности земли на близкой дистанции.",
             },
             default = true,
+          },
+          {
+            id = "grass_quality",
+            kind = "selector",
+            label = { en = "3D Grass", ru = "3D-трава" },
+            desc = {
+              en = "Procedural 3D post-apocalyptic grass with wind, shadows, and vehicle/infantry bending.",
+              ru = "Процедурная 3D-трава с ветром, тенями и приминанием техникой и пехотой.",
+            },
+            default = "3",
+            options = {
+              { value = "0", label = { en = "Off (Original)", ru = "Выкл (оригинал)" } },
+              { value = "1", label = { en = "Low",            ru = "Низко" } },
+              { value = "2", label = { en = "Medium",         ru = "Средне" } },
+              { value = "3", label = { en = "High",           ru = "Высоко" } },
+            },
           },
           {
             id = "adaptive_fog",
