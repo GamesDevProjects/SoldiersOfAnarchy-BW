@@ -613,11 +613,16 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
         BeginBridgeFrame();
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
         D3D11Backend* backend = ddraw_ ? ddraw_->GetD3D11Backend() : nullptr;
+        if (backend != nullptr) {
+            backend->GetCaptureController().PollHotkeys(backend->GetEffectiveCaptureConfig());
+        }
+        const bool liveVanilla = IsLiveVanillaPreviewActive(backend);
         const bool shadowsUnavailable =
             (backend == nullptr) ||
             backend->IsDeviceLost() ||
             !backend->AreShadowShadersReady() ||
-            !backend->GetEffectiveShadowsConfig().enabled;
+            !backend->GetEffectiveShadowsConfig().enabled ||
+            liveVanilla;
         const dx7_bridge::SceneMode mode = GetBridgeSceneMode();
         const bool explicitNonMission =
             (mode != dx7_bridge::SceneMode::Mission && mode != dx7_bridge::SceneMode::Unknown);
@@ -675,7 +680,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
             deviceTurnCv_.notify_all();
             return kDDERR_SURFACELOST;
         }
-        result = FlushRecordedFrame(backend, /*isEndOfScene=*/true);
+        result = FlushRecordedFrame(backend, /*isEndOfScene=*/true, IsLiveVanillaPreviewActive(backend));
     } else if (renderTarget_ == mainBackbuffer_) {
         if (!csmRenderedThisScene_) {
             SetBridgeCsmReady(false);
@@ -761,7 +766,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
     // flush the recorded batch immediately onto mainBackbuffer_ before binding the new RTT.
     if (newRt != renderTarget_ && inScene_ && !recordedCommands_.empty()) {
         ++midSceneFlushes_;
-        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false, IsLiveVanillaPreviewActive(backend));
         if (FAILED(flushHr)) {
             return flushHr;
         }
@@ -964,7 +969,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Clear(
     }
 
     if (renderTarget_ == mainBackbuffer_ && !recordedCommands_.empty()) {
-        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false, IsLiveVanillaPreviewActive(backend));
         if (FAILED(flushHr)) {
             return flushHr;
         }
@@ -1229,6 +1234,13 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::PreLoad(IDirectDrawSurface7* lpddsT
 // Per-Frame Draw Recorder, CSM Replay & Draw Execution
 // ---------------------------------------------------------------------------
 
+bool Dx7Direct3DDevice::IsLiveVanillaPreviewActive(D3D11Backend* backend) const noexcept {
+    if (!backend) {
+        return false;
+    }
+    return backend->GetCaptureController().IsLiveVanillaPreview(backend->GetEffectiveCaptureConfig());
+}
+
 bool Dx7Direct3DDevice::ShouldRecordCurrentPass(D3D11Backend* backend) const noexcept {
     if (!inScene_ || !renderTarget_ || renderTarget_ != mainBackbuffer_ || worldEndFlushedInScene_) {
         return false;
@@ -1256,7 +1268,10 @@ bool Dx7Direct3DDevice::ShouldRecordCurrentPass(D3D11Backend* backend) const noe
         gfxCfg.dynamicLights ||
         gfxCfg.ssao ||
         gfxCfg.fxaa;
-    return csmWanted || stage4Wanted;
+    const bool captureWanted =
+        isWorldMode &&
+        backend->GetEffectiveCaptureConfig().enabled;
+    return csmWanted || stage4Wanted || captureWanted;
 }
 
 void Dx7Direct3DDevice::RefreshCapturedSunFromLiveState(bool clearIfDisabled) noexcept {
@@ -1346,12 +1361,130 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
             self->worldEndCmdIndex_ = static_cast<uint32_t>(self->recordedCommands_.size());
             D3D11Backend* backend = self->ddraw_ ? self->ddraw_->EnsureD3D11Backend() : nullptr;
             if (backend && !backend->IsDeviceLost()) {
-                HRESULT flushHr = kD3D_OK;
-                if (!self->recordedCommands_.empty()) {
-                    flushHr = self->FlushRecordedFrame(backend, /*isEndOfScene=*/false);
-                }
-                if (SUCCEEDED(flushHr)) {
-                    self->ExecuteWorldEndPostPasses(backend);
+                const Dx7CaptureConfig capCfg = backend->GetEffectiveCaptureConfig();
+                Dx7CaptureController& capCtrl = backend->GetCaptureController();
+                const dx7_bridge::SceneMode curMode = GetBridgeSceneMode();
+                const bool isWorldFlush =
+                    (curMode == dx7_bridge::SceneMode::Mission) ||
+                    (curMode == dx7_bridge::SceneMode::Bunker) ||
+                    (self->worldPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
+
+                const bool canDualPassCapture =
+                    capCfg.enabled &&
+                    isWorldFlush &&
+                    !self->hasFlushedThisScene_ &&
+                    !self->recordedCommands_.empty() &&
+                    capCtrl.HasPendingDualPassCapture(capCfg);
+
+                if (canDualPassCapture) {
+                    bool wantScreenshot = false;
+                    bool wantVideoFrame = false;
+                    capCtrl.ConsumeDualPassCaptureDemand(capCfg, wantScreenshot, wantVideoFrame);
+
+                    const uint32_t rtW = self->renderTarget_->GetWidth();
+                    const uint32_t rtH = self->renderTarget_->GetHeight();
+                    bool passAOk = false;
+
+                    // Ensure main backbuffer RTV exists (syncing any initial CPU pixels) before
+                    // cloning initial state into capture scratch targets.
+                    ID3D11RenderTargetView* mainRtv = backend->EnsureSurfaceRtv(self->renderTarget_);
+                    Dx7Surface* zbufRaw = nullptr;
+                    const bool hasMainDepth =
+                        ValidateAttachedZBuffer(self->renderTarget_, zbufRaw) && (zbufRaw != nullptr);
+                    SurfaceReleaseGuard zGuard(zbufRaw);
+
+                    if (mainRtv != nullptr && backend->EnsureCaptureScratchTargets(rtW, rtH)) {
+                        bool hasFullColorClear = false;
+                        bool hasFullDepthClear = false;
+                        for (const RecordedCommand& cmd : self->recordedCommands_) {
+                            if (cmd.kind == RecordedCmdKind::Draw) {
+                                break;
+                            }
+                            if (cmd.kind == RecordedCmdKind::Clear) {
+                                const RecordedClearData& clr = self->recordedClears_[cmd.payloadIndex];
+                                const RECT* rects = (clr.rectCount > 0u)
+                                    ? reinterpret_cast<const RECT*>(self->recordedArena_.data() + clr.rectOffset)
+                                    : nullptr;
+                                const bool isFull =
+                                    (clr.rectCount == 1u) &&
+                                    (rects != nullptr) &&
+                                    (rects[0].left == 0) &&
+                                    (rects[0].top == 0) &&
+                                    (static_cast<uint32_t>(rects[0].right) == rtW) &&
+                                    (static_cast<uint32_t>(rects[0].bottom) == rtH);
+                                if (isFull && clr.clearColor) {
+                                    hasFullColorClear = true;
+                                }
+                                if (isFull && clr.clearDepth) {
+                                    hasFullDepthClear = true;
+                                }
+                            }
+                        }
+
+                        if (backend->PrepareCaptureScratchFromBackbuffer(
+                                self->renderTarget_,
+                                hasFullColorClear,
+                                hasFullDepthClear)) {
+                            // Pass A (Vanilla): authentic retail mip/bilinear filtering (AF=1x),
+                            // zero CSM/micro-detail/dynamic lights/SSAO/FXAA/LootOverlay, non-destructive.
+                            const HRESULT passAHr = self->ReplayRecordedRange(
+                                backend,
+                                backend->GetCaptureScratchRtv(),
+                                hasMainDepth ? backend->GetCaptureScratchDsv() : nullptr,
+                                rtW,
+                                rtH,
+                                /*colorTargetSurface=*/nullptr,
+                                /*depthSurface=*/nullptr,
+                                /*vanillaOverride=*/true,
+                                /*mutateSceneState=*/false,
+                                /*bwReplayCtx=*/nullptr
+                            );
+                            passAOk = SUCCEEDED(passAHr);
+                        }
+                    }
+
+                    // Pass B (Basov Works): full pipeline into main backbuffer + FXAA, BEFORE Loot Overlay / HUD.
+                    const HRESULT flushHr = self->FlushRecordedFrame(
+                        backend,
+                        /*isEndOfScene=*/false,
+                        /*vanillaOverride=*/false
+                    );
+                    if (SUCCEEDED(flushHr)) {
+                        self->ExecuteWorldEndFxaa(backend);
+                        if (passAOk) {
+                            (void)capCtrl.CaptureDualPassWorldEnd(
+                                backend,
+                                capCfg,
+                                backend->GetCaptureScratchColorTexture(),
+                                self->renderTarget_->GetGpuTexture(),
+                                wantScreenshot,
+                                wantVideoFrame
+                            );
+                        }
+                        self->ExecuteWorldEndLootOverlay(backend);
+                    }
+                } else if (capCtrl.IsLiveVanillaPreview(capCfg)) {
+                    // Live F9 Vanilla Preview: render main backbuffer with authentic vanilla settings
+                    // and skip FXAA and Loot Overlay while preserving normal 2D HUD.
+                    if (!self->recordedCommands_.empty()) {
+                        (void)self->FlushRecordedFrame(
+                            backend,
+                            /*isEndOfScene=*/false,
+                            /*vanillaOverride=*/true
+                        );
+                    }
+                } else {
+                    HRESULT flushHr = kD3D_OK;
+                    if (!self->recordedCommands_.empty()) {
+                        flushHr = self->FlushRecordedFrame(
+                            backend,
+                            /*isEndOfScene=*/false,
+                            /*vanillaOverride=*/false
+                        );
+                    }
+                    if (SUCCEEDED(flushHr)) {
+                        self->ExecuteWorldEndPostPasses(backend);
+                    }
                 }
             }
         }
@@ -1359,7 +1492,7 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
     }
 }
 
-void Dx7Direct3DDevice::ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcept {
+void Dx7Direct3DDevice::ExecuteWorldEndFxaa(D3D11Backend* backend) noexcept {
     if (!backend || backend->IsDeviceLost() || renderTarget_ != mainBackbuffer_) {
         return;
     }
@@ -1371,7 +1504,7 @@ void Dx7Direct3DDevice::ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcep
         (worldPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
     const GraphicsConfig graphicsCfg = backend->GetEffectiveGraphicsConfig();
 
-    // 1. Optional 3D-only FXAA strictly at WorldEnd (before loot overlay and 2D GUI/HUD).
+    // Optional 3D-only FXAA strictly at WorldEnd (before capture, loot overlay, and 2D GUI/HUD).
     if (graphicsCfg.fxaa &&
         !fxaaExecutedThisScene_ &&
         isWorldMode &&
@@ -1384,9 +1517,17 @@ void Dx7Direct3DDevice::ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcep
             fxaaExecutedThisScene_ = true;
         }
     }
+}
 
-    // 2. Crisp Mission-only loot highlight overlay strictly AFTER optional FXAA and strictly
-    //    BEFORE 2D GUI/HUD draws (never in Bunker/Start/menus, never from plain EndScene).
+void Dx7Direct3DDevice::ExecuteWorldEndLootOverlay(D3D11Backend* backend) noexcept {
+    if (!backend || backend->IsDeviceLost() || renderTarget_ != mainBackbuffer_) {
+        return;
+    }
+
+    const dx7_bridge::SceneMode curMode = GetBridgeSceneMode();
+
+    // Crisp Mission-only loot highlight overlay strictly AFTER optional FXAA/capture and strictly
+    // BEFORE 2D GUI/HUD draws (never in Bunker/Start/menus, never from plain EndScene).
     if (!lootOverlayExecutedThisScene_ &&
         curMode == dx7_bridge::SceneMode::Mission &&
         sceneCameraPriority_ > 0u &&
@@ -1423,6 +1564,11 @@ void Dx7Direct3DDevice::ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcep
             // Best-effort overlay: never terminate or break frame rendering on allocation failure.
         }
     }
+}
+
+void Dx7Direct3DDevice::ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcept {
+    ExecuteWorldEndFxaa(backend);
+    ExecuteWorldEndLootOverlay(backend);
 }
 
 void Dx7Direct3DDevice::ResetScenePostProcessState() noexcept {
@@ -1468,7 +1614,9 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
     const uint16_t* indices,
     uint32_t indexCount,
     const CsmTerrainConstants* csmCb,
-    float fogDensityOverride
+    float fogDensityOverride,
+    uint32_t anisotropyOverride,
+    bool markGpuAuthoritative
 ) {
     // Resolve Stage 0 / Stage 1 SRVs strictly from snapshotted drawTextures (f6),
     // while guarding against SRV/RTV feedback hazards.
@@ -1497,7 +1645,7 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
         dsv,
         srvs[0],
         srvs[1],
-        0u,
+        anisotropyOverride,
         csmCb,
         fogDensityOverride
     );
@@ -1505,11 +1653,210 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
         return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
     }
 
-    renderTarget_->MarkGpuAuthoritative();
+    if (markGpuAuthoritative && renderTarget_ != nullptr) {
+        renderTarget_->MarkGpuAuthoritative();
+    }
     return kD3D_OK;
 }
 
-HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene) {
+HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
+    D3D11Backend* backend,
+    ID3D11RenderTargetView* targetRtv,
+    ID3D11DepthStencilView* targetDsv,
+    uint32_t rtW,
+    uint32_t rtH,
+    Dx7Surface* colorTargetSurface,
+    Dx7Surface* depthSurface,
+    bool vanillaOverride,
+    bool mutateSceneState,
+    const ReplayContext* bwReplayCtx
+) {
+    if (!backend || !targetRtv) {
+        return kDDERR_GENERIC;
+    }
+
+    HRESULT replayHr = kD3D_OK;
+    for (const RecordedCommand& cmd : recordedCommands_) {
+        if (cmd.kind == RecordedCmdKind::WorldGeometryEnd) {
+            // Explicit world-geometry boundary marker: run depth-based contact-shadow SSAO
+            // once per scene right after opaque terrain/buildings/units and BEFORE particles/HUD.
+            // Skipped when vanillaOverride is true or when replaying non-destructively into scratch.
+            if (!vanillaOverride &&
+                mutateSceneState &&
+                bwReplayCtx != nullptr &&
+                bwReplayCtx->graphicsCfg.ssao &&
+                bwReplayCtx->graphicsCfg.ssaoStrength > 0.0f &&
+                !ssaoExecutedThisScene_ &&
+                bwReplayCtx->isWorldFlush &&
+                colorTargetSurface != nullptr &&
+                colorTargetSurface == mainBackbuffer_ &&
+                depthSurface != nullptr &&
+                targetDsv != nullptr &&
+                hasSceneGeometryProj_ &&
+                backend->ArePostProcessShadersReady()) {
+                if (backend->ExecuteSsaoPass(
+                        colorTargetSurface,
+                        depthSurface,
+                        sceneGeometryProj_,
+                        sceneGeometryViewport_,
+                        bwReplayCtx->graphicsCfg.ssaoStrength)) {
+                    ssaoExecutedThisScene_ = true;
+                }
+            }
+            continue;
+        }
+        if (cmd.kind == RecordedCmdKind::Clear) {
+            const RecordedClearData& clr = recordedClears_[cmd.payloadIndex];
+            const RECT* rects = (clr.rectCount > 0u)
+                ? reinterpret_cast<const RECT*>(recordedArena_.data() + clr.rectOffset)
+                : nullptr;
+            const bool ok = backend->ClearSurfaceRects(
+                targetRtv,
+                targetDsv,
+                rtW,
+                rtH,
+                rects,
+                clr.rectCount,
+                clr.clearColor,
+                clr.colorRgba,
+                clr.clearDepth && (targetDsv != nullptr),
+                clr.depthValue,
+                clr.clearStencil && (targetDsv != nullptr),
+                clr.stencilValue
+            );
+            if (!ok) {
+                replayHr = backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
+                break;
+            }
+            if (mutateSceneState && clr.clearColor && colorTargetSurface != nullptr) {
+                colorTargetSurface->MarkGpuAuthoritative();
+            }
+        } else {
+            const RecordedDrawData& draw = recordedDraws_[cmd.payloadIndex];
+            const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
+                recordedArena_.data() + draw.vertexOffset
+            );
+            const uint16_t* idxs = (draw.indexCount > 0u)
+                ? reinterpret_cast<const uint16_t*>(recordedArena_.data() + draw.indexOffset)
+                : nullptr;
+
+            CsmTerrainConstants csmCb{};
+            const CsmTerrainConstants* csmCbPtr = nullptr;
+            float fogDensityOverride = -1.0f;
+            uint32_t anisotropyOverride = 0u;
+
+            if (vanillaOverride) {
+                // Authentic retail vanilla look: zero forced AF (preserves retail mipmap filter
+                // and LOD bias), zero CSM / terrain micro-detail / dynamic lights, authentic fog.
+                anisotropyOverride = 1u;
+                csmCbPtr = nullptr;
+                fogDensityOverride = -1.0f;
+            } else if (bwReplayCtx != nullptr) {
+                const FvfLayout layout = DescribeFvf(draw.fvf);
+                const bool receiverEligible =
+                    bwReplayCtx->csmActiveForReplay &&
+                    !draw.isTransformed2D &&
+                    (draw.isTerrainDraw ||
+                     (draw.state.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE &&
+                      draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u &&
+                      (draw.state.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] == 0u ||
+                       draw.state.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u)));
+
+                // Exclude 2D HUD, additive glow/fire/explosion sprites, skybox, and unlit Z-write-off sprites.
+                const bool isAdditiveSprite =
+                    (draw.state.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] != 0u) &&
+                    (draw.state.renderStates[kD3DRENDERSTATE_DESTBLEND] == kD3DBLEND_ONE);
+                const bool isUnlitNoZWriteSprite =
+                    (draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] == 0u) &&
+                    (draw.state.renderStates[kD3DRENDERSTATE_LIGHTING] == 0u) &&
+                    !draw.isTerrainDraw;
+                const bool dynamicLightEligible =
+                    (bwReplayCtx->activeDynamicLightCount > 0u) &&
+                    !draw.isTransformed2D &&
+                    !isAdditiveSprite &&
+                    !isUnlitNoZWriteSprite;
+
+                float fallbackCamPos[3]{};
+                float fallbackSunDir[3]{};
+                bool hasFallbackCam = false;
+                bool hasFallbackSun = false;
+                if (!bwReplayCtx->csmActiveForReplay && draw.isTerrainDraw) {
+                    ExtractCameraAndSunFromState(
+                        draw.state,
+                        hasCapturedSun_,
+                        capturedSunDir_,
+                        fallbackCamPos,
+                        hasFallbackCam,
+                        fallbackSunDir,
+                        hasFallbackSun
+                    );
+                }
+
+                PopulateCsmTerrainConstants(
+                    bwReplayCtx->csmActiveForReplay ? bwReplayCtx->csmFrame : nullptr,
+                    receiverEligible,
+                    draw.isTerrainDraw,
+                    draw.isTransformed2D,
+                    layout.hasNormal,
+                    csmCb,
+                    &bwReplayCtx->terrainCfg,
+                    hasFallbackCam ? fallbackCamPos : nullptr,
+                    hasFallbackSun ? fallbackSunDir : nullptr,
+                    dynamicLightEligible
+                );
+                csmCbPtr = &csmCb;
+
+                fogDensityOverride = ComputeDrawAdaptiveFogDensityOverride(
+                    draw.state,
+                    hasCapturedSun_,
+                    capturedSunDir_,
+                    bwReplayCtx->isMissionFlush,
+                    renderTarget_ == mainBackbuffer_,
+                    draw.isTransformed2D,
+                    bwReplayCtx->graphicsCfg.adaptiveFog
+                );
+            }
+
+            replayHr = SubmitNormalizedDrawToBackend(
+                backend,
+                targetRtv,
+                targetDsv,
+                draw.state,
+                draw.snapTextures,
+                draw.fvf,
+                draw.topology,
+                verts,
+                draw.vertexCount,
+                idxs,
+                draw.indexCount,
+                csmCbPtr,
+                fogDensityOverride,
+                anisotropyOverride,
+                /*markGpuAuthoritative=*/mutateSceneState
+            );
+            if (FAILED(replayHr)) {
+                break;
+            }
+            if (mutateSceneState && !draw.isTransformed2D) {
+                worldPassHas3DDrawsInScene_ = true;
+                if (draw.state.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE &&
+                    draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u) {
+                    const uint32_t pri = draw.isTerrainDraw ? 3u : (draw.isCasterCandidate ? 2u : 1u);
+                    if (!hasSceneGeometryProj_ || pri >= sceneGeometryProjPriority_) {
+                        hasSceneGeometryProj_ = true;
+                        sceneGeometryProjPriority_ = pri;
+                        sceneGeometryProj_ = draw.state.projection;
+                        sceneGeometryViewport_ = draw.state.viewport;
+                    }
+                }
+            }
+        }
+    }
+
+    return replayHr;
+}
+
+HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene, bool vanillaOverride) {
     if (!backend || !renderTarget_) {
         ClearRecordedFrame();
         SetBridgeCsmReady(false);
@@ -1546,7 +1893,8 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         }
     }
 
-    // Pass 1: Compute 3-cascade light-space bounds and render shadow maps for recorded casters.
+    // Pass 1: Compute 3-cascade light-space bounds and render shadow maps for recorded casters
+    // (skipped completely when vanillaOverride is true).
     CsmFrameData csmFrame{};
     bool csmActiveForReplay = false;
     const ShadowsConfig shadowsCfg = backend->GetEffectiveShadowsConfig();
@@ -1559,6 +1907,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         (curMode == dx7_bridge::SceneMode::Bunker) ||
         (worldPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
     const bool canRunCsm =
+        !vanillaOverride &&
         shadowsCfg.enabled &&
         backend->AreShadowShadersReady() &&
         isMissionFlush &&
@@ -1566,6 +1915,10 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         hasCapturedSun_ &&
         (capturedCameraPriority_ > 0u) &&
         hasCasterOrTerrain;
+
+    if (vanillaOverride && renderTarget_ == mainBackbuffer_) {
+        SetBridgeCsmReady(false);
+    }
 
     if (canRunCsm) {
         csmFrame = ComputeCsmCascades(
@@ -1642,6 +1995,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     DynamicLightsConstants dynLightsCb{};
     uint32_t activeDynamicLightCount = 0u;
     const bool allowDynamicLights =
+        !vanillaOverride &&
         graphicsCfg.dynamicLights &&
         (graphicsCfg.dynamicLightIntensity > 0.0f) &&
         isWorldFlush &&
@@ -1674,163 +2028,27 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     }
     (void)backend->UpdateDynamicLightsConstants(dynLightsCb);
 
-    HRESULT replayHr = kD3D_OK;
-    for (const RecordedCommand& cmd : recordedCommands_) {
-        if (cmd.kind == RecordedCmdKind::WorldGeometryEnd) {
-            // Explicit world-geometry boundary marker: run depth-based contact-shadow SSAO
-            // once per scene right after opaque terrain/buildings/units and BEFORE particles/HUD.
-            if (graphicsCfg.ssao &&
-                graphicsCfg.ssaoStrength > 0.0f &&
-                !ssaoExecutedThisScene_ &&
-                isWorldFlush &&
-                renderTarget_ == mainBackbuffer_ &&
-                zGuard.ptr != nullptr &&
-                dsv != nullptr &&
-                hasSceneGeometryProj_ &&
-                backend->ArePostProcessShadersReady()) {
-                if (backend->ExecuteSsaoPass(
-                        renderTarget_,
-                        zGuard.ptr,
-                        sceneGeometryProj_,
-                        sceneGeometryViewport_,
-                        graphicsCfg.ssaoStrength)) {
-                    ssaoExecutedThisScene_ = true;
-                }
-            }
-            continue;
-        }
-        if (cmd.kind == RecordedCmdKind::Clear) {
-            const RecordedClearData& clr = recordedClears_[cmd.payloadIndex];
-            const RECT* rects = (clr.rectCount > 0u)
-                ? reinterpret_cast<const RECT*>(recordedArena_.data() + clr.rectOffset)
-                : nullptr;
-            const bool ok = backend->ClearSurfaceRects(
-                rtv,
-                dsv,
-                rtW,
-                rtH,
-                rects,
-                clr.rectCount,
-                clr.clearColor,
-                clr.colorRgba,
-                clr.clearDepth && (dsv != nullptr),
-                clr.depthValue,
-                clr.clearStencil && (dsv != nullptr),
-                clr.stencilValue
-            );
-            if (!ok) {
-                replayHr = backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
-                break;
-            }
-            if (clr.clearColor) {
-                renderTarget_->MarkGpuAuthoritative();
-            }
-        } else {
-            const RecordedDrawData& draw = recordedDraws_[cmd.payloadIndex];
-            const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
-                recordedArena_.data() + draw.vertexOffset
-            );
-            const uint16_t* idxs = (draw.indexCount > 0u)
-                ? reinterpret_cast<const uint16_t*>(recordedArena_.data() + draw.indexOffset)
-                : nullptr;
+    ReplayContext bwReplayCtx{};
+    bwReplayCtx.csmFrame = csmActiveForReplay ? &csmFrame : nullptr;
+    bwReplayCtx.csmActiveForReplay = csmActiveForReplay;
+    bwReplayCtx.isMissionFlush = isMissionFlush;
+    bwReplayCtx.isWorldFlush = isWorldFlush;
+    bwReplayCtx.activeDynamicLightCount = activeDynamicLightCount;
+    bwReplayCtx.terrainCfg = terrainCfg;
+    bwReplayCtx.graphicsCfg = graphicsCfg;
 
-            const FvfLayout layout = DescribeFvf(draw.fvf);
-            const bool receiverEligible =
-                csmActiveForReplay &&
-                !draw.isTransformed2D &&
-                (draw.isTerrainDraw ||
-                 (draw.state.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE &&
-                  draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u &&
-                  (draw.state.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] == 0u ||
-                   draw.state.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u)));
-
-            // Exclude 2D HUD, additive glow/fire/explosion sprites, skybox, and unlit Z-write-off sprites.
-            const bool isAdditiveSprite =
-                (draw.state.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] != 0u) &&
-                (draw.state.renderStates[kD3DRENDERSTATE_DESTBLEND] == kD3DBLEND_ONE);
-            const bool isUnlitNoZWriteSprite =
-                (draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] == 0u) &&
-                (draw.state.renderStates[kD3DRENDERSTATE_LIGHTING] == 0u) &&
-                !draw.isTerrainDraw;
-            const bool dynamicLightEligible =
-                (activeDynamicLightCount > 0u) &&
-                !draw.isTransformed2D &&
-                !isAdditiveSprite &&
-                !isUnlitNoZWriteSprite;
-
-            float fallbackCamPos[3]{};
-            float fallbackSunDir[3]{};
-            bool hasFallbackCam = false;
-            bool hasFallbackSun = false;
-            if (!csmActiveForReplay && draw.isTerrainDraw) {
-                ExtractCameraAndSunFromState(
-                    draw.state,
-                    hasCapturedSun_,
-                    capturedSunDir_,
-                    fallbackCamPos,
-                    hasFallbackCam,
-                    fallbackSunDir,
-                    hasFallbackSun
-                );
-            }
-
-            CsmTerrainConstants csmCb{};
-            PopulateCsmTerrainConstants(
-                csmActiveForReplay ? &csmFrame : nullptr,
-                receiverEligible,
-                draw.isTerrainDraw,
-                draw.isTransformed2D,
-                layout.hasNormal,
-                csmCb,
-                &terrainCfg,
-                hasFallbackCam ? fallbackCamPos : nullptr,
-                hasFallbackSun ? fallbackSunDir : nullptr,
-                dynamicLightEligible
-            );
-
-            const float fogDensityOverride = ComputeDrawAdaptiveFogDensityOverride(
-                draw.state,
-                hasCapturedSun_,
-                capturedSunDir_,
-                isMissionFlush,
-                renderTarget_ == mainBackbuffer_,
-                draw.isTransformed2D,
-                graphicsCfg.adaptiveFog
-            );
-
-            replayHr = SubmitNormalizedDrawToBackend(
-                backend,
-                rtv,
-                dsv,
-                draw.state,
-                draw.snapTextures,
-                draw.fvf,
-                draw.topology,
-                verts,
-                draw.vertexCount,
-                idxs,
-                draw.indexCount,
-                &csmCb,
-                fogDensityOverride
-            );
-            if (FAILED(replayHr)) {
-                break;
-            }
-            if (!draw.isTransformed2D) {
-                worldPassHas3DDrawsInScene_ = true;
-                if (draw.state.renderStates[kD3DRENDERSTATE_ZENABLE] != kD3DZB_FALSE &&
-                    draw.state.renderStates[kD3DRENDERSTATE_ZWRITEENABLE] != 0u) {
-                    const uint32_t pri = draw.isTerrainDraw ? 3u : (draw.isCasterCandidate ? 2u : 1u);
-                    if (!hasSceneGeometryProj_ || pri >= sceneGeometryProjPriority_) {
-                        hasSceneGeometryProj_ = true;
-                        sceneGeometryProjPriority_ = pri;
-                        sceneGeometryProj_ = draw.state.projection;
-                        sceneGeometryViewport_ = draw.state.viewport;
-                    }
-                }
-            }
-        }
-    }
+    const HRESULT replayHr = ReplayRecordedRange(
+        backend,
+        rtv,
+        dsv,
+        rtW,
+        rtH,
+        renderTarget_,
+        zGuard.ptr,
+        vanillaOverride,
+        /*mutateSceneState=*/true,
+        vanillaOverride ? nullptr : &bwReplayCtx
+    );
 
     // Defense-in-depth: clear DynamicLightsCB after world flush so post-WorldEnd GUI/HUD
     // and subsequent RTT draws can never observe stale dynamic lights.
@@ -2056,8 +2274,10 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     }
 
     // Immediate path: non-Mission scenes (Bunker, Start, Editor), Shadows=0, or RTT targets.
+    const bool liveVanillaImmediate =
+        (renderTarget_ == mainBackbuffer_) && IsLiveVanillaPreviewActive(backend);
     if (renderTarget_ == mainBackbuffer_ && !recordedCommands_.empty()) {
-        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false, liveVanillaImmediate);
         if (FAILED(flushHr)) {
             return flushHr;
         }
@@ -2078,7 +2298,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     const CsmTerrainConstants* immediateCsmCb = nullptr;
     CsmTerrainConstants localCsmCb{};
     bool immediateTerrainDraw = false;
-    if (renderTarget_ == mainBackbuffer_) {
+    if (renderTarget_ == mainBackbuffer_ && !liveVanillaImmediate) {
         immediateTerrainDraw = ClassifyTerrainDraw(
             renderTarget_, mainBackbuffer_, layout, fvf, fromProcessVerticesLink
         );
@@ -2114,15 +2334,17 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
 
     const bool isMissionImmediate =
         (GetBridgeSceneMode() == dx7_bridge::SceneMode::Mission);
-    const float fogDensityOverride = ComputeDrawAdaptiveFogDensityOverride(
-        drawState,
-        hasCapturedSun_,
-        capturedSunDir_,
-        isMissionImmediate,
-        renderTarget_ == mainBackbuffer_,
-        layout.isTransformed,
-        backend->GetEffectiveGraphicsConfig().adaptiveFog
-    );
+    const float fogDensityOverride = liveVanillaImmediate
+        ? -1.0f
+        : ComputeDrawAdaptiveFogDensityOverride(
+              drawState,
+              hasCapturedSun_,
+              capturedSunDir_,
+              isMissionImmediate,
+              renderTarget_ == mainBackbuffer_,
+              layout.isTransformed,
+              backend->GetEffectiveGraphicsConfig().adaptiveFog
+          );
 
     const HRESULT drawHr = SubmitNormalizedDrawToBackend(
         backend,
@@ -2137,7 +2359,9 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         submitIndices,
         submitIndexCount,
         immediateCsmCb,
-        fogDensityOverride
+        fogDensityOverride,
+        liveVanillaImmediate ? 1u : 0u,
+        /*markGpuAuthoritative=*/true
     );
     if (SUCCEEDED(drawHr) &&
         inScene_ &&

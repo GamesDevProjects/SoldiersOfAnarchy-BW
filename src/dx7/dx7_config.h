@@ -43,21 +43,39 @@ struct GraphicsConfig {
     bool adaptiveFog = true;
 };
 
+struct Dx7CaptureConfig {
+    bool enabled = false;
+    std::wstring outputDir = L"captures";
+    std::wstring ffmpegPath = L"E:\\Projects\\media-tools\\ace-flash\\bin\\ffmpeg.exe";
+    int toggleVanillaKey = VK_F9;       // 120, clamped 1..254
+    int screenshotKey = VK_F10;         // 121, clamped 1..254
+    int videoKey = VK_F11;              // 122, clamped 1..254
+    int videoHeight = 1440;             // clamped 480..2160
+    int videoFps = 60;                  // clamped 15..120
+};
+
 struct Dx7Config {
     RendererConfig renderer{};
     ShadowsConfig shadows{};
     TerrainConfig terrain{};
     GraphicsConfig graphics{};
+    Dx7CaptureConfig capture{};
 };
 
 // Resolves the directory containing the given module (or host executable if null).
 std::wstring ResolveDx7BaseDirectory(HMODULE moduleHandle);
 
-// Parses [Renderer], [Shadows], [Terrain], and [Graphics] sections from INI text.
+// Returns the cached base directory initialized by InitDx7Runtime (or host exe dir if uninitialized).
+std::wstring GetDx7BaseDirectory();
+
+// Resolves cfg.outputDir relative to baseDir (or GetDx7BaseDirectory() when empty) unless absolute.
+std::wstring ResolveDx7CaptureOutputDir(const Dx7CaptureConfig& cfg, const std::wstring& baseDir = L"");
+
+// Parses [Renderer], [Shadows], [Terrain], [Graphics], and [Capture] sections from INI text.
 Dx7Config ParseDx7ConfigText(const std::string& text);
 
-// Reads [Renderer], [Shadows], [Terrain], and [Graphics] from soa_bw.ini without overwriting
-// or creating a partial file if absent (returns safe defaults when missing).
+// Reads [Renderer], [Shadows], [Terrain], [Graphics], and [Capture] from soa_bw.ini without
+// overwriting or creating a partial file if absent (returns safe defaults when missing).
 Dx7Config LoadDx7Config(const std::wstring& iniPath);
 
 // Formats a single-line human-readable summary of active DX7 settings (no em dashes).

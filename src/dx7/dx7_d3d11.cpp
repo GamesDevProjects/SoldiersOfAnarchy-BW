@@ -458,8 +458,12 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
 }
 
 void D3D11Backend::Shutdown() {
+    // Drain and join capture worker outside contextMutex_.
+    captureController_.Shutdown();
+
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     SetBridgeCsmReady(false);
+    ReleaseCaptureScratchTargets();
     ReleaseSwapChain();
     ReleasePostProcessPipeline();
     ReleaseFfpPipeline();
@@ -584,6 +588,204 @@ GraphicsConfig D3D11Backend::GetEffectiveGraphicsConfig() const noexcept {
         return graphicsConfigOverride_;
     }
     return GetDx7Config().graphics;
+}
+
+void D3D11Backend::SetCaptureConfigOverride(bool enabled, const Dx7CaptureConfig& cfg) noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    overrideCaptureConfig_ = enabled;
+    captureConfigOverride_ = cfg;
+}
+
+Dx7CaptureConfig D3D11Backend::GetEffectiveCaptureConfig() const noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (overrideCaptureConfig_) {
+        return captureConfigOverride_;
+    }
+    return GetDx7Config().capture;
+}
+
+void D3D11Backend::ReleaseCaptureScratchTargets() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (context_) {
+        UnbindPipelineViews();
+    }
+    SafeRelease(captureScratchDsv_);
+    SafeRelease(captureScratchDepthTex_);
+    SafeRelease(captureScratchRtv_);
+    SafeRelease(captureScratchColorTex_);
+    captureScratchWidth_ = 0u;
+    captureScratchHeight_ = 0u;
+}
+
+bool D3D11Backend::EnsureCaptureScratchTargets(uint32_t width, uint32_t height) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || width == 0u || height == 0u) {
+        return false;
+    }
+    if (captureScratchColorTex_ != nullptr &&
+        captureScratchRtv_ != nullptr &&
+        captureScratchDepthTex_ != nullptr &&
+        captureScratchDsv_ != nullptr &&
+        captureScratchWidth_ == width &&
+        captureScratchHeight_ == height) {
+        return true;
+    }
+
+    ReleaseCaptureScratchTargets();
+
+    D3D11_TEXTURE2D_DESC colorDesc{};
+    colorDesc.Width = width;
+    colorDesc.Height = height;
+    colorDesc.MipLevels = 1u;
+    colorDesc.ArraySize = 1u;
+    colorDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    colorDesc.SampleDesc.Count = 1u;
+    colorDesc.SampleDesc.Quality = 0u;
+    colorDesc.Usage = D3D11_USAGE_DEFAULT;
+    colorDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    HRESULT hr = device_->CreateTexture2D(&colorDesc, nullptr, &captureScratchColorTex_);
+    if (FAILED(hr) || !captureScratchColorTex_) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR("EnsureCaptureScratchTargets CreateTexture2D(color %ux%u) failed (hr=0x%08X)",
+                     static_cast<unsigned>(width),
+                     static_cast<unsigned>(height),
+                     static_cast<unsigned>(hr));
+        ReleaseCaptureScratchTargets();
+        return false;
+    }
+
+    hr = device_->CreateRenderTargetView(captureScratchColorTex_, nullptr, &captureScratchRtv_);
+    if (FAILED(hr) || !captureScratchRtv_) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR("EnsureCaptureScratchTargets CreateRenderTargetView failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        ReleaseCaptureScratchTargets();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC depthDesc{};
+    depthDesc.Width = width;
+    depthDesc.Height = height;
+    depthDesc.MipLevels = 1u;
+    depthDesc.ArraySize = 1u;
+    depthDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    depthDesc.SampleDesc.Count = 1u;
+    depthDesc.SampleDesc.Quality = 0u;
+    depthDesc.Usage = D3D11_USAGE_DEFAULT;
+    depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+    hr = device_->CreateTexture2D(&depthDesc, nullptr, &captureScratchDepthTex_);
+    if (FAILED(hr) || !captureScratchDepthTex_) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR("EnsureCaptureScratchTargets CreateTexture2D(depth %ux%u) failed (hr=0x%08X)",
+                     static_cast<unsigned>(width),
+                     static_cast<unsigned>(height),
+                     static_cast<unsigned>(hr));
+        ReleaseCaptureScratchTargets();
+        return false;
+    }
+
+    hr = device_->CreateDepthStencilView(captureScratchDepthTex_, nullptr, &captureScratchDsv_);
+    if (FAILED(hr) || !captureScratchDsv_) {
+        CheckDeviceRemoved(hr);
+        BW_LOG_ERROR("EnsureCaptureScratchTargets CreateDepthStencilView failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        ReleaseCaptureScratchTargets();
+        return false;
+    }
+
+    captureScratchWidth_ = width;
+    captureScratchHeight_ = height;
+    BW_LOG_INFO("Capture scratch targets allocated: %ux%u (R8G8B8A8_UNORM + D32_FLOAT)",
+                static_cast<unsigned>(captureScratchWidth_),
+                static_cast<unsigned>(captureScratchHeight_));
+    return true;
+}
+
+bool D3D11Backend::PrepareCaptureScratchFromBackbuffer(
+    Dx7Surface* mainBackbuffer,
+    bool hasFullColorClear,
+    bool hasFullDepthClear
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() ||
+        !captureScratchColorTex_ || !captureScratchRtv_ || !captureScratchDsv_) {
+        return false;
+    }
+
+    UnbindPipelineViews();
+
+    if (!hasFullColorClear) {
+        ID3D11Texture2D* mainTex = mainBackbuffer ? mainBackbuffer->GetGpuTexture() : nullptr;
+        bool copied = false;
+        if (mainTex != nullptr) {
+            D3D11_TEXTURE2D_DESC srcDesc{};
+            mainTex->GetDesc(&srcDesc);
+            if (srcDesc.Width == captureScratchWidth_ &&
+                srcDesc.Height == captureScratchHeight_ &&
+                srcDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+                context_->CopySubresourceRegion(captureScratchColorTex_, 0u, 0u, 0u, 0u, mainTex, 0u, nullptr);
+                copied = true;
+            }
+        }
+        if (!copied) {
+            const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            context_->ClearRenderTargetView(captureScratchRtv_, black);
+        }
+    }
+
+    if (!hasFullDepthClear) {
+        context_->ClearDepthStencilView(captureScratchDsv_, D3D11_CLEAR_DEPTH, 1.0f, 0u);
+    }
+
+    return true;
+}
+
+void D3D11Backend::DrawCaptureStatusDotIfNeeded() noexcept {
+    const Dx7CaptureConfig capCfg = GetEffectiveCaptureConfig();
+    if (!capCfg.enabled || !backBufferRtv_ || swapChainWidth_ == 0u || swapChainHeight_ == 0u) {
+        return;
+    }
+    const bool recording = captureController_.IsVideoRecording(capCfg);
+    const bool vanillaPreview = captureController_.IsLiveVanillaPreview(capCfg);
+    if (!recording && !vanillaPreview) {
+        return;
+    }
+
+    constexpr uint32_t kDotSize = 10u;
+    constexpr uint32_t kDotMargin = 12u;
+    if (swapChainWidth_ < kDotSize || swapChainHeight_ < kDotSize) {
+        return;
+    }
+
+    const uint32_t marginX = (swapChainWidth_ >= kDotSize + kDotMargin * 2u) ? kDotMargin : 2u;
+    const uint32_t marginY = (swapChainHeight_ >= kDotSize + kDotMargin * 2u) ? kDotMargin : 2u;
+    const uint32_t x0 = (swapChainWidth_ > kDotSize + marginX) ? (swapChainWidth_ - kDotSize - marginX) : 0u;
+    const uint32_t y0 = (swapChainHeight_ > kDotSize + marginY) ? marginY : 0u;
+    const RECT dotRect{
+        static_cast<LONG>(x0),
+        static_cast<LONG>(y0),
+        static_cast<LONG>(x0 + kDotSize),
+        static_cast<LONG>(y0 + kDotSize)
+    };
+
+    // Red for active recording (highest priority), amber for live F9 Vanilla preview.
+    const float kRedDot[4] = {0.92f, 0.14f, 0.14f, 1.0f};
+    const float kAmberDot[4] = {0.96f, 0.68f, 0.10f, 1.0f};
+    const float* color = recording ? kRedDot : kAmberDot;
+    (void)ClearSurfaceRects(
+        backBufferRtv_,
+        nullptr,
+        swapChainWidth_,
+        swapChainHeight_,
+        &dotRect,
+        1u,
+        /*clearColor=*/true,
+        color,
+        /*clearDepth=*/false,
+        1.0f,
+        /*clearStencil=*/false,
+        0u
+    );
 }
 
 void D3D11Backend::PacePresentFrame(int maxFps) noexcept {
@@ -2116,6 +2318,7 @@ void D3D11Backend::ReleaseSwapChain() {
     if (context_) {
         context_->OMSetRenderTargets(0, nullptr, nullptr);
     }
+    ReleaseCaptureScratchTargets();
     SafeRelease(backBufferRtv_);
     if (swapChain_) {
         ExitFullscreenIfActive();
@@ -2210,6 +2413,9 @@ bool D3D11Backend::EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, b
             return false;
         }
 
+        if (swapChainWidth_ != width || swapChainHeight_ != height) {
+            ReleaseCaptureScratchTargets();
+        }
         swapChainWidth_ = width;
         swapChainHeight_ = height;
         ++stats_.resizeCalls;
@@ -3377,6 +3583,8 @@ HRESULT D3D11Backend::PresentSurface(
             return IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
         }
 
+        DrawCaptureStatusDotIfNeeded();
+
         const UINT syncInterval = GetEffectiveVSync() ? 1u : 0u;
         lastPresentSyncInterval_ = syncInterval;
         maxFps = GetEffectiveGraphicsConfig().maxFps;
@@ -3457,10 +3665,21 @@ bool D3D11Backend::ReadbackTexture2D(
     const size_t rowBytes = static_cast<size_t>(mw) * 4u;
     outRgba8.resize(rowBytes * mh);
     const auto* srcBytes = static_cast<const uint8_t*>(mapped.pData);
+    const bool swapRb = (srcDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
     for (uint32_t y = 0; y < mh; ++y) {
-        std::memcpy(outRgba8.data() + static_cast<size_t>(y) * rowBytes,
-                    srcBytes + static_cast<size_t>(y) * mapped.RowPitch,
-                    rowBytes);
+        uint8_t* dstRow = outRgba8.data() + static_cast<size_t>(y) * rowBytes;
+        const uint8_t* srcRow = srcBytes + static_cast<size_t>(y) * mapped.RowPitch;
+        if (!swapRb) {
+            std::memcpy(dstRow, srcRow, rowBytes);
+        } else {
+            for (uint32_t x = 0; x < mw; ++x) {
+                const size_t o = static_cast<size_t>(x) * 4u;
+                dstRow[o + 0] = srcRow[o + 2];
+                dstRow[o + 1] = srcRow[o + 1];
+                dstRow[o + 2] = srcRow[o + 0];
+                dstRow[o + 3] = srcRow[o + 3];
+            }
+        }
     }
 
     context_->Unmap(staging, 0u);

@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -18,6 +19,7 @@ namespace {
 std::mutex g_runtimeMutex;
 bool g_runtimeInitialized = false;
 Dx7Config g_activeConfig{};
+std::wstring g_baseDirectory;
 
 std::string Trim(std::string s) {
     auto notSpace = [](unsigned char c) { return !std::isspace(c); };
@@ -94,6 +96,56 @@ float ParseFloat(const std::string& v, float fallback) {
     return parsed;
 }
 
+std::wstring ParseWidePath(const std::string& v, const std::wstring& fallback) {
+    std::string trimmed = Trim(v);
+    if (trimmed.size() >= 2 && trimmed.front() == '"' && trimmed.back() == '"') {
+        trimmed = Trim(trimmed.substr(1, trimmed.size() - 2));
+    }
+    if (trimmed.empty()) {
+        return fallback;
+    }
+
+    int needed = MultiByteToWideChar(
+        CP_UTF8,
+        MB_ERR_INVALID_CHARS,
+        trimmed.data(),
+        static_cast<int>(trimmed.size()),
+        nullptr,
+        0
+    );
+    UINT codePage = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (needed <= 0) {
+        codePage = CP_ACP;
+        flags = 0u;
+        needed = MultiByteToWideChar(
+            codePage,
+            flags,
+            trimmed.data(),
+            static_cast<int>(trimmed.size()),
+            nullptr,
+            0
+        );
+    }
+    if (needed <= 0) {
+        return fallback;
+    }
+
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    const int written = MultiByteToWideChar(
+        codePage,
+        flags,
+        trimmed.data(),
+        static_cast<int>(trimmed.size()),
+        out.data(),
+        needed
+    );
+    if (written <= 0) {
+        return fallback;
+    }
+    return out;
+}
+
 uint32_t SnapAnisotropy(uint32_t value) {
     if (value <= 1u) return 1u;
     if (value <= 2u) return 2u;
@@ -150,6 +202,18 @@ void SanitizeDx7Config(Dx7Config& cfg) {
     if (!std::isfinite(cfg.graphics.dynamicLightIntensity)) cfg.graphics.dynamicLightIntensity = 1.0f;
     cfg.graphics.ssaoStrength = std::clamp(cfg.graphics.ssaoStrength, 0.0f, 1.5f);
     cfg.graphics.dynamicLightIntensity = std::clamp(cfg.graphics.dynamicLightIntensity, 0.0f, 2.5f);
+
+    if (cfg.capture.outputDir.empty()) {
+        cfg.capture.outputDir = L"captures";
+    }
+    if (cfg.capture.ffmpegPath.empty()) {
+        cfg.capture.ffmpegPath = L"E:\\Projects\\media-tools\\ace-flash\\bin\\ffmpeg.exe";
+    }
+    cfg.capture.toggleVanillaKey = std::clamp(cfg.capture.toggleVanillaKey, 1, 254);
+    cfg.capture.screenshotKey = std::clamp(cfg.capture.screenshotKey, 1, 254);
+    cfg.capture.videoKey = std::clamp(cfg.capture.videoKey, 1, 254);
+    cfg.capture.videoHeight = std::clamp(cfg.capture.videoHeight, 480, 2160);
+    cfg.capture.videoFps = std::clamp(cfg.capture.videoFps, 15, 120);
 }
 
 std::wstring ExtractDirectoryFromModule(HMODULE moduleHandle) {
@@ -174,6 +238,24 @@ std::wstring ResolveDx7BaseDirectory(HMODULE moduleHandle) {
     }
     std::wstring exeDir = ExtractDirectoryFromModule(nullptr);
     return exeDir.empty() ? L"." : exeDir;
+}
+
+std::wstring GetDx7BaseDirectory() {
+    std::lock_guard<std::mutex> lock(g_runtimeMutex);
+    if (!g_baseDirectory.empty()) {
+        return g_baseDirectory;
+    }
+    return ResolveDx7BaseDirectory(nullptr);
+}
+
+std::wstring ResolveDx7CaptureOutputDir(const Dx7CaptureConfig& cfg, const std::wstring& baseDir) {
+    const std::wstring raw = cfg.outputDir.empty() ? L"captures" : cfg.outputDir;
+    const std::filesystem::path rawPath(raw);
+    if (rawPath.is_absolute()) {
+        return rawPath.lexically_normal().wstring();
+    }
+    const std::wstring effectiveBase = baseDir.empty() ? GetDx7BaseDirectory() : baseDir;
+    return (std::filesystem::path(effectiveBase) / rawPath).lexically_normal().wstring();
 }
 
 Dx7Config ParseDx7ConfigText(const std::string& text) {
@@ -268,6 +350,24 @@ Dx7Config ParseDx7ConfigText(const std::string& text) {
             } else if (key == "adaptivefog") {
                 cfg.graphics.adaptiveFog = ParseBool(val, cfg.graphics.adaptiveFog);
             }
+        } else if (section == "capture") {
+            if (key == "enabled") {
+                cfg.capture.enabled = ParseBool(val, cfg.capture.enabled);
+            } else if (key == "outputdir") {
+                cfg.capture.outputDir = ParseWidePath(val, cfg.capture.outputDir);
+            } else if (key == "ffmpegpath") {
+                cfg.capture.ffmpegPath = ParseWidePath(val, cfg.capture.ffmpegPath);
+            } else if (key == "togglevanillakey") {
+                cfg.capture.toggleVanillaKey = ParseInt(val, cfg.capture.toggleVanillaKey);
+            } else if (key == "screenshotkey") {
+                cfg.capture.screenshotKey = ParseInt(val, cfg.capture.screenshotKey);
+            } else if (key == "videokey") {
+                cfg.capture.videoKey = ParseInt(val, cfg.capture.videoKey);
+            } else if (key == "videoheight") {
+                cfg.capture.videoHeight = ParseInt(val, cfg.capture.videoHeight);
+            } else if (key == "videofps") {
+                cfg.capture.videoFps = ParseInt(val, cfg.capture.videoFps);
+            }
         }
     }
 
@@ -286,13 +386,14 @@ Dx7Config LoadDx7Config(const std::wstring& iniPath) {
 }
 
 std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
-    char buf[768];
+    char buf[1024];
     std::snprintf(
         buf, sizeof(buf),
         "Renderer(Anisotropy=%u, VSync=%d, DebugLayer=%d) "
         "Shadows(Enabled=%d, Res=%u, C0=%.1f, C1=%.1f, C2=%.1f, Soft=%.2f, Str=%.2f, SkipRtt=%d) "
         "Terrain(MicroDetail=%d, Str=%.2f, Norm=%.2f, Scale=%.2f, Fade=%.1f..%.1f) "
-        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d)",
+        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d) "
+        "Capture(Enabled=%d, ToggleKey=%d, ShotKey=%d, VideoKey=%d, Video=%dp@%dfps)",
         cfg.renderer.anisotropy,
         cfg.renderer.vsync ? 1 : 0,
         cfg.renderer.debugLayer ? 1 : 0,
@@ -316,7 +417,13 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         cfg.graphics.ssaoStrength,
         cfg.graphics.dynamicLights ? 1 : 0,
         cfg.graphics.dynamicLightIntensity,
-        cfg.graphics.adaptiveFog ? 1 : 0
+        cfg.graphics.adaptiveFog ? 1 : 0,
+        cfg.capture.enabled ? 1 : 0,
+        cfg.capture.toggleVanillaKey,
+        cfg.capture.screenshotKey,
+        cfg.capture.videoKey,
+        cfg.capture.videoHeight,
+        cfg.capture.videoFps
     );
     return std::string(buf);
 }
@@ -333,6 +440,7 @@ void InitDx7Runtime(HMODULE dllModule) {
     }
 
     const std::wstring baseDir = ResolveDx7BaseDirectory(dllModule);
+    g_baseDirectory = baseDir;
     bw::Logger::Init(baseDir + L"\\soa_bw_dx7.log");
     g_activeConfig = LoadDx7Config(baseDir + L"\\soa_bw.ini");
     g_runtimeInitialized = true;

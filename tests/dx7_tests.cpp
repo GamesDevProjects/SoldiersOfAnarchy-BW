@@ -2,6 +2,7 @@
 #include "common/bw_logger.h"
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_bridge.h"
+#include "dx7/dx7_capture.h"
 #include "dx7/dx7_config.h"
 #include "dx7/dx7_d3d.h"
 #include "dx7/dx7_d3d11.h"
@@ -12186,6 +12187,574 @@ void TestStage4FullIntegrationWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestCaptureConfigIniParsingAndClamping() {
+    using namespace bw::dx7;
+
+    // 1. Defaults when [Capture] is absent.
+    const Dx7Config defCfg = ParseDx7ConfigText("[Renderer]\nAnisotropy=16\n");
+    EXPECT(!defCfg.capture.enabled);
+    EXPECT(defCfg.capture.outputDir == L"captures");
+    EXPECT(defCfg.capture.ffmpegPath == L"E:\\Projects\\media-tools\\ace-flash\\bin\\ffmpeg.exe");
+    EXPECT(defCfg.capture.toggleVanillaKey == 120);
+    EXPECT(defCfg.capture.screenshotKey == 121);
+    EXPECT(defCfg.capture.videoKey == 122);
+    EXPECT(defCfg.capture.videoHeight == 1440);
+    EXPECT(defCfg.capture.videoFps == 60);
+    EXPECT(!ContainsEmDash(FormatDx7ConfigSummary(defCfg)));
+
+    // 2. Explicit valid values.
+    const std::string customIni =
+        "[Capture]\n"
+        "Enabled=1\n"
+        "OutputDir=my_shots\\ab\n"
+        "FfmpegPath=\"C:\\Tools\\ffmpeg\\bin\\ffmpeg.exe\"\n"
+        "ToggleVanillaKey=119\n"
+        "ScreenshotKey=123\n"
+        "VideoKey=118\n"
+        "VideoHeight=1080\n"
+        "VideoFps=30\n";
+    const Dx7Config customCfg = ParseDx7ConfigText(customIni);
+    EXPECT(customCfg.capture.enabled);
+    EXPECT(customCfg.capture.outputDir == L"my_shots\\ab");
+    EXPECT(customCfg.capture.ffmpegPath == L"C:\\Tools\\ffmpeg\\bin\\ffmpeg.exe");
+    EXPECT(customCfg.capture.toggleVanillaKey == 119);
+    EXPECT(customCfg.capture.screenshotKey == 123);
+    EXPECT(customCfg.capture.videoKey == 118);
+    EXPECT(customCfg.capture.videoHeight == 1080);
+    EXPECT(customCfg.capture.videoFps == 30);
+
+    // 3. Lower and upper clamping bounds.
+    const std::string lowIni =
+        "[Capture]\n"
+        "Enabled=true\n"
+        "ToggleVanillaKey=0\n"
+        "ScreenshotKey=-10\n"
+        "VideoKey=0\n"
+        "VideoHeight=120\n"
+        "VideoFps=5\n";
+    const Dx7Config lowCfg = ParseDx7ConfigText(lowIni);
+    EXPECT(lowCfg.capture.enabled);
+    EXPECT(lowCfg.capture.toggleVanillaKey == 1);
+    EXPECT(lowCfg.capture.screenshotKey == 1);
+    EXPECT(lowCfg.capture.videoKey == 1);
+    EXPECT(lowCfg.capture.videoHeight == 480);
+    EXPECT(lowCfg.capture.videoFps == 15);
+
+    const std::string highIni =
+        "[Capture]\n"
+        "ToggleVanillaKey=999\n"
+        "ScreenshotKey=300\n"
+        "VideoKey=512\n"
+        "VideoHeight=4320\n"
+        "VideoFps=240\n";
+    const Dx7Config highCfg = ParseDx7ConfigText(highIni);
+    EXPECT(highCfg.capture.toggleVanillaKey == 254);
+    EXPECT(highCfg.capture.screenshotKey == 254);
+    EXPECT(highCfg.capture.videoKey == 254);
+    EXPECT(highCfg.capture.videoHeight == 2160);
+    EXPECT(highCfg.capture.videoFps == 120);
+
+    // 4. Relative vs absolute OutputDir resolution.
+    const std::wstring relResolved = ResolveDx7CaptureOutputDir(customCfg.capture, L"C:\\GameDir");
+    EXPECT(relResolved == L"C:\\GameDir\\my_shots\\ab");
+    Dx7CaptureConfig absCfg{};
+    absCfg.outputDir = L"D:\\AbsoluteShots";
+    EXPECT(ResolveDx7CaptureOutputDir(absCfg, L"C:\\GameDir") == L"D:\\AbsoluteShots");
+}
+
+void TestCaptureWicPngRoundTrip() {
+    using namespace bw::dx7;
+
+    const std::filesystem::path tempDir = MakeUniqueTempDir(L"wic_png");
+    const std::filesystem::path pngPath = tempDir / L"nested" / L"pattern_16x16.png";
+
+    constexpr uint32_t kW = 16u;
+    constexpr uint32_t kH = 16u;
+    std::vector<uint8_t> srcRgba(static_cast<size_t>(kW) * kH * 4u);
+    for (uint32_t y = 0u; y < kH; ++y) {
+        for (uint32_t x = 0u; x < kW; ++x) {
+            const size_t o = (static_cast<size_t>(y) * kW + x) * 4u;
+            srcRgba[o + 0] = static_cast<uint8_t>(x * 17u);
+            srcRgba[o + 1] = static_cast<uint8_t>(y * 17u);
+            srcRgba[o + 2] = static_cast<uint8_t>((x ^ y) * 16u);
+            srcRgba[o + 3] = ((x + y) % 3u == 0u) ? 255u : 180u;
+        }
+    }
+    // Distinct primary color corner pixels to catch any R/B channel swap.
+    srcRgba[0] = 250u; srcRgba[1] = 10u; srcRgba[2] = 20u; srcRgba[3] = 255u; // (0,0) red-dominant
+    srcRgba[4] = 15u;  srcRgba[5] = 240u; srcRgba[6] = 25u; srcRgba[7] = 255u; // (1,0) green-dominant
+    srcRgba[8] = 30u;  srcRgba[9] = 40u; srcRgba[10] = 245u; srcRgba[11] = 255u; // (2,0) blue-dominant
+
+    EXPECT(WriteRgba8PngWic(pngPath.wstring(), srcRgba.data(), kW, kH));
+    EXPECT(std::filesystem::exists(pngPath));
+
+    // Verify 8-byte PNG signature header.
+    {
+        std::ifstream ifs(pngPath, std::ios::binary);
+        uint8_t sig[8]{};
+        ifs.read(reinterpret_cast<char*>(sig), sizeof(sig));
+        EXPECT(ifs.gcount() == 8);
+        static constexpr uint8_t kPngSig[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+        EXPECT(std::memcmp(sig, kPngSig, 8) == 0);
+    }
+
+    // Decode via WIC and verify exact pixel values.
+    std::vector<uint8_t> decodedRgba;
+    uint32_t decW = 0u, decH = 0u;
+    EXPECT(ReadPngToRgba8Wic(pngPath.wstring(), decodedRgba, decW, decH));
+    EXPECT(decW == kW && decH == kH);
+    EXPECT(decodedRgba.size() == srcRgba.size());
+    if (decodedRgba.size() == srcRgba.size()) {
+        EXPECT(std::memcmp(decodedRgba.data(), srcRgba.data(), srcRgba.size()) == 0);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+}
+
+void TestCaptureDualPassWorldEndAndStatusDotWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    const std::filesystem::path tempDir = MakeUniqueTempDir(L"dual_pass_ab");
+
+    ResetBridgeState();
+
+    // Create hidden Win32 window for PresentSurface corner status dot verification.
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"BwDx7CaptureTestWnd";
+    RegisterClassW(&wc);
+    constexpr uint32_t kW = 192u;
+    constexpr uint32_t kH = 192u;
+    HWND hwnd = CreateWindowExW(
+        0u,
+        wc.lpszClassName,
+        L"CaptureTest",
+        WS_POPUP,
+        0, 0, static_cast<int>(kW), static_cast<int>(kH),
+        nullptr, nullptr, wc.hInstance, nullptr
+    );
+    EXPECT(hwnd != nullptr);
+
+    IDirectDraw7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    EXPECT(ddImpl != nullptr);
+    if (!ddImpl || !hwnd) {
+        if (dd) dd->Release();
+        if (hwnd) DestroyWindow(hwnd);
+        std::error_code ec;
+        std::filesystem::remove_all(tempDir, ec);
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    if (backend) {
+        EXPECT(backend->EnsureSwapChain(hwnd, kW, kH, false));
+    }
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    DDSURFACEDESC2 rtDesc{};
+    rtDesc.dwSize = sizeof(rtDesc);
+    rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+    rtDesc.dwWidth = kW;
+    rtDesc.dwHeight = kH;
+    rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+
+    IDirectDrawSurface7* mainRtIface = nullptr;
+    EXPECT(dd->CreateSurface(&rtDesc, &mainRtIface, nullptr) == kDD_OK);
+    auto* mainRt = Dx7Surface::FromInterface(mainRtIface);
+
+    DDSURFACEDESC2 zDesc{};
+    zDesc.dwSize = sizeof(zDesc);
+    zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+    zDesc.dwWidth = kW;
+    zDesc.dwHeight = kH;
+    zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+
+    IDirectDrawSurface7* mainZIface = nullptr;
+    EXPECT(dd->CreateSurface(&zDesc, &mainZIface, nullptr) == kDD_OK);
+    EXPECT(mainRtIface && mainZIface && mainRtIface->AddAttachedSurface(mainZIface) == kDD_OK);
+
+    // Mipmapped 2-level texture to exercise AF=1x (Pass A) vs AF=16x (Pass B) sampler state selection.
+    DDSURFACEDESC2 texDesc{};
+    texDesc.dwSize = sizeof(texDesc);
+    texDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT | kDDSD_MIPMAPCOUNT;
+    texDesc.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_MIPMAP | kDDSCAPS_COMPLEX;
+    texDesc.dwWidth = 8u;
+    texDesc.dwHeight = 8u;
+    texDesc.dwMipMapCount = 2u;
+    texDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* mipTexIface = nullptr;
+    EXPECT(dd->CreateSurface(&texDesc, &mipTexIface, nullptr) == kDD_OK);
+    if (mipTexIface) {
+        DDSURFACEDESC2 lockDesc{};
+        lockDesc.dwSize = sizeof(lockDesc);
+        if (mipTexIface->Lock(nullptr, &lockDesc, kDDLOCK_WAIT, nullptr) == kDD_OK) {
+            auto* dst = static_cast<uint8_t*>(lockDesc.lpSurface);
+            for (uint32_t y = 0u; y < 8u; ++y) {
+                auto* row = reinterpret_cast<uint32_t*>(dst + y * lockDesc.lPitch);
+                for (uint32_t x = 0u; x < 8u; ++x) {
+                    row[x] = ((x + y) & 1u) ? 0xFFC0C0C0u : 0xFF909090u;
+                }
+            }
+            mipTexIface->Unlock(nullptr);
+        }
+    }
+
+    IDirect3DDevice7* devIface = nullptr;
+    EXPECT(d3d && mainRtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRtIface, &devIface) == kD3D_OK);
+    auto* devImpl = Dx7Direct3DDevice::FromInterface(devIface);
+
+    if (backend && devIface && devImpl && mainRt && mipTexIface) {
+        struct WorldTexVert {
+            float x, y, z;
+            float nx, ny, nz;
+            DWORD diffuse;
+            float u, v;
+        };
+        struct GuiVert {
+            float sx, sy, sz, rhw;
+            DWORD diffuse;
+        };
+        constexpr DWORD kWorldTexFvf = kD3DFVF_XYZ | kD3DFVF_NORMAL | kD3DFVF_DIFFUSE | kD3DFVF_TEX1;
+        constexpr DWORD kGuiFvf = kD3DFVF_XYZRHW | kD3DFVF_DIFFUSE;
+
+        constexpr float kBaseZ = 100.0f;
+        D3DMATRIX idMat = MakeIdentityD3DMatrix();
+        D3DMATRIX view = MakeIdentityD3DMatrix();
+        view.m[0][0] = 1.0f; view.m[0][1] = 0.0f; view.m[0][2] = 0.0f; view.m[0][3] = 0.0f;
+        view.m[1][0] = 0.0f; view.m[1][1] = 0.0f; view.m[1][2] = 1.0f; view.m[1][3] = 0.0f;
+        view.m[2][0] = 0.0f; view.m[2][1] = 1.0f; view.m[2][2] = 0.0f; view.m[2][3] = 0.0f;
+        view.m[3][0] = 0.0f; view.m[3][1] = -kBaseZ; view.m[3][2] = 5.0f; view.m[3][3] = 1.0f;
+
+        D3DMATRIX proj{};
+        const float zNear = 1.0f;
+        const float zFar = 100.0f;
+        proj.m[0][0] = 1.0f;
+        proj.m[1][1] = 1.0f;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+
+        const D3DVIEWPORT7 mainVp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        // High-contrast diagonal white 3D triangle on left (CSM caster + FXAA edge).
+        const WorldTexVert diagCasterTri[3] = {
+            {-4.5f, 0.0f, kBaseZ - 3.0f, 0.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+            {-1.5f, 0.0f, kBaseZ + 3.0f, 0.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+            {-1.5f, 0.0f, kBaseZ - 3.0f, 0.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+        };
+
+        // Dark 3D terrain wall in bottom-right (illuminated by DynamicLight in Pass B, dark in Pass A).
+        const WorldTexVert darkTerrainWall[6] = {
+            { 0.0f, 2.0f, kBaseZ - 6.0f, 0.0f, -1.0f, 0.0f, 0xFF282828u, 0.0f, 0.0f},
+            { 0.0f, 2.0f, kBaseZ - 1.5f, 0.0f, -1.0f, 0.0f, 0xFF282828u, 0.0f, 1.0f},
+            { 6.0f, 2.0f, kBaseZ - 1.5f, 0.0f, -1.0f, 0.0f, 0xFF282828u, 1.0f, 1.0f},
+            { 0.0f, 2.0f, kBaseZ - 6.0f, 0.0f, -1.0f, 0.0f, 0xFF282828u, 0.0f, 0.0f},
+            { 6.0f, 2.0f, kBaseZ - 1.5f, 0.0f, -1.0f, 0.0f, 0xFF282828u, 1.0f, 1.0f},
+            { 6.0f, 2.0f, kBaseZ - 6.0f, 0.0f, -1.0f, 0.0f, 0xFF282828u, 1.0f, 0.0f},
+        };
+
+        const BwDx7LootMarker kMarkers[1] = {
+            {{0.4166667f, 0.0f, kBaseZ + 1.25f}, kLootMarkerKindCrate},
+        };
+        float crateSx = 0.0f, crateSy = 0.0f;
+        EXPECT(ProjectLootMarkerToScreen(kMarkers[0].pos, view, proj, mainVp, crateSx, crateSy));
+        const uint32_t cratePx = static_cast<uint32_t>(std::floor(crateSx));
+        const uint32_t cratePy = static_cast<uint32_t>(std::floor(crateSy));
+
+        // Bright magenta post-WorldEnd 2D HUD quad [12..52, 12..52].
+        const GuiVert hudQuad[6] = {
+            {11.5f, 11.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {52.5f, 11.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {52.5f, 52.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {11.5f, 11.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {52.5f, 52.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+            {11.5f, 52.5f, 0.1f, 1.0f, 0xFFFF00FFu},
+        };
+
+        auto pxAt = [&](const std::vector<uint8_t>& img, uint32_t x, uint32_t y) -> const uint8_t* {
+            return &img[(y * kW + x) * 4u];
+        };
+
+        auto countMagentaHudPixels = [&](const std::vector<uint8_t>& img) -> uint32_t {
+            uint32_t count = 0u;
+            for (uint32_t y = 0u; y < kH; ++y) {
+                for (uint32_t x = 0u; x < kW; ++x) {
+                    const uint8_t* p = pxAt(img, x, y);
+                    if (p[0] > 240u && p[1] < 15u && p[2] > 240u) {
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        };
+
+        auto countTriAntiAliased = [&](const std::vector<uint8_t>& img) -> uint32_t {
+            uint32_t count = 0u;
+            for (uint32_t y = 60u; y <= 160u; ++y) {
+                for (uint32_t x = 10u; x <= 70u; ++x) {
+                    const uint8_t r = pxAt(img, x, y)[0];
+                    if (r > 145u && r < 250u) {
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        };
+
+        ShadowsConfig sc{};
+        sc.enabled = true;
+        sc.resolution = 512u;
+        backend->SetShadowsConfigOverride(true, sc);
+
+        GraphicsConfig gc{};
+        gc.ssao = true;
+        gc.ssaoStrength = 0.55f;
+        gc.fxaa = true;
+        gc.dynamicLights = true;
+        gc.dynamicLightIntensity = 1.25f;
+        gc.adaptiveFog = true;
+        backend->SetGraphicsConfigOverride(true, gc);
+
+        Dx7CaptureConfig capCfg{};
+        capCfg.enabled = true;
+        capCfg.outputDir = tempDir.wstring();
+        backend->SetCaptureConfigOverride(true, capCfg);
+
+        auto renderMissionFrameWithHud = [&]() {
+            D3DLIGHT7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            sun.dcvAmbient = {0.3f, 0.3f, 0.3f, 1.0f};
+            sun.dvDirection = {0.2f, 0.5f, -0.8f};
+            EXPECT(devIface->SetLight(0u, &sun) == kD3D_OK);
+            EXPECT(devIface->LightEnable(0u, TRUE) == kD3D_OK);
+
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+            devIface->SetViewport(const_cast<D3DVIEWPORT7*>(&mainVp));
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGVERTEXMODE, kD3DFOG_EXP2);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGTABLEMODE, kD3DFOG_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGCOLOR, 0xFF8C8C8Cu);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGDENSITY, FloatToDwordBits(0.004f));
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF8C8C8Cu, 1.0f, 0u) == kD3D_OK);
+
+            // Untextured high-contrast caster triangle (left) for FXAA + CSM.
+            devIface->SetTexture(0u, nullptr);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kWorldTexFvf, const_cast<WorldTexVert*>(diagCasterTri), 3u, 0u) == kD3D_OK);
+
+            // Textured mipmapped dark terrain wall (bottom-right) with linear+mip-linear filter
+            // so Pass A builds AF=1x sampler while Pass B builds AF=16x sampler.
+            devIface->SetTexture(0u, mipTexIface);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLORARG2, kD3DTA_DIFFUSE);
+            devIface->SetTextureStageState(0u, kD3DTSS_MAGFILTER, kD3DTFG_LINEAR);
+            devIface->SetTextureStageState(0u, kD3DTSS_MINFILTER, kD3DTFN_LINEAR);
+            devIface->SetTextureStageState(0u, kD3DTSS_MIPFILTER, kD3DTFP_LINEAR);
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kWorldTexFvf, const_cast<WorldTexVert*>(darkTerrainWall), 6u, 0u) == kD3D_OK);
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            devIface->SetTexture(0u, nullptr);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+            BwDx7DynamicLight warmLight{};
+            warmLight.type = kDynamicLightTypePoint;
+            warmLight.sourceId = 9001u;
+            warmLight.pos[0] = 3.0f;
+            warmLight.pos[1] = 0.5f;
+            warmLight.pos[2] = kBaseZ - 3.75f;
+            warmLight.radius = 8.0f;
+            warmLight.color[0] = 1.0f;
+            warmLight.color[1] = 0.55f;
+            warmLight.color[2] = 0.15f;
+            warmLight.intensity = 1.6f;
+            SubmitBridgeLight(&warmLight);
+            SubmitBridgeLootMarkers(kMarkers, 1u);
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+
+            // Post-WorldEnd bright magenta 2D HUD quad (must appear ONLY on live backbuffer).
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(hudQuad), 6u, 0u) == kD3D_OK);
+            EXPECT(devIface->EndScene() == kD3D_OK);
+            EXPECT(devIface->LightEnable(0u, FALSE) == kD3D_OK);
+        };
+
+        // --- Part A: Dual-Pass WorldEnd F10 PNG Pair Capture ---
+        backend->GetStateCache().Reset();
+        const D3D11SurfaceSyncStats statsPre = backend->GetStats();
+        backend->GetCaptureController().RequestScreenshot();
+        renderMissionFrameWithHud();
+        const D3D11SurfaceSyncStats statsPost = backend->GetStats();
+        const D3D11StateCacheStats cacheAfterDual = backend->GetStateCache().GetStats();
+
+        // Pass A must NOT run CSM, SSAO, FXAA, or Loot Overlay (each executes strictly once for Pass B).
+        EXPECT(statsPost.csmPassesRendered == statsPre.csmPassesRendered + kCsmCascadeCount);
+        EXPECT(statsPost.ssaoPassesRendered == statsPre.ssaoPassesRendered + 1u);
+        EXPECT(statsPost.fxaaPassesRendered == statsPre.fxaaPassesRendered + 1u);
+        EXPECT(statsPost.lootOverlayPassesRendered == statsPre.lootOverlayPassesRendered + 1u);
+
+        // Both AF=1x (Pass A) and AF=16x (Pass B) sampler states must exist in the state cache.
+        EXPECT(cacheAfterDual.samplerCount >= 2u);
+
+        backend->GetCaptureController().WaitForPendingWrites();
+        const CaptureStats capStats = backend->GetCaptureController().GetStats();
+        EXPECT(capStats.dualPassCaptures == 1u);
+        EXPECT(capStats.screenshotsWritten == 1u);
+        EXPECT(capStats.screenshotsFailed == 0u);
+
+        std::wstring vanillaPngPath;
+        std::wstring bwPngPath;
+        backend->GetCaptureController().GetLastSavedScreenshotPaths(vanillaPngPath, bwPngPath);
+        EXPECT(!vanillaPngPath.empty() && vanillaPngPath.find(L"_before_vanilla.png") != std::wstring::npos);
+        EXPECT(!bwPngPath.empty() && bwPngPath.find(L"_after_bw.png") != std::wstring::npos);
+        EXPECT(std::filesystem::exists(vanillaPngPath));
+        EXPECT(std::filesystem::exists(bwPngPath));
+
+        std::vector<uint8_t> vanillaImg, bwImg, liveImg;
+        uint32_t vw = 0u, vh = 0u, bwW = 0u, bwH = 0u, lw = 0u, lh = 0u;
+        EXPECT(ReadPngToRgba8Wic(vanillaPngPath, vanillaImg, vw, vh));
+        EXPECT(ReadPngToRgba8Wic(bwPngPath, bwImg, bwW, bwH));
+        EXPECT(backend->ReadbackTexture2D(mainRt->GetGpuTexture(), 0u, liveImg, lw, lh));
+        EXPECT(vw == kW && vh == kH && bwW == kW && bwH == kH && lw == kW && lh == kH);
+
+        if (vanillaImg.size() == kW * kH * 4u &&
+            bwImg.size() == kW * kH * 4u &&
+            liveImg.size() == kW * kH * 4u) {
+            // 1. Neither Pass A nor Pass B contains ANY magenta 2D HUD pixels; live backbuffer DOES!
+            EXPECT(countMagentaHudPixels(vanillaImg) == 0u);
+            EXPECT(countMagentaHudPixels(bwImg) == 0u);
+            EXPECT(countMagentaHudPixels(liveImg) >= 1500u);
+
+            // 2. Neither Pass A nor Pass B contains Loot Overlay crate gold pixels; live backbuffer DOES!
+            const uint8_t* crateVanilla = pxAt(vanillaImg, cratePx, cratePy);
+            const uint8_t* crateBw = pxAt(bwImg, cratePx, cratePy);
+            const uint8_t* crateLive = pxAt(liveImg, cratePx, cratePy);
+            EXPECT(crateVanilla[0] < 180u);
+            EXPECT(crateBw[0] < 180u);
+            EXPECT(crateLive[0] > 235u && crateLive[1] >= 195u && crateLive[2] < 90u);
+
+            // 3. Pass A (Vanilla) has NO dynamic lights and NO FXAA; Pass B (BW) has BOTH!
+            const uint8_t* wallVanilla = pxAt(vanillaImg, 136u, 148u);
+            const uint8_t* wallBw = pxAt(bwImg, 136u, 148u);
+            EXPECT(wallVanilla[0] < 65u && std::abs(static_cast<int>(wallVanilla[0]) - static_cast<int>(wallVanilla[2])) < 10);
+            EXPECT(wallBw[0] > 70u && wallBw[0] > wallBw[2] + 20u);
+
+            EXPECT(countTriAntiAliased(vanillaImg) == 0u);
+            EXPECT(countTriAntiAliased(bwImg) >= 20u);
+
+            // 4. Pass A and Pass B differ visibly.
+            EXPECT(std::memcmp(vanillaImg.data(), bwImg.data(), vanillaImg.size()) != 0);
+        }
+
+        // --- Part B: F9 Live Vanilla Preview & Post-HUD Corner Status Dot ---
+        const uint64_t recFramesBefore = devImpl->GetRecordedFrameCount();
+        const D3D11SurfaceSyncStats statsPreF9 = backend->GetStats();
+        backend->GetCaptureController().SetLiveVanillaPreview(true);
+        renderMissionFrameWithHud();
+        const D3D11SurfaceSyncStats statsPostF9 = backend->GetStats();
+
+        // WorldRecorder stays armed when Capture.Enabled=1 even during F9 Live Vanilla Preview.
+        EXPECT(devImpl->GetRecordedFrameCount() == recFramesBefore + 1u);
+        // Live Vanilla Preview skips CSM, SSAO, FXAA, and Loot Overlay.
+        EXPECT(statsPostF9.csmPassesRendered == statsPreF9.csmPassesRendered);
+        EXPECT(statsPostF9.ssaoPassesRendered == statsPreF9.ssaoPassesRendered);
+        EXPECT(statsPostF9.fxaaPassesRendered == statsPreF9.fxaaPassesRendered);
+        EXPECT(statsPostF9.lootOverlayPassesRendered == statsPreF9.lootOverlayPassesRendered);
+
+        std::vector<uint8_t> liveF9Img;
+        EXPECT(backend->ReadbackTexture2D(mainRt->GetGpuTexture(), 0u, liveF9Img, lw, lh));
+        if (liveF9Img.size() == kW * kH * 4u) {
+            // Live backbuffer shows Vanilla world (dark unlit wall, zero FXAA) + intact magenta 2D HUD!
+            const uint8_t* wallF9 = pxAt(liveF9Img, 136u, 148u);
+            EXPECT(wallF9[0] < 65u && std::abs(static_cast<int>(wallF9[0]) - static_cast<int>(wallF9[2])) < 10);
+            EXPECT(countTriAntiAliased(liveF9Img) == 0u);
+            EXPECT(countMagentaHudPixels(liveF9Img) >= 1500u);
+        }
+
+        // PresentSurface draws 10x10 amber corner dot onto swapchain backbuffer (NOT onto mainRt).
+        // For 192x192, dot sits at x in [170..179], y in [12..21] -> center (174, 16).
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+        std::vector<uint8_t> presentedAmber;
+        uint32_t pw = 0u, ph = 0u;
+        EXPECT(backend->ReadbackSwapChainBackBuffer(presentedAmber, pw, ph));
+        EXPECT(pw == kW && ph == kH);
+        if (presentedAmber.size() == kW * kH * 4u) {
+            const uint8_t* dotAmber = pxAt(presentedAmber, 174u, 16u);
+            EXPECT(dotAmber[0] > 220u && dotAmber[1] > 150u && dotAmber[2] < 50u);
+            // mainRt itself must remain completely untouched by the corner dot.
+            const uint8_t* rtCorner = pxAt(liveF9Img, 174u, 16u);
+            EXPECT(rtCorner[0] < 180u);
+        }
+
+        // Active video recording overrides dot to red on swapchain backbuffer.
+        backend->GetCaptureController().SetVideoRecordingForTest(true);
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+        std::vector<uint8_t> presentedRed;
+        EXPECT(backend->ReadbackSwapChainBackBuffer(presentedRed, pw, ph));
+        if (presentedRed.size() == kW * kH * 4u) {
+            const uint8_t* dotRed = pxAt(presentedRed, 174u, 16u);
+            EXPECT(dotRed[0] > 210u && dotRed[1] < 60u && dotRed[2] < 60u);
+        }
+
+        backend->GetCaptureController().SetVideoRecordingForTest(false);
+        backend->GetCaptureController().SetLiveVanillaPreview(false);
+        backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (mipTexIface) mipTexIface->Release();
+    if (mainZIface) mainZIface->Release();
+    if (mainRtIface) mainRtIface->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    DestroyWindow(hwnd);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    ResetBridgeState();
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -12404,6 +12973,9 @@ int main() {
     TestStage4LootOverlayProjectionAndWarp();
     TestStage4ForcedDepthSrvFailureWarp();
     TestStage4FullIntegrationWarp();
+    TestCaptureConfigIniParsingAndClamping();
+    TestCaptureWicPngRoundTrip();
+    TestCaptureDualPassWorldEndAndStatusDotWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

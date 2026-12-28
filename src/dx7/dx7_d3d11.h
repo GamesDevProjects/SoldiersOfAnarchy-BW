@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dx7/dx7_abi.h"
+#include "dx7/dx7_capture.h"
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
 
@@ -188,9 +189,17 @@ public:
     uint32_t GetSsaoTargetHeight() const noexcept { return ssaoHeight_; }
     uint32_t GetFxaaScratchWidth() const noexcept { return fxaaWidth_; }
     uint32_t GetFxaaScratchHeight() const noexcept { return fxaaHeight_; }
+    uint32_t GetCaptureScratchWidth() const noexcept { return captureScratchWidth_; }
+    uint32_t GetCaptureScratchHeight() const noexcept { return captureScratchHeight_; }
+    ID3D11Texture2D* GetCaptureScratchColorTexture() const noexcept { return captureScratchColorTex_; }
+    ID3D11RenderTargetView* GetCaptureScratchRtv() const noexcept { return captureScratchRtv_; }
+    ID3D11DepthStencilView* GetCaptureScratchDsv() const noexcept { return captureScratchDsv_; }
     uint32_t GetCsmResolution() const noexcept { return csmResolution_; }
     ID3D11ShaderResourceView* GetCsmSrv() const noexcept { return csmSrv_; }
     const std::string& GetAdapterName() const noexcept { return adapterName_; }
+
+    Dx7CaptureController& GetCaptureController() noexcept { return captureController_; }
+    const Dx7CaptureController& GetCaptureController() const noexcept { return captureController_; }
 
     ID3D11VertexShader* GetFfpVertexShader() const noexcept { return ffpVs_; }
     ID3D11PixelShader* GetFfpPixelShader() const noexcept { return ffpPs_; }
@@ -311,6 +320,23 @@ public:
 
     void SetGraphicsConfigOverride(bool enabled, const GraphicsConfig& cfg) noexcept;
     GraphicsConfig GetEffectiveGraphicsConfig() const noexcept;
+
+    void SetCaptureConfigOverride(bool enabled, const Dx7CaptureConfig& cfg) noexcept;
+    Dx7CaptureConfig GetEffectiveCaptureConfig() const noexcept;
+
+    // Lazily allocates (or resizes) reusable scratch R8G8B8A8_UNORM color + D32_FLOAT depth
+    // targets used by Pass A (Vanilla) during dual-pass WorldEnd capture.
+    bool EnsureCaptureScratchTargets(uint32_t width, uint32_t height);
+
+    // Prepares capture scratch targets with the same initial color/depth state as mainBackbuffer
+    // before recorded commands replay (copies initial color if no full clear; clears depth to 1.0).
+    bool PrepareCaptureScratchFromBackbuffer(
+        Dx7Surface* mainBackbuffer,
+        bool hasFullColorClear,
+        bool hasFullDepthClear
+    );
+
+    void ReleaseCaptureScratchTargets() noexcept;
 
     // Creates or resizes the DXGI swapchain for the given HWND and target dimensions.
     bool EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, bool exclusiveFullscreen);
@@ -443,6 +469,7 @@ private:
     void ReleasePostProcessTargets() noexcept;
     void ReleasePostProcessPipeline();
     void ReleaseCsmResources() noexcept;
+    void DrawCaptureStatusDotIfNeeded() noexcept;
     bool EnsureSsaoTargets(uint32_t vpWidth, uint32_t vpHeight);
     bool EnsureFxaaScratch(uint32_t width, uint32_t height);
     bool CreateBackBufferRtv();
@@ -540,12 +567,24 @@ private:
     ID3D11Texture2D* fxaaScratchTex_ = nullptr;
     ID3D11ShaderResourceView* fxaaScratchSrv_ = nullptr;
 
+    // Dual-pass capture scratch targets for Pass A (Vanilla replay) (internal; never touch g_liveGpuResourceCount).
+    uint32_t captureScratchWidth_ = 0u;
+    uint32_t captureScratchHeight_ = 0u;
+    ID3D11Texture2D* captureScratchColorTex_ = nullptr;
+    ID3D11RenderTargetView* captureScratchRtv_ = nullptr;
+    ID3D11Texture2D* captureScratchDepthTex_ = nullptr;
+    ID3D11DepthStencilView* captureScratchDsv_ = nullptr;
+
     bool overrideShadowsConfig_ = false;
     ShadowsConfig shadowsConfigOverride_{};
     bool overrideTerrainConfig_ = false;
     TerrainConfig terrainConfigOverride_{};
     bool overrideGraphicsConfig_ = false;
     GraphicsConfig graphicsConfigOverride_{};
+    bool overrideCaptureConfig_ = false;
+    Dx7CaptureConfig captureConfigOverride_{};
+
+    Dx7CaptureController captureController_;
 
     mutable std::recursive_mutex contextMutex_;
     std::mutex pacerMutex_;

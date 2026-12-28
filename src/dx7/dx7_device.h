@@ -161,6 +161,16 @@ private:
         uint32_t payloadIndex = 0u;
     };
 
+    struct ReplayContext {
+        const CsmFrameData* csmFrame = nullptr;
+        bool csmActiveForReplay = false;
+        bool isMissionFlush = false;
+        bool isWorldFlush = false;
+        uint32_t activeDynamicLightCount = 0u;
+        TerrainConfig terrainCfg{};
+        GraphicsConfig graphicsCfg{};
+    };
+
     Dx7Direct3DDevice(
         Dx7DirectDraw* ddraw,
         REFCLSID rclsid,
@@ -175,13 +185,28 @@ private:
     void WaitForDeviceTurnLocked(std::unique_lock<std::mutex>& lock, DWORD curTid);
 
     bool ShouldRecordCurrentPass(D3D11Backend* backend) const noexcept;
+    bool IsLiveVanillaPreviewActive(D3D11Backend* backend) const noexcept;
     void RefreshCapturedSunFromLiveState(bool clearIfDisabled) noexcept;
     void CaptureMainSceneCamera(const FfpState& drawState, bool isTerrainDraw, bool isCasterCandidate) noexcept;
     uint32_t AppendToRecordedArena(const void* data, uint32_t byteSize, uint32_t alignment);
     void ClearRecordedFrame() noexcept;
     void ResetScenePostProcessState() noexcept;
+    void ExecuteWorldEndFxaa(D3D11Backend* backend) noexcept;
+    void ExecuteWorldEndLootOverlay(D3D11Backend* backend) noexcept;
     void ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcept;
-    HRESULT FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene);
+    HRESULT ReplayRecordedRange(
+        D3D11Backend* backend,
+        ID3D11RenderTargetView* targetRtv,
+        ID3D11DepthStencilView* targetDsv,
+        uint32_t rtW,
+        uint32_t rtH,
+        Dx7Surface* colorTargetSurface,
+        Dx7Surface* depthSurface,
+        bool vanillaOverride,
+        bool mutateSceneState,
+        const ReplayContext* bwReplayCtx
+    );
+    HRESULT FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene, bool vanillaOverride = false);
 
     HRESULT SubmitNormalizedDrawToBackend(
         D3D11Backend* backend,
@@ -196,7 +221,9 @@ private:
         const uint16_t* indices,
         uint32_t indexCount,
         const CsmTerrainConstants* csmCb,
-        float fogDensityOverride = -1.0f
+        float fogDensityOverride = -1.0f,
+        uint32_t anisotropyOverride = 0u,
+        bool markGpuAuthoritative = true
     );
 
     HRESULT SubmitRawDraw(

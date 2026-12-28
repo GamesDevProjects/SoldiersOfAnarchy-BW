@@ -175,6 +175,8 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_guids.h
     src/dx7/dx7_config.h
     src/dx7/dx7_config.cpp
+    src/dx7/dx7_capture.h
+    src/dx7/dx7_capture.cpp
     src/dx7/dx7_bridge.h
     src/dx7/dx7_bridge.cpp
     src/dx7/dx7_formats.h
@@ -198,7 +200,7 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_ddraw.cpp
 )
 target_include_directories(bw_dx7_core PUBLIC src)
-target_link_libraries(bw_dx7_core PUBLIC bw_common d3d11 dxgi d3dcompiler user32 gdi32)
+target_link_libraries(bw_dx7_core PUBLIC bw_common d3d11 dxgi d3dcompiler user32 gdi32 windowscodecs ole32)
 bw_configure_target(bw_dx7_core)
 
 # ---------------------------------------------------------------------------
