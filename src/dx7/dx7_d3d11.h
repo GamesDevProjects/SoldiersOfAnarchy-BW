@@ -39,6 +39,10 @@ struct D3D11SurfaceSyncStats {
     uint64_t fxaaPassesRendered = 0;
     uint64_t lootOverlayPassesRendered = 0;
     uint64_t lootMarkersRendered = 0;
+    uint64_t pauseOverlayPassesRendered = 0;
+    uint64_t pauseSegmentsRendered = 0;
+    uint64_t pauseMarkersRendered = 0;
+    uint64_t pauseBannersRendered = 0;
 };
 
 struct DynamicRingStats {
@@ -429,6 +433,28 @@ public:
         uint32_t markerCount
     );
 
+    // Renders crisp tactical active-pause route polylines, destination reticles (visually
+    // distinguishing selected units from unselected allies), and failed-route X markers
+    // directly onto targetSurface at WorldEnd (strictly AFTER FXAA, BEFORE 2D GUI/HUD).
+    bool ExecutePauseOverlayPass(
+        Dx7Surface* targetSurface,
+        const D3DVIEWPORT7& viewport,
+        const ProjectedPauseSegment* segments,
+        uint32_t segmentCount,
+        const ProjectedPauseMarker* markers,
+        uint32_t markerCount
+    );
+
+    // Renders the pulsing PAUSE / ПАУЗА TopCenter banner directly onto targetRtv (called in
+    // PresentSurface after blitting the game frame, and exposed for headless WARP tests).
+    bool RenderPauseBannerToTarget(
+        ID3D11RenderTargetView* targetRtv,
+        uint32_t targetWidth,
+        uint32_t targetHeight,
+        const BwDx7PauseBannerState& bannerState,
+        float alphaOverride = -1.0f
+    );
+
     // Unbinds PS shader resources (0..2), shaders, and OM render targets to avoid
     // SRV/RTV/DSV hazards and prevent stale bindings between 2D present, Clear, CSM, and 3D FFP draws.
     void UnbindPipelineViews() noexcept;
@@ -525,6 +551,8 @@ private:
     );
     bool EnsureSsaoTargets(uint32_t vpWidth, uint32_t vpHeight);
     bool EnsureFxaaScratch(uint32_t width, uint32_t height);
+    bool EnsurePauseBannerTexture(uint32_t language, uint32_t targetHeight);
+    void ReleasePauseBannerTexture() noexcept;
     bool CreateBackBufferRtv();
     void CheckDeviceRemoved(HRESULT hr) noexcept;
     void PacePresentFrame(int maxFps) noexcept;
@@ -556,6 +584,19 @@ private:
     ID3D11RasterizerState* presentRs_ = nullptr;
     ID3D11DepthStencilState* presentDss_ = nullptr;
     ID3D11BlendState* presentBs_ = nullptr;
+
+    // Pulsing PAUSE / ПАУЗА TopCenter banner resources (internal; never touch g_liveGpuResourceCount).
+    ID3D11PixelShader* pauseBannerPs_ = nullptr;
+    ID3D11Buffer* pauseBannerCb_ = nullptr;
+    ID3D11BlendState* pauseBannerBs_ = nullptr;
+    ID3D11Texture2D* pauseBannerTex_ = nullptr;
+    ID3D11ShaderResourceView* pauseBannerSrv_ = nullptr;
+    uint32_t pauseBannerLang_ = 0xFFFFFFFFu;
+    uint32_t pauseBannerTargetHeight_ = 0u;
+    uint32_t pauseBannerTexW_ = 0u;
+    uint32_t pauseBannerTexH_ = 0u;
+    bool pauseBannerWasActive_ = false;
+    int64_t pauseBannerStartTick_ = 0;
 
     // Sub-rect Clear pipeline objects (base D3D11.0; never touch g_liveGpuResourceCount).
     ID3D11VertexShader* clearVs_ = nullptr;

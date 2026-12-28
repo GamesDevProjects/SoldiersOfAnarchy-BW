@@ -50,6 +50,13 @@ std::optional<HudScale> ParseHudScale(const std::string& v) {
     return std::nullopt;
 }
 
+std::optional<VideoScaling> ParseVideoScaling(const std::string& v) {
+    const std::string low = ToLower(Trim(v));
+    if (low == "fit" || low == "scale" || low == "aspect") return VideoScaling::Fit;
+    if (low == "center" || low == "centered" || low == "native") return VideoScaling::Center;
+    return std::nullopt;
+}
+
 std::optional<ControlPreset> ParseControlPreset(const std::string& v) {
     const std::string low = ToLower(Trim(v));
     if (low == "modern") return ControlPreset::Modern;
@@ -121,6 +128,20 @@ constexpr float kGraphicsDynamicLightIntensityMax = 2.5f;
 constexpr int kControlsLootKeyMin = 1;
 constexpr int kControlsLootKeyMax = 254;
 
+constexpr int kDisplayResolutionMinW = 640;
+constexpr int kDisplayResolutionMinH = 480;
+constexpr int kDisplayResolutionMax = 16384;
+
+void SanitizeDisplayConfig(Config& cfg) {
+    if (cfg.resolutionWidth < kDisplayResolutionMinW ||
+        cfg.resolutionHeight < kDisplayResolutionMinH ||
+        cfg.resolutionWidth > kDisplayResolutionMax ||
+        cfg.resolutionHeight > kDisplayResolutionMax) {
+        cfg.resolutionWidth = 0;
+        cfg.resolutionHeight = 0;
+    }
+}
+
 void SanitizeGraphicsConfig(GraphicsConfig& g) {
     g.maxFps = std::clamp(g.maxFps, kGraphicsMaxFpsMin, kGraphicsMaxFpsMax);
     if (!std::isfinite(g.ssaoStrength)) g.ssaoStrength = 0.55f;
@@ -179,14 +200,18 @@ constexpr const char* kDefaultIni =
     "\n"
     "[Display]\n"
     "DisplayMode=borderless\n"
+    "ResolutionWidth=0\n"
+    "ResolutionHeight=0\n"
     "KeepFocus=1\n"
     "FixRefusedFrames=1\n"
     "WidescreenHud=1\n"
     "HudScale=large\n"
+    "VideoScaling=fit\n"
     "\n"
     "[QoL]\n"
-    "SkipIntro=1\n"
+    "SkipIntro=0\n"
     "ActivePause=1\n"
+    "ActivePauseShowRoutes=0\n"
     "FixMissingSounds=1\n"
     "FixMission5bVoice=1\n"
     "\n"
@@ -198,6 +223,8 @@ constexpr const char* kDefaultIni =
     "DynamicLights=1\n"
     "DynamicLightIntensity=1.0\n"
     "AdaptiveFog=1\n"
+    "ObjectLod=0\n"
+    "TerrainLod=0\n"
     "\n"
     "[Controls]\n"
     "ControlPreset=modern\n"
@@ -253,6 +280,14 @@ float HudScaleDesignHeight(HudScale scale) {
     return 600.0f;
 }
 
+const char* VideoScalingName(VideoScaling scaling) {
+    switch (scaling) {
+        case VideoScaling::Fit: return "fit";
+        case VideoScaling::Center: return "center";
+    }
+    return "fit";
+}
+
 const char* ControlPresetName(ControlPreset preset) {
     switch (preset) {
         case ControlPreset::Modern: return "modern";
@@ -268,8 +303,18 @@ Config ParseConfigText(const std::string& text) {
     std::istringstream iss(text);
     std::string line;
     std::string section;
+    bool firstLine = true;
 
     while (std::getline(iss, line)) {
+        if (firstLine) {
+            firstLine = false;
+            if (line.size() >= 3 &&
+                static_cast<unsigned char>(line[0]) == 0xEF &&
+                static_cast<unsigned char>(line[1]) == 0xBB &&
+                static_cast<unsigned char>(line[2]) == 0xBF) {
+                line.erase(0, 3);
+            }
+        }
         const auto commentPos = line.find_first_of(";#");
         if (commentPos != std::string::npos) {
             line.erase(commentPos);
@@ -298,6 +343,10 @@ Config ParseConfigText(const std::string& text) {
                     cfg.displayMode = *parsed;
                     hasDisplayMode = true;
                 }
+            } else if (key == "resolutionwidth") {
+                cfg.resolutionWidth = ParseInt(val, cfg.resolutionWidth);
+            } else if (key == "resolutionheight") {
+                cfg.resolutionHeight = ParseInt(val, cfg.resolutionHeight);
             } else if (key == "borderlesswindow") {
                 cfg.borderlessWindow = ParseBool(val, cfg.borderlessWindow);
                 hasBorderlessWindow = true;
@@ -311,10 +360,15 @@ Config ParseConfigText(const std::string& text) {
                 if (const auto parsed = ParseHudScale(val)) {
                     cfg.hudScale = *parsed;
                 }
+            } else if (key == "videoscaling") {
+                if (const auto parsed = ParseVideoScaling(val)) {
+                    cfg.videoScaling = *parsed;
+                }
             }
         } else if (section == "qol") {
             if (key == "skipintro") cfg.skipIntro = ParseBool(val, cfg.skipIntro);
             else if (key == "activepause") cfg.activePause = ParseBool(val, cfg.activePause);
+            else if (key == "activepauseshowroutes") cfg.activePauseShowRoutes = ParseBool(val, cfg.activePauseShowRoutes);
             else if (key == "fixmissingsounds") cfg.fixMissingSounds = ParseBool(val, cfg.fixMissingSounds);
             else if (key == "fixmission5bvoice") cfg.fixMission5bVoice = ParseBool(val, cfg.fixMission5bVoice);
         } else if (section == "graphics") {
@@ -332,6 +386,10 @@ Config ParseConfigText(const std::string& text) {
                 cfg.graphics.dynamicLightIntensity = ParseFloat(val, cfg.graphics.dynamicLightIntensity);
             } else if (key == "adaptivefog") {
                 cfg.graphics.adaptiveFog = ParseBool(val, cfg.graphics.adaptiveFog);
+            } else if (key == "objectlod") {
+                cfg.graphics.objectLod = ParseBool(val, cfg.graphics.objectLod);
+            } else if (key == "terrainlod") {
+                cfg.graphics.terrainLod = ParseBool(val, cfg.graphics.terrainLod);
             }
         } else if (section == "controls") {
             if (key == "controlpreset") {
@@ -382,6 +440,7 @@ Config ParseConfigText(const std::string& text) {
         cfg.displayMode = cfg.borderlessWindow ? DisplayMode::Borderless : DisplayMode::Fullscreen;
     }
     cfg.borderlessWindow = (cfg.displayMode == DisplayMode::Borderless);
+    SanitizeDisplayConfig(cfg);
     SanitizeCameraConfig(cfg);
     SanitizeGraphicsConfig(cfg.graphics);
     SanitizeControlsConfig(cfg.controls);

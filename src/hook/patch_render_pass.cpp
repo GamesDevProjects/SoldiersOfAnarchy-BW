@@ -46,6 +46,7 @@ std::atomic<RenderMethodFn> g_origMissionSelectorRender{nullptr};
 RenderPassBridgeClient g_bridgeClient;
 std::atomic<PreWorldEndCallback> g_preWorldEndCallback{nullptr};
 std::atomic<PreWorldEndLootCallback> g_preWorldEndLootCallback{nullptr};
+std::atomic<PreWorldEndPauseCallback> g_preWorldEndPauseCallback{nullptr};
 
 HRESULT __fastcall HookedMissionRender(void* self, void* /*edx*/) {
     RenderMethodFn orig = g_origMissionRender.load(std::memory_order_acquire);
@@ -109,6 +110,10 @@ void SetPreWorldEndLootCallback(PreWorldEndLootCallback cb) noexcept {
     g_preWorldEndLootCallback.store(cb, std::memory_order_release);
 }
 
+void SetPreWorldEndPauseCallback(PreWorldEndPauseCallback cb) noexcept {
+    g_preWorldEndPauseCallback.store(cb, std::memory_order_release);
+}
+
 Dx7BridgeDispatch ResolveDx7BridgeExports(HMODULE ddrawModule) noexcept {
     Dx7BridgeDispatch dispatch{};
     if (!ddrawModule) {
@@ -133,6 +138,10 @@ Dx7BridgeDispatch ResolveDx7BridgeExports(HMODULE ddrawModule) noexcept {
             GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitLight));
         dispatch.submitLootMarkers = reinterpret_cast<dx7_bridge::SubmitLootMarkersFn>(
             GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitLootMarkers));
+        dispatch.setPauseBanner = reinterpret_cast<dx7_bridge::SetPauseBannerFn>(
+            GetProcAddress(ddrawModule, dx7_bridge::kExportSetPauseBanner));
+        dispatch.submitPauseOverlay = reinterpret_cast<dx7_bridge::SubmitPauseOverlayFn>(
+            GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitPauseOverlay));
     } else if (dispatch.HasAnyExport() || getAbiVersion != nullptr) {
         BW_LOG_WARN(
             "RenderPass: ddraw.dll bridge ABI version %u < %u; disabling Stage 4 bridge exports while keeping Stage 1-3 active.",
@@ -167,6 +176,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
                 fnMarkWorldEnd_.store(nullptr, std::memory_order_release);
                 fnSubmitLight_.store(nullptr, std::memory_order_release);
                 fnSubmitLootMarkers_.store(nullptr, std::memory_order_release);
+                fnSetPauseBanner_.store(nullptr, std::memory_order_release);
+                fnSubmitPauseOverlay_.store(nullptr, std::memory_order_release);
                 cachedModule_.store(nullptr, std::memory_order_release);
             }
         }
@@ -184,6 +195,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
             fnMarkWorldEnd_.store(resolved.markWorldEnd, std::memory_order_release);
             fnSubmitLight_.store(resolved.submitLight, std::memory_order_release);
             fnSubmitLootMarkers_.store(resolved.submitLootMarkers, std::memory_order_release);
+            fnSetPauseBanner_.store(resolved.setPauseBanner, std::memory_order_release);
+            fnSubmitPauseOverlay_.store(resolved.submitPauseOverlay, std::memory_order_release);
             resolveCount_.fetch_add(1u, std::memory_order_relaxed);
             cachedModule_.store(cur, std::memory_order_release);
         }
@@ -197,6 +210,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
         fnMarkWorldEnd_.load(std::memory_order_acquire),
         fnSubmitLight_.load(std::memory_order_acquire),
         fnSubmitLootMarkers_.load(std::memory_order_acquire),
+        fnSetPauseBanner_.load(std::memory_order_acquire),
+        fnSubmitPauseOverlay_.load(std::memory_order_acquire),
     };
 }
 
@@ -209,6 +224,8 @@ void RenderPassBridgeClient::Reset() noexcept {
     fnMarkWorldEnd_.store(nullptr, std::memory_order_release);
     fnSubmitLight_.store(nullptr, std::memory_order_release);
     fnSubmitLootMarkers_.store(nullptr, std::memory_order_release);
+    fnSetPauseBanner_.store(nullptr, std::memory_order_release);
+    fnSubmitPauseOverlay_.store(nullptr, std::memory_order_release);
     cachedModule_.store(nullptr, std::memory_order_release);
     resolveCount_.store(0u, std::memory_order_release);
     currentSceneMode_.store(static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown), std::memory_order_release);
@@ -223,6 +240,10 @@ dx7_bridge::SceneMode RenderPassBridgeClient::PushSceneMode(dx7_bridge::SceneMod
     const Dx7BridgeDispatch d = RefreshAndGet();
     if (d.setSceneMode) {
         d.setSceneMode(static_cast<uint32_t>(mode));
+    }
+    if (mode != dx7_bridge::SceneMode::Mission && d.setPauseBanner) {
+        const BwDx7PauseBannerState off{};
+        d.setPauseBanner(&off);
     }
     return dx7_bridge::SanitizeSceneMode(prevRaw);
 }
@@ -300,6 +321,9 @@ bool RenderPassBridgeClient::NotifyWorldEndOnce() noexcept {
         if (PreWorldEndLootCallback lootCb = g_preWorldEndLootCallback.load(std::memory_order_acquire)) {
             lootCb(mode);
         }
+        if (PreWorldEndPauseCallback pauseCb = g_preWorldEndPauseCallback.load(std::memory_order_acquire)) {
+            pauseCb(mode);
+        }
     }
     const Dx7BridgeDispatch d = RefreshAndGet();
     if (d.markWorldEnd) {
@@ -322,6 +346,25 @@ void RenderPassBridgeClient::SubmitLootMarkers(const BwDx7LootMarker* markers, u
     const Dx7BridgeDispatch d = RefreshAndGet();
     if (d.submitLootMarkers) {
         d.submitLootMarkers(markers, count);
+    }
+}
+
+void RenderPassBridgeClient::SetPauseBanner(const BwDx7PauseBannerState* state) noexcept {
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.setPauseBanner) {
+        d.setPauseBanner(state);
+    }
+}
+
+void RenderPassBridgeClient::SubmitPauseOverlay(
+    const BwDx7PauseSegment* segments,
+    uint32_t segmentCount,
+    const BwDx7PauseMarker* markers,
+    uint32_t markerCount
+) noexcept {
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.submitPauseOverlay) {
+        d.submitPauseOverlay(segments, segmentCount, markers, markerCount);
     }
 }
 

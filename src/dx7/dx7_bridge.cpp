@@ -27,6 +27,10 @@ std::atomic<uint64_t> g_worldEndCount{0u};
 std::mutex g_stage4DataMutex;
 std::vector<BwDx7DynamicLight> g_submittedLights;
 std::vector<BwDx7LootMarker> g_submittedLootMarkers;
+std::vector<BwDx7PauseSegment> g_submittedPauseSegments;
+std::vector<BwDx7PauseMarker> g_submittedPauseMarkers;
+std::atomic<uint32_t> g_pauseBannerActive{0u};
+std::atomic<uint32_t> g_pauseBannerLanguage{dx7_bridge::kPauseBannerLangEn};
 
 std::mutex g_boundaryCbMutex;
 BridgeBoundaryCallback g_boundaryCb = nullptr;
@@ -117,6 +121,8 @@ void BeginBridgeFrame() noexcept {
     std::lock_guard<std::mutex> lock(g_stage4DataMutex);
     g_submittedLights.clear();
     g_submittedLootMarkers.clear();
+    g_submittedPauseSegments.clear();
+    g_submittedPauseMarkers.clear();
 }
 
 void MarkBridgeWorldGeometryEnd() noexcept {
@@ -196,12 +202,75 @@ void SubmitBridgeLootMarkers(const BwDx7LootMarker* markers, uint32_t count) noe
     }
 }
 
+void SetBridgePauseBanner(const BwDx7PauseBannerState* state) noexcept {
+    if (!state || state->active == 0u) {
+        g_pauseBannerActive.store(0u, std::memory_order_release);
+        return;
+    }
+    const uint32_t lang = (state->language == dx7_bridge::kPauseBannerLangRu)
+        ? dx7_bridge::kPauseBannerLangRu
+        : dx7_bridge::kPauseBannerLangEn;
+    g_pauseBannerLanguage.store(lang, std::memory_order_release);
+    g_pauseBannerActive.store(1u, std::memory_order_release);
+}
+
+void SubmitBridgePauseOverlay(
+    const BwDx7PauseSegment* segments,
+    uint32_t segmentCount,
+    const BwDx7PauseMarker* markers,
+    uint32_t markerCount
+) noexcept {
+    std::lock_guard<std::mutex> lock(g_stage4DataMutex);
+    g_submittedPauseSegments.clear();
+    g_submittedPauseMarkers.clear();
+
+    if (segments && segmentCount > 0u) {
+        const uint32_t cappedSegs = std::min(segmentCount, dx7_bridge::kMaxSubmittedPauseSegments);
+        g_submittedPauseSegments.reserve(cappedSegs);
+        for (uint32_t i = 0u; i < cappedSegs; ++i) {
+            const BwDx7PauseSegment& s = segments[i];
+            if (!IsFiniteVec3(s.p0) || !IsFiniteVec3(s.p1)) {
+                continue;
+            }
+            BwDx7PauseSegment clean = s;
+            clean.flags &= dx7_bridge::kPauseSegmentFlagSelected;
+            g_submittedPauseSegments.push_back(clean);
+        }
+    }
+
+    if (markers && markerCount > 0u) {
+        const uint32_t cappedMarkers = std::min(markerCount, dx7_bridge::kMaxSubmittedPauseMarkers);
+        g_submittedPauseMarkers.reserve(cappedMarkers);
+        for (uint32_t i = 0u; i < cappedMarkers; ++i) {
+            const BwDx7PauseMarker& m = markers[i];
+            if (!IsFiniteVec3(m.pos) || !std::isfinite(m.alpha) || m.alpha <= 0.0f) {
+                continue;
+            }
+            if (m.kind != dx7_bridge::kPauseMarkerKindAllyDest &&
+                m.kind != dx7_bridge::kPauseMarkerKindSelectedDest &&
+                m.kind != dx7_bridge::kPauseMarkerKindFailed) {
+                continue;
+            }
+            BwDx7PauseMarker clean = m;
+            clean.alpha = std::clamp(clean.alpha, 0.0f, 1.0f);
+            g_submittedPauseMarkers.push_back(clean);
+        }
+    }
+}
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept {
     BridgeFrameMarkers out{};
     out.worldGeometryEndMarked = g_worldGeometryEndMarked.load(std::memory_order_acquire);
     out.worldEndMarked = g_worldEndMarked.load(std::memory_order_acquire);
     out.worldGeometryEndCount = g_worldGeometryEndCount.load(std::memory_order_acquire);
     out.worldEndCount = g_worldEndCount.load(std::memory_order_acquire);
+    return out;
+}
+
+BwDx7PauseBannerState GetBridgePauseBanner() noexcept {
+    BwDx7PauseBannerState out{};
+    out.active = g_pauseBannerActive.load(std::memory_order_acquire);
+    out.language = g_pauseBannerLanguage.load(std::memory_order_acquire);
     return out;
 }
 
@@ -213,6 +282,15 @@ std::vector<BwDx7DynamicLight> CopyBridgeSubmittedLights() {
 std::vector<BwDx7LootMarker> CopyBridgeSubmittedLootMarkers() {
     std::lock_guard<std::mutex> lock(g_stage4DataMutex);
     return g_submittedLootMarkers;
+}
+
+void CopyBridgeSubmittedPauseOverlay(
+    std::vector<BwDx7PauseSegment>& outSegments,
+    std::vector<BwDx7PauseMarker>& outMarkers
+) {
+    std::lock_guard<std::mutex> lock(g_stage4DataMutex);
+    outSegments = g_submittedPauseSegments;
+    outMarkers = g_submittedPauseMarkers;
 }
 
 void SetBridgeBoundaryCallback(BridgeBoundaryCallback cb, void* userData) noexcept {
@@ -237,10 +315,14 @@ void ResetBridgeState() noexcept {
     g_worldEndMarked.store(false, std::memory_order_release);
     g_worldGeometryEndCount.store(0u, std::memory_order_release);
     g_worldEndCount.store(0u, std::memory_order_release);
+    g_pauseBannerActive.store(0u, std::memory_order_release);
+    g_pauseBannerLanguage.store(dx7_bridge::kPauseBannerLangEn, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_stage4DataMutex);
         g_submittedLights.clear();
         g_submittedLootMarkers.clear();
+        g_submittedPauseSegments.clear();
+        g_submittedPauseMarkers.clear();
     }
     ClearBridgeShadowConfigOverrideForTest();
 }

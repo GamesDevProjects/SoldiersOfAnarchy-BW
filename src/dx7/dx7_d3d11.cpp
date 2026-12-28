@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cwchar>
 #include <vector>
 
 namespace bw::dx7 {
@@ -33,6 +34,11 @@ struct ClearConstantData {
     float depth;
     float pad[3];
 };
+
+struct alignas(16) PauseBannerConstantData {
+    float params[4]; // x=alphaMultiplier, yzw=unused
+};
+static_assert(sizeof(PauseBannerConstantData) == 16, "PauseBannerConstantData must be 16-byte aligned");
 static_assert(sizeof(ClearConstantData) == 32, "ClearConstantData must be 16-byte aligned");
 
 // Clean-room fullscreen-triangle clear shader for sub-rectangle D3D7 Clear (SM 4.0).
@@ -63,6 +69,11 @@ cbuffer PresentCB : register(b0)
     float4 gUvRect;
 };
 
+cbuffer PauseBannerCB : register(b1)
+{
+    float4 gBannerParams;
+};
+
 struct VSOut
 {
     float4 pos : SV_Position;
@@ -85,6 +96,12 @@ float4 PSMain(VSOut i) : SV_Target
 {
     float4 c = gSrcTex.SampleLevel(gSrcSampler, i.uv, 0.0f);
     return float4(c.rgb, 1.0f);
+}
+
+float4 PSPauseBanner(VSOut i) : SV_Target
+{
+    float4 c = gSrcTex.SampleLevel(gSrcSampler, i.uv, 0.0f);
+    return float4(c.rgb, saturate(c.a * gBannerParams.x));
 }
 )HLSL";
 
@@ -1472,10 +1489,67 @@ bool D3D11Backend::CreatePresentPipeline() {
         return false;
     }
 
+    // Pulsing PAUSE / ПАУЗА TopCenter banner pixel shader & alpha blend state (base D3D11.0).
+    ID3DBlob* pauseBannerPsBlob = nullptr;
+    if (!CompileShaderBlob(kPresentHlslSource, "bw_dx7_present.hlsl", "PSPauseBanner", "ps_4_0", &pauseBannerPsBlob)) {
+        return false;
+    }
+    hr = device_->CreatePixelShader(
+        pauseBannerPsBlob->GetBufferPointer(),
+        pauseBannerPsBlob->GetBufferSize(),
+        nullptr,
+        &pauseBannerPs_
+    );
+    SafeRelease(pauseBannerPsBlob);
+    if (FAILED(hr) || !pauseBannerPs_) {
+        BW_LOG_ERROR("CreatePixelShader(pauseBanner) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_BUFFER_DESC bannerCbDesc{};
+    bannerCbDesc.ByteWidth = sizeof(PauseBannerConstantData);
+    bannerCbDesc.Usage = D3D11_USAGE_DEFAULT;
+    bannerCbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    hr = device_->CreateBuffer(&bannerCbDesc, nullptr, &pauseBannerCb_);
+    if (FAILED(hr) || !pauseBannerCb_) {
+        BW_LOG_ERROR("CreateBuffer(PauseBannerCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    D3D11_BLEND_DESC bannerBsDesc{};
+    bannerBsDesc.RenderTarget[0].BlendEnable = TRUE;
+    bannerBsDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bannerBsDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bannerBsDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bannerBsDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bannerBsDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bannerBsDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bannerBsDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    hr = device_->CreateBlendState(&bannerBsDesc, &pauseBannerBs_);
+    if (FAILED(hr) || !pauseBannerBs_) {
+        BW_LOG_ERROR("CreateBlendState(pauseBanner) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+
     return true;
 }
 
+void D3D11Backend::ReleasePauseBannerTexture() noexcept {
+    SafeRelease(pauseBannerSrv_);
+    SafeRelease(pauseBannerTex_);
+    pauseBannerLang_ = 0xFFFFFFFFu;
+    pauseBannerTargetHeight_ = 0u;
+    pauseBannerTexW_ = 0u;
+    pauseBannerTexH_ = 0u;
+}
+
 void D3D11Backend::ReleasePresentPipeline() {
+    ReleasePauseBannerTexture();
+    pauseBannerWasActive_ = false;
+    pauseBannerStartTick_ = 0;
+    SafeRelease(pauseBannerBs_);
+    SafeRelease(pauseBannerCb_);
+    SafeRelease(pauseBannerPs_);
     SafeRelease(clearDepthDss_);
     SafeRelease(clearNoColorBs_);
     SafeRelease(clearCb_);
@@ -3794,6 +3868,620 @@ bool D3D11Backend::ExecuteLootOverlayPass(
     return true;
 }
 
+bool D3D11Backend::ExecutePauseOverlayPass(
+    Dx7Surface* targetSurface,
+    const D3DVIEWPORT7& viewport,
+    const ProjectedPauseSegment* segments,
+    uint32_t segmentCount,
+    const ProjectedPauseMarker* markers,
+    uint32_t markerCount
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !AreLootOverlayShadersReady() ||
+        !presentRs_ || !presentDss_) {
+        return false;
+    }
+    if (!targetSurface) {
+        return false;
+    }
+    const uint32_t cappedSegs = segments ? std::min(segmentCount, dx7_bridge::kMaxSubmittedPauseSegments) : 0u;
+    const uint32_t cappedMarkers = markers ? std::min(markerCount, dx7_bridge::kMaxSubmittedPauseMarkers) : 0u;
+    if (cappedSegs == 0u && cappedMarkers == 0u) {
+        return false;
+    }
+
+    const uint32_t rtW = targetSurface->GetWidth();
+    const uint32_t rtH = targetSurface->GetHeight();
+    if (rtW == 0u || rtH == 0u) {
+        return false;
+    }
+
+    ID3D11RenderTargetView* targetRtv = EnsureSurfaceRtv(targetSurface);
+    if (!targetRtv) {
+        return false;
+    }
+
+    const uint32_t vpH = (viewport.dwHeight > 0u) ? viewport.dwHeight : rtH;
+    const float scale = std::clamp(static_cast<float>(vpH) / 1080.0f, 0.75f, 2.25f);
+    const float invRtW = 1.0f / static_cast<float>(rtW);
+    const float invRtH = 1.0f / static_cast<float>(rtH);
+
+    // Tactical palette:
+    // - Unselected allies: soft muted sage-mint line + compact small diamond at destination.
+    // - Selected units:    bright vibrant green line + distinctive tactical corner-bracket reticle + bright core.
+    // - Failed clicks:     bold red X cross with dark outline.
+    constexpr float kAllyLineOutline[4]     = {14.0f / 255.0f, 18.0f / 255.0f, 22.0f / 255.0f, 0.34f};
+    constexpr float kAllyLineFill[4]        = {124.0f / 255.0f, 224.0f / 255.0f, 184.0f / 255.0f, 0.46f};
+    constexpr float kAllyDestOutline[4]     = {14.0f / 255.0f, 18.0f / 255.0f, 22.0f / 255.0f, 0.56f};
+    constexpr float kAllyDestFill[4]        = {124.0f / 255.0f, 224.0f / 255.0f, 184.0f / 255.0f, 0.72f};
+
+    constexpr float kSelectedLineOutline[4] = {12.0f / 255.0f, 16.0f / 255.0f, 18.0f / 255.0f, 0.78f};
+    constexpr float kSelectedLineFill[4]    = {72.0f / 255.0f, 255.0f / 255.0f, 122.0f / 255.0f, 0.92f};
+    constexpr float kSelectedRetOutline[4]  = {12.0f / 255.0f, 16.0f / 255.0f, 18.0f / 255.0f, 0.84f};
+    constexpr float kSelectedRetBracket[4]  = {72.0f / 255.0f, 255.0f / 255.0f, 122.0f / 255.0f, 0.95f};
+    constexpr float kSelectedRetCore[4]     = {206.0f / 255.0f, 255.0f / 255.0f, 214.0f / 255.0f, 0.98f};
+
+    constexpr float kFailedOutline[4]       = {16.0f / 255.0f, 12.0f / 255.0f, 14.0f / 255.0f, 0.86f};
+    constexpr float kFailedFill[4]          = {255.0f / 255.0f, 72.0f / 255.0f, 72.0f / 255.0f, 0.96f};
+
+    lootOverlayVerts_.clear();
+    lootOverlayVerts_.reserve(static_cast<size_t>(cappedSegs) * 12u + static_cast<size_t>(cappedMarkers) * 108u);
+
+    auto makeVert = [&](float px, float py, const float rgba[4]) noexcept -> LootOverlayVertex {
+        LootOverlayVertex v{};
+        v.pos[0] = (px * invRtW) * 2.0f - 1.0f;
+        v.pos[1] = 1.0f - (py * invRtH) * 2.0f;
+        v.color[0] = rgba[0];
+        v.color[1] = rgba[1];
+        v.color[2] = rgba[2];
+        v.color[3] = rgba[3];
+        return v;
+    };
+
+    auto emitTri = [&](float x0, float y0, float x1, float y1, float x2, float y2, const float rgba[4]) {
+        lootOverlayVerts_.push_back(makeVert(x0, y0, rgba));
+        lootOverlayVerts_.push_back(makeVert(x1, y1, rgba));
+        lootOverlayVerts_.push_back(makeVert(x2, y2, rgba));
+    };
+
+    auto emitRect = [&](float x0, float y0, float x1, float y1, const float rgba[4]) {
+        emitTri(x0, y0, x1, y0, x1, y1, rgba);
+        emitTri(x0, y0, x1, y1, x0, y1, rgba);
+    };
+
+    auto emitDiamond = [&](float cx, float cy, float radius, const float rgba[4]) {
+        emitTri(cx, cy - radius, cx + radius, cy, cx, cy + radius, rgba);
+        emitTri(cx, cy - radius, cx, cy + radius, cx - radius, cy, rgba);
+    };
+
+    auto emitLineQuad = [&](float x0, float y0, float x1, float y1, float halfW, const float rgba[4]) {
+        const float dx = x1 - x0;
+        const float dy = y1 - y0;
+        const float lenSq = dx * dx + dy * dy;
+        if (!std::isfinite(lenSq) || lenSq < 0.0625f) {
+            return;
+        }
+        const float invLen = 1.0f / std::sqrt(lenSq);
+        const float nx = -dy * invLen * halfW;
+        const float ny = dx * invLen * halfW;
+        emitTri(x0 - nx, y0 - ny, x0 + nx, y0 + ny, x1 + nx, y1 + ny, rgba);
+        emitTri(x0 - nx, y0 - ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, rgba);
+    };
+
+    const float allyHalfOut = std::max(1.2f, 1.7f * scale);
+    const float allyHalfIn  = std::max(0.75f, 0.95f * scale);
+    const float selHalfOut  = std::max(1.8f, 2.6f * scale);
+    const float selHalfIn   = std::max(1.1f, 1.45f * scale);
+
+    const float allyDotOut  = 5.4f * scale;
+    const float allyDotIn   = 3.7f * scale;
+
+    const float selBoxHalf  = std::round(11.0f * scale);
+    const float selArmLen   = std::max(3.0f, std::round(4.5f * scale));
+    const float selStroke   = std::max(1.0f, std::round(2.0f * scale));
+    const float selPad      = std::max(1.0f, std::round(1.0f * scale));
+    const float selCoreOut  = 5.8f * scale;
+    const float selCoreIn   = 4.0f * scale;
+
+    const float failArm     = 7.5f * scale;
+    const float failHalfOut = std::max(1.8f, 2.5f * scale);
+    const float failHalfIn  = std::max(1.0f, 1.4f * scale);
+
+    auto emitSelectedReticle = [&](float px, float py, float alphaMul) {
+        const float outCol[4] = {kSelectedRetOutline[0], kSelectedRetOutline[1], kSelectedRetOutline[2], kSelectedRetOutline[3] * alphaMul};
+        const float brkCol[4] = {kSelectedRetBracket[0], kSelectedRetBracket[1], kSelectedRetBracket[2], kSelectedRetBracket[3] * alphaMul};
+        const float coreCol[4] = {kSelectedRetCore[0], kSelectedRetCore[1], kSelectedRetCore[2], kSelectedRetCore[3] * alphaMul};
+
+        const float left = px - selBoxHalf;
+        const float right = (px + 1.0f) + selBoxHalf;
+        const float top = py - selBoxHalf;
+        const float bottom = (py + 1.0f) + selBoxHalf;
+
+        // Dark outlines for corner brackets
+        emitRect(left - selPad, top - selPad, left + selArmLen + selPad, top + selStroke + selPad, outCol);
+        emitRect(left - selPad, top + selStroke + selPad, left + selStroke + selPad, top + selArmLen + selPad, outCol);
+        emitRect(right - selArmLen - selPad, top - selPad, right + selPad, top + selStroke + selPad, outCol);
+        emitRect(right - selStroke - selPad, top + selStroke + selPad, right + selPad, top + selArmLen + selPad, outCol);
+        emitRect(left - selPad, bottom - selStroke - selPad, left + selArmLen + selPad, bottom + selPad, outCol);
+        emitRect(left - selPad, bottom - selArmLen - selPad, left + selStroke + selPad, bottom - selStroke - selPad, outCol);
+        emitRect(right - selArmLen - selPad, bottom - selStroke - selPad, right + selPad, bottom + selPad, outCol);
+        emitRect(right - selStroke - selPad, bottom - selArmLen - selPad, right + selPad, bottom - selStroke - selPad, outCol);
+
+        // Bright tactical green corner brackets
+        emitRect(left, top, left + selArmLen, top + selStroke, brkCol);
+        emitRect(left, top + selStroke, left + selStroke, top + selArmLen, brkCol);
+        emitRect(right - selArmLen, top, right, top + selStroke, brkCol);
+        emitRect(right - selStroke, top + selStroke, right, top + selArmLen, brkCol);
+        emitRect(left, bottom - selStroke, left + selArmLen, bottom, brkCol);
+        emitRect(left, bottom - selArmLen, left + selStroke, bottom - selStroke, brkCol);
+        emitRect(right - selArmLen, bottom - selStroke, right, bottom, brkCol);
+        emitRect(right - selStroke, bottom - selArmLen, right, bottom - selStroke, brkCol);
+
+        // Bright core diamond
+        const float cx = px + 0.5f;
+        const float cy = py + 0.5f;
+        emitDiamond(cx, cy, selCoreOut, outCol);
+        emitDiamond(cx, cy, selCoreIn, coreCol);
+    };
+
+    uint32_t drawnSegs = 0u;
+    uint32_t drawnMarkers = 0u;
+
+    // 1. Unselected ally route lines (outline then fill)
+    for (uint32_t i = 0u; i < cappedSegs; ++i) {
+        const ProjectedPauseSegment& s = segments[i];
+        if ((s.flags & dx7_bridge::kPauseSegmentFlagSelected) != 0u) {
+            continue;
+        }
+        emitLineQuad(s.x0, s.y0, s.x1, s.y1, allyHalfOut, kAllyLineOutline);
+        ++drawnSegs;
+    }
+    for (uint32_t i = 0u; i < cappedSegs; ++i) {
+        const ProjectedPauseSegment& s = segments[i];
+        if ((s.flags & dx7_bridge::kPauseSegmentFlagSelected) != 0u) {
+            continue;
+        }
+        emitLineQuad(s.x0, s.y0, s.x1, s.y1, allyHalfIn, kAllyLineFill);
+    }
+
+    // 2. Unselected ally compact destination markers
+    for (uint32_t i = 0u; i < cappedMarkers; ++i) {
+        const ProjectedPauseMarker& m = markers[i];
+        if (m.kind != dx7_bridge::kPauseMarkerKindAllyDest) {
+            continue;
+        }
+        if (!std::isfinite(m.screenX) || !std::isfinite(m.screenY)) {
+            continue;
+        }
+        const float a = std::clamp(m.alpha, 0.0f, 1.0f);
+        const float outCol[4] = {kAllyDestOutline[0], kAllyDestOutline[1], kAllyDestOutline[2], kAllyDestOutline[3] * a};
+        const float fillCol[4] = {kAllyDestFill[0], kAllyDestFill[1], kAllyDestFill[2], kAllyDestFill[3] * a};
+        const float cx = std::floor(m.screenX) + 0.5f;
+        const float cy = std::floor(m.screenY) + 0.5f;
+        emitDiamond(cx, cy, allyDotOut, outCol);
+        emitDiamond(cx, cy, allyDotIn, fillCol);
+        ++drawnMarkers;
+    }
+
+    // 3. Selected unit route lines (drawn on top of unselected allies)
+    for (uint32_t i = 0u; i < cappedSegs; ++i) {
+        const ProjectedPauseSegment& s = segments[i];
+        if ((s.flags & dx7_bridge::kPauseSegmentFlagSelected) == 0u) {
+            continue;
+        }
+        emitLineQuad(s.x0, s.y0, s.x1, s.y1, selHalfOut, kSelectedLineOutline);
+        ++drawnSegs;
+    }
+    for (uint32_t i = 0u; i < cappedSegs; ++i) {
+        const ProjectedPauseSegment& s = segments[i];
+        if ((s.flags & dx7_bridge::kPauseSegmentFlagSelected) == 0u) {
+            continue;
+        }
+        emitLineQuad(s.x0, s.y0, s.x1, s.y1, selHalfIn, kSelectedLineFill);
+    }
+
+    // 4. Selected unit distinctive destination reticles
+    for (uint32_t i = 0u; i < cappedMarkers; ++i) {
+        const ProjectedPauseMarker& m = markers[i];
+        if (m.kind != dx7_bridge::kPauseMarkerKindSelectedDest) {
+            continue;
+        }
+        if (!std::isfinite(m.screenX) || !std::isfinite(m.screenY)) {
+            continue;
+        }
+        const float a = std::clamp(m.alpha, 0.0f, 1.0f);
+        emitSelectedReticle(std::floor(m.screenX), std::floor(m.screenY), a);
+        ++drawnMarkers;
+    }
+
+    // 5. Failed / unreachable click red X markers (always on top)
+    for (uint32_t i = 0u; i < cappedMarkers; ++i) {
+        const ProjectedPauseMarker& m = markers[i];
+        if (m.kind != dx7_bridge::kPauseMarkerKindFailed) {
+            continue;
+        }
+        if (!std::isfinite(m.screenX) || !std::isfinite(m.screenY)) {
+            continue;
+        }
+        const float a = std::clamp(m.alpha, 0.0f, 1.0f);
+        if (a <= 0.01f) {
+            continue;
+        }
+        const float outCol[4] = {kFailedOutline[0], kFailedOutline[1], kFailedOutline[2], kFailedOutline[3] * a};
+        const float fillCol[4] = {kFailedFill[0], kFailedFill[1], kFailedFill[2], kFailedFill[3] * a};
+        const float cx = std::floor(m.screenX) + 0.5f;
+        const float cy = std::floor(m.screenY) + 0.5f;
+        emitLineQuad(cx - failArm, cy - failArm, cx + failArm, cy + failArm, failHalfOut, outCol);
+        emitLineQuad(cx - failArm, cy + failArm, cx + failArm, cy - failArm, failHalfOut, outCol);
+        emitLineQuad(cx - failArm, cy - failArm, cx + failArm, cy + failArm, failHalfIn, fillCol);
+        emitLineQuad(cx - failArm, cy + failArm, cx + failArm, cy - failArm, failHalfIn, fillCol);
+        ++drawnMarkers;
+    }
+
+    if (lootOverlayVerts_.empty() || (drawnSegs == 0u && drawnMarkers == 0u)) {
+        return false;
+    }
+
+    ID3D11Buffer* vb = nullptr;
+    uint32_t vbOffset = 0u;
+    const uint32_t vbBytes = static_cast<uint32_t>(lootOverlayVerts_.size() * sizeof(LootOverlayVertex));
+    if (!UploadDynamicVertices(
+            lootOverlayVerts_.data(),
+            vbBytes,
+            static_cast<uint32_t>(sizeof(LootOverlayVertex)),
+            vb,
+            vbOffset)) {
+        return false;
+    }
+
+    UnbindPipelineViews();
+
+    D3D11_VIEWPORT fullVp{};
+    fullVp.TopLeftX = 0.0f;
+    fullVp.TopLeftY = 0.0f;
+    fullVp.Width = static_cast<float>(rtW);
+    fullVp.Height = static_cast<float>(rtH);
+    fullVp.MinDepth = 0.0f;
+    fullVp.MaxDepth = 1.0f;
+
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const UINT stride = static_cast<UINT>(sizeof(LootOverlayVertex));
+    const UINT offset = static_cast<UINT>(vbOffset);
+
+    context_->OMSetRenderTargets(1u, &targetRtv, nullptr);
+    context_->RSSetViewports(1u, &fullVp);
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(presentDss_, 0u);
+    context_->OMSetBlendState(lootOverlayBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(lootOverlayInputLayout_);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->IASetVertexBuffers(0u, 1u, &vb, &stride, &offset);
+    context_->VSSetShader(lootOverlayVs_, nullptr, 0u);
+    context_->PSSetShader(lootOverlayPs_, nullptr, 0u);
+    context_->Draw(static_cast<UINT>(lootOverlayVerts_.size()), 0u);
+
+    ID3D11Buffer* nullVb = nullptr;
+    const UINT zero = 0u;
+    context_->IASetVertexBuffers(0u, 1u, &nullVb, &zero, &zero);
+    UnbindPipelineViews();
+    targetSurface->MarkGpuAuthoritative();
+    ++stats_.pauseOverlayPassesRendered;
+    stats_.pauseSegmentsRendered += drawnSegs;
+    stats_.pauseMarkersRendered += drawnMarkers;
+    return true;
+}
+
+bool D3D11Backend::EnsurePauseBannerTexture(uint32_t language, uint32_t targetHeight) {
+    const uint32_t normalizedLang = (language == dx7_bridge::kPauseBannerLangRu)
+        ? dx7_bridge::kPauseBannerLangRu
+        : dx7_bridge::kPauseBannerLangEn;
+    const uint32_t quantizedHeight = std::clamp(targetHeight, 480u, 4320u);
+
+    if (pauseBannerTex_ && pauseBannerSrv_ &&
+        pauseBannerLang_ == normalizedLang &&
+        pauseBannerTargetHeight_ == quantizedHeight) {
+        return true;
+    }
+
+    ReleasePauseBannerTexture();
+    if (!device_) {
+        return false;
+    }
+
+    const float scale = std::clamp(static_cast<float>(quantizedHeight) / 1080.0f, 0.70f, 2.25f);
+    const int fontPx = std::clamp(static_cast<int>(std::lround(32.0f * scale)), 22, 80);
+    const wchar_t* const text =
+        (normalizedLang == dx7_bridge::kPauseBannerLangRu) ? L"\u041F \u0410 \u0423 \u0417 \u0410" : L"P A U S E";
+    const int textLen = static_cast<int>(std::wcslen(text));
+
+    HDC memDc = CreateCompatibleDC(nullptr);
+    if (!memDc) {
+        return false;
+    }
+
+    HFONT font = CreateFontW(
+        -fontPx,
+        0,
+        0,
+        0,
+        FW_BOLD,
+        FALSE,
+        FALSE,
+        FALSE,
+        DEFAULT_CHARSET,
+        OUT_TT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY,
+        DEFAULT_PITCH | FF_SWISS,
+        L"Segoe UI"
+    );
+    if (!font) {
+        font = CreateFontW(
+            -fontPx, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Arial"
+        );
+    }
+    if (!font) {
+        DeleteDC(memDc);
+        return false;
+    }
+
+    HGDIOBJ prevFont = SelectObject(memDc, font);
+    SIZE textSize{};
+    GetTextExtentPoint32W(memDc, text, textLen, &textSize);
+
+    const int padX = std::max(22, static_cast<int>(std::lround(26.0f * scale)));
+    const int padY = std::max(8, static_cast<int>(std::lround(10.0f * scale)));
+    const int texW = std::max(64, static_cast<int>(textSize.cx) + padX * 2);
+    const int texH = std::max(28, static_cast<int>(textSize.cy) + padY * 2);
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = texW;
+    bmi.bmiHeader.biHeight = -texH; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* dibBits = nullptr;
+    HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0u);
+    if (!dib || !dibBits) {
+        SelectObject(memDc, prevFont);
+        DeleteObject(font);
+        DeleteDC(memDc);
+        return false;
+    }
+
+    HGDIOBJ prevBmp = SelectObject(memDc, dib);
+    std::memset(dibBits, 0, static_cast<size_t>(texW) * static_cast<size_t>(texH) * 4u);
+
+    SetBkMode(memDc, TRANSPARENT);
+    SetTextColor(memDc, RGB(255, 255, 255));
+    RECT drawRc{0, 0, texW, texH};
+    DrawTextW(memDc, text, textLen, &drawRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    GdiFlush();
+
+    // Extract clean anti-aliased glyph coverage [0..1] from white-on-black DIB.
+    const auto* bgra = static_cast<const uint8_t*>(dibBits);
+    std::vector<float> cov(static_cast<size_t>(texW) * static_cast<size_t>(texH), 0.0f);
+    for (int y = 0; y < texH; ++y) {
+        for (int x = 0; x < texW; ++x) {
+            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(texW) + static_cast<size_t>(x);
+            const uint8_t b = bgra[idx * 4u + 0u];
+            const uint8_t g = bgra[idx * 4u + 1u];
+            const uint8_t r = bgra[idx * 4u + 2u];
+            const uint8_t m = std::max({r, g, b});
+            cov[idx] = static_cast<float>(m) / 255.0f;
+        }
+    }
+
+    SelectObject(memDc, prevBmp);
+    SelectObject(memDc, prevFont);
+    DeleteObject(dib);
+    DeleteObject(font);
+    DeleteDC(memDc);
+
+    // Compose subtle military-HUD plaque + soft dark drop shadow + crisp warm-amber lettering.
+    std::vector<uint8_t> rgba(static_cast<size_t>(texW) * static_cast<size_t>(texH) * 4u, 0u);
+    const float radius = std::max(4.0f, 6.0f * scale);
+    const float borderPx = std::max(1.0f, std::round(1.25f * scale));
+    const int shadowOff = std::max(1, static_cast<int>(std::lround(1.6f * scale)));
+    const float halfW = 0.5f * static_cast<float>(texW);
+    const float halfH = 0.5f * static_cast<float>(texH);
+
+    auto blendOver = [](float dst[4], const float src[4]) noexcept {
+        const float sa = std::clamp(src[3], 0.0f, 1.0f);
+        const float da = std::clamp(dst[3], 0.0f, 1.0f);
+        const float outA = sa + da * (1.0f - sa);
+        if (outA <= 1.0e-5f) {
+            dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
+            return;
+        }
+        const float invOutA = 1.0f / outA;
+        dst[0] = (src[0] * sa + dst[0] * da * (1.0f - sa)) * invOutA;
+        dst[1] = (src[1] * sa + dst[1] * da * (1.0f - sa)) * invOutA;
+        dst[2] = (src[2] * sa + dst[2] * da * (1.0f - sa)) * invOutA;
+        dst[3] = outA;
+    };
+
+    for (int y = 0; y < texH; ++y) {
+        for (int x = 0; x < texW; ++x) {
+            const float px = static_cast<float>(x) + 0.5f - halfW;
+            const float py = static_cast<float>(y) + 0.5f - halfH;
+            const float qx = std::fabs(px) - (halfW - radius - 1.0f);
+            const float qy = std::fabs(py) - (halfH - radius - 1.0f);
+            const float ox = std::max(qx, 0.0f);
+            const float oy = std::max(qy, 0.0f);
+            const float dist = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - radius;
+
+            float out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            // 1. Subtle dark rounded plaque with thin warm military hairline border.
+            const float plaqueCov = std::clamp(0.5f - dist, 0.0f, 1.0f);
+            if (plaqueCov > 0.0f) {
+                const float bg[4] = {10.0f / 255.0f, 13.0f / 255.0f, 17.0f / 255.0f, 0.58f * plaqueCov};
+                blendOver(out, bg);
+                if (dist > -borderPx - 0.5f) {
+                    const float innerEdge = std::clamp(dist + borderPx + 0.5f, 0.0f, 1.0f);
+                    const float borderAlpha = plaqueCov * innerEdge * 0.42f;
+                    const float brd[4] = {228.0f / 255.0f, 198.0f / 255.0f, 128.0f / 255.0f, borderAlpha};
+                    blendOver(out, brd);
+                }
+            }
+
+            // 2. Soft dark drop-shadow behind glyphs for high contrast on bright snow/sky.
+            float shadowCov = 0.0f;
+            for (int sy = -1; sy <= 1; ++sy) {
+                const int yy = y - shadowOff + sy;
+                if (yy < 0 || yy >= texH) continue;
+                for (int sx = -1; sx <= 1; ++sx) {
+                    const int xx = x - shadowOff + sx;
+                    if (xx < 0 || xx >= texW) continue;
+                    shadowCov = std::max(shadowCov, cov[static_cast<size_t>(yy) * static_cast<size_t>(texW) + static_cast<size_t>(xx)]);
+                }
+            }
+            if (shadowCov > 0.0f) {
+                const float sh[4] = {4.0f / 255.0f, 6.0f / 255.0f, 8.0f / 255.0f, 0.85f * shadowCov};
+                blendOver(out, sh);
+            }
+
+            // 3. Crisp warm off-white/amber lettering.
+            const float glyphCov = cov[static_cast<size_t>(y) * static_cast<size_t>(texW) + static_cast<size_t>(x)];
+            if (glyphCov > 0.0f) {
+                const float fg[4] = {246.0f / 255.0f, 234.0f / 255.0f, 200.0f / 255.0f, glyphCov};
+                blendOver(out, fg);
+            }
+
+            const size_t dstIdx = (static_cast<size_t>(y) * static_cast<size_t>(texW) + static_cast<size_t>(x)) * 4u;
+            rgba[dstIdx + 0u] = static_cast<uint8_t>(std::lround(std::clamp(out[0], 0.0f, 1.0f) * 255.0f));
+            rgba[dstIdx + 1u] = static_cast<uint8_t>(std::lround(std::clamp(out[1], 0.0f, 1.0f) * 255.0f));
+            rgba[dstIdx + 2u] = static_cast<uint8_t>(std::lround(std::clamp(out[2], 0.0f, 1.0f) * 255.0f));
+            rgba[dstIdx + 3u] = static_cast<uint8_t>(std::lround(std::clamp(out[3], 0.0f, 1.0f) * 255.0f));
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = static_cast<UINT>(texW);
+    texDesc.Height = static_cast<UINT>(texH);
+    texDesc.MipLevels = 1u;
+    texDesc.ArraySize = 1u;
+    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texDesc.SampleDesc.Count = 1u;
+    texDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA initData{};
+    initData.pSysMem = rgba.data();
+    initData.SysMemPitch = static_cast<UINT>(texW) * 4u;
+
+    HRESULT hr = device_->CreateTexture2D(&texDesc, &initData, &pauseBannerTex_);
+    if (FAILED(hr) || !pauseBannerTex_) {
+        CheckDeviceRemoved(hr);
+        return false;
+    }
+
+    hr = device_->CreateShaderResourceView(pauseBannerTex_, nullptr, &pauseBannerSrv_);
+    if (FAILED(hr) || !pauseBannerSrv_) {
+        CheckDeviceRemoved(hr);
+        ReleasePauseBannerTexture();
+        return false;
+    }
+
+    pauseBannerLang_ = normalizedLang;
+    pauseBannerTargetHeight_ = quantizedHeight;
+    pauseBannerTexW_ = static_cast<uint32_t>(texW);
+    pauseBannerTexH_ = static_cast<uint32_t>(texH);
+    return true;
+}
+
+bool D3D11Backend::RenderPauseBannerToTarget(
+    ID3D11RenderTargetView* targetRtv,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    const BwDx7PauseBannerState& bannerState,
+    float alphaOverride
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (bannerState.active == 0u) {
+        pauseBannerWasActive_ = false;
+        pauseBannerStartTick_ = 0;
+        return false;
+    }
+
+    if (!IsInitialized() || IsDeviceLost() || !targetRtv ||
+        !presentVs_ || !pauseBannerPs_ || !presentCb_ || !pauseBannerCb_ ||
+        !presentRs_ || !presentDss_ || !pauseBannerBs_ || !linearSampler_ ||
+        targetWidth == 0u || targetHeight == 0u) {
+        return false;
+    }
+
+    if (!EnsurePauseBannerTexture(bannerState.language, targetHeight) || !pauseBannerSrv_) {
+        return false;
+    }
+
+    float pulseAlpha = 1.0f;
+    if (alphaOverride >= 0.0f && std::isfinite(alphaOverride)) {
+        pulseAlpha = std::clamp(alphaOverride, 0.0f, 1.0f);
+    } else {
+        LARGE_INTEGER now{};
+        LARGE_INTEGER freq{};
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&freq);
+        if (!pauseBannerWasActive_) {
+            pauseBannerWasActive_ = true;
+            pauseBannerStartTick_ = now.QuadPart;
+        }
+        double elapsedSec = 0.0;
+        if (freq.QuadPart > 0 && now.QuadPart >= pauseBannerStartTick_) {
+            elapsedSec = static_cast<double>(now.QuadPart - pauseBannerStartTick_) /
+                         static_cast<double>(freq.QuadPart);
+        }
+        pulseAlpha = ComputePauseBannerPulseAlpha(elapsedSec);
+    }
+
+    const uint32_t drawW = std::min(pauseBannerTexW_, targetWidth);
+    const uint32_t drawH = std::min(pauseBannerTexH_, targetHeight);
+    const float vpX = std::floor(0.5f * static_cast<float>(targetWidth - drawW));
+    const float vpY = std::floor(std::max(10.0f, static_cast<float>(targetHeight) * 0.024f));
+
+    const PresentConstantData uvCb{0.0f, 0.0f, 1.0f, 1.0f};
+    const PauseBannerConstantData bannerCb{pulseAlpha, 0.0f, 0.0f, 0.0f};
+    context_->UpdateSubresource(presentCb_, 0u, nullptr, &uvCb, 0u, 0u);
+    context_->UpdateSubresource(pauseBannerCb_, 0u, nullptr, &bannerCb, 0u, 0u);
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = vpX;
+    vp.TopLeftY = vpY;
+    vp.Width = static_cast<float>(drawW);
+    vp.Height = static_cast<float>(drawH);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    context_->OMSetRenderTargets(1u, &targetRtv, nullptr);
+    context_->RSSetViewports(1u, &vp);
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(presentDss_, 0u);
+    context_->OMSetBlendState(pauseBannerBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(presentVs_, nullptr, 0u);
+    context_->VSSetConstantBuffers(0u, 1u, &presentCb_);
+    context_->PSSetShader(pauseBannerPs_, nullptr, 0u);
+    context_->PSSetConstantBuffers(1u, 1u, &pauseBannerCb_);
+    context_->PSSetSamplers(0u, 1u, &linearSampler_);
+    context_->PSSetShaderResources(0u, 1u, &pauseBannerSrv_);
+
+    context_->Draw(3u, 0u);
+
+    ID3D11Buffer* nullCb = nullptr;
+    context_->PSSetConstantBuffers(1u, 1u, &nullCb);
+    UnbindPipelineViews();
+    ++stats_.pauseBannersRendered;
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Fullscreen-Quad Presentation
 // ---------------------------------------------------------------------------
@@ -3972,6 +4660,13 @@ HRESULT D3D11Backend::PresentSurface(
             return IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
         }
 
+        // Render smooth slow-breathing PAUSE / ПАУЗА TopCenter banner strictly over the
+        // final presented backbuffer when single-player tactical active pause is engaged.
+        const BwDx7PauseBannerState pauseBanner = GetBridgePauseBanner();
+        RenderPauseBannerToTarget(backBufferRtv_, swapChainWidth_, swapChainHeight_, pauseBanner);
+
+        // Render post-HUD corner status dot (red = recording, amber = F9 vanilla preview)
+        // strictly on the final presented backbuffer so it never enters captured frames.
         DrawCaptureStatusDotIfNeeded();
 
         const UINT syncInterval = GetEffectiveVSync() ? 1u : 0u;

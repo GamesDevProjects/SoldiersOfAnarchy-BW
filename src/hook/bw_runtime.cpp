@@ -9,6 +9,7 @@
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_dynamic_lights.h"
 #include "hook/patch_live_log.h"
+#include "hook/patch_lod.h"
 #include "hook/patch_loot_highlight.h"
 #include "hook/patch_missing_sounds.h"
 #include "hook/patch_mission5b_voice.h"
@@ -270,7 +271,7 @@ void Runtime::Initialize() {
     g_config = LoadConfig(exeDir + L"\\soa_bw.ini");
     g_buildInfo = DetectCurrentBuild();
 
-    BW_LOG_INFO("Soldiers of Anarchy: Basov Works v0.1.0 initialized");
+    BW_LOG_INFO("Soldiers of Anarchy: Basov Works v1.0.0 initialized");
     BW_LOG_INFO(
         "Detected build: %s (ImageBase=0x%08X, EntryRVA=0x%08X, ImageSize=0x%08X, TimeStamp=0x%08X)",
         BuildName(g_buildInfo.build),
@@ -300,6 +301,7 @@ void Runtime::Initialize() {
         InstallMissionTracker();
     }
     InstallLiveLogPatch(g_config);
+    SyncRegistryDisplayResolution(g_config);
     InstallWindowFocusPatch(g_config);
     InstallDdrawFramePatch(g_config);
     InstallSkipIntroPatch(g_config);
@@ -312,8 +314,10 @@ void Runtime::Initialize() {
     InstallRenderPassPatch(g_config);
     InstallDynamicLightsPatch(g_config);
     InstallLootHighlightPatch(g_config);
+    InstallLodPatch(g_config);
     InstallPathfindingRouterPatch(g_config);
     InstallPathfindingMoveScriptPatch(g_config);
+    InstallFontGlyphSpacingFix();
     const bool widescreenCoreInstalled = InstallWidescreenCorePatch(g_config);
     if (ShouldInstallWidescreenDependents(g_config, widescreenCoreInstalled)) {
         InstallWidescreenUiPatch(g_config);
@@ -338,8 +342,10 @@ void Runtime::Shutdown() {
     UninstallWidescreenLayoutPatch();
     UninstallWidescreenUiPatch();
     UninstallWidescreenCorePatch();
+    UninstallFontGlyphSpacingFix();
     UninstallPathfindingMoveScriptPatch();
     UninstallPathfindingRouterPatch();
+    UninstallLodPatch();
     UninstallLootHighlightPatch();
     UninstallDynamicLightsPatch();
     UninstallRenderPassPatch();

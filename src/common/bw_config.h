@@ -22,6 +22,13 @@ enum class HudScale {
 const char* HudScaleName(HudScale scale);
 float HudScaleDesignHeight(HudScale scale);
 
+enum class VideoScaling {
+    Fit,    // Scale fullscreen videos preserving aspect ratio (4:3 pillarbox, centered)
+    Center, // Center fullscreen videos at native 1:1 pixel size (clamped if screen is smaller)
+};
+
+const char* VideoScalingName(VideoScaling scaling);
+
 enum class ControlPreset {
     Modern,
     Classic,
@@ -37,6 +44,8 @@ struct GraphicsConfig {
     bool dynamicLights = true;
     float dynamicLightIntensity = 1.0f; // clamped 0.0..2.5
     bool adaptiveFog = true;
+    bool objectLod = false;             // false = LOD disabled (max detail); true = stock 2002 LOD switching
+    bool terrainLod = false;            // false = terrain LOD disabled (max detail); true = stock 2002 terrain LOD
 };
 
 struct ControlsConfig {
@@ -60,14 +69,18 @@ struct PathfindingConfig {
 struct Config {
     bool enabled = true;
     bool liveLog = true;
-    bool skipIntro = true;
+    bool skipIntro = false;
     DisplayMode displayMode = DisplayMode::Borderless;
+    int resolutionWidth = 0;            // 0 = auto native desktop; else 640..16384
+    int resolutionHeight = 0;           // 0 = auto native desktop; else 480..16384
     bool borderlessWindow = true;
     bool keepFocus = true;
     bool fixRefusedFrames = true;
     bool widescreenHud = true;
     HudScale hudScale = HudScale::Large;
+    VideoScaling videoScaling = VideoScaling::Fit;
     bool activePause = true;
+    bool activePauseShowRoutes = false;
     bool fixMissingSounds = true;
     bool fixMission5bVoice = true;
     bool cameraExpandLimits = true;

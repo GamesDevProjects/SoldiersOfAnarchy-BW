@@ -272,6 +272,7 @@ private:
     bool ssaoExecutedThisScene_ = false;
     bool fxaaExecutedThisScene_ = false;
     bool lootOverlayExecutedThisScene_ = false;
+    bool pauseOverlayExecutedThisScene_ = false;
     bool worldPassHas3DDrawsInScene_ = false;
     bool hasSceneGeometryProj_ = false;
     uint32_t sceneGeometryProjPriority_ = 0u;
@@ -310,6 +311,10 @@ private:
     std::vector<uint8_t> vbSnapScratch_;
     std::vector<RECT> clearRectScratch_;
     std::vector<ProjectedLootMarker> projectedLootScratch_;
+    std::vector<BwDx7PauseSegment> submittedPauseSegmentsScratch_;
+    std::vector<BwDx7PauseMarker> submittedPauseMarkersScratch_;
+    std::vector<ProjectedPauseSegment> projectedPauseSegmentsScratch_;
+    std::vector<ProjectedPauseMarker> projectedPauseMarkersScratch_;
 
     uint64_t processVerticesDraws_ = 0;
     uint64_t recordedFrames_ = 0;

@@ -31,6 +31,24 @@ struct WindowCreateParams {
 // from a single MONITORINFO call, falling back to GetSystemMetrics / SPI_GETWORKAREA on failure.
 MonitorMetrics QueryPrimaryMonitorMetrics();
 
+// Resolves target display resolution: uses explicit (cfgWidth, cfgHeight) when valid
+// (640..16384 x 480..16384), otherwise falls back to the primary monitor's native dimensions.
+bool ResolveTargetDisplayResolution(
+    int32_t cfgWidth,
+    int32_t cfgHeight,
+    const MonitorMetrics& metrics,
+    int32_t& outWidth,
+    int32_t& outHeight
+);
+
+// Returns true if the process command line includes a standalone -o or /o flag
+// (the legacy Soldiers of Anarchy external options dialog).
+bool HasLegacyOptionsDialogFlag(const wchar_t* cmdLine);
+
+// Synchronizes DisplayModeWidth, DisplayModeHeight, and DisplayModeBPP (32) in the game's
+// HKCU Settings registry key before soa.exe initializes DirectDraw. Skips when -o is passed.
+bool SyncRegistryDisplayResolution(const Config& cfg);
+
 // Computes CreateWindowExA parameters for Borderless, Windowed, or Fullscreen presentation.
 // - Borderless: forces WS_POPUP | WS_VISIBLE, strips WS_EX_TOPMOST, sizes to metrics.monitor
 //   origin and dimensions (falling back to (0, 0) with registry resolution, then passed dimensions).

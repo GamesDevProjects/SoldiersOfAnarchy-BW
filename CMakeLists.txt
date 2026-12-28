@@ -12,7 +12,7 @@ if(DEFINED ENV{VCToolsInstallDir} AND NOT CMAKE_C_COMPILER AND NOT CMAKE_CXX_COM
     endif()
 endif()
 
-project(SoldiersOfAnarchyBW VERSION 0.1.0 LANGUAGES C CXX)
+project(SoldiersOfAnarchyBW VERSION 1.0.0 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR
@@ -129,6 +129,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_dynamic_lights.cpp
     src/hook/patch_loot_highlight.h
     src/hook/patch_loot_highlight.cpp
+    src/hook/patch_lod.h
+    src/hook/patch_lod.cpp
     src/hook/bw_design_space.h
     src/hook/bw_design_space.cpp
     src/hook/patch_widescreen_core.h

@@ -15,6 +15,7 @@
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_dynamic_lights.h"
 #include "hook/patch_live_log.h"
+#include "hook/patch_lod.h"
 #include "hook/patch_loot_highlight.h"
 #include "hook/patch_missing_sounds.h"
 #include "hook/patch_mission5b_voice.h"
@@ -173,8 +174,10 @@ void TestConfigParser() {
     EXPECT(defaults.fixRefusedFrames == true);
     EXPECT(defaults.widescreenHud == true);
     EXPECT(defaults.hudScale == bw::HudScale::Large);
-    EXPECT(defaults.skipIntro == true);
+    EXPECT(defaults.videoScaling == bw::VideoScaling::Fit);
+    EXPECT(defaults.skipIntro == false);
     EXPECT(defaults.activePause == true);
+    EXPECT(defaults.activePauseShowRoutes == false);
     EXPECT(defaults.fixMissingSounds == true);
     EXPECT(defaults.fixMission5bVoice == true);
     EXPECT(defaults.graphics.maxFps == 0);
@@ -215,6 +218,8 @@ void TestConfigParser() {
     EXPECT(std::fabs(bw::HudScaleDesignHeight(bw::HudScale::Medium) - 720.0f) < 1e-6f);
     EXPECT(std::fabs(bw::HudScaleDesignHeight(bw::HudScale::Small) - 900.0f) < 1e-6f);
     EXPECT(std::fabs(bw::HudScaleDesignHeight(bw::HudScale::Native) - 1080.0f) < 1e-6f);
+    EXPECT(std::string(bw::VideoScalingName(bw::VideoScaling::Fit)) == "fit");
+    EXPECT(std::string(bw::VideoScalingName(bw::VideoScaling::Center)) == "center");
 
     const char* sample =
         "; comment\n"
@@ -228,7 +233,7 @@ void TestConfigParser() {
         "FixRefusedFrames = 0\n"
         "WidescreenHud = 0\n"
         "[QoL]\n"
-        "SkipIntro = false\n"
+        "SkipIntro = true\n"
         "ActivePause = on\n"
         "FixMissingSounds = 1\n";
 
@@ -241,7 +246,7 @@ void TestConfigParser() {
     EXPECT(cfg.keepFocus == true);
     EXPECT(cfg.fixRefusedFrames == false);
     EXPECT(cfg.widescreenHud == false);
-    EXPECT(cfg.skipIntro == false);
+    EXPECT(cfg.skipIntro == true);
     EXPECT(cfg.activePause == true);
     EXPECT(cfg.fixMissingSounds == true);
 
@@ -309,8 +314,9 @@ void TestConfigParser() {
     const bw::Config pauseOff = bw::ParseConfigText("[QoL]\nActivePause = 0\n");
     EXPECT(pauseOff.activePause == false);
 
-    const bw::Config pauseOn = bw::ParseConfigText("[QoL]\nActivePause = true\n");
+    const bw::Config pauseOn = bw::ParseConfigText("[QoL]\nActivePause = true\nActivePauseShowRoutes = 1\n");
     EXPECT(pauseOn.activePause == true);
+    EXPECT(pauseOn.activePauseShowRoutes == true);
 
     // [Display] HudScale parsing (case-insensitive, trimmed, invalid falls back to Large).
     EXPECT(bw::ParseConfigText("[Display]\nHudScale = large\n").hudScale == bw::HudScale::Large);
@@ -319,6 +325,15 @@ void TestConfigParser() {
     EXPECT(bw::ParseConfigText("[Display]\nHudScale = NATIVE\n").hudScale == bw::HudScale::Native);
     EXPECT(bw::ParseConfigText("[Display]\nHudScale = huge\n").hudScale == bw::HudScale::Large);
     EXPECT(bw::ParseConfigText("[Display]\nHudScale = small\nHudScale = bogus\n").hudScale == bw::HudScale::Small);
+
+    // [Display] VideoScaling parsing (case-insensitive, aliases, invalid falls back to Fit).
+    EXPECT(bw::ParseConfigText("[Display]\nVideoScaling = fit\n").videoScaling == bw::VideoScaling::Fit);
+    EXPECT(bw::ParseConfigText("[Display]\nVideoScaling = SCALE \n").videoScaling == bw::VideoScaling::Fit);
+    EXPECT(bw::ParseConfigText("[Display]\nVideoScaling = center\n").videoScaling == bw::VideoScaling::Center);
+    EXPECT(bw::ParseConfigText("[Display]\nVideoScaling = Centered\n").videoScaling == bw::VideoScaling::Center);
+    EXPECT(bw::ParseConfigText("[Display]\nVideoScaling = native\n").videoScaling == bw::VideoScaling::Center);
+    EXPECT(bw::ParseConfigText("[Display]\nVideoScaling = bogus\n").videoScaling == bw::VideoScaling::Fit);
+    EXPECT(bw::ParseConfigText("[Display]\nVideoScaling = center\nVideoScaling = bogus\n").videoScaling == bw::VideoScaling::Center);
 
     // [Camera] section parsing, validation, and clamping.
     {
@@ -567,7 +582,7 @@ void TestConfigParser() {
     }
 
     // Verify LoadConfig writes DisplayMode=borderless (without redundant BorderlessWindow),
-    // FixRefusedFrames=1, SkipIntro=1, FixMissingSounds=1, LiveLog=1, and [Camera] defaults.
+    // FixRefusedFrames=1, SkipIntro=0, FixMissingSounds=1, LiveLog=1, and [Camera] defaults.
     const auto dir = MakeUniqueTempDir(L"cfg");
     const auto iniPath = dir / L"soa_bw.ini";
     const bw::Config loaded = bw::LoadConfig(iniPath.wstring());
@@ -576,7 +591,7 @@ void TestConfigParser() {
     EXPECT(loaded.borderlessWindow == true);
     EXPECT(loaded.keepFocus == true);
     EXPECT(loaded.fixRefusedFrames == true);
-    EXPECT(loaded.skipIntro == true);
+    EXPECT(loaded.skipIntro == false);
     EXPECT(loaded.fixMissingSounds == true);
     EXPECT(loaded.cameraExpandLimits == true);
     EXPECT(std::fabs(loaded.cameraMinHeight - 1.5f) < 1e-6f);
@@ -591,7 +606,8 @@ void TestConfigParser() {
     EXPECT(written.find("FixRefusedFrames=1") != std::string::npos);
     EXPECT(written.find("WidescreenHud=1") != std::string::npos);
     EXPECT(written.find("HudScale=large") != std::string::npos);
-    EXPECT(written.find("SkipIntro=1") != std::string::npos);
+    EXPECT(written.find("VideoScaling=fit") != std::string::npos);
+    EXPECT(written.find("SkipIntro=0") != std::string::npos);
     EXPECT(written.find("ActivePause=1") != std::string::npos);
     EXPECT(written.find("FixMissingSounds=1") != std::string::npos);
     EXPECT(written.find("FixMission5bVoice=1") != std::string::npos);
@@ -603,6 +619,15 @@ void TestConfigParser() {
     EXPECT(written.find("DynamicLights=1") != std::string::npos);
     EXPECT(written.find("DynamicLightIntensity=1.0") != std::string::npos);
     EXPECT(written.find("AdaptiveFog=1") != std::string::npos);
+    EXPECT(written.find("ObjectLod=0") != std::string::npos);
+    EXPECT(written.find("TerrainLod=0") != std::string::npos);
+    EXPECT(loaded.graphics.objectLod == false);
+    EXPECT(loaded.graphics.terrainLod == false);
+    {
+        const bw::Config lodOn = bw::ParseConfigText("[Graphics]\nObjectLod = 1\nTerrainLod = true\n");
+        EXPECT(lodOn.graphics.objectLod == true);
+        EXPECT(lodOn.graphics.terrainLod == true);
+    }
     EXPECT(written.find("[Controls]") != std::string::npos);
     EXPECT(written.find("ControlPreset=modern") != std::string::npos);
     EXPECT(written.find("LootHighlight=1") != std::string::npos);
@@ -836,6 +861,49 @@ void TestWindowFocusLogic() {
     stockCfg.displayMode = bw::DisplayMode::Fullscreen;
     stockCfg.keepFocus = false;
     EXPECT(!bw::InstallWindowFocusPatch(stockCfg));
+
+    // 8. ResolutionWidth/ResolutionHeight parsing, UTF-8 BOM handling, and target resolution resolution.
+    {
+        const std::string bomIni =
+            "\xEF\xBB\xBF[Display]\n"
+            "DisplayMode=windowed\n"
+            "ResolutionWidth=1920\n"
+            "ResolutionHeight=1080\n";
+        const bw::Config parsed = bw::ParseConfigText(bomIni);
+        EXPECT(parsed.displayMode == bw::DisplayMode::Windowed);
+        EXPECT(parsed.resolutionWidth == 1920);
+        EXPECT(parsed.resolutionHeight == 1080);
+
+        // Partial/invalid dimensions normalize cleanly to 0x0 (auto desktop).
+        const bw::Config partial = bw::ParseConfigText(
+            "[Display]\nResolutionWidth=1920\nResolutionHeight=0\n");
+        EXPECT(partial.resolutionWidth == 0);
+        EXPECT(partial.resolutionHeight == 0);
+
+        const bw::Config tiny = bw::ParseConfigText(
+            "[Display]\nResolutionWidth=320\nResolutionHeight=240\n");
+        EXPECT(tiny.resolutionWidth == 0);
+        EXPECT(tiny.resolutionHeight == 0);
+
+        int32_t outW = 0;
+        int32_t outH = 0;
+        EXPECT(bw::ResolveTargetDisplayResolution(2560, 1440, primary1920, outW, outH));
+        EXPECT(outW == 2560 && outH == 1440);
+
+        EXPECT(bw::ResolveTargetDisplayResolution(0, 0, primary1920, outW, outH));
+        EXPECT(outW == 1920 && outH == 1080);
+
+        const bw::MonitorMetrics emptyMetrics{};
+        EXPECT(!bw::ResolveTargetDisplayResolution(0, 0, emptyMetrics, outW, outH));
+
+        EXPECT(bw::HasLegacyOptionsDialogFlag(L"soa.exe -o"));
+        EXPECT(bw::HasLegacyOptionsDialogFlag(L"\"C:\\Games\\SoA\\soa.exe\" /O"));
+        EXPECT(bw::HasLegacyOptionsDialogFlag(L"soa.exe   -o   -extra"));
+        EXPECT(!bw::HasLegacyOptionsDialogFlag(L"\"C:\\Games -o\\soa.exe\""));
+        EXPECT(!bw::HasLegacyOptionsDialogFlag(L"soa.exe -other"));
+        EXPECT(!bw::HasLegacyOptionsDialogFlag(L"soa.exe"));
+        EXPECT(!bw::HasLegacyOptionsDialogFlag(nullptr));
+    }
 }
 
 void TestDdrawFrameLogic() {
@@ -2151,7 +2219,111 @@ void TestWidescreenCoreLogic() {
         EXPECT(!bw::ShouldInstallWidescreenDependents(disabledCfg, false));
     }
 
-    // 8. Config toggle: WidescreenHud=0 installs nothing.
+    // 7b. ComputeFullscreenBinkRect: Fit (4:3 aspect-preserving) & Center (1:1 native).
+    {
+        auto toPhys = [](const bw::BinkVideoRectF& r, uint32_t physW, uint32_t physH, const bw::DesignSpace& ds) {
+            return bw::BinkVideoRectF{
+                r.left * static_cast<float>(physW) * ds.invW,
+                r.top * static_cast<float>(physH) * ds.invH,
+                r.right * static_cast<float>(physW) * ds.invW,
+                r.bottom * static_cast<float>(physH) * ds.invH,
+            };
+        };
+
+        // 1920x1080 across both Large (1067x600) and Native (1920x1080) HUD scales.
+        for (bw::HudScale scale : {bw::HudScale::Large, bw::HudScale::Medium, bw::HudScale::Small, bw::HudScale::Native}) {
+            bw::DesignSpace ds{};
+            bw::UpdateDesignSpace(ds, 1920u, 1080u, scale, true);
+
+            // Fit 640x480 -> 1440x1080 centered at X=[240, 1680], Y=[0, 1080].
+            const auto fitRect = bw::ComputeFullscreenBinkRect(bw::VideoScaling::Fit, 640u, 480u, 1920u, 1080u, ds);
+            const auto fitPx = toPhys(fitRect, 1920u, 1080u, ds);
+            EXPECT(std::fabs(fitPx.left - 240.0f) < 0.05f);
+            EXPECT(std::fabs(fitPx.top - 0.0f) < 0.05f);
+            EXPECT(std::fabs(fitPx.right - 1680.0f) < 0.05f);
+            EXPECT(std::fabs(fitPx.bottom - 1080.0f) < 0.05f);
+
+            // Center 640x480 -> native 1:1 pixels centered at X=[640, 1280], Y=[300, 780].
+            const auto ctrRect = bw::ComputeFullscreenBinkRect(bw::VideoScaling::Center, 640u, 480u, 1920u, 1080u, ds);
+            const auto ctrPx = toPhys(ctrRect, 1920u, 1080u, ds);
+            EXPECT(std::fabs(ctrPx.left - 640.0f) < 0.05f);
+            EXPECT(std::fabs(ctrPx.top - 300.0f) < 0.05f);
+            EXPECT(std::fabs(ctrPx.right - 1280.0f) < 0.05f);
+            EXPECT(std::fabs(ctrPx.bottom - 780.0f) < 0.05f);
+        }
+
+        // 5:4 monitor (1280x1024): Fit letterboxes 640x480 -> 1280x960 at Y=[32, 992].
+        {
+            bw::DesignSpace ds{};
+            bw::UpdateDesignSpace(ds, 1280u, 1024u, bw::HudScale::Large, true);
+            const auto fitRect = bw::ComputeFullscreenBinkRect(bw::VideoScaling::Fit, 640u, 480u, 1280u, 1024u, ds);
+            const auto fitPx = toPhys(fitRect, 1280u, 1024u, ds);
+            EXPECT(std::fabs(fitPx.left - 0.0f) < 0.05f);
+            EXPECT(std::fabs(fitPx.top - 32.0f) < 0.05f);
+            EXPECT(std::fabs(fitPx.right - 1280.0f) < 0.05f);
+            EXPECT(std::fabs(fitPx.bottom - 992.0f) < 0.05f);
+        }
+
+        // Screen smaller than 640x480: Center clamps gracefully without overflowing.
+        {
+            bw::DesignSpace ds{};
+            bw::UpdateDesignSpace(ds, 512u, 384u, bw::HudScale::Large, true);
+            const auto ctrRect = bw::ComputeFullscreenBinkRect(bw::VideoScaling::Center, 640u, 480u, 512u, 384u, ds);
+            const auto ctrPx = toPhys(ctrRect, 512u, 384u, ds);
+            EXPECT(std::fabs(ctrPx.left - 0.0f) < 0.05f);
+            EXPECT(std::fabs(ctrPx.top - 0.0f) < 0.05f);
+            EXPECT(std::fabs(ctrPx.right - 512.0f) < 0.05f);
+            EXPECT(std::fabs(ctrPx.bottom - 384.0f) < 0.05f);
+        }
+    }
+
+    // 8. BuildFontGlyphXOriginPatch: exact 31-byte transform preserving floor rel32 (+3 delta).
+    {
+        // Stock RU bytes at 0x00631ED5 (floor rel32 = +0x001291CE -> target 0x0075B0BB).
+        const uint8_t stockRu[31] = {
+            0xDBu, 0x43u, 0x10u,
+            0x83u, 0xECu, 0x08u,
+            0xD8u, 0x84u, 0x24u, 0x88u, 0x00u, 0x00u, 0x00u,
+            0xD8u, 0x76u, 0x74u,
+            0xDDu, 0x1Cu, 0x24u,
+            0xE8u, 0xCEu, 0x91u, 0x12u, 0x00u,
+            0xD8u, 0x4Eu, 0x74u,
+            0xD9u, 0x5Cu, 0x24u, 0x38u,
+        };
+        std::array<uint8_t, bw::kFontGlyphXOriginPatchSize> patched{};
+        EXPECT(bw::BuildFontGlyphXOriginPatch(stockRu, sizeof(stockRu), patched));
+        // Verify head: sub esp,8; fld [esp+0x88]; fdiv [esi+0x74]; fstp [esp]; call <rel32+3>
+        EXPECT(patched[0] == 0x83u && patched[1] == 0xECu && patched[2] == 0x08u);
+        EXPECT(patched[3] == 0xD9u && patched[4] == 0x84u && patched[5] == 0x24u && patched[6] == 0x88u);
+        EXPECT(patched[16] == 0xE8u);
+        int32_t newRel32 = 0;
+        std::memcpy(&newRel32, patched.data() + 17u, sizeof(newRel32));
+        EXPECT(newRel32 == 0x001291D1); // 0x00631EE5 + 5 + 0x001291D1 == 0x0075B0BB
+        // Verify fiadd [ebx+0x10] after call floor, followed by fmul [esi+0x74]; fstp [esp+0x38]
+        EXPECT(patched[21] == 0xDAu && patched[22] == 0x43u && patched[23] == 0x10u);
+        EXPECT(patched[24] == 0xD8u && patched[25] == 0x4Eu && patched[26] == 0x74u);
+        EXPECT(patched[27] == 0xD9u && patched[28] == 0x5Cu && patched[29] == 0x24u && patched[30] == 0x38u);
+
+        // Negative rel32 also preserves exact target.
+        uint8_t negStock[31];
+        std::memcpy(negStock, stockRu, sizeof(stockRu));
+        const int32_t negRel = -0x100;
+        std::memcpy(negStock + 20u, &negRel, sizeof(negRel));
+        EXPECT(bw::BuildFontGlyphXOriginPatch(negStock, sizeof(negStock), patched));
+        int32_t negNewRel = 0;
+        std::memcpy(&negNewRel, patched.data() + 17u, sizeof(negNewRel));
+        EXPECT(negNewRel == -0xFD);
+
+        // Reject null, short buffer, or corrupted byte.
+        EXPECT(!bw::BuildFontGlyphXOriginPatch(nullptr, 31, patched));
+        EXPECT(!bw::BuildFontGlyphXOriginPatch(stockRu, 30, patched));
+        uint8_t badStock[31];
+        std::memcpy(badStock, stockRu, sizeof(stockRu));
+        badStock[0] = 0x90u;
+        EXPECT(!bw::BuildFontGlyphXOriginPatch(badStock, sizeof(badStock), patched));
+    }
+
+    // 9. Config toggle: WidescreenHud=0 installs nothing.
     bw::Config disabledCfg{};
     disabledCfg.widescreenHud = false;
     EXPECT(!bw::InstallWidescreenCorePatch(disabledCfg));
@@ -2562,7 +2734,88 @@ void TestWidescreenUiLogic() {
         EXPECT(!bw::AdjustDragItemSetPos(nullptr, gx, gy, kRetDragInit, kRetDragInit, kRetDragMove, dsMed));
     }
 
-    // 9. Config toggle: WidescreenHud=0 installs nothing.
+    // 9. AdjustMovieStripeOutSetPos: replaces hardcoded 600.0f with ds.h for MovieStripeOut return site.
+    {
+        bw::DesignSpace dsSmall{};
+        bw::UpdateDesignSpace(dsSmall, 3840, 2160, bw::HudScale::Small, true); // 1600x900
+        bw::DesignSpace dsStock{};
+        bw::ResetDesignSpace(dsStock);
+
+        constexpr uintptr_t kRetMovieOut = 0x004E33B2u;
+        float y = 600.0f;
+        EXPECT(bw::AdjustMovieStripeOutSetPos(y, kRetMovieOut, kRetMovieOut, dsSmall));
+        EXPECT(std::fabs(y - 900.0f) < 1e-5f);
+
+        // Non-matching caller or 4:3 leaves y untouched.
+        float y2 = 600.0f;
+        EXPECT(!bw::AdjustMovieStripeOutSetPos(y2, kRetMovieOut + 4u, kRetMovieOut, dsSmall));
+        EXPECT(std::fabs(y2 - 600.0f) < 1e-5f);
+        EXPECT(!bw::AdjustMovieStripeOutSetPos(y2, kRetMovieOut, kRetMovieOut, dsStock));
+        EXPECT(std::fabs(y2 - 600.0f) < 1e-5f);
+    }
+
+    // 10. ComputeSlideAnimStartPos & RebaseSlideAnimToParentBounds (cutscene bars & Mission panels).
+    {
+        bw::UiVec2 start{};
+        // Mode 1 (from right), Mode 3 (from bottom), Mode 5 (out to bottom) on 1600x900 Mission root.
+        EXPECT(bw::ComputeSlideAnimStartPos(1u, 1200.0f, 50.0f, 300.0f, 100.0f, 1600.0f, 900.0f, start));
+        EXPECT(std::fabs(start.x - 1600.0f) < 1e-5f && std::fabs(start.y - 50.0f) < 1e-5f);
+
+        EXPECT(bw::ComputeSlideAnimStartPos(3u, 0.0f, 840.0f, 1600.0f, 60.0f, 1600.0f, 900.0f, start));
+        EXPECT(std::fabs(start.x - 0.0f) < 1e-5f && std::fabs(start.y - 900.0f) < 1e-5f);
+
+        EXPECT(bw::ComputeSlideAnimStartPos(5u, 0.0f, 900.0f, 1600.0f, 60.0f, 1600.0f, 900.0f, start));
+        EXPECT(std::fabs(start.x - 0.0f) < 1e-5f && std::fabs(start.y - 840.0f) < 1e-5f);
+
+        // Modes 0, 2, 4 and stock 800x600 container are untouched.
+        EXPECT(!bw::ComputeSlideAnimStartPos(0u, 0.0f, 0.0f, 100.0f, 60.0f, 1600.0f, 900.0f, start));
+        EXPECT(!bw::ComputeSlideAnimStartPos(2u, 0.0f, 0.0f, 1600.0f, 60.0f, 1600.0f, 900.0f, start));
+        EXPECT(!bw::ComputeSlideAnimStartPos(4u, 0.0f, -60.0f, 1600.0f, 60.0f, 1600.0f, 900.0f, start));
+        EXPECT(!bw::ComputeSlideAnimStartPos(3u, 0.0f, 540.0f, 800.0f, 60.0f, 800.0f, 600.0f, start));
+
+        // End-to-end RebaseSlideAnimToParentBounds for MovieStripeIn (mode 3, 250ms) and Out (mode 5, 250ms).
+        FakeUiNode missionRoot{};
+        missionRoot.vtable = kFakeVtable;
+        WriteFakeUiField<float>(missionRoot, bw::kUiWidthOffset, 1600.0f);
+        WriteFakeUiField<float>(missionRoot, bw::kUiHeightOffset, 900.0f);
+
+        FakeUiNode movieCut2{};
+        movieCut2.vtable = kFakeVtable;
+        WriteFakeUiField<void*>(movieCut2, bw::kUiParentOffset, &missionRoot);
+        WriteFakeUiField<float>(movieCut2, bw::kUiWidthOffset, 1600.0f);
+        WriteFakeUiField<float>(movieCut2, bw::kUiHeightOffset, 60.0f);
+
+        // Simulate state right after orig StartSlideAnim(mode=3, 250ms) for target (0, 840):
+        // orig put it at (0, 600) with remaining=250.
+        WriteFakeUiField<int32_t>(movieCut2, bw::kUiAnimRemainingMsOffset, 250);
+        WriteFakeUiField<float>(movieCut2, bw::kUiAnimTargetXOffset, 0.0f);
+        WriteFakeUiField<float>(movieCut2, bw::kUiAnimTargetYOffset, 840.0f);
+        WriteFakeUiField<float>(movieCut2, bw::kUiLocalXOffset, 0.0f);
+        WriteFakeUiField<float>(movieCut2, bw::kUiLocalYOffset, 600.0f);
+
+        EXPECT(bw::RebaseSlideAnimToParentBounds(&movieCut2, 3u, 250u, 0));
+        EXPECT(movieCut2.setPosCalls == 1);
+        EXPECT(std::fabs(movieCut2.lastX - 0.0f) < 1e-5f);
+        EXPECT(std::fabs(movieCut2.lastY - 900.0f) < 1e-5f);
+        EXPECT(std::fabs(ReadFakeUiField<float>(movieCut2, bw::kUiAnimVelXOffset) - 0.0f) < 1e-6f);
+        EXPECT(std::fabs(ReadFakeUiField<float>(movieCut2, bw::kUiAnimVelYOffset) - (-60.0f / 250.0f)) < 1e-6f);
+
+        // Simulate MovieStripeOut (mode=5, 250ms) for target (0, 900):
+        WriteFakeUiField<int32_t>(movieCut2, bw::kUiAnimRemainingMsOffset, 250);
+        WriteFakeUiField<float>(movieCut2, bw::kUiAnimTargetYOffset, 900.0f);
+        WriteFakeUiField<float>(movieCut2, bw::kUiLocalYOffset, 540.0f);
+        EXPECT(bw::RebaseSlideAnimToParentBounds(&movieCut2, 5u, 250u, 0));
+        EXPECT(std::fabs(movieCut2.lastY - 840.0f) < 1e-5f);
+        EXPECT(std::fabs(ReadFakeUiField<float>(movieCut2, bw::kUiAnimVelYOffset) - (60.0f / 250.0f)) < 1e-6f);
+
+        // Guard: already animating (remainingBefore > 0) or centered 4:3 Bunker root (800x600) is no-op.
+        EXPECT(!bw::RebaseSlideAnimToParentBounds(&movieCut2, 3u, 250u, 100));
+        WriteFakeUiField<float>(missionRoot, bw::kUiWidthOffset, 800.0f);
+        WriteFakeUiField<float>(missionRoot, bw::kUiHeightOffset, 600.0f);
+        EXPECT(!bw::RebaseSlideAnimToParentBounds(&movieCut2, 3u, 250u, 0));
+    }
+
+    // 11. Config toggle: WidescreenHud=0 installs nothing.
     bw::Config disabledCfg{};
     disabledCfg.widescreenHud = false;
     EXPECT(!bw::InstallWidescreenUiPatch(disabledCfg));
@@ -3893,7 +4146,28 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                 ++verifiedX87Count;
             }
         }
-        EXPECT(verifiedX87Count == 145u);
+        EXPECT(verifiedX87Count == 146u);
+
+        // 1b. Font glyph X-origin bug site (CDXFont::FormatLine 0x00631ED5):
+        //     unique match + BuildFontGlyphXOriginPatch preserves exact floor target.
+        const auto fontGlyphVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kFontGlyphXOrigin.pattern);
+        EXPECT(fontGlyphVa.has_value());
+        if (fontGlyphVa) {
+            const size_t idx = static_cast<size_t>(*fontGlyphVa - textBaseVa);
+            EXPECT(idx + bw::kFontGlyphXOriginPatchSize <= textSec->bytes.size());
+            if (idx + bw::kFontGlyphXOriginPatchSize <= textSec->bytes.size()) {
+                const uint8_t* const orig = textSec->bytes.data() + idx;
+                std::array<uint8_t, bw::kFontGlyphXOriginPatchSize> patched{};
+                EXPECT(bw::BuildFontGlyphXOriginPatch(orig, bw::kFontGlyphXOriginPatchSize, patched));
+
+                const auto origTarget = bw::DecodeRel32CallTarget(
+                    orig + 19u, 5u, static_cast<uintptr_t>(*fontGlyphVa + 19u));
+                const auto patchedTarget = bw::DecodeRel32CallTarget(
+                    patched.data() + 16u, 5u, static_cast<uintptr_t>(*fontGlyphVa + 16u));
+                EXPECT(origTarget.has_value() && patchedTarget.has_value());
+                EXPECT(*origTarget == *patchedTarget);
+            }
+        }
 
         // 2. All 4 HandleMessage -> EventDispatcher call sites decode directly to EVENT_DISPATCHER.
         const auto handleMsgVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMessageHandlerMinimize1.pattern);
@@ -4064,6 +4338,38 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
             bw::sig::kDragMoveSetPosReturnOffset,
             0xFFu, 0x52u, 0x0Cu
         );
+
+        // 3. Verify MovieStripeOut bottom bar SetPos site (0x004E339A) and UIObject::StartSlideAnim (0x0069AC90).
+        const auto movieOutVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kMovieStripeOutBottom.pattern);
+        const auto startSlideVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kUiStartSlideAnim.pattern);
+        EXPECT(movieOutVa.has_value());
+        EXPECT(startSlideVa.has_value());
+        verifyVtableCall3(
+            movieOutVa,
+            bw::sig::kMovieStripeOutBottomCallOffset,
+            bw::sig::kMovieStripeOutBottomReturnOffset,
+            0xFFu, 0x52u, 0x0Cu
+        );
+        if (startSlideVa) {
+            // Confirm hardcoded 600/800 constants inside UIObject::StartSlideAnim modes 5/3/1.
+            const size_t baseIdx = static_cast<size_t>(*startSlideVa - textBaseVa);
+            EXPECT(baseIdx + 0xB0u <= textSec->bytes.size());
+            if (baseIdx + 0xB0u <= textSec->bytes.size()) {
+                // +0x5D (0x69ACED): D8 2D 54 69 7C 00 -> fsubr dword ptr [0x007C6954] (600.0f)
+                EXPECT(bw::VerifyX87Disp32Instruction(
+                    textSec->bytes.data() + baseIdx + 0x5Du, 6u, 0xD8u, 0x2Du, 0x007C6954u));
+                // +0x82 (0x69AD12): C7 44 24 04 00 00 16 44 -> mov [esp+4], 600.0f
+                EXPECT(textSec->bytes[baseIdx + 0x86u] == 0x00u &&
+                       textSec->bytes[baseIdx + 0x87u] == 0x00u &&
+                       textSec->bytes[baseIdx + 0x88u] == 0x16u &&
+                       textSec->bytes[baseIdx + 0x89u] == 0x44u);
+                // +0xA5 (0x69AD35): C7 44 24 08 00 00 48 44 -> mov [esp+8], 800.0f
+                EXPECT(textSec->bytes[baseIdx + 0xA9u] == 0x00u &&
+                       textSec->bytes[baseIdx + 0xAAu] == 0x00u &&
+                       textSec->bytes[baseIdx + 0xABu] == 0x48u &&
+                       textSec->bytes[baseIdx + 0xACu] == 0x44u);
+            }
+        }
     }
 
     // Verify Slice 3B Part 3 (REQ-10c): MISSION_LAYOUT_LOAD_CALL 1:1 signature and
@@ -4760,10 +5066,11 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                     const auto realModern = bw::BuildModernPresetDefaults(realClassic);
                     size_t modernBound = 0;
                     EXPECT(bw::HasZeroKeyConflicts(realModern, &modernBound));
-                    EXPECT(modernBound == 75u);
+                    EXPECT(modernBound == 76u);
 
                     // Verify Tab preserved on AK_THROW, Alt freed on AK_FREELOOK (keeping MMB),
-                    // R on AK_RELOAD, B on AK_SELECT_ALL, and exactly 19 actions modified.
+                    // AK_PAUSE moved to Space + Pause, AK_FOLLOW_MODE moved to P,
+                    // R on AK_RELOAD, B on AK_SELECT_ALL, and exactly 21 actions modified.
                     size_t diffActions = 0;
                     bool altUsedAnywhere = false;
                     for (size_t i = 0; i < bw::kRetailActionKeyCount; ++i) {
@@ -4779,6 +5086,12 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                             EXPECT(realModern[i].secondary == bw::kKeyUnbound);
                         } else if (realModern[i].actionId == bw::kActionFreelook) {
                             EXPECT(realModern[i].primary == bw::kMouseButtonMiddle);
+                            EXPECT(realModern[i].secondary == bw::kKeyUnbound);
+                        } else if (realModern[i].actionId == bw::kActionPause) {
+                            EXPECT(realModern[i].primary == bw::kVkSpace);
+                            EXPECT(realModern[i].secondary == bw::kVkPause);
+                        } else if (realModern[i].actionId == bw::kActionFollowMode) {
+                            EXPECT(realModern[i].primary == bw::kVkKeyP);
                             EXPECT(realModern[i].secondary == bw::kKeyUnbound);
                         } else if (realModern[i].actionId == bw::kActionReload) {
                             EXPECT(realModern[i].primary == 'R');
@@ -9918,7 +10231,7 @@ void TestModernControlsLogic() {
     size_t classicBound = 0;
     size_t modernBound = 0;
     EXPECT(bw::HasZeroKeyConflicts(classicDefaults, &classicBound) && classicBound == 76u);
-    EXPECT(bw::HasZeroKeyConflicts(modernDefaults, &modernBound) && modernBound == 75u);
+    EXPECT(bw::HasZeroKeyConflicts(modernDefaults, &modernBound) && modernBound == 76u);
 
     auto buildBindingsFromPreset = [](const std::array<bw::ActionKeyPair, bw::kRetailActionKeyCount>& preset) {
         std::vector<bw::RuntimeBinding> out;
@@ -9992,11 +10305,14 @@ void TestModernControlsLogic() {
         EXPECT(!res.needsRetailFill);
 
         simulateRetailFillDefaults(vec, modernDefaults);
-        EXPECT(vec.size() == 75u);
+        EXPECT(vec.size() == 76u);
         EXPECT(findActionKey(vec, bw::kActionDollyIn, true) == 'W');
         EXPECT(findActionKey(vec, bw::kActionThrow, true) == VK_TAB);
         EXPECT(findActionKey(vec, bw::kActionFreelook, true) == bw::kMouseButtonMiddle);
         EXPECT(findActionKey(vec, bw::kActionFreelook, false) == bw::kKeyUnbound);
+        EXPECT(findActionKey(vec, bw::kActionPause, true) == bw::kVkSpace);
+        EXPECT(findActionKey(vec, bw::kActionPause, false) == bw::kVkPause);
+        EXPECT(findActionKey(vec, bw::kActionFollowMode, true) == bw::kVkKeyP);
     }
 
     // 4. Classic -> Modern upgrade + Modern -> Classic reversible rollback with custom bind
@@ -10022,12 +10338,12 @@ void TestModernControlsLogic() {
         vec.resize(static_cast<size_t>(end - begin));
 
         EXPECT(upRes.status == bw::KeymapMigrationStatus::MigratedToModern);
-        EXPECT(!upRes.needsRetailFill);
+        EXPECT(upRes.needsRetailFill);
         EXPECT(upRes.erasedEntries == 1u);
-        EXPECT(upRes.updatedEntries == 20u);
+        EXPECT(upRes.updatedEntries == 22u);
         EXPECT(vec.size() == initialSize - 1u);
 
-        // Verify modern keys, Alt freed, Tab preserved, custom AK_RELOAD preserved, trailing KEY_* preserved.
+        // Verify modern keys, Alt freed, Pause/FollowMode updated, Tab preserved, custom AK_RELOAD preserved.
         EXPECT(findActionKey(vec, bw::kActionDollyIn, true) == 'W');
         EXPECT(findActionKey(vec, bw::kActionDollyIn, false) == VK_UP);
         EXPECT(findActionKey(vec, bw::kActionPanLeft, true) == 'Q');
@@ -10035,19 +10351,25 @@ void TestModernControlsLogic() {
         EXPECT(findActionKey(vec, bw::kActionFreelook, true) == bw::kMouseButtonMiddle);
         EXPECT(findActionKey(vec, bw::kActionFreelook, false) == bw::kKeyUnbound);
         EXPECT(countActionBinds(vec, bw::kActionFreelook) == 1u);
+        EXPECT(findActionKey(vec, bw::kActionPause, true) == bw::kVkSpace);
+        EXPECT(findActionKey(vec, bw::kActionFollowMode, true) == bw::kVkKeyP);
         EXPECT(findActionKey(vec, bw::kActionThrow, true) == VK_TAB);
         EXPECT(findActionKey(vec, bw::kActionReload, true) == VK_F10);
         EXPECT(countActionBinds(vec, bw::kActionReload) == 1u);
         EXPECT(vec[vec.size() - 2u].actionId == 0x00010001u && vec[vec.size() - 2u].key == 0x99u);
         EXPECT(vec[vec.size() - 1u].actionId == 0x00010002u && vec[vec.size() - 1u].key == 0x9Au);
 
-        // Simulated FillDefaults with masked table must preserve custom AK_RELOAD (no stray 'R').
+        // Simulated FillDefaults with masked table adds AK_PAUSE secondary (Pause) while
+        // strictly preserving custom AK_RELOAD (no stray 'R') and keeping Alt freed.
         const auto maskedModern = bw::BuildTemporaryFillDefaultsTable(
             vec.data(), vec.data() + vec.size(), modernDefaults, upRes.needsRetailFill);
         simulateRetailFillDefaults(vec, maskedModern);
         EXPECT(countActionBinds(vec, bw::kActionReload) == 1u);
         EXPECT(findActionKey(vec, bw::kActionReload, true) == VK_F10);
         EXPECT(countActionBinds(vec, bw::kActionFreelook) == 1u);
+        EXPECT(countActionBinds(vec, bw::kActionPause) == 2u);
+        EXPECT(findActionKey(vec, bw::kActionPause, true) == bw::kVkSpace);
+        EXPECT(findActionKey(vec, bw::kActionPause, false) == bw::kVkPause);
 
         // Idempotent second run on Modern -> AlreadyTarget.
         begin = vec.data();
@@ -10066,13 +10388,16 @@ void TestModernControlsLogic() {
 
         EXPECT(downRes.status == bw::KeymapMigrationStatus::MigratedToClassic);
         EXPECT(downRes.needsRetailFill);
-        EXPECT(downRes.erasedEntries == 0u);
-        EXPECT(downRes.updatedEntries == 20u);
+        EXPECT(downRes.erasedEntries == 1u);
+        EXPECT(downRes.updatedEntries == 22u);
         EXPECT(findActionKey(vec, bw::kActionDollyIn, true) == VK_NUMPAD8);
         EXPECT(findActionKey(vec, bw::kActionDollyIn, false) == VK_UP);
         EXPECT(findActionKey(vec, bw::kActionPanLeft, true) == VK_NUMPAD7);
         EXPECT(findActionKey(vec, bw::kActionPanLeft, false) == VK_HOME);
         EXPECT(findActionKey(vec, bw::kActionAttack, true) == 'A');
+        EXPECT(findActionKey(vec, bw::kActionPause, true) == bw::kVkKeyP);
+        EXPECT(findActionKey(vec, bw::kActionPause, false) == bw::kKeyUnbound);
+        EXPECT(findActionKey(vec, bw::kActionFollowMode, true) == bw::kVkSpace);
         EXPECT(findActionKey(vec, bw::kActionFreelook, true) == bw::kMouseButtonMiddle);
         EXPECT(findActionKey(vec, bw::kActionFreelook, false) == bw::kKeyUnbound); // not yet filled
 
@@ -10346,6 +10671,248 @@ void TestMission5bVoiceLogic() {
     }
 }
 
+void TestActivePauseOverlayLogic() {
+    // 1. Bilinear heightmap sampling + bounds & null fallbacks.
+    {
+        int16_t hm[4] = {
+            static_cast<int16_t>(1 * 256),  // (0,0) = 1.0
+            static_cast<int16_t>(3 * 256),  // (1,0) = 3.0
+            static_cast<int16_t>(5 * 256),  // (0,1) = 5.0
+            static_cast<int16_t>(7 * 256),  // (1,1) = 7.0
+        };
+        std::vector<uint8_t> worldBuf(0x40, 0u);
+        const uint32_t w = 2u, h = 2u;
+        const int16_t* hmPtr = hm;
+        std::memcpy(worldBuf.data() + bw::kPauseWorldHmWidthOffset, &w, sizeof(w));
+        std::memcpy(worldBuf.data() + bw::kPauseWorldHmHeightOffset, &h, sizeof(h));
+        std::memcpy(worldBuf.data() + bw::kPauseWorldHmDataOffset, &hmPtr, sizeof(hmPtr));
+
+        const float center = bw::SamplePauseTerrainHeight(worldBuf.data(), 0.5f, 0.5f, -9.0f);
+        EXPECT(std::fabs(center - 4.0f) < 1e-4f);
+        EXPECT(std::fabs(bw::SamplePauseTerrainHeight(nullptr, 0.5f, 0.5f, 2.5f) - 2.5f) < 1e-4f);
+    }
+
+    // 2. Read-only route & destination collector distinguishing selected vs unselected allies
+    //    while excluding enemies, dead/inactive units, and failed/pending UnitPaths.
+    {
+        auto writeField = [](std::vector<uint8_t>& buf, size_t off, const auto& val) {
+            std::memcpy(buf.data() + off, &val, sizeof(val));
+        };
+
+        std::vector<uint8_t> localPlayer(0x60, 0u);
+        std::vector<uint8_t> enemyPlayer(0x60, 0u);
+        writeField(localPlayer, bw::kPlayerIsLocalFlagOffset, uint32_t{1u});
+        writeField(enemyPlayer, bw::kPlayerIsLocalFlagOffset, uint32_t{2u});
+
+        const void* players[2] = {localPlayer.data(), enemyPlayer.data()};
+        std::vector<uint8_t> playerLib(0x40, 0u);
+        const uintptr_t pBegin = reinterpret_cast<uintptr_t>(&players[0]);
+        const uintptr_t pEnd = reinterpret_cast<uintptr_t>(&players[2]);
+        writeField(playerLib, bw::kPlayerLibraryVecBeginOffset, pBegin);
+        writeField(playerLib, bw::kPlayerLibraryVecEndOffset, pEnd);
+
+        // Synthetic 2-segment UnitPath for selected unit & 1-segment UnitPath for unselected ally.
+        std::vector<uint8_t> selSegs(2u * bw::kPauseUnitPathSegmentStride, 0u);
+        writeField(selSegs, 0u * bw::kPauseUnitPathSegmentStride + bw::kPauseSegEndXOffset, 15.0f);
+        writeField(selSegs, 0u * bw::kPauseUnitPathSegmentStride + bw::kPauseSegEndYOffset, 20.0f);
+        writeField(selSegs, 1u * bw::kPauseUnitPathSegmentStride + bw::kPauseSegEndXOffset, 30.0f);
+        writeField(selSegs, 1u * bw::kPauseUnitPathSegmentStride + bw::kPauseSegEndYOffset, 40.0f);
+
+        std::vector<uint8_t> selPath(0x20, 0u);
+        const uintptr_t sb = reinterpret_cast<uintptr_t>(selSegs.data());
+        const uintptr_t se = sb + selSegs.size();
+        writeField(selPath, bw::kPauseUnitPathBeginOffset, sb);
+        writeField(selPath, bw::kPauseUnitPathEndOffset, se);
+        writeField(selPath, bw::kPauseUnitPathCurrentOffset, sb);
+
+        std::vector<uint8_t> allySegs(1u * bw::kPauseUnitPathSegmentStride, 0u);
+        writeField(allySegs, bw::kPauseSegEndXOffset, 50.0f);
+        writeField(allySegs, bw::kPauseSegEndYOffset, 60.0f);
+        std::vector<uint8_t> allyPath(0x20, 0u);
+        const uintptr_t ab = reinterpret_cast<uintptr_t>(allySegs.data());
+        const uintptr_t ae = ab + allySegs.size();
+        writeField(allyPath, bw::kPauseUnitPathBeginOffset, ab);
+        writeField(allyPath, bw::kPauseUnitPathEndOffset, ae);
+        writeField(allyPath, bw::kPauseUnitPathCurrentOffset, ab);
+
+        std::vector<uint8_t> failedPath(0x20, 0u);
+        const uintptr_t failSentinel = static_cast<uintptr_t>(-1);
+        writeField(failedPath, bw::kPauseUnitPathBeginOffset, failSentinel);
+        writeField(failedPath, bw::kPauseUnitPathEndOffset, failSentinel);
+        writeField(failedPath, bw::kPauseUnitPathCurrentOffset, failSentinel);
+
+        auto makeUnit = [&](uint32_t typeId, uint8_t active, uint8_t dead, void* owner, void* path, float x, float y, float z) {
+            std::vector<uint8_t> u(0x300, 0u);
+            writeField(u, bw::kPauseUnitTypeIdOffset, typeId);
+            writeField(u, bw::kPauseUnitActiveFlagOffset, active);
+            writeField(u, bw::kPauseUnitDeadFlagOffset, dead);
+            writeField(u, bw::kPauseUnitOwnerPlayerOffset, owner);
+            writeField(u, bw::kPauseUnitPathPtrOffset, path);
+            writeField(u, bw::kPauseUnitPosXOffset, x);
+            writeField(u, bw::kPauseUnitPosYOffset, y);
+            writeField(u, bw::kPauseUnitPosZOffset, z);
+            return u;
+        };
+
+        auto unitSel = makeUnit(bw::kPauseUnitTypeVehicle, 1u, 0u, localPlayer.data(), selPath.data(), 10.0f, 10.0f, 2.0f);
+        auto unitAlly = makeUnit(bw::kPauseUnitTypeInfantry, 1u, 0u, localPlayer.data(), allyPath.data(), 45.0f, 55.0f, 1.0f);
+        auto unitDead = makeUnit(bw::kPauseUnitTypeInfantry, 1u, 1u, localPlayer.data(), allyPath.data(), 1.0f, 1.0f, 0.0f);
+        auto unitEnemy = makeUnit(bw::kPauseUnitTypeVehicle, 1u, 0u, enemyPlayer.data(), allyPath.data(), 2.0f, 2.0f, 0.0f);
+        auto unitFailed = makeUnit(bw::kPauseUnitTypeInfantry, 1u, 0u, localPlayer.data(), failedPath.data(), 3.0f, 3.0f, 0.0f);
+
+        // Build doubly-linked list for SelectorUI (contains only unitSel).
+        bw::RetailVisibilityNode selHead{}, selN0{};
+        selHead.next = &selN0; selHead.prev = &selN0;
+        selN0.next = &selHead; selN0.prev = &selHead; selN0.value = unitSel.data();
+        std::vector<uint8_t> selectorUi(0x40, 0u);
+        bw::RetailVisibilityList selList{&selHead, 1u};
+        writeField(selectorUi, bw::kPauseSelectorUiListOffset, selList);
+
+        std::vector<uint8_t> mission(0x280, 0u);
+        void* selectorPtr = selectorUi.data();
+        writeField(mission, bw::kMissionSelectorUiOffset, selectorPtr);
+
+        // Build doubly-linked list for ObjectLibrary tick list (all 5 units).
+        bw::RetailVisibilityNode objHead{}, objNodes[5]{};
+        void* objs[5] = {unitSel.data(), unitAlly.data(), unitDead.data(), unitEnemy.data(), unitFailed.data()};
+        objHead.next = &objNodes[0];
+        objHead.prev = &objNodes[4];
+        for (int i = 0; i < 5; ++i) {
+            objNodes[i].value = objs[i];
+            objNodes[i].prev = (i == 0) ? &objHead : &objNodes[i - 1];
+            objNodes[i].next = (i == 4) ? &objHead : &objNodes[i + 1];
+        }
+        std::vector<uint8_t> objLib(0xB0, 0u);
+        bw::RetailVisibilityList tickList{&objHead, 5u};
+        writeField(objLib, bw::kPauseObjLibTickListOffset, tickList);
+
+        std::vector<BwDx7PauseSegment> segs;
+        std::vector<BwDx7PauseMarker> markers;
+        bw::CollectPauseOverlayRoutes(mission.data(), objLib.data(), playerLib.data(), nullptr, segs, markers);
+
+        EXPECT(segs.size() == 3u);
+        EXPECT(markers.size() == 2u);
+        EXPECT((segs[0].flags & bw::dx7_bridge::kPauseSegmentFlagSelected) != 0u);
+        EXPECT((segs[1].flags & bw::dx7_bridge::kPauseSegmentFlagSelected) != 0u);
+        EXPECT((segs[2].flags & bw::dx7_bridge::kPauseSegmentFlagSelected) == 0u);
+        EXPECT(markers[0].kind == bw::dx7_bridge::kPauseMarkerKindSelectedDest);
+        EXPECT(std::fabs(markers[0].pos[0] - 30.0f) < 1e-4f && std::fabs(markers[0].pos[1] - 40.0f) < 1e-4f);
+        EXPECT(markers[1].kind == bw::dx7_bridge::kPauseMarkerKindAllyDest);
+        EXPECT(std::fabs(markers[1].pos[0] - 50.0f) < 1e-4f && std::fabs(markers[1].pos[1] - 60.0f) < 1e-4f);
+
+        // 2b. Pause-issued move/Shift-stack/stop orders override or extend routes immediately
+        //     without requiring MoveScript::OnStart or UnitPath to update while paused.
+        bw::PausePendingOrderTracker pending;
+        // Normal click on unitSel replaces its pre-pause (30, 40) path with (100, 120),
+        // then Shift+Click appends a second leg to (140, 120).
+        pending.RecordMoveTo(unitSel.data(), 100.0f, 120.0f, /*stacking=*/false);
+        pending.RecordMoveTo(unitSel.data(), 140.0f, 120.0f, /*stacking=*/true);
+        // Stop on unitAlly clears its pre-pause (50, 60) route immediately.
+        pending.RecordStop(unitAlly.data(), /*stacking=*/false);
+        // Normal click on unitFailed (which has no valid UnitPath) shows its new target immediately.
+        pending.RecordMoveTo(unitFailed.data(), 80.0f, 90.0f, /*stacking=*/false);
+
+        bw::CollectPauseOverlayRoutes(
+            mission.data(), objLib.data(), playerLib.data(), nullptr, segs, markers, &pending);
+
+        // Expect: unitSel intermediate joint marker (100, 120) + final selected reticle (140, 120)
+        // + unitFailed ally destination (80, 90); unitAlly must have 0 markers because it was stopped.
+        EXPECT(!segs.empty());
+        EXPECT(markers.size() == 3u);
+        EXPECT(markers[0].kind == bw::dx7_bridge::kPauseMarkerKindAllyDest);
+        EXPECT(std::fabs(markers[0].pos[0] - 100.0f) < 1e-4f && std::fabs(markers[0].pos[1] - 120.0f) < 1e-4f);
+        EXPECT(markers[1].kind == bw::dx7_bridge::kPauseMarkerKindSelectedDest);
+        EXPECT(std::fabs(markers[1].pos[0] - 140.0f) < 1e-4f && std::fabs(markers[1].pos[1] - 120.0f) < 1e-4f);
+        EXPECT(markers[2].kind == bw::dx7_bridge::kPauseMarkerKindAllyDest);
+        EXPECT(std::fabs(markers[2].pos[0] - 80.0f) < 1e-4f && std::fabs(markers[2].pos[1] - 90.0f) < 1e-4f);
+
+        // Default destination-only mode (includeSegments = false) emits zero route lines
+        // while keeping all destination & intermediate markers intact.
+        bw::CollectPauseOverlayRoutes(
+            mission.data(), objLib.data(), playerLib.data(), nullptr, segs, markers, &pending, /*includeSegments=*/false);
+        EXPECT(segs.empty());
+        EXPECT(markers.size() == 3u);
+        EXPECT(markers[1].kind == bw::dx7_bridge::kPauseMarkerKindSelectedDest);
+        EXPECT(std::fabs(markers[1].pos[0] - 140.0f) < 1e-4f && std::fabs(markers[1].pos[1] - 120.0f) < 1e-4f);
+
+        // Clear on unpause restores empty tracker.
+        pending.Clear();
+        EXPECT(pending.Snapshot().empty());
+    }
+
+    // 3. FailedPauseClickTracker deduplication, hold/fade curve, and expiration.
+    {
+        bw::FailedPauseClickTracker tracker;
+        tracker.RecordFailure(10.0f, 20.0f, 1.0f, 1000u);
+        tracker.RecordFailure(10.3f, 20.2f, 1.0f, 1100u); // deduplicated within 1.0 world unit
+
+        std::vector<BwDx7PauseMarker> m;
+        tracker.CollectActive(1500u, m);
+        EXPECT(m.size() == 1u);
+        EXPECT(m[0].kind == bw::dx7_bridge::kPauseMarkerKindFailed);
+        EXPECT(std::fabs(m[0].alpha - 1.0f) < 1e-4f); // still in hold window (< 900ms)
+
+        m.clear();
+        tracker.CollectActive(1100u + 1350u, m); // halfway through fade (450ms of 900ms)
+        EXPECT(m.size() == 1u);
+        EXPECT(m[0].alpha > 0.45f && m[0].alpha < 0.55f);
+
+        m.clear();
+        tracker.CollectActive(1100u + bw::kPauseFailedMarkerDurationMs, m);
+        EXPECT(m.empty());
+    }
+}
+
+void TestLodPatchLogic() {
+    // 1. Far fade-out alpha curve matches retail 90%..100% outermost LOD band.
+    EXPECT(std::fabs(bw::ComputeObjectRenderLodFadeAlpha(0.0f, 1000.0f) - 1.0f) < 1e-6f);
+    EXPECT(std::fabs(bw::ComputeObjectRenderLodFadeAlpha(900.0f, 1000.0f) - 1.0f) < 1e-5f);
+    EXPECT(std::fabs(bw::ComputeObjectRenderLodFadeAlpha(950.0f, 1000.0f) - 0.5f) < 1e-5f);
+    EXPECT(std::fabs(bw::ComputeObjectRenderLodFadeAlpha(1000.0f, 1000.0f) - 0.0f) < 1e-5f);
+    EXPECT(std::fabs(bw::ComputeObjectRenderLodFadeAlpha(1200.0f, 1000.0f) - 0.0f) < 1e-6f);
+
+    // 2. SelectMaxDetailObjectLod keeps highest-detail mesh (_h) across the full visible range
+    // while preserving far draw-distance culling and smooth fade-out near outermost maxDist.
+    int meshH = 1, meshM = 2, meshL = 3;
+    const bw::ObjectLodEntry entries[3] = {
+        {30.0f, &meshH},
+        {70.0f, &meshM},
+        {1000.0f, &meshL},
+    };
+    float alpha = 0.0f;
+    EXPECT(bw::SelectMaxDetailObjectLod(entries, entries + 3, 15.0f, &alpha) == &meshH);
+    EXPECT(std::fabs(alpha - 1.0f) < 1e-6f);
+    EXPECT(bw::SelectMaxDetailObjectLod(entries, entries + 3, 150.0f, &alpha) == &meshH);
+    EXPECT(std::fabs(alpha - 1.0f) < 1e-6f);
+    EXPECT(bw::SelectMaxDetailObjectLod(entries, entries + 3, 950.0f, &alpha) == &meshH);
+    EXPECT(std::fabs(alpha - 0.5f) < 1e-5f);
+    EXPECT(bw::SelectMaxDetailObjectLod(entries, entries + 3, 1000.1f, &alpha) == nullptr);
+    EXPECT(std::fabs(alpha - 1.0f) < 1e-6f);
+    EXPECT(bw::SelectMaxDetailObjectLod(nullptr, nullptr, 10.0f, &alpha) == nullptr);
+    EXPECT(bw::SelectMaxDetailObjectLod(entries, entries, 10.0f, &alpha) == nullptr);
+
+    // 3. VerifyTerrainLodFldSite validates exact `D9 05 <disp32>` instruction bytes.
+    const uint8_t validFld[6] = {0xD9u, 0x05u, 0x3Cu, 0xD1u, 0x7Bu, 0x00u};
+    EXPECT(bw::VerifyTerrainLodFldSite(validFld, sizeof(validFld), bw::kTerrainLodStockRdataVa));
+    EXPECT(!bw::VerifyTerrainLodFldSite(validFld, 5u, bw::kTerrainLodStockRdataVa));
+    EXPECT(!bw::VerifyTerrainLodFldSite(validFld, sizeof(validFld), 0x007BD140u));
+    const uint8_t wrongOp[6] = {0xD8u, 0x05u, 0x3Cu, 0xD1u, 0x7Bu, 0x00u};
+    EXPECT(!bw::VerifyTerrainLodFldSite(wrongOp, sizeof(wrongOp), bw::kTerrainLodStockRdataVa));
+
+    // 4. VerifyTerrainTileBakeLimitSite validates `mov dword ptr [esi+0x0C18], 4`.
+    const uint8_t validBakeMov[10] = {
+        0xC7u, 0x86u, 0x18u, 0x0Cu, 0x00u, 0x00u,
+        0x04u, 0x00u, 0x00u, 0x00u,
+    };
+    EXPECT(bw::VerifyTerrainTileBakeLimitSite(validBakeMov, sizeof(validBakeMov)));
+    EXPECT(!bw::VerifyTerrainTileBakeLimitSite(validBakeMov, 9u));
+    uint8_t wrongBakeLimit[10] = {
+        0xC7u, 0x86u, 0x18u, 0x0Cu, 0x00u, 0x00u,
+        0x0Au, 0x00u, 0x00u, 0x00u,
+    };
+    EXPECT(!bw::VerifyTerrainTileBakeLimitSite(wrongBakeLimit, sizeof(wrongBakeLimit)));
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -10387,6 +10954,7 @@ int main() {
     TestInputGuardLogic();
     TestModernControlsLogic();
     TestActivePauseLogic();
+    TestActivePauseOverlayLogic();
     TestGameStateSinglePlayerGuard();
     TestPathfindingRouterLogic();
     TestSmartAStarCore();
@@ -10396,6 +10964,7 @@ int main() {
     TestRenderPassPatchLogic();
     TestDynamicLightsHarvestersLogic();
     TestLootHighlightLogic();
+    TestLodPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();
     TestWidescreenLayoutLogic();

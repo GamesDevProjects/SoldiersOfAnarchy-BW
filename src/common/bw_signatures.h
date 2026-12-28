@@ -383,6 +383,34 @@ inline constexpr SignatureSpec kRenderClearCall{
 inline constexpr uintptr_t kRenderClearPushOpcodeOffset = 0x11u;
 inline constexpr uintptr_t kRenderClearFlagsByteOffset = 0x12u;
 
+// Font glyph X-origin unit-mismatch fix (CDXFont::FormatLine 0x00631ED5, 31 bytes, RU & EN).
+inline constexpr SignatureSpec kFontGlyphXOrigin{
+    "FONT_GLYPH_X_ORIGIN",
+    ".text",
+    "DB 43 10 83 EC 08 D8 84 24 88 00 00 00 D8 76 74 DD 1C 24 E8 ?? ?? ?? ?? D8 4E 74 D9 5C 24 38"
+};
+
+// Cutscene bottom letterbox bar (MovieStripeIn/Out 0x004E330B/0x004E339A) & UIObject::StartSlideAnim (0x0069AC90).
+inline constexpr SignatureSpec kMovieStripeInBottom{
+    "MOVIE_STRIPE_IN_BOTTOM",
+    ".text",
+    "A1 ?? ?? ?? ?? 8B 88 84 02 00 00 8B 80 80 02 00 00 51 D9 40 70 8B 11 D8 2D 54 69 7C 00 D9 1C 24 6A 00 FF 52 0C"
+};
+
+inline constexpr SignatureSpec kMovieStripeOutBottom{
+    "MOVIE_STRIPE_OUT_BOTTOM",
+    ".text",
+    "8B 0D ?? ?? ?? ?? 68 00 00 16 44 6A 00 8B 89 84 02 00 00 8B 11 FF 52 0C"
+};
+inline constexpr uintptr_t kMovieStripeOutBottomCallOffset = 0x15u;
+inline constexpr uintptr_t kMovieStripeOutBottomReturnOffset = 0x18u;
+
+inline constexpr SignatureSpec kUiStartSlideAnim{
+    "UI_START_SLIDE_ANIM",
+    ".text",
+    "83 EC 08 56 8B F1 8B 06 FF 50 4C 84 C0 0F 85 DD 00 00 00 8B 46 60 8B 4C 24 14 8B 56 5C 89 46 14"
+};
+
 // Stage 1 Slice 3B Parts 1 & 2 (REQ-10b 4:3 Menu Centering, Root Clipping, Overlays & Drag-and-Drop)
 
 inline constexpr SignatureSpec kContainerInit{
@@ -777,6 +805,51 @@ inline constexpr SignatureSpec kPlayerLibrarySlot{
 };
 inline constexpr uintptr_t kPlayerLibrarySlotDispOffset = 0x02u;
 
+// CY2KKIBasicPartyObject::Commando_MoveTo (0x582620 RU & EN) and Commando_StopMove (0x582D00 RU & EN)
+// used strictly as passive read-only observers during tactical active pause.
+inline constexpr SignatureSpec kCommandoMoveTo{
+    "COMMANDO_MOVE_TO",
+    ".text",
+    "64 A1 00 00 00 00 6A FF 68 ?? ?? 7A 00 50 64 89 25 00 00 00 00 53 55 8B 6C 24 28 56 57 83 FD 06 8B F9 74 05 83 FD 07"
+};
+
+inline constexpr SignatureSpec kCommandoStopMove{
+    "COMMANDO_STOP_MOVE",
+    ".text",
+    "64 A1 00 00 00 00 6A FF 68 ?? ?? 7A 00 50 64 89 25 00 00 00 00 53 55 56 8B F1 57 8B 06 FF 90 FC 02 00 00 8A 5C 24 24 8B 6C 24 20"
+};
+
+// Object & Terrain LOD selectors (verified 1:1 unique matches in RU & EN v1.1.2.178):
+// - kObjectGetActiveLod: CY2K3DObject::GetActiveLOD (0x6E15F0 RU / 0x6E1630 EN)
+// - kObjectGetRenderLod: CY2K3DObject::GetRenderLOD(float* outAlpha) (0x6E1F40 RU / 0x6E1F80 EN)
+// - kTerrainLodThreshold: Y2K_LS_AreaTree quadtree subdivision threshold `fld [25.0f]` at +0x0F (0x669345 RU = EN)
+inline constexpr SignatureSpec kObjectGetActiveLod{
+    "OBJECT_GET_ACTIVE_LOD",
+    ".text",
+    "56 8B F1 8B 86 80 00 00 00 85 C0 75 50 8B 4E 6C 8B 56 70 57 33 FF 3B CA 74 18 D9 01 D8 5E 58 DF E0"
+};
+
+inline constexpr SignatureSpec kObjectGetRenderLod{
+    "OBJECT_GET_RENDER_LOD",
+    ".text",
+    "8B 51 6C 56 8B 71 70 57 33 FF 3B D6 74 18 D9 02 D8 59 58 DF E0 F6 C4 01 74 09 83 C2 08 3B D6 75 ED EB 03 8B 7A 04"
+};
+
+inline constexpr SignatureSpec kTerrainLodThreshold{
+    "TERRAIN_LOD_THRESHOLD",
+    ".text",
+    "8B 49 08 8B F9 2B FA 89 7C 24 34 DB 44 24 34 D9 05 ?? ?? ?? ?? D8 70 08 D8 7C 24 14 D9 40 08 D8 0D"
+};
+
+// Y2K_LS_AreaTree constructor: zeroes 10-slot tile bake queue at [esi+0x0C1C] (ecx=10)
+// and initializes per-frame bake limit [esi+0x0C18] to 4 (`mov dword ptr [esi+0x0C18], 4` at +0x17, imm32 at +0x1D).
+// Verified 1:1 unique match at 0x666C35 in both RU & EN v1.1.2.178.
+inline constexpr SignatureSpec kTerrainTileBakeLimit{
+    "TERRAIN_TILE_BAKE_LIMIT",
+    ".text",
+    "8D BE 1C 0C 00 00 B9 0A 00 00 00 33 C0 C7 86 10 0C 00 00 00 00 00 80 C7 86 18 0C 00 00 04 00 00 00 F3 AB 88 86 45 0C 00 00"
+};
+
 // Decodes the 32-bit global CY2KKIObjectLibrary* slot VA from a kObjectLibrarySlot match.
 inline std::optional<uint32_t> DecodeObjectLibrarySlotVa(
     const uint8_t* matchBytes,
@@ -818,7 +891,7 @@ inline std::optional<uint32_t> DecodePlayerLibrarySlotVa(
 
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 112> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 118> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -931,6 +1004,12 @@ inline constexpr std::array<SignatureSpec, 112> kAllSignatures{{
     kResourceResolvePath,
     kObjectLibrarySlot,
     kPlayerLibrarySlot,
+    kCommandoMoveTo,
+    kCommandoStopMove,
+    kObjectGetActiveLod,
+    kObjectGetRenderLod,
+    kTerrainLodThreshold,
+    kTerrainTileBakeLimit,
 }};
 
 } // namespace bw::sig

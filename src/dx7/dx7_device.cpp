@@ -355,6 +355,109 @@ bool ProjectLootMarkerToScreen(
     return true;
 }
 
+bool ProjectPauseSegmentToScreen(
+    const float p0[3],
+    const float p1[3],
+    const D3DMATRIX& view,
+    const D3DMATRIX& proj,
+    const D3DVIEWPORT7& vp,
+    float& outX0,
+    float& outY0,
+    float& outX1,
+    float& outY1
+) noexcept {
+    outX0 = outY0 = outX1 = outY1 = 0.0f;
+    if (!p0 || !p1 || vp.dwWidth == 0u || vp.dwHeight == 0u) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(p0[i]) || !std::isfinite(p1[i])) {
+            return false;
+        }
+    }
+
+    auto mulRowVec4 = [](const float v[4], const D3DMATRIX& m, float out[4]) noexcept {
+        for (int c = 0; c < 4; ++c) {
+            out[c] = v[0] * m.m[0][c] +
+                     v[1] * m.m[1][c] +
+                     v[2] * m.m[2][c] +
+                     v[3] * m.m[3][c];
+        }
+    };
+
+    const float wp0[4] = {p0[0], p0[1], p0[2], 1.0f};
+    const float wp1[4] = {p1[0], p1[1], p1[2], 1.0f};
+    float v0[4]{}, v1[4]{}, c0[4]{}, c1[4]{};
+    mulRowVec4(wp0, view, v0);
+    mulRowVec4(v0, proj, c0);
+    mulRowVec4(wp1, view, v1);
+    mulRowVec4(v1, proj, c1);
+
+    for (int i = 0; i < 4; ++i) {
+        if (!std::isfinite(c0[i]) || !std::isfinite(c1[i])) {
+            return false;
+        }
+    }
+
+    // Clip cleanly against D3D near/far planes and positive w in homogeneous clip space.
+    constexpr float kMinW = 1.0e-4f;
+    auto clipHalfSpace = [](float a[4], float b[4], float d0, float d1) noexcept -> bool {
+        if (d0 < 0.0f && d1 < 0.0f) {
+            return false;
+        }
+        if (d0 < 0.0f) {
+            const float denom = d0 - d1;
+            if (std::fabs(denom) <= 1.0e-7f) return false;
+            const float t = std::clamp(d0 / denom, 0.0f, 1.0f);
+            for (int k = 0; k < 4; ++k) a[k] = a[k] + (b[k] - a[k]) * t;
+        } else if (d1 < 0.0f) {
+            const float denom = d0 - d1;
+            if (std::fabs(denom) <= 1.0e-7f) return false;
+            const float t = std::clamp(d0 / denom, 0.0f, 1.0f);
+            for (int k = 0; k < 4; ++k) b[k] = a[k] + (b[k] - a[k]) * t;
+        }
+        return true;
+    };
+
+    if (!clipHalfSpace(c0, c1, c0[3] - kMinW, c1[3] - kMinW)) {
+        return false;
+    }
+    if (!clipHalfSpace(c0, c1, c0[2], c1[2])) {
+        return false;
+    }
+    if (!clipHalfSpace(c0, c1, c0[3] - c0[2], c1[3] - c1[2])) {
+        return false;
+    }
+    if (c0[3] <= 1.0e-5f || c1[3] <= 1.0e-5f) {
+        return false;
+    }
+
+    const float invW0 = 1.0f / c0[3];
+    const float invW1 = 1.0f / c1[3];
+    const float ndcX0 = c0[0] * invW0;
+    const float ndcY0 = c0[1] * invW0;
+    const float ndcX1 = c1[0] * invW1;
+    const float ndcY1 = c1[1] * invW1;
+
+    // Trivial reject when both endpoints lie completely outside the same frustum side.
+    if ((ndcX0 < -1.5f && ndcX1 < -1.5f) || (ndcX0 > 1.5f && ndcX1 > 1.5f) ||
+        (ndcY0 < -1.5f && ndcY1 < -1.5f) || (ndcY0 > 1.5f && ndcY1 > 1.5f)) {
+        return false;
+    }
+
+    const float vpX = static_cast<float>(vp.dwX);
+    const float vpY = static_cast<float>(vp.dwY);
+    const float vpW = static_cast<float>(vp.dwWidth);
+    const float vpH = static_cast<float>(vp.dwHeight);
+
+    outX0 = vpX + (ndcX0 + 1.0f) * 0.5f * vpW;
+    outY0 = vpY + (1.0f - ndcY0) * 0.5f * vpH;
+    outX1 = vpX + (ndcX1 + 1.0f) * 0.5f * vpW;
+    outY1 = vpY + (1.0f - ndcY1) * 0.5f * vpH;
+    return std::isfinite(outX0) && std::isfinite(outY0) &&
+           std::isfinite(outX1) && std::isfinite(outY1);
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle & Static Helpers
 // ---------------------------------------------------------------------------
@@ -1496,7 +1599,7 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                                 hasFullColorClear,
                                 hasFullDepthClear)) {
                             // Pass A (Vanilla): authentic retail mip/bilinear filtering (AF=1x),
-                            // zero CSM/micro-detail/dynamic lights/SSAO/FXAA/LootOverlay, non-destructive.
+                            // zero CSM/micro-detail/dynamic lights/SSAO/FXAA/PauseOverlay/LootOverlay, non-destructive.
                             const HRESULT passAHr = self->ReplayRecordedRange(
                                 backend,
                                 backend->GetCaptureScratchRtv(),
@@ -1513,7 +1616,7 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                         }
                     }
 
-                    // Pass B (Basov Works): full pipeline into main backbuffer + FXAA, BEFORE Loot Overlay / HUD.
+                    // Pass B (Basov Works): full pipeline into main backbuffer + FXAA, BEFORE Pause/Loot Overlays and HUD.
                     const HRESULT flushHr = self->FlushRecordedFrame(
                         backend,
                         /*isEndOfScene=*/false,
@@ -1535,7 +1638,7 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                     }
                 } else if (capCtrl.IsLiveVanillaPreview(capCfg)) {
                     // Live F9 Vanilla Preview: render main backbuffer with authentic vanilla settings
-                    // and skip FXAA and Loot Overlay while preserving normal 2D HUD.
+                    // and skip FXAA, tactical pause overlay, and loot overlay while preserving normal 2D HUD.
                     if (!self->recordedCommands_.empty()) {
                         (void)self->FlushRecordedFrame(
                             backend,
@@ -1596,8 +1699,76 @@ void Dx7Direct3DDevice::ExecuteWorldEndLootOverlay(D3D11Backend* backend) noexce
 
     const dx7_bridge::SceneMode curMode = GetBridgeSceneMode();
 
-    // Crisp Mission-only loot highlight overlay strictly AFTER optional FXAA/capture and strictly
-    // BEFORE 2D GUI/HUD draws (never in Bunker/Start/menus, never from plain EndScene).
+    // 1. Crisp Mission-only tactical active-pause route & destination overlay strictly AFTER
+    //    optional FXAA/capture and strictly BEFORE loot overlay and 2D GUI/HUD draws.
+    if (!pauseOverlayExecutedThisScene_ &&
+        curMode == dx7_bridge::SceneMode::Mission &&
+        sceneCameraPriority_ > 0u &&
+        backend->AreLootOverlayShadersReady()) {
+        try {
+            CopyBridgeSubmittedPauseOverlay(
+                submittedPauseSegmentsScratch_,
+                submittedPauseMarkersScratch_
+            );
+            if (!submittedPauseSegmentsScratch_.empty() || !submittedPauseMarkersScratch_.empty()) {
+                projectedPauseSegmentsScratch_.clear();
+                projectedPauseSegmentsScratch_.reserve(submittedPauseSegmentsScratch_.size());
+                for (const BwDx7PauseSegment& s : submittedPauseSegmentsScratch_) {
+                    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+                    if (ProjectPauseSegmentToScreen(
+                            s.p0,
+                            s.p1,
+                            sceneCameraView_,
+                            sceneCameraProj_,
+                            sceneCameraViewport_,
+                            x0,
+                            y0,
+                            x1,
+                            y1)) {
+                        projectedPauseSegmentsScratch_.push_back(
+                            ProjectedPauseSegment{x0, y0, x1, y1, s.flags}
+                        );
+                    }
+                }
+
+                projectedPauseMarkersScratch_.clear();
+                projectedPauseMarkersScratch_.reserve(submittedPauseMarkersScratch_.size());
+                for (const BwDx7PauseMarker& m : submittedPauseMarkersScratch_) {
+                    float sx = 0.0f;
+                    float sy = 0.0f;
+                    if (ProjectLootMarkerToScreen(
+                            m.pos,
+                            sceneCameraView_,
+                            sceneCameraProj_,
+                            sceneCameraViewport_,
+                            sx,
+                            sy)) {
+                        projectedPauseMarkersScratch_.push_back(
+                            ProjectedPauseMarker{sx, sy, m.kind, m.alpha}
+                        );
+                    }
+                }
+
+                if (!projectedPauseSegmentsScratch_.empty() || !projectedPauseMarkersScratch_.empty()) {
+                    if (backend->ExecutePauseOverlayPass(
+                            renderTarget_,
+                            sceneCameraViewport_,
+                            projectedPauseSegmentsScratch_.data(),
+                            static_cast<uint32_t>(projectedPauseSegmentsScratch_.size()),
+                            projectedPauseMarkersScratch_.data(),
+                            static_cast<uint32_t>(projectedPauseMarkersScratch_.size()))) {
+                        pauseOverlayExecutedThisScene_ = true;
+                    }
+                }
+            }
+        } catch (...) {
+            // Best-effort overlay: never terminate or break frame rendering on allocation failure.
+        }
+    }
+
+    // 2. Crisp Mission-only loot highlight overlay strictly AFTER optional FXAA/capture and
+    //    tactical pause overlay, and strictly BEFORE 2D GUI/HUD draws (never in Bunker/Start/menus,
+    //    never from plain EndScene).
     if (!lootOverlayExecutedThisScene_ &&
         curMode == dx7_bridge::SceneMode::Mission &&
         sceneCameraPriority_ > 0u &&
@@ -1645,6 +1816,7 @@ void Dx7Direct3DDevice::ResetScenePostProcessState() noexcept {
     ssaoExecutedThisScene_ = false;
     fxaaExecutedThisScene_ = false;
     lootOverlayExecutedThisScene_ = false;
+    pauseOverlayExecutedThisScene_ = false;
     worldPassHas3DDrawsInScene_ = false;
     hasSceneGeometryProj_ = false;
     sceneGeometryProjPriority_ = 0u;

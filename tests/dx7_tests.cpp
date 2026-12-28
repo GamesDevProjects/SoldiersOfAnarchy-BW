@@ -12478,6 +12478,17 @@ void TestCaptureDualPassWorldEndAndStatusDotWarp() {
         const uint32_t cratePx = static_cast<uint32_t>(std::floor(crateSx));
         const uint32_t cratePy = static_cast<uint32_t>(std::floor(crateSy));
 
+        // Selected tactical pause route segment + destination marker in empty upper-right region
+        // (midpoint projects to (144, 48), clear of triangle, wall, crate, HUD quad, and status dot).
+        const BwDx7PauseSegment kPauseSegs[1] = {
+            {{1.5f, 0.0f, kBaseZ + 2.5f}, {3.5f, 0.0f, kBaseZ + 2.5f}, bw::dx7_bridge::kPauseSegmentFlagSelected},
+        };
+        const BwDx7PauseMarker kPauseMarkers[1] = {
+            {{3.5f, 0.0f, kBaseZ + 2.5f}, bw::dx7_bridge::kPauseMarkerKindSelectedDest, 1.0f},
+        };
+        const uint32_t pauseMidPx = 144u;
+        const uint32_t pauseMidPy = 48u;
+
         // Bright magenta post-WorldEnd 2D HUD quad [12..52, 12..52].
         const GuiVert hudQuad[6] = {
             {11.5f, 11.5f, 0.1f, 1.0f, 0xFFFF00FFu},
@@ -12600,6 +12611,7 @@ void TestCaptureDualPassWorldEndAndStatusDotWarp() {
             warmLight.intensity = 1.6f;
             SubmitBridgeLight(&warmLight);
             SubmitBridgeLootMarkers(kMarkers, 1u);
+            SubmitBridgePauseOverlay(kPauseSegs, 1u, kPauseMarkers, 1u);
 
             MarkBridgeWorldGeometryEnd();
             MarkBridgeWorldEnd();
@@ -12620,10 +12632,11 @@ void TestCaptureDualPassWorldEndAndStatusDotWarp() {
         const D3D11SurfaceSyncStats statsPost = backend->GetStats();
         const D3D11StateCacheStats cacheAfterDual = backend->GetStateCache().GetStats();
 
-        // Pass A must NOT run CSM, SSAO, FXAA, or Loot Overlay (each executes strictly once for Pass B).
+        // Pass A must NOT run CSM, SSAO, FXAA, Pause Overlay, or Loot Overlay (each executes strictly once for Pass B / live screen).
         EXPECT(statsPost.csmPassesRendered == statsPre.csmPassesRendered + kCsmCascadeCount);
         EXPECT(statsPost.ssaoPassesRendered == statsPre.ssaoPassesRendered + 1u);
         EXPECT(statsPost.fxaaPassesRendered == statsPre.fxaaPassesRendered + 1u);
+        EXPECT(statsPost.pauseOverlayPassesRendered == statsPre.pauseOverlayPassesRendered + 1u);
         EXPECT(statsPost.lootOverlayPassesRendered == statsPre.lootOverlayPassesRendered + 1u);
 
         // Both AF=1x (Pass A) and AF=16x (Pass B) sampler states must exist in the state cache.
@@ -12658,13 +12671,20 @@ void TestCaptureDualPassWorldEndAndStatusDotWarp() {
             EXPECT(countMagentaHudPixels(bwImg) == 0u);
             EXPECT(countMagentaHudPixels(liveImg) >= 1500u);
 
-            // 2. Neither Pass A nor Pass B contains Loot Overlay crate gold pixels; live backbuffer DOES!
+            // 2. Neither Pass A nor Pass B contains Loot Overlay or Tactical Pause Overlay pixels; live backbuffer DOES!
             const uint8_t* crateVanilla = pxAt(vanillaImg, cratePx, cratePy);
             const uint8_t* crateBw = pxAt(bwImg, cratePx, cratePy);
             const uint8_t* crateLive = pxAt(liveImg, cratePx, cratePy);
             EXPECT(crateVanilla[0] < 180u);
             EXPECT(crateBw[0] < 180u);
             EXPECT(crateLive[0] > 235u && crateLive[1] >= 195u && crateLive[2] < 90u);
+
+            const uint8_t* pauseVanilla = pxAt(vanillaImg, pauseMidPx, pauseMidPy);
+            const uint8_t* pauseBw = pxAt(bwImg, pauseMidPx, pauseMidPy);
+            const uint8_t* pauseLive = pxAt(liveImg, pauseMidPx, pauseMidPy);
+            EXPECT(pauseVanilla[1] < 165u && std::abs(static_cast<int>(pauseVanilla[1]) - static_cast<int>(pauseVanilla[0])) < 10);
+            EXPECT(pauseBw[1] < 165u && std::abs(static_cast<int>(pauseBw[1]) - static_cast<int>(pauseBw[0])) < 10);
+            EXPECT(pauseLive[1] > 150u && pauseLive[1] > pauseLive[0] + 30u);
 
             // 3. Pass A (Vanilla) has NO dynamic lights and NO FXAA; Pass B (BW) has BOTH!
             const uint8_t* wallVanilla = pxAt(vanillaImg, 136u, 148u);
@@ -12688,10 +12708,11 @@ void TestCaptureDualPassWorldEndAndStatusDotWarp() {
 
         // WorldRecorder stays armed when Capture.Enabled=1 even during F9 Live Vanilla Preview.
         EXPECT(devImpl->GetRecordedFrameCount() == recFramesBefore + 1u);
-        // Live Vanilla Preview skips CSM, SSAO, FXAA, and Loot Overlay.
+        // Live Vanilla Preview skips CSM, SSAO, FXAA, Pause Overlay, and Loot Overlay.
         EXPECT(statsPostF9.csmPassesRendered == statsPreF9.csmPassesRendered);
         EXPECT(statsPostF9.ssaoPassesRendered == statsPreF9.ssaoPassesRendered);
         EXPECT(statsPostF9.fxaaPassesRendered == statsPreF9.fxaaPassesRendered);
+        EXPECT(statsPostF9.pauseOverlayPassesRendered == statsPreF9.pauseOverlayPassesRendered);
         EXPECT(statsPostF9.lootOverlayPassesRendered == statsPreF9.lootOverlayPassesRendered);
 
         std::vector<uint8_t> liveF9Img;
@@ -12704,9 +12725,14 @@ void TestCaptureDualPassWorldEndAndStatusDotWarp() {
             EXPECT(countMagentaHudPixels(liveF9Img) >= 1500u);
         }
 
-        // PresentSurface draws 10x10 amber corner dot onto swapchain backbuffer (NOT onto mainRt).
-        // For 192x192, dot sits at x in [170..179], y in [12..21] -> center (174, 16).
+        // PresentSurface draws TopCenter PAUSE banner (when active) AND 10x10 amber corner dot onto
+        // swapchain backbuffer (NOT onto mainRt). For 192x192, dot sits at x in [170..179], y in [12..21] -> center (174, 16).
+        const BwDx7PauseBannerState activePauseBanner{1u, bw::dx7_bridge::kPauseBannerLangEn, 0u, 0u};
+        SetBridgePauseBanner(&activePauseBanner);
+        const D3D11SurfaceSyncStats statsPrePresent = backend->GetStats();
         EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+        const D3D11SurfaceSyncStats statsPostPresent = backend->GetStats();
+        EXPECT(statsPostPresent.pauseBannersRendered == statsPrePresent.pauseBannersRendered + 1u);
         std::vector<uint8_t> presentedAmber;
         uint32_t pw = 0u, ph = 0u;
         EXPECT(backend->ReadbackSwapChainBackBuffer(presentedAmber, pw, ph));
@@ -12728,6 +12754,9 @@ void TestCaptureDualPassWorldEndAndStatusDotWarp() {
             const uint8_t* dotRed = pxAt(presentedRed, 174u, 16u);
             EXPECT(dotRed[0] > 210u && dotRed[1] < 60u && dotRed[2] < 60u);
         }
+
+        const BwDx7PauseBannerState offPauseBanner{};
+        SetBridgePauseBanner(&offPauseBanner);
 
         backend->GetCaptureController().SetVideoRecordingForTest(false);
         backend->GetCaptureController().SetLiveVanillaPreview(false);
@@ -13655,6 +13684,129 @@ void TestWindowsSdkDx7AbiCrossCheck() {
     EXPECT(sizeof(bw::dx7::D3DMATERIAL7) == sizeof(::D3DMATERIAL7));
 }
 
+void TestPauseBannerAndTacticalOverlayWarp() {
+    using namespace bw::dx7;
+
+    // 1. Slow breathing pulse alpha curve (2.8s period, smooth [0.38..0.94]).
+    const float a0 = ComputePauseBannerPulseAlpha(0.0);
+    const float aQuarter = ComputePauseBannerPulseAlpha(0.7);
+    const float aHalf = ComputePauseBannerPulseAlpha(1.4);
+    const float aFull = ComputePauseBannerPulseAlpha(2.8);
+    EXPECT(std::fabs(a0 - 0.94f) < 1e-4f);
+    EXPECT(std::fabs(aQuarter - 0.66f) < 1e-3f);
+    EXPECT(std::fabs(aHalf - 0.38f) < 1e-4f);
+    EXPECT(std::fabs(aFull - 0.94f) < 1e-4f);
+
+    // 2. Bridge state round-trip and BeginBridgeFrame clearing.
+    ResetBridgeState();
+    BwDx7PauseBannerState ban{1u, bw::dx7_bridge::kPauseBannerLangRu, 0u, 0u};
+    SetBridgePauseBanner(&ban);
+    const BwDx7PauseBannerState gotBan = GetBridgePauseBanner();
+    EXPECT(gotBan.active == 1u && gotBan.language == bw::dx7_bridge::kPauseBannerLangRu);
+
+    BwDx7PauseSegment segs[2]{};
+    segs[0] = {{0.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}, bw::dx7_bridge::kPauseSegmentFlagSelected};
+    segs[1] = {{5.0f, 5.0f, 0.0f}, {15.0f, 5.0f, 0.0f}, 0u};
+    BwDx7PauseMarker mk[2]{};
+    mk[0] = {{10.0f, 0.0f, 0.0f}, bw::dx7_bridge::kPauseMarkerKindSelectedDest, 1.0f};
+    mk[1] = {{15.0f, 5.0f, 0.0f}, bw::dx7_bridge::kPauseMarkerKindFailed, 0.75f};
+    SubmitBridgePauseOverlay(segs, 2u, mk, 2u);
+
+    std::vector<BwDx7PauseSegment> outSegs;
+    std::vector<BwDx7PauseMarker> outMarkers;
+    CopyBridgeSubmittedPauseOverlay(outSegs, outMarkers);
+    EXPECT(outSegs.size() == 2u && outMarkers.size() == 2u);
+
+    BeginBridgeFrame();
+    CopyBridgeSubmittedPauseOverlay(outSegs, outMarkers);
+    EXPECT(outSegs.empty() && outMarkers.empty());
+    EXPECT(GetBridgePauseBanner().active == 1u); // banner persists until explicitly cleared/Reset
+    ResetBridgeState();
+    EXPECT(GetBridgePauseBanner().active == 0u);
+
+    // 3. WARP rendering test for ExecutePauseOverlayPass + RenderPauseBannerToTarget (EN & RU).
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    D3D11Backend backend;
+    EXPECT(backend.Initialize(opts));
+
+    constexpr uint32_t kW = 640u;
+    constexpr uint32_t kH = 480u;
+    auto reg = std::make_shared<SurfaceRegistry>();
+    bw::dx7::DDSURFACEDESC2 targetDesc{};
+    targetDesc.dwSize = sizeof(targetDesc);
+    targetDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT;
+    targetDesc.dwWidth = kW;
+    targetDesc.dwHeight = kH;
+    targetDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+    Dx7Surface* target = nullptr;
+    EXPECT(SUCCEEDED(Dx7Surface::Create(reg, targetDesc, kW, kH, 32u, &target)));
+    EXPECT(target != nullptr);
+    ID3D11RenderTargetView* rtv = target ? backend.EnsureSurfaceRtv(target) : nullptr;
+    EXPECT(rtv != nullptr);
+
+    if (rtv) {
+        const float clearBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        backend.GetContext()->ClearRenderTargetView(rtv, clearBlack);
+
+        bw::dx7::D3DVIEWPORT7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+        const ProjectedPauseSegment pSegs[2] = {
+            {80.0f, 240.0f, 220.0f, 240.0f, bw::dx7_bridge::kPauseSegmentFlagSelected},
+            {80.0f, 320.0f, 220.0f, 320.0f, 0u},
+        };
+        const ProjectedPauseMarker pMarkers[3] = {
+            {220.0f, 240.0f, bw::dx7_bridge::kPauseMarkerKindSelectedDest, 1.0f},
+            {220.0f, 320.0f, bw::dx7_bridge::kPauseMarkerKindAllyDest, 1.0f},
+            {420.0f, 280.0f, bw::dx7_bridge::kPauseMarkerKindFailed, 1.0f},
+        };
+        EXPECT(backend.ExecutePauseOverlayPass(target, vp, pSegs, 2u, pMarkers, 3u));
+
+        // Verify EN and RU TopCenter pause banners render crisply onto the target.
+        BwDx7PauseBannerState enBan{1u, bw::dx7_bridge::kPauseBannerLangEn, 0u, 0u};
+        EXPECT(backend.RenderPauseBannerToTarget(rtv, kW, kH, enBan, 0.90f));
+        BwDx7PauseBannerState ruBan{1u, bw::dx7_bridge::kPauseBannerLangRu, 0u, 0u};
+        EXPECT(backend.RenderPauseBannerToTarget(rtv, kW, kH, ruBan, 0.85f));
+
+        const auto st = backend.GetStats();
+        EXPECT(st.pauseOverlayPassesRendered == 1u);
+        EXPECT(st.pauseSegmentsRendered == 2u);
+        EXPECT(st.pauseMarkersRendered == 3u);
+        EXPECT(st.pauseBannersRendered == 2u);
+
+        // Read back target and verify non-black pixels at TopCenter banner, green selected line, and red X.
+        std::vector<uint8_t> rb;
+        uint32_t rw = 0u, rh = 0u;
+        EXPECT(backend.ReadbackTexture2D(target->GpuCacheRef().texture, 0u, rb, rw, rh));
+        EXPECT(rw == kW && rh == kH);
+
+        uint32_t topBannerLit = 0u;
+        for (uint32_t y = 8u; y < 70u; ++y) {
+            for (uint32_t x = kW / 2u - 80u; x < kW / 2u + 80u; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * rw + x) * 4u;
+                if (rb[idx + 0u] > 40u || rb[idx + 1u] > 40u || rb[idx + 2u] > 40u) {
+                    ++topBannerLit;
+                }
+            }
+        }
+        EXPECT(topBannerLit > 100u);
+
+        // Selected green line midpoint (150, 240) should have dominant green channel.
+        const size_t selIdx = (240u * rw + 150u) * 4u;
+        EXPECT(rb[selIdx + 1u] > 150u && rb[selIdx + 1u] > rb[selIdx + 0u]);
+
+        // Failed red X center (420, 280) should have dominant red channel.
+        const size_t failIdx = (280u * rw + 420u) * 4u;
+        EXPECT(rb[failIdx + 0u] > 150u && rb[failIdx + 0u] > rb[failIdx + 1u]);
+    }
+
+    if (target) {
+        target->GpuCacheRef().ReleaseAll();
+        target->Release();
+    }
+    backend.Shutdown();
+    EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -13708,6 +13860,7 @@ int main() {
     TestCapturePairedFrameQueueBackpressure();
     TestCaptureF10MenuNonCarryoverAndMissionF11GatingWarp();
     TestCaptureDownsampleAndAsyncStagingRingWarp();
+    TestPauseBannerAndTacticalOverlayWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
