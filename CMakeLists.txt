@@ -193,6 +193,8 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_state.cpp
     src/dx7/dx7_csm.h
     src/dx7/dx7_csm.cpp
+    src/dx7/dx7_blast_mask.h
+    src/dx7/dx7_blast_mask.cpp
     src/dx7/dx7_shaders.h
     src/dx7/dx7_grass.h
     src/dx7/dx7_grass.cpp

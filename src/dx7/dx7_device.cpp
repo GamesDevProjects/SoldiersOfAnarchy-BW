@@ -2206,6 +2206,9 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     if (!backend || !targetRtv) {
         return kDDERR_GENERIC;
     }
+    if (vanillaOverride) {
+        backend->ClearBlastMaskConstantsIfActive();
+    }
 
     HRESULT replayHr = kD3D_OK;
     for (size_t cmdIdx = 0u; cmdIdx < recordedCommands_.size(); ++cmdIdx) {
@@ -2607,6 +2610,38 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     }
     (void)backend->UpdateDynamicLightsConstants(dynLightsCb);
 
+    // Stage 5.6: drain pending blast/fire ops and sync dirty sub-rect to GPU, then upload
+    // BlastMaskCB strictly gated to Mission main-backbuffer non-vanilla renders.
+    (void)backend->DrainAndSyncBlastMask();
+    const bool allowBlast =
+        isMissionFlush &&
+        !vanillaOverride &&
+        (renderTarget_ == mainBackbuffer_);
+    BlastMaskConstants blastCb = MakeBlastMaskConstants(0.0f, 0.0f, 0.0f, 0u);
+    if (allowBlast) {
+        const Dx7BlastMask& mask = backend->GetBlastMask();
+        float mapW = 0.0f;
+        float mapH = 0.0f;
+        const bool hasValidBounds = mask.GetMapBounds(mapW, mapH);
+        uint32_t blastFlags = 0u;
+        if (hasValidBounds && mask.HasAnyBurn()) {
+            blastFlags |= kBlastFlagActive;
+        }
+        if (terrainCfg.grassBlastCutout) {
+            blastFlags |= kBlastFlagGrassCutout;
+        }
+        if (terrainCfg.terrainScorchStrength > 0.001f) {
+            blastFlags |= kBlastFlagTerrainScorch;
+        }
+        blastCb = MakeBlastMaskConstants(
+            mapW,
+            mapH,
+            terrainCfg.terrainScorchStrength,
+            blastFlags
+        );
+    }
+    (void)backend->UpdateBlastMaskConstants(blastCb);
+
     ReplayContext bwReplayCtx{};
     bwReplayCtx.csmFrame = csmActiveForReplay ? &csmFrame : nullptr;
     bwReplayCtx.csmActiveForReplay = csmActiveForReplay;
@@ -2629,12 +2664,13 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         vanillaOverride ? nullptr : &bwReplayCtx
     );
 
-    // Defense-in-depth: clear DynamicLightsCB after world flush so post-WorldEnd GUI/HUD
-    // and subsequent RTT draws can never observe stale dynamic lights.
+    // Defense-in-depth: clear DynamicLightsCB and BlastMaskCB after world flush so post-WorldEnd
+    // GUI/HUD and subsequent RTT/Bunker/Start draws can never observe stale constants.
     if (activeDynamicLightCount > 0u) {
         DynamicLightsConstants zeroDyn{};
         (void)backend->UpdateDynamicLightsConstants(zeroDyn);
     }
+    backend->ClearBlastMaskConstantsIfActive();
 
     if (!hasFlushedThisScene_) {
         lastFlushedWorldGeometryEndCmdIndex_ = worldGeometryEndCmdIndex_;
@@ -2960,13 +2996,46 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         backend->GetEffectiveGraphicsConfig().hdContent &&
         !layout.isTransformed &&
         !immediateTerrainDraw;
+    const bool allowBlastImmediate =
+        isMissionImmediate &&
+        (renderTarget_ == mainBackbuffer_) &&
+        !liveVanillaImmediate &&
+        immediateTerrainDraw;
 #else
     const bool allowPbrImmediate =
         (renderTarget_ == mainBackbuffer_) &&
         backend->GetEffectiveGraphicsConfig().hdContent &&
         !layout.isTransformed &&
         !immediateTerrainDraw;
+    const bool allowBlastImmediate =
+        isMissionImmediate &&
+        (renderTarget_ == mainBackbuffer_) &&
+        immediateTerrainDraw;
 #endif
+
+    if (allowBlastImmediate) {
+        (void)backend->DrainAndSyncBlastMask();
+        const TerrainConfig immTerrainCfg = backend->GetEffectiveTerrainConfig();
+        const Dx7BlastMask& mask = backend->GetBlastMask();
+        float mapW = 0.0f;
+        float mapH = 0.0f;
+        const bool hasValidBounds = mask.GetMapBounds(mapW, mapH);
+        uint32_t blastFlags = 0u;
+        if (hasValidBounds && mask.HasAnyBurn()) {
+            blastFlags |= kBlastFlagActive;
+        }
+        if (immTerrainCfg.grassBlastCutout) {
+            blastFlags |= kBlastFlagGrassCutout;
+        }
+        if (immTerrainCfg.terrainScorchStrength > 0.001f) {
+            blastFlags |= kBlastFlagTerrainScorch;
+        }
+        (void)backend->UpdateBlastMaskConstants(
+            MakeBlastMaskConstants(mapW, mapH, immTerrainCfg.terrainScorchStrength, blastFlags)
+        );
+    } else {
+        backend->ClearBlastMaskConstantsIfActive();
+    }
 
     const HRESULT drawHr = SubmitNormalizedDrawToBackend(
         backend,
@@ -2988,6 +3057,9 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         GetBridgeModelTag(),
         immediateTerrainDraw
     );
+    if (allowBlastImmediate) {
+        backend->ClearBlastMaskConstantsIfActive();
+    }
     if (SUCCEEDED(drawHr) &&
         inScene_ &&
         renderTarget_ == mainBackbuffer_ &&

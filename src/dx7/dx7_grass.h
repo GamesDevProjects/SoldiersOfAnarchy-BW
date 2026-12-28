@@ -114,6 +114,9 @@ struct GrassFrameInput {
     ID3D11Buffer* csmTerrainCb = nullptr;
     ID3D11Buffer* dynamicLightsCb = nullptr;
     bool dynamicLightsActive = false;
+    ID3D11Buffer* blastMaskCb = nullptr;
+    ID3D11ShaderResourceView* blastMaskSrv = nullptr;
+    ID3D11SamplerState* blastMaskSamp = nullptr;
     const std::vector<BwDx7GrassBender>* submittedBenders = nullptr;
     const GrassTerrainDrawInput* terrainDraws = nullptr;
     uint32_t terrainDrawCount = 0u;

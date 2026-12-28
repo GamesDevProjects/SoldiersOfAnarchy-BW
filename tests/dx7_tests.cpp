@@ -2,6 +2,7 @@
 #include "common/bw_logger.h"
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_assets.h"
+#include "dx7/dx7_blast_mask.h"
 #include "dx7/dx7_bridge.h"
 #ifdef BW_ENABLE_CAPTURE_AB
 #include "dx7/dx7_capture.h"
@@ -16266,6 +16267,966 @@ void TestStage56BridgeBlastOpsAndCallbacks() {
     ResetBridgeState();
 }
 
+void TestStage56BlastMaskCpuAndPersistence() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    ResetBridgeState();
+    const int64_t liveGpuBefore = D3D11Backend::GetLiveGpuResourceCount();
+
+    // 1. IEEE 802.3 CRC-32 standard check vector ("123456789" -> 0xCBF43926).
+    {
+        const uint8_t checkVec[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+        EXPECT(ComputeCrc32(checkVec, sizeof(checkVec)) == 0xCBF43926u);
+        EXPECT(ComputeCrc32(nullptr, 0u) == 0x00000000u);
+    }
+
+    // 2. PackBits-RLE pure round-trip & corruption rejection.
+    {
+        std::vector<uint8_t> enc;
+        EncodePackBitsRle(nullptr, 0u, enc);
+        EXPECT(enc.empty());
+        EXPECT(DecodePackBitsRle(nullptr, 0u, nullptr, 0u));
+
+        auto verifyRoundTrip = [&](const std::vector<uint8_t>& input) {
+            std::vector<uint8_t> packed;
+            EncodePackBitsRle(input.data(), input.size(), packed);
+            EXPECT(!packed.empty());
+            std::vector<uint8_t> unpacked(input.size(), 0xAAu);
+            EXPECT(DecodePackBitsRle(packed.data(), packed.size(), unpacked.data(), unpacked.size()));
+            EXPECT(unpacked == input);
+        };
+
+        verifyRoundTrip(std::vector<uint8_t>{42u});
+        verifyRoundTrip(std::vector<uint8_t>{7u, 7u});
+        verifyRoundTrip(std::vector<uint8_t>(129u, 0xCCu));
+        verifyRoundTrip(std::vector<uint8_t>(300u, 0x5Au));
+
+        std::vector<uint8_t> alternating(517u);
+        for (size_t i = 0u; i < alternating.size(); ++i) {
+            alternating[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+        }
+        verifyRoundTrip(alternating);
+
+        std::vector<uint8_t> mixed;
+        mixed.insert(mixed.end(), 17u, 0u);
+        mixed.push_back(1u);
+        mixed.push_back(2u);
+        mixed.push_back(3u);
+        mixed.insert(mixed.end(), 200u, 255u);
+        mixed.push_back(9u);
+        mixed.push_back(9u);
+        mixed.push_back(10u);
+        verifyRoundTrip(mixed);
+
+        // Sparse 1 MiB mask compresses dramatically; dense mask round-trips cleanly.
+        std::vector<uint8_t> sparse(kBlastMaskTexelCount, 0u);
+        for (size_t i = 1000u; i < 1200u; ++i) sparse[i] = static_cast<uint8_t>(i & 0xFFu);
+        std::vector<uint8_t> sparsePacked;
+        EncodePackBitsRle(sparse.data(), sparse.size(), sparsePacked);
+        EXPECT(sparsePacked.size() < 24000u);
+        std::vector<uint8_t> sparseDec(kBlastMaskTexelCount, 0xFFu);
+        EXPECT(DecodePackBitsRle(sparsePacked.data(), sparsePacked.size(), sparseDec.data(), sparseDec.size()));
+        EXPECT(sparseDec == sparse);
+
+        std::vector<uint8_t> dense(kBlastMaskTexelCount);
+        for (size_t i = 0u; i < dense.size(); ++i) {
+            dense[i] = static_cast<uint8_t>((i * 131u + (i >> 8u)) & 0xFFu);
+        }
+        verifyRoundTrip(dense);
+
+        // Corrupt RLE streams rejected cleanly.
+        uint8_t outSmall[8]{};
+        const uint8_t truncLit[] = {3u, 1u, 2u}; // claims 4 literals, only 2 follow
+        EXPECT(!DecodePackBitsRle(truncLit, sizeof(truncLit), outSmall, 4u));
+        const uint8_t truncRep[] = {250u};       // claims repeat, missing value byte
+        EXPECT(!DecodePackBitsRle(truncRep, sizeof(truncRep), outSmall, 7u));
+        const uint8_t overflowRep[] = {240u, 9u}; // repeats 17 bytes into 8-byte dst
+        EXPECT(!DecodePackBitsRle(overflowRep, sizeof(overflowRep), outSmall, 8u));
+        const uint8_t underflowLit[] = {1u, 10u, 20u}; // only 2 bytes for 4-byte expected dst
+        EXPECT(!DecodePackBitsRle(underflowLit, sizeof(underflowLit), outSmall, 4u));
+        const uint8_t trailingExtra[] = {1u, 10u, 20u, 0u, 30u}; // 3 bytes for 2-byte dst
+        EXPECT(!DecodePackBitsRle(trailingExtra, sizeof(trailingExtra), outSmall, 2u));
+    }
+
+    // 3. Dx7BlastMask organic ragged stamp rasterizer, MAX idempotency & bounds handling.
+    {
+        Dx7BlastMask mask;
+        EXPECT(!mask.HasAnyBurn());
+        float mw = 0.0f, mh = 0.0f;
+        EXPECT(!mask.GetMapBounds(mw, mh));
+
+        // Reject invalid bounds and stamps without valid bounds.
+        mask.SetMapBounds(0.0f, 256.0f);
+        mask.SetMapBounds(10.0f, 256.0f);
+        mask.SetMapBounds(256.0f, 20000.0f);
+        mask.SetMapBounds(std::numeric_limits<float>::quiet_NaN(), 256.0f);
+        EXPECT(!mask.GetMapBounds(mw, mh));
+        BwDx7BlastStamp stCenter{{128.0f, 128.0f}, 8.0f, 1.0f, 0x12345678u, 0u};
+        EXPECT(!mask.StampCircle(stCenter));
+
+        mask.SetMapBounds(256.0f, 256.0f);
+        EXPECT(mask.GetMapBounds(mw, mh) && mw == 256.0f && mh == 256.0f);
+
+        // Invalid stamps rejected.
+        EXPECT(!mask.StampCircle(BwDx7BlastStamp{{128.0f, 128.0f}, 0.0f, 1.0f, 1u, 0u}));
+        EXPECT(!mask.StampCircle(BwDx7BlastStamp{{128.0f, 128.0f}, 5.0f, 0.0f, 1u, 0u}));
+        EXPECT(!mask.StampCircle(BwDx7BlastStamp{{std::numeric_limits<float>::quiet_NaN(), 128.0f}, 5.0f, 1.0f, 1u, 0u}));
+        EXPECT(!mask.HasAnyBurn());
+
+        EXPECT(mask.StampCircle(stCenter));
+        EXPECT(mask.HasAnyBurn());
+
+        uint8_t coreVal = 0u;
+        uint8_t farVal = 255u;
+        EXPECT(mask.SampleWorld(128.0f, 128.0f, coreVal) && coreVal == 255u);
+        EXPECT(mask.SampleWorld(128.0f + 1.5f, 128.0f, coreVal) && coreVal == 255u);
+        EXPECT(mask.SampleWorld(128.0f + 12.0f, 128.0f, farVal) && farVal == 0u);
+
+        // Verify organic non-circular perimeter variation around ring r = 0.80 * radius.
+        uint8_t ringMin = 255u;
+        uint8_t ringMax = 0u;
+        bool sawMidFalloff = false;
+        for (int a = 0; a < 24; ++a) {
+            const float ang = static_cast<float>(a) * (6.2831853f / 24.0f);
+            const float rx = 128.0f + std::cos(ang) * (8.0f * 0.78f);
+            const float ry = 128.0f + std::sin(ang) * (8.0f * 0.78f);
+            uint8_t v = 0u;
+            EXPECT(mask.SampleWorld(rx, ry, v));
+            ringMin = std::min(ringMin, v);
+            ringMax = std::max(ringMax, v);
+            if (v > 0u && v < 255u) {
+                sawMidFalloff = true;
+            }
+        }
+        EXPECT(sawMidFalloff);
+        EXPECT(ringMax > ringMin + 12u);
+
+        // MAX blending: re-stamping identical or weaker blast never lowers values.
+        std::vector<uint8_t> snapBefore(kBlastMaskTexelCount);
+        for (uint32_t y = 0u; y < kBlastMaskSize; ++y) {
+            for (uint32_t x = 0u; x < kBlastMaskSize; ++x) {
+                snapBefore[static_cast<size_t>(y) * kBlastMaskSize + x] = mask.SampleTexel(x, y);
+            }
+        }
+        EXPECT(mask.StampCircle(stCenter));
+        BwDx7BlastStamp stWeaker{{128.0f, 128.0f}, 6.0f, 0.35f, 0x9999u, kBlastStampFlagFire};
+        EXPECT(mask.StampCircle(stWeaker));
+        for (uint32_t y = 0u; y < kBlastMaskSize; ++y) {
+            for (uint32_t x = 0u; x < kBlastMaskSize; ++x) {
+                EXPECT(mask.SampleTexel(x, y) >= snapBefore[static_cast<size_t>(y) * kBlastMaskSize + x]);
+            }
+        }
+        EXPECT(mask.SampleWorld(128.0f, 128.0f, coreVal) && coreVal == 255u);
+
+        // Matching bounds within 0.5f preserve mask; materially different bounds clear mask.
+        mask.SetMapBounds(256.25f, 255.75f);
+        EXPECT(mask.HasAnyBurn());
+        EXPECT(mask.SampleWorld(128.0f, 128.0f, coreVal) && coreVal == 255u);
+
+        mask.SetMapBounds(512.0f, 512.0f);
+        EXPECT(!mask.HasAnyBurn());
+        EXPECT(mask.SampleWorld(128.0f, 128.0f, coreVal) && coreVal == 0u);
+    }
+
+    // 4. Atomic .bwscorch sidecar save/load, corruption rejection & empty-mask stale deletion.
+    {
+        const std::filesystem::path tmpDir =
+            std::filesystem::temp_directory_path() / L"bw_s56_sidecar_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
+        std::filesystem::create_directories(tmpDir, ec);
+        const std::filesystem::path sidecarPath = tmpDir / L"quicksave.sav.bwscorch";
+        const std::filesystem::path tmpFilePath = tmpDir / L"quicksave.sav.bwscorch.tmp";
+
+        Dx7BlastMask writer;
+        writer.SetMapBounds(256.0f, 256.0f);
+        EXPECT(writer.StampCircle(BwDx7BlastStamp{{64.0f, 96.0f}, 6.0f, 1.0f, 101u, 0u}));
+        EXPECT(writer.StampCircle(BwDx7BlastStamp{{190.0f, 150.0f}, 4.5f, 0.75f, 202u, kBlastStampFlagFire}));
+
+        EXPECT(!writer.SaveSidecar(nullptr));
+        EXPECT(!writer.SaveSidecar(L""));
+        EXPECT(writer.SaveSidecar(sidecarPath.c_str()));
+        EXPECT(std::filesystem::exists(sidecarPath));
+        EXPECT(!std::filesystem::exists(tmpFilePath));
+        const auto fileSize = std::filesystem::file_size(sidecarPath, ec);
+        EXPECT(!ec && fileSize > sizeof(BlastSidecarHeader) && fileSize < 65536u);
+
+        Dx7BlastMask reader;
+        EXPECT(!reader.LoadSidecar(nullptr));
+        EXPECT(!reader.LoadSidecar(L""));
+        EXPECT(!reader.LoadSidecar((tmpDir / L"missing.bwscorch").c_str()));
+        EXPECT(reader.LoadSidecar(sidecarPath.c_str()));
+        EXPECT(reader.HasAnyBurn());
+        float rw = 0.0f, rh = 0.0f;
+        EXPECT(reader.GetMapBounds(rw, rh) && rw == 256.0f && rh == 256.0f);
+
+        bool exactMatch = true;
+        for (uint32_t y = 0u; y < kBlastMaskSize && exactMatch; ++y) {
+            for (uint32_t x = 0u; x < kBlastMaskSize; ++x) {
+                if (reader.SampleTexel(x, y) != writer.SampleTexel(x, y)) {
+                    exactMatch = false;
+                    break;
+                }
+            }
+        }
+        EXPECT(exactMatch);
+
+        // Read raw bytes of valid sidecar to craft corrupt variants.
+        std::vector<uint8_t> rawBytes;
+        {
+            std::ifstream ifs(sidecarPath, std::ios::binary);
+            rawBytes.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        }
+        EXPECT(rawBytes.size() == fileSize);
+
+        auto writeRaw = [](const std::filesystem::path& p, const std::vector<uint8_t>& bytes) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        };
+
+        // Bad CRC-32 (flip one payload byte): rejected and leaves existing reader grid untouched.
+        {
+            std::vector<uint8_t> badCrc = rawBytes;
+            badCrc.back() ^= 0x55u;
+            const std::filesystem::path badPath = tmpDir / L"bad_crc.bwscorch";
+            writeRaw(badPath, badCrc);
+            EXPECT(!reader.LoadSidecar(badPath.c_str()));
+            EXPECT(reader.HasAnyBurn());
+            uint8_t checkCore = 0u;
+            EXPECT(reader.SampleWorld(64.0f, 96.0f, checkCore) && checkCore == 255u);
+        }
+
+        // Bad magic, bad version, bad width, truncated header, truncated payload.
+        {
+            std::vector<uint8_t> badMagic = rawBytes;
+            badMagic[0] ^= 0xFFu;
+            const std::filesystem::path p = tmpDir / L"bad_magic.bwscorch";
+            writeRaw(p, badMagic);
+            EXPECT(!reader.LoadSidecar(p.c_str()));
+        }
+        {
+            std::vector<uint8_t> badVer = rawBytes;
+            BlastSidecarHeader hdr{};
+            std::memcpy(&hdr, badVer.data(), sizeof(hdr));
+            hdr.version = 99u;
+            std::memcpy(badVer.data(), &hdr, sizeof(hdr));
+            const std::filesystem::path p = tmpDir / L"bad_ver.bwscorch";
+            writeRaw(p, badVer);
+            EXPECT(!reader.LoadSidecar(p.c_str()));
+        }
+        {
+            std::vector<uint8_t> badWidth = rawBytes;
+            BlastSidecarHeader hdr{};
+            std::memcpy(&hdr, badWidth.data(), sizeof(hdr));
+            hdr.width = 512u;
+            std::memcpy(badWidth.data(), &hdr, sizeof(hdr));
+            const std::filesystem::path p = tmpDir / L"bad_width.bwscorch";
+            writeRaw(p, badWidth);
+            EXPECT(!reader.LoadSidecar(p.c_str()));
+        }
+        {
+            std::vector<uint8_t> truncHdr(rawBytes.begin(), rawBytes.begin() + 20);
+            const std::filesystem::path p = tmpDir / L"trunc_hdr.bwscorch";
+            writeRaw(p, truncHdr);
+            EXPECT(!reader.LoadSidecar(p.c_str()));
+        }
+        {
+            std::vector<uint8_t> truncPay(rawBytes.begin(), rawBytes.end() - 1);
+            const std::filesystem::path p = tmpDir / L"trunc_pay.bwscorch";
+            writeRaw(p, truncPay);
+            EXPECT(!reader.LoadSidecar(p.c_str()));
+        }
+
+        // Empty mask deletes pre-existing stale sidecar and returns true even when absent.
+        writer.Clear();
+        EXPECT(!writer.HasAnyBurn());
+        EXPECT(writer.SaveSidecar(sidecarPath.c_str()));
+        EXPECT(!std::filesystem::exists(sidecarPath));
+        EXPECT(writer.SaveSidecar(sidecarPath.c_str()));
+
+        std::filesystem::remove_all(tmpDir, ec);
+    }
+
+    // 5. D3D11Backend bridge callback causal ordering (f1), dirty-rect vs full upload,
+    //    device-reset CPU grid preservation, and FL 10_0 shader compilation parity.
+    {
+        const std::filesystem::path tmpDir =
+            std::filesystem::temp_directory_path() / L"bw_s56_backend_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
+        std::filesystem::create_directories(tmpDir, ec);
+        const std::filesystem::path sidecarPath = tmpDir / L"slot1.sav.bwscorch";
+
+        {
+            D3D11Backend backend;
+            D3D11BackendOptions opts{};
+            opts.forceWarp = true;
+            opts.overrideVSync = true;
+            opts.vsyncValue = false;
+            EXPECT(backend.Initialize(opts));
+            EXPECT(backend.GetBlastMask().HasGpuResources());
+
+            // Causal test A: submit bounds + stamp via bridge and immediately SaveBridgeBlastMask
+            // BEFORE any frame renders -> callback MUST drain pending ops before saving.
+            SetBridgeMapBounds(128.0f, 128.0f);
+            BwDx7BlastStamp stA{{40.0f, 60.0f}, 5.0f, 1.0f, 777u, 0u};
+            SubmitBridgeBlastStamps(&stA, 1u);
+            EXPECT(SaveBridgeBlastMask(sidecarPath.c_str()));
+            EXPECT(std::filesystem::exists(sidecarPath));
+            uint8_t vA = 0u;
+            EXPECT(backend.GetBlastMask().SampleWorld(40.0f, 60.0f, vA) && vA == 255u);
+
+            // Initial sync performs 1 full upload; stamping a second blast performs a dirty-rect upload.
+            EXPECT(backend.DrainAndSyncBlastMask());
+            EXPECT(backend.GetBlastMask().GetGpuFullUploadCount() == 1u);
+            EXPECT(backend.GetBlastMask().GetGpuDirtyUploadCount() == 0u);
+
+            BwDx7BlastStamp stB{{90.0f, 90.0f}, 4.0f, 0.9f, 888u, 0u};
+            SubmitBridgeBlastStamps(&stB, 1u);
+            EXPECT(backend.DrainAndSyncBlastMask());
+            EXPECT(backend.GetBlastMask().GetGpuFullUploadCount() == 1u);
+            EXPECT(backend.GetBlastMask().GetGpuDirtyUploadCount() == 1u);
+
+            // Causal test B: queue ClearBridgeBlastMask() right before LoadBridgeBlastMask()
+            // (matching LoadMission sequence) -> Clear MUST be consumed BEFORE LoadSidecar,
+            // so the loaded mask survives the next DrainAndSyncBlastMask()!
+            ClearBridgeBlastMask();
+            EXPECT(LoadBridgeBlastMask(sidecarPath.c_str()));
+            EXPECT(backend.DrainAndSyncBlastMask());
+            EXPECT(backend.GetBlastMask().HasAnyBurn());
+            uint8_t vAfterLoad = 0u;
+            uint8_t vRemovedB = 255u;
+            EXPECT(backend.GetBlastMask().SampleWorld(40.0f, 60.0f, vAfterLoad) && vAfterLoad == 255u);
+            EXPECT(backend.GetBlastMask().SampleWorld(90.0f, 90.0f, vRemovedB) && vRemovedB == 0u);
+
+            // Device-reset preservation: Shutdown releases GPU resources (0 refcount) while
+            // keeping the CPU grid & bounds intact; re-Initialize re-uploads full grid automatically.
+            const uint64_t fullBeforeReset = backend.GetBlastMask().GetGpuFullUploadCount();
+            backend.Shutdown();
+            EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+            EXPECT(!backend.GetBlastMask().HasGpuResources());
+            EXPECT(backend.GetBlastMask().HasAnyBurn());
+            uint8_t vPreserved = 0u;
+            EXPECT(backend.GetBlastMask().SampleWorld(40.0f, 60.0f, vPreserved) && vPreserved == 255u);
+
+            // After Shutdown, persistence callbacks must be cleared cleanly.
+            EXPECT(!LoadBridgeBlastMask(sidecarPath.c_str()));
+
+            EXPECT(backend.Initialize(opts));
+            EXPECT(backend.GetBlastMask().HasGpuResources());
+            EXPECT(backend.DrainAndSyncBlastMask());
+            EXPECT(backend.GetBlastMask().GetGpuFullUploadCount() == fullBeforeReset + 1u);
+
+            // Causal test C: queue ClearBridgeBlastMask() then immediately SaveBridgeBlastMask()
+            // -> drains Clear -> deletes stale sidecar on disk!
+            ClearBridgeBlastMask();
+            EXPECT(SaveBridgeBlastMask(sidecarPath.c_str()));
+            EXPECT(!std::filesystem::exists(sidecarPath));
+
+            backend.Shutdown();
+            EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+        }
+
+        // Feature Level 10_0 (ps_4_0) shader compilation parity check (zero warnings/errors).
+        {
+            const std::filesystem::path fl100LogPath = tmpDir / L"fl100_init.log";
+            bw::Logger::Init(fl100LogPath);
+            D3D11Backend backend100;
+            D3D11BackendOptions opts100{};
+            opts100.forceWarp = true;
+            opts100.forceFeatureLevel100 = true;
+            opts100.overrideVSync = true;
+            opts100.vsyncValue = false;
+            EXPECT(backend100.Initialize(opts100));
+            EXPECT(backend100.GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0);
+            EXPECT(backend100.AreFfpShadersReady());
+            EXPECT(backend100.AreGrassShadersReady());
+            EXPECT(backend100.GetBlastMask().HasGpuResources());
+            backend100.Shutdown();
+            EXPECT(backend100.GetLastShutdownDeviceRefCount() == 0u);
+            bw::Logger::Shutdown();
+            const std::string logText = ReadTextFile(fl100LogPath);
+            EXPECT(logText.find("[ERROR]") == std::string::npos);
+            EXPECT(!ContainsEmDash(logText));
+        }
+
+        std::filesystem::remove_all(tmpDir, ec);
+    }
+
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == liveGpuBefore);
+    ResetBridgeState();
+}
+
+void TestStage56BlastCutoutAndScorchWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+    using bw::dx7::IDirectDraw7;
+    using bw::dx7::IDirect3D7;
+    using bw::dx7::IDirectDrawSurface7;
+    using bw::dx7::IDirect3DDevice7;
+    using bw::dx7::DDSURFACEDESC2;
+    using bw::dx7::D3DMATRIX;
+    using bw::dx7::D3DVIEWPORT7;
+    using bw::dx7::D3DLIGHT7;
+
+    ResetBridgeState();
+    const int64_t liveGpuBefore = D3D11Backend::GetLiveGpuResourceCount();
+    const int64_t liveDevBefore = Dx7Direct3DDevice::GetLiveDeviceCount();
+
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / L"bw_s56_warp_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    IDirectDraw7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    EXPECT(ddImpl != nullptr);
+    if (!ddImpl) {
+        if (dd) dd->Release();
+        std::filesystem::remove_all(tmpDir, ec);
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    EXPECT(backend != nullptr && backend->AreFfpShadersReady());
+    EXPECT(backend != nullptr && backend->AreGrassShadersReady());
+    EXPECT(backend != nullptr && backend->GetBlastMask().HasGpuResources());
+
+    constexpr uint32_t kW = 128u;
+    constexpr uint32_t kH = 128u;
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    auto makeRtSurface = [&](uint32_t w, uint32_t h, bool withZ, IDirectDrawSurface7*& outRt, IDirectDrawSurface7*& outZ) {
+        outRt = nullptr;
+        outZ = nullptr;
+        DDSURFACEDESC2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+        rtDesc.dwWidth = w;
+        rtDesc.dwHeight = h;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        EXPECT(dd->CreateSurface(&rtDesc, &outRt, nullptr) == kDD_OK);
+        if (withZ && outRt) {
+            DDSURFACEDESC2 zDesc{};
+            zDesc.dwSize = sizeof(zDesc);
+            zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+            zDesc.dwWidth = w;
+            zDesc.dwHeight = h;
+            zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+            EXPECT(dd->CreateSurface(&zDesc, &outZ, nullptr) == kDD_OK);
+            EXPECT(outZ && outRt->AddAttachedSurface(outZ) == kDD_OK);
+        }
+    };
+
+    IDirectDrawSurface7* mainRtIface = nullptr;
+    IDirectDrawSurface7* mainZIface = nullptr;
+    makeRtSurface(kW, kH, true, mainRtIface, mainZIface);
+    auto* mainRt = Dx7Surface::FromInterface(mainRtIface);
+
+    IDirectDrawSurface7* rttIface = nullptr;
+    IDirectDrawSurface7* rttZIface = nullptr;
+    makeRtSurface(kW, kH, true, rttIface, rttZIface);
+    auto* rttRt = Dx7Surface::FromInterface(rttIface);
+
+    auto makeSolidTexture = [&](uint8_t r, uint8_t g, uint8_t b) -> IDirectDrawSurface7* {
+        DDSURFACEDESC2 td{};
+        td.dwSize = sizeof(td);
+        td.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        td.ddsCaps.dwCaps = kDDSCAPS_TEXTURE;
+        td.dwWidth = 16u;
+        td.dwHeight = 16u;
+        td.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* surf = nullptr;
+        if (dd->CreateSurface(&td, &surf, nullptr) != kDD_OK || !surf) {
+            return nullptr;
+        }
+        DDSURFACEDESC2 lockDesc{};
+        lockDesc.dwSize = sizeof(lockDesc);
+        if (surf->Lock(nullptr, &lockDesc, kDDLOCK_WAIT, nullptr) == kDD_OK && lockDesc.lpSurface) {
+            const DWORD argb = 0xFF000000u | (static_cast<DWORD>(r) << 16u) |
+                               (static_cast<DWORD>(g) << 8u) | static_cast<DWORD>(b);
+            auto* dst = static_cast<uint8_t*>(lockDesc.lpSurface);
+            for (uint32_t y = 0u; y < 16u; ++y) {
+                auto* row = reinterpret_cast<DWORD*>(dst + static_cast<size_t>(y) * lockDesc.lPitch);
+                for (uint32_t x = 0u; x < 16u; ++x) {
+                    row[x] = argb;
+                }
+            }
+            surf->Unlock(nullptr);
+        }
+        return surf;
+    };
+
+    // Retail-calibrated textures:
+    // - lushTex:     base_1.png olive (87, 87, 41), V=0.341 -> lush biomeDensity=1.0
+    // - craterTex:   krater3.png core (36, 30, 20), V=0.141, S=0.444, H=37.5 -> steppe before fade, suppressed by smoothstep(0.11, 0.19, V)
+    // - darkLushTex: base_2.png dark lush (45, 56, 28), V=0.220, S=0.50, H=83.6 -> V>=0.19 preserved 100%
+    IDirectDrawSurface7* lushTex = makeSolidTexture(87u, 87u, 41u);
+    IDirectDrawSurface7* craterTex = makeSolidTexture(36u, 30u, 20u);
+    IDirectDrawSurface7* darkLushTex = makeSolidTexture(45u, 56u, 28u);
+    EXPECT(lushTex != nullptr && craterTex != nullptr && darkLushTex != nullptr);
+
+    IDirect3DDevice7* devIface = nullptr;
+    EXPECT(d3d && mainRtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRtIface, &devIface) == kD3D_OK);
+
+    if (backend && devIface && mainRt && rttRt && lushTex && craterTex && darkLushTex) {
+        // Use procedural fallback grass (no external file dependency) for deterministic WARP parity.
+        backend->SetAssetBaseDirOverride(true, tmpDir.wstring());
+
+        struct TerrainV252 {
+            float x, y, z;
+            float nx, ny, nz;
+            DWORD diffuse;
+            float u0, v0;
+            float u1, v1;
+        };
+        static_assert(sizeof(TerrainV252) == 44, "0x252 terrain vertex stride");
+
+        // 8x8 Z-up terrain grid covering [8..24] x [8..24] inside a 32x32 map (center at (16, 16, 0)).
+        constexpr int kGridN = 8;
+        std::vector<TerrainV252> gridVerts;
+        std::vector<uint16_t> gridIndices;
+        for (int gy = 0; gy <= kGridN; ++gy) {
+            for (int gx = 0; gx <= kGridN; ++gx) {
+                const float fx = static_cast<float>(gx) / static_cast<float>(kGridN);
+                const float fy = static_cast<float>(gy) / static_cast<float>(kGridN);
+                TerrainV252 v{};
+                v.x = 8.0f + fx * 16.0f;
+                v.y = 8.0f + fy * 16.0f;
+                v.z = 0.0f;
+                v.nx = 0.0f;
+                v.ny = 0.0f;
+                v.nz = 1.0f;
+                v.diffuse = 0xFFFFFFFFu;
+                v.u0 = fx;
+                v.v0 = fy;
+                v.u1 = fx;
+                v.v1 = fy;
+                gridVerts.push_back(v);
+            }
+        }
+        for (int gy = 0; gy < kGridN; ++gy) {
+            for (int gx = 0; gx < kGridN; ++gx) {
+                const uint16_t i0 = static_cast<uint16_t>(gy * (kGridN + 1) + gx);
+                const uint16_t i1 = static_cast<uint16_t>(i0 + 1u);
+                const uint16_t i2 = static_cast<uint16_t>(i0 + (kGridN + 1));
+                const uint16_t i3 = static_cast<uint16_t>(i2 + 1u);
+                gridIndices.push_back(i0);
+                gridIndices.push_back(i1);
+                gridIndices.push_back(i2);
+                gridIndices.push_back(i1);
+                gridIndices.push_back(i3);
+                gridIndices.push_back(i2);
+            }
+        }
+
+        // Top-down tilted Z-up camera at (16.0, 9.5, 9.5) looking directly at tile center (16.0, 16.0, 0.0).
+        auto makeLookAtZUp = [](float ex, float ey, float ez, float tx, float ty, float tz) -> D3DMATRIX {
+            float zx = tx - ex, zy = ty - ey, zz = tz - ez;
+            const float zInv = 1.0f / std::sqrt(zx * zx + zy * zy + zz * zz);
+            zx *= zInv; zy *= zInv; zz *= zInv;
+
+            float xx = -zy, xy = zx, xz = 0.0f;
+            const float xInv = 1.0f / std::sqrt(xx * xx + xy * xy + xz * xz);
+            xx *= xInv; xy *= xInv; xz *= xInv;
+
+            const float yx = zy * xz - zz * xy;
+            const float yy = zz * xx - zx * xz;
+            const float yz = zx * xy - zy * xx;
+
+            D3DMATRIX m = MakeIdentityD3DMatrix();
+            m.m[0][0] = xx; m.m[0][1] = yx; m.m[0][2] = zx; m.m[0][3] = 0.0f;
+            m.m[1][0] = xy; m.m[1][1] = yy; m.m[1][2] = zy; m.m[1][3] = 0.0f;
+            m.m[2][0] = xz; m.m[2][1] = yz; m.m[2][2] = zz; m.m[2][3] = 0.0f;
+            m.m[3][0] = -(ex * xx + ey * xy + ez * xz);
+            m.m[3][1] = -(ex * yx + ey * yy + ez * yz);
+            m.m[3][2] = -(ex * zx + ey * zy + ez * zz);
+            m.m[3][3] = 1.0f;
+            return m;
+        };
+
+        D3DMATRIX idMat = MakeIdentityD3DMatrix();
+        D3DMATRIX view = makeLookAtZUp(16.0f, 9.5f, 9.5f, 16.0f, 16.0f, 0.0f);
+        D3DMATRIX proj{};
+        const float yScale = 1.0f / std::tan(3.14159265f / 6.0f);
+        const float zNear = 0.5f;
+        const float zFar = 100.0f;
+        proj.m[0][0] = yScale;
+        proj.m[1][1] = yScale;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+        const D3DVIEWPORT7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        auto countDiffPixelsRoi = [&](
+            const std::vector<uint8_t>& a,
+            const std::vector<uint8_t>& b,
+            uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+            int threshold
+        ) -> uint32_t {
+            if (a.size() != b.size()) return 0u;
+            uint32_t diff = 0u;
+            for (uint32_t y = y0; y < y1; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const size_t i = (static_cast<size_t>(y) * kW + x) * 4u;
+                    const int dr = std::abs(static_cast<int>(a[i + 0u]) - static_cast<int>(b[i + 0u]));
+                    const int dg = std::abs(static_cast<int>(a[i + 1u]) - static_cast<int>(b[i + 1u]));
+                    const int db = std::abs(static_cast<int>(a[i + 2u]) - static_cast<int>(b[i + 2u]));
+                    if (dr >= threshold || dg >= threshold || db >= threshold) {
+                        ++diff;
+                    }
+                }
+            }
+            return diff;
+        };
+
+        auto avgLumaRoi = [&](
+            const std::vector<uint8_t>& img,
+            uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1
+        ) -> double {
+            double sum = 0.0;
+            uint32_t n = 0u;
+            for (uint32_t y = y0; y < y1; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const size_t i = (static_cast<size_t>(y) * kW + x) * 4u;
+                    sum += 0.299 * img[i + 0u] + 0.587 * img[i + 1u] + 0.114 * img[i + 2u];
+                    ++n;
+                }
+            }
+            return (n > 0u) ? (sum / static_cast<double>(n)) : 0.0;
+        };
+
+        auto renderFrame = [&](
+            SceneMode sceneMode,
+            IDirectDrawSurface7* terrainTex,
+            const TerrainConfig& tc,
+            bool enableRecorder,
+            IDirectDrawSurface7* targetSurf,
+            std::vector<uint8_t>& outRgba
+        ) {
+            ShadowsConfig sc{};
+            sc.enabled = false;
+            GraphicsConfig gc{};
+            gc.ssao = false;
+            gc.fxaa = false;
+            gc.dynamicLights = enableRecorder; // keeps recorder path active even when GrassQuality == 0
+            gc.adaptiveFog = false;
+            gc.hdContent = false;
+
+            backend->SetShadowsConfigOverride(true, sc);
+            backend->SetGraphicsConfigOverride(true, gc);
+            backend->SetTerrainConfigOverride(true, tc);
+
+            SetBridgeSceneMode(static_cast<uint32_t>(sceneMode));
+            SetBridgeSimTime(1.0f);
+
+            const bool isRtt = (targetSurf != mainRtIface);
+            if (isRtt) {
+                EXPECT(devIface->SetRenderTarget(targetSurf, 0u) == kD3D_OK);
+            }
+
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+            devIface->SetViewport(const_cast<D3DVIEWPORT7*>(&vp));
+            devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF707070u);
+
+            D3DLIGHT7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.85f, 0.82f, 0.74f, 1.0f};
+            sun.dcvAmbient = {0.25f, 0.25f, 0.25f, 1.0f};
+            sun.dvDirection = {0.30f, 0.40f, -0.86f};
+            devIface->SetLight(0u, &sun);
+            devIface->LightEnable(0u, TRUE);
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF101820u, 1.0f, 0u) == kD3D_OK);
+
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+            devIface->SetTexture(0u, terrainTex);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLORARG2, kD3DTA_DIFFUSE);
+            devIface->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+            EXPECT(devIface->DrawIndexedPrimitive(
+                kD3DPT_TRIANGLELIST,
+                0x252u,
+                gridVerts.data(),
+                static_cast<DWORD>(gridVerts.size()),
+                gridIndices.data(),
+                static_cast<DWORD>(gridIndices.size()),
+                0u
+            ) == kD3D_OK);
+
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            if (!isRtt) {
+                MarkBridgeWorldGeometryEnd();
+                MarkBridgeWorldEnd();
+            }
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            Dx7Surface* readSurf = Dx7Surface::FromInterface(targetSurf);
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(readSurf && backend->ReadbackTexture2D(readSurf->GetGpuTexture(), 0u, outRgba, rw, rh));
+            EXPECT(rw == kW && rh == kH);
+
+            if (isRtt) {
+                EXPECT(devIface->SetRenderTarget(mainRtIface, 0u) == kD3D_OK);
+            }
+        };
+
+        SetBridgeMapBounds(32.0f, 32.0f);
+        ClearBridgeBlastMask();
+
+        TerrainConfig tcBase{};
+        tcBase.microDetail = false;
+        tcBase.grassQuality = 3u;
+        tcBase.grassHeight = 0.55f;
+        tcBase.grassDensity = 1.6f;
+        tcBase.grassDistance = 80.0f;
+        tcBase.grassWind = 0.0f;
+        tcBase.grassInteractive = false;
+        tcBase.grassBlastCutout = true;
+        tcBase.terrainScorchStrength = 0.0f;
+
+        TerrainConfig tcTerrainOnly = tcBase;
+        tcTerrainOnly.grassQuality = 0u;
+
+        // Baseline unstamped bare terrain and unstamped grass.
+        std::vector<uint8_t> bareTerrainBase;
+        std::vector<uint8_t> grassBase;
+        renderFrame(SceneMode::Mission, lushTex, tcTerrainOnly, true, mainRtIface, bareTerrainBase);
+        renderFrame(SceneMode::Mission, lushTex, tcBase, true, mainRtIface, grassBase);
+
+        const uint32_t baseCenterGrassPx = countDiffPixelsRoi(grassBase, bareTerrainBase, 50u, 50u, 78u, 78u, 8);
+        const uint32_t baseOuterGrassPx  = countDiffPixelsRoi(grassBase, bareTerrainBase, 10u, 48u, 26u, 80u, 8);
+        EXPECT(baseCenterGrassPx > 120u);
+        EXPECT(baseOuterGrassPx > 40u);
+
+        // --- WARP Test (a): Blast grass cutout core + intact outer grass + singed rim ---
+        {
+            BwDx7BlastStamp centerBlast{{16.0f, 16.0f}, 3.6f, 1.0f, 4242u, 0u};
+            SubmitBridgeBlastStamps(&centerBlast, 1u);
+
+            std::vector<uint8_t> grassCutoutFrame;
+            renderFrame(SceneMode::Mission, lushTex, tcBase, true, mainRtIface, grassCutoutFrame);
+
+            const uint32_t blastCenterGrassPx = countDiffPixelsRoi(grassCutoutFrame, bareTerrainBase, 50u, 50u, 78u, 78u, 8);
+            const uint32_t blastOuterGrassPx  = countDiffPixelsRoi(grassCutoutFrame, bareTerrainBase, 10u, 48u, 26u, 80u, 8);
+            const uint32_t outerDeltaPx       = countDiffPixelsRoi(grassCutoutFrame, grassBase, 10u, 48u, 26u, 80u, 4);
+            EXPECT(blastCenterGrassPx < baseCenterGrassPx / 4u);
+            EXPECT(blastOuterGrassPx == baseOuterGrassPx);
+            EXPECT(outerDeltaPx == 0u);
+
+            // Singed rim verification: stamp a medium-strength (0.48) zone across center so
+            // rawBlast lands squarely in the singe band [0.15..0.68] without full cutout ->
+            // reduces grass coverage AND darkens/shortens surviving tufts vs unstamped baseline.
+            ClearBridgeBlastMask();
+            BwDx7BlastStamp singeZone{{16.0f, 16.0f}, 4.5f, 0.48f, 9001u, kBlastStampFlagFire};
+            SubmitBridgeBlastStamps(&singeZone, 1u);
+
+            std::vector<uint8_t> singeFrame;
+            renderFrame(SceneMode::Mission, lushTex, tcBase, true, mainRtIface, singeFrame);
+            const uint32_t singeCenterGrassPx = countDiffPixelsRoi(singeFrame, bareTerrainBase, 50u, 50u, 78u, 78u, 8);
+            const double baseCenterLuma  = avgLumaRoi(grassBase, 50u, 50u, 78u, 78u);
+            const double singeCenterLuma = avgLumaRoi(singeFrame, 50u, 50u, 78u, 78u);
+            EXPECT(singeCenterGrassPx > 0u);
+            EXPECT(singeCenterGrassPx < baseCenterGrassPx);
+            EXPECT(singeCenterLuma < baseCenterLuma - 1.5);
+        }
+
+        // --- WARP Test (b): TerrainScorchStrength > 0 vs 0.0 (recorded AND immediate paths) ---
+        {
+            ClearBridgeBlastMask();
+            BwDx7BlastStamp centerBlast{{16.0f, 16.0f}, 3.6f, 1.0f, 4242u, 0u};
+            SubmitBridgeBlastStamps(&centerBlast, 1u);
+
+            // TerrainScorchStrength == 0.0 -> bare terrain matches unstamped baseline bit-for-bit.
+            std::vector<uint8_t> scorchOffTerrain;
+            renderFrame(SceneMode::Mission, lushTex, tcTerrainOnly, true, mainRtIface, scorchOffTerrain);
+            EXPECT(scorchOffTerrain == bareTerrainBase);
+
+            // TerrainScorchStrength == 0.6 -> center blast terrain visibly darkened; outer untouched.
+            TerrainConfig tcScorchOn = tcTerrainOnly;
+            tcScorchOn.terrainScorchStrength = 0.6f;
+            std::vector<uint8_t> scorchOnTerrain;
+            renderFrame(SceneMode::Mission, lushTex, tcScorchOn, true, mainRtIface, scorchOnTerrain);
+
+            const double baseLuma = avgLumaRoi(bareTerrainBase, 52u, 52u, 76u, 76u);
+            const double scorchLuma = avgLumaRoi(scorchOnTerrain, 52u, 52u, 76u, 76u);
+            const uint32_t outerScorchDiff = countDiffPixelsRoi(scorchOnTerrain, bareTerrainBase, 10u, 48u, 26u, 80u, 1);
+            EXPECT(scorchLuma < baseLuma - 10.0);
+            EXPECT(outerScorchDiff == 0u);
+
+            // Immediate path (recorder disabled: all Stage 4/5 effects off) still applies Mission scorch.
+            std::vector<uint8_t> immScorchOff;
+            std::vector<uint8_t> immScorchOn;
+            renderFrame(SceneMode::Mission, lushTex, tcTerrainOnly, false, mainRtIface, immScorchOff);
+            renderFrame(SceneMode::Mission, lushTex, tcScorchOn, false, mainRtIface, immScorchOn);
+            EXPECT(immScorchOff == bareTerrainBase);
+            EXPECT(avgLumaRoi(immScorchOn, 52u, 52u, 76u, 76u) < avgLumaRoi(immScorchOff, 52u, 52u, 76u, 76u) - 10.0);
+        }
+
+        // --- WARP Test (c): Static dark crater V~0.14 suppression vs dark lush V~0.22 preservation ---
+        {
+            ClearBridgeBlastMask();
+
+            TerrainConfig tcNoCutout = tcBase;
+            tcNoCutout.grassBlastCutout = false;
+            TerrainConfig tcWithCutout = tcBase;
+            tcWithCutout.grassBlastCutout = true;
+
+            std::vector<uint8_t> craterBare, craterGrassNoFade, craterGrassWithFade;
+            renderFrame(SceneMode::Mission, craterTex, tcTerrainOnly, true, mainRtIface, craterBare);
+            renderFrame(SceneMode::Mission, craterTex, tcNoCutout, true, mainRtIface, craterGrassNoFade);
+            renderFrame(SceneMode::Mission, craterTex, tcWithCutout, true, mainRtIface, craterGrassWithFade);
+
+            const uint32_t craterGrassBefore = countDiffPixelsRoi(craterGrassNoFade, craterBare, 20u, 20u, 108u, 108u, 5);
+            const uint32_t craterGrassAfter  = countDiffPixelsRoi(craterGrassWithFade, craterBare, 20u, 20u, 108u, 108u, 5);
+            EXPECT(craterGrassBefore > 150u);
+            EXPECT(craterGrassAfter < (craterGrassBefore * 65u) / 100u);
+
+            std::vector<uint8_t> darkLushBare, darkLushNoFade, darkLushWithFade;
+            renderFrame(SceneMode::Mission, darkLushTex, tcTerrainOnly, true, mainRtIface, darkLushBare);
+            renderFrame(SceneMode::Mission, darkLushTex, tcNoCutout, true, mainRtIface, darkLushNoFade);
+            renderFrame(SceneMode::Mission, darkLushTex, tcWithCutout, true, mainRtIface, darkLushWithFade);
+
+            const uint32_t darkLushGrassPx = countDiffPixelsRoi(darkLushWithFade, darkLushBare, 20u, 20u, 108u, 108u, 5);
+            EXPECT(darkLushGrassPx > 200u);
+            EXPECT(darkLushWithFade == darkLushNoFade);
+        }
+
+        // --- WARP Test (d): Vanilla / Bunker / Start / RTT exclusion ---
+        {
+            ClearBridgeBlastMask();
+            BwDx7BlastStamp centerBlast{{16.0f, 16.0f}, 3.6f, 1.0f, 4242u, 0u};
+            SubmitBridgeBlastStamps(&centerBlast, 1u);
+
+            TerrainConfig tcFull = tcBase;
+            tcFull.terrainScorchStrength = 0.6f;
+
+            // Bunker: zero grass and zero terrain scorch.
+            std::vector<uint8_t> bunkerBlasted;
+            renderFrame(SceneMode::Bunker, lushTex, tcFull, true, mainRtIface, bunkerBlasted);
+            EXPECT(bunkerBlasted == bareTerrainBase);
+
+            // Start menu: zero terrain scorch.
+            std::vector<uint8_t> startBlasted;
+            renderFrame(SceneMode::Start, lushTex, tcFull, false, mainRtIface, startBlasted);
+            EXPECT(startBlasted == bareTerrainBase);
+
+            // RTT target while SceneMode::Mission: zero terrain scorch.
+            std::vector<uint8_t> rttBlasted;
+            renderFrame(SceneMode::Mission, lushTex, tcFull, false, rttIface, rttBlasted);
+            EXPECT(rttBlasted == bareTerrainBase);
+
+#ifdef BW_ENABLE_CAPTURE_AB
+            // F9 live vanilla preview AND Dual-Pass Capture Pass A both suppress blast cutout & scorch.
+            Dx7CaptureConfig capCfg{};
+            capCfg.enabled = true;
+            capCfg.outputDir = (tmpDir / L"cap").wstring();
+            backend->SetCaptureConfigOverride(true, capCfg);
+
+            backend->GetCaptureController().SetLiveVanillaPreview(true);
+            std::vector<uint8_t> vanillaPreviewFrame;
+            renderFrame(SceneMode::Mission, lushTex, tcFull, true, mainRtIface, vanillaPreviewFrame);
+            EXPECT(vanillaPreviewFrame == bareTerrainBase);
+            backend->GetCaptureController().SetLiveVanillaPreview(false);
+
+            backend->GetCaptureController().RequestScreenshot();
+            std::vector<uint8_t> passBFrame;
+            renderFrame(SceneMode::Mission, lushTex, tcFull, true, mainRtIface, passBFrame);
+            backend->GetCaptureController().WaitForPendingWrites();
+
+            std::vector<uint8_t> passAScratch;
+            uint32_t sw = 0u, sh = 0u;
+            EXPECT(backend->GetCaptureScratchColorTexture() != nullptr);
+            EXPECT(backend->ReadbackTexture2D(backend->GetCaptureScratchColorTexture(), 0u, passAScratch, sw, sh));
+            EXPECT(sw == kW && sh == kH);
+            EXPECT(passAScratch == bareTerrainBase);
+            EXPECT(avgLumaRoi(passBFrame, 52u, 52u, 76u, 76u) < avgLumaRoi(passAScratch, 52u, 52u, 76u, 76u) - 10.0);
+
+            backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+#endif
+        }
+
+        // --- WARP Test (e): Save sidecar -> Clear (restores baseline) -> LoadSidecar (exact pixel parity) ---
+        {
+            const std::filesystem::path sidecarPath = tmpDir / L"parity.sav.bwscorch";
+
+            TerrainConfig tcFull = tcBase;
+            tcFull.terrainScorchStrength = 0.6f;
+
+            ClearBridgeBlastMask();
+            std::vector<uint8_t> baselineFull;
+            renderFrame(SceneMode::Mission, lushTex, tcFull, true, mainRtIface, baselineFull);
+
+            BwDx7BlastStamp blast1{{16.0f, 16.0f}, 3.6f, 1.0f, 4242u, 0u};
+            BwDx7BlastStamp blast2{{13.0f, 18.0f}, 2.2f, 0.85f, 7171u, kBlastStampFlagFire};
+            SubmitBridgeBlastStamps(&blast1, 1u);
+            SubmitBridgeBlastStamps(&blast2, 1u);
+
+            std::vector<uint8_t> blastedFull;
+            renderFrame(SceneMode::Mission, lushTex, tcFull, true, mainRtIface, blastedFull);
+            EXPECT(blastedFull != baselineFull);
+
+            EXPECT(SaveBridgeBlastMask(sidecarPath.c_str()));
+            EXPECT(std::filesystem::exists(sidecarPath));
+
+            ClearBridgeBlastMask();
+            std::vector<uint8_t> clearedFull;
+            renderFrame(SceneMode::Mission, lushTex, tcFull, true, mainRtIface, clearedFull);
+            EXPECT(clearedFull == baselineFull);
+
+            EXPECT(LoadBridgeBlastMask(sidecarPath.c_str()));
+            std::vector<uint8_t> reloadedFull;
+            renderFrame(SceneMode::Mission, lushTex, tcFull, true, mainRtIface, reloadedFull);
+            EXPECT(reloadedFull == blastedFull);
+        }
+
+        backend->SetAssetBaseDirOverride(false);
+        backend->SetTerrainConfigOverride(false, TerrainConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (darkLushTex) darkLushTex->Release();
+    if (craterTex) craterTex->Release();
+    if (lushTex) lushTex->Release();
+    if (rttZIface) rttZIface->Release();
+    if (rttIface) rttIface->Release();
+    if (mainZIface) mainZIface->Release();
+    if (mainRtIface) mainRtIface->Release();
+    if (d3d) d3d->Release();
+    if (dd) dd->Release();
+
+    std::filesystem::remove_all(tmpDir, ec);
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == liveDevBefore);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == liveGpuBefore);
+    ResetBridgeState();
+}
+
 } // namespace
 
 int main() {
@@ -16326,6 +17287,8 @@ int main() {
     TestStage55AssetLoaderAndWarp();
     TestStage6PbrMaterialsAndWarp();
     TestStage56BridgeBlastOpsAndCallbacks();
+    TestStage56BlastMaskCpuAndPersistence();
+    TestStage56BlastCutoutAndScorchWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

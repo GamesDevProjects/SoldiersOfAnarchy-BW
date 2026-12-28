@@ -928,6 +928,12 @@ cbuffer PbrMaterialCB : register(b4)
 };
 #endif
 
+cbuffer BlastMaskCB : register(b5)
+{
+    float4 gBlastMapParams; // x = invWorldWidth, y = invWorldHeight, z = terrainScorchStrength, w = asfloat(blastFlags)
+    float4 gBlastTune;      // x = 0.68f grass cutout threshold, y = 0.15f grass singe start, z = 0.85f max terrain char blend
+};
+
 struct VSIn
 {
     float4 pos         : POSITION;
@@ -968,6 +974,10 @@ static const uint CSM_FLAG_MICRO_DETAIL_ENABLE     = 1u << 3;
 static const uint CSM_FLAG_DYNAMIC_LIGHTS_ELIGIBLE = 1u << 4;
 
 static const uint DYN_LIGHT_FLAG_ENABLED           = 1u << 0;
+
+static const uint BLAST_FLAG_ACTIVE                = 1u << 0;
+static const uint BLAST_FLAG_GRASS_CUTOUT          = 1u << 1;
+static const uint BLAST_FLAG_TERRAIN_SCORCH        = 1u << 2;
 
 static const uint VS_FLAG_TRANSFORMED       = 1u << 0;
 static const uint VS_FLAG_LIGHTING          = 1u << 1;
@@ -1174,6 +1184,8 @@ SamplerState           gSamp1         : register(s1);
 SamplerState           gGrassAtlasSamp : register(s1);
 #endif
 SamplerComparisonState gShadowSampler : register(s2);
+Texture2D<float>       gBlastMask     : register(t6);
+SamplerState           gBlastMaskSamp : register(s3);
 
 float4 ResolveTexArg(uint arg, float4 current, float4 diffuse, float4 specular, float4 texSample, float4 tfactor)
 {
@@ -1617,6 +1629,28 @@ float4 FfpPSMain(VSOut i) : SV_Target
         if (!EvaluateAlphaTest(current.a, gPsFogParams.w, gPsFlags.y))
         {
             discard;
+        }
+    }
+
+    // Stage 5.6 world-space blast/fire ground scorch (strictly 3D Mission terrain, pre-CSM/lights/fog)
+    uint blastFlags = asuint(gBlastMapParams.w);
+    if (isTerrainDraw && !isTransformed2D &&
+        (blastFlags & (BLAST_FLAG_ACTIVE | BLAST_FLAG_TERRAIN_SCORCH)) == (BLAST_FLAG_ACTIVE | BLAST_FLAG_TERRAIN_SCORCH) &&
+        gBlastMapParams.x > 0.0f && gBlastMapParams.y > 0.0f && gBlastMapParams.z > 0.0f)
+    {
+        float2 maskUv = i.worldPos.xy * gBlastMapParams.xy;
+        if (all(maskUv >= 0.0f) && all(maskUv <= 1.0f))
+        {
+            float rawBlast = gBlastMask.SampleLevel(gBlastMaskSamp, maskUv, 0.0f);
+            if (rawBlast > 0.01f)
+            {
+                float grain0 = TerrainValueNoise2D(i.worldPos.xy * 2.4f).x;
+                float grain1 = TerrainValueNoise2D(i.worldPos.xy * 6.7f + float2(11.3f, 5.7f)).x;
+                float grain = (0.65f * grain0 + 0.35f * grain1) * 0.12f;
+                float soot = smoothstep(0.12f, 0.82f, saturate(rawBlast + grain)) * gBlastMapParams.z * gBlastTune.z;
+                float3 charColor = current.rgb * float3(0.28f, 0.25f, 0.22f);
+                current.rgb = lerp(current.rgb, charColor, soot);
+            }
         }
     }
 
@@ -2210,7 +2244,32 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
         isCrackTuft = true;
     }
 
-    float finalDensity = saturate(biomeDensity * slopeFade * densityThin);
+    // Stage 5.6 static baked crater dark-char fade and dynamic blast/fire cutout + singed rim.
+    uint blastFlags = asuint(gBlastMapParams.w);
+    if ((blastFlags & BLAST_FLAG_GRASS_CUTOUT) != 0u)
+    {
+        biomeDensity *= smoothstep(0.11f, 0.19f, V);
+    }
+
+    float blastSinge = 0.0f;
+    if ((blastFlags & (BLAST_FLAG_ACTIVE | BLAST_FLAG_GRASS_CUTOUT)) == (BLAST_FLAG_ACTIVE | BLAST_FLAG_GRASS_CUTOUT) &&
+        gBlastMapParams.x > 0.0f && gBlastMapParams.y > 0.0f)
+    {
+        float2 maskUv = baseWorldPos.xy * gBlastMapParams.xy;
+        if (all(maskUv >= 0.0f) && all(maskUv <= 1.0f))
+        {
+            float rawBlast = gBlastMask.SampleLevel(gBlastMaskSamp, maskUv, 0.0f);
+            float edgeJitter = (GrassNoise01(baseWorldPos.xy * 1.85f) - 0.5f) * 0.14f;
+            float blast = saturate(rawBlast + edgeJitter * step(0.05f, rawBlast));
+            if (blast >= gBlastTune.x)
+            {
+                return o;
+            }
+            blastSinge = smoothstep(gBlastTune.y, gBlastTune.x, blast);
+        }
+    }
+
+    float finalDensity = saturate(biomeDensity * slopeFade * densityThin * (1.0f - 0.72f * blastSinge));
     if (finalDensity <= 0.005f || spawnRand > finalDensity)
     {
         return o;
@@ -2223,10 +2282,11 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
         return o;
     }
 
-    // Wild-weed cluster variation (~12% taller dried clusters).
+    // Wild-weed cluster variation (~12% taller dried clusters) + blast rim singe darkening.
     float wildFactor = smoothstep(0.72f, 0.88f, wildNoise);
     float wildHeightScale = lerp(1.0f, lerp(1.25f, 1.45f, sizeRand), wildFactor);
-    dryness = saturate(dryness + 0.25f * wildFactor);
+    dryness = saturate(dryness + 0.25f * wildFactor + 0.85f * blastSinge);
+    tileAlbedo *= lerp(1.0f, 0.52f, blastSinge);
 
     // Curved 2-segment textured 3D frond rosette (36 verts: 3 cards x 12 verts = 4 tris/card).
     uint bladeIdx = min(vertexId / 12u, 2u);
@@ -2248,7 +2308,8 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
     float finalHeight = grassHeight * heightFade * cullRamp * biomeHeightScale
                       * lerp(0.78f, 1.22f, sizeRand)
                       * wildHeightScale
-                      * lerp(0.85f, 1.15f, bladeSizeJitter);
+                      * lerp(0.85f, 1.15f, bladeSizeJitter)
+                      * lerp(1.0f, 0.35f, blastSinge);
     float halfWidth = finalHeight * 0.58f;
 
     // 2x2 botanical atlas cell selection by biome / wildness / crack-tuft.

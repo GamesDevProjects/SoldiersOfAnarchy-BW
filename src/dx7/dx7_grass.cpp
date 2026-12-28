@@ -798,6 +798,9 @@ bool Dx7GrassPass::Execute(
     ID3D11Buffer* vsCbs[2] = {frameCb_, bendersCb_};
     context->VSSetConstantBuffers(0u, 2u, vsCbs);
     context->VSSetSamplers(0u, 1u, &linearClampSampler_);
+    context->VSSetConstantBuffers(5u, 1u, &input.blastMaskCb);
+    context->VSSetShaderResources(6u, 1u, &input.blastMaskSrv);
+    context->VSSetSamplers(3u, 1u, &input.blastMaskSamp);
 
     ID3D11Buffer* psCbs[4] = {frameCb_, nullptr, input.csmTerrainCb, input.dynamicLightsCb};
     context->PSSetConstantBuffers(0u, 4u, psCbs);
@@ -897,16 +900,22 @@ bool Dx7GrassPass::Execute(
 
     // Cleanly unbind all VS/PS SRVs, CBs, samplers, shaders, and OM views so subsequent passes see clean state.
     ID3D11ShaderResourceView* nullVsSrvs[2] = {nullptr, nullptr};
+    ID3D11ShaderResourceView* nullBlastSrv = nullptr;
     ID3D11ShaderResourceView* nullPsSrvs[3] = {nullptr, nullptr, nullptr};
     ID3D11Buffer* nullVsCbs[2] = {nullptr, nullptr};
+    ID3D11Buffer* nullBlastCb = nullptr;
     ID3D11Buffer* nullPsCbs[4] = {nullptr, nullptr, nullptr, nullptr};
     ID3D11SamplerState* nullVsSampler = nullptr;
+    ID3D11SamplerState* nullBlastSamp = nullptr;
     ID3D11SamplerState* nullPsSamps[2] = {nullptr, nullptr};
     context->VSSetShaderResources(0u, 2u, nullVsSrvs);
+    context->VSSetShaderResources(6u, 1u, &nullBlastSrv);
     context->PSSetShaderResources(0u, 3u, nullPsSrvs);
     context->VSSetConstantBuffers(0u, 2u, nullVsCbs);
+    context->VSSetConstantBuffers(5u, 1u, &nullBlastCb);
     context->PSSetConstantBuffers(0u, 4u, nullPsCbs);
     context->VSSetSamplers(0u, 1u, &nullVsSampler);
+    context->VSSetSamplers(3u, 1u, &nullBlastSamp);
     context->PSSetSamplers(1u, 2u, nullPsSamps);
     context->VSSetShader(nullptr, nullptr, 0u);
     context->PSSetShader(nullptr, nullptr, 0u);

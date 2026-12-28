@@ -467,6 +467,12 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
         BW_LOG_WARN("D3D11Backend::Initialize: procedural GPU grass pass failed to initialize; continuing without GPU grass");
     }
 
+    if (!blastMask_.EnsureGpuResources(device_)) {
+        BW_LOG_WARN("D3D11Backend::Initialize: blast burn mask GPU init failed; continuing without burn mask");
+    }
+    blastMaskCbActive_ = false;
+    SetBlastPersistenceCallbacks(this, &D3D11Backend::OnBridgeBlastSave, &D3D11Backend::OnBridgeBlastLoad);
+
     BW_LOG_INFO(
         "D3D11 backend ready: adapter='%s', driver=%s, featureLevel=%s, debugLayer=%d, multithread=%d",
         adapterName_.c_str(),
@@ -488,6 +494,9 @@ void D3D11Backend::Shutdown() {
 
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     SetBridgeCsmReady(false);
+    ClearBlastPersistenceCallbacks(this);
+    blastMask_.ReleaseGpuResources();
+    blastMaskCbActive_ = false;
 #ifdef BW_ENABLE_CAPTURE_AB
     ReleaseCaptureAsyncRing();
     ReleaseCaptureScratchTargets();
@@ -2360,6 +2369,64 @@ bool D3D11Backend::UpdateDynamicLightsConstants(const DynamicLightsConstants& dy
     return true;
 }
 
+bool D3D11Backend::OnBridgeBlastSave(void* ctx, const wchar_t* path) {
+    auto* self = static_cast<D3D11Backend*>(ctx);
+    if (!self) {
+        return false;
+    }
+    self->blastMask_.DrainBridgeOps();
+    return self->blastMask_.SaveSidecar(path);
+}
+
+bool D3D11Backend::OnBridgeBlastLoad(void* ctx, const wchar_t* path) {
+    auto* self = static_cast<D3D11Backend*>(ctx);
+    if (!self) {
+        return false;
+    }
+    self->blastMask_.DrainBridgeOps();
+    return self->blastMask_.LoadSidecar(path);
+}
+
+bool D3D11Backend::DrainAndSyncBlastMask() {
+    (void)blastMask_.DrainBridgeOps();
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost()) {
+        return false;
+    }
+    return blastMask_.SyncToGpu(device_, context_);
+}
+
+bool D3D11Backend::UpdateBlastMaskConstants(const BlastMaskConstants& cb) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost()) {
+        return false;
+    }
+    if (!blastMask_.EnsureGpuResources(device_)) {
+        return false;
+    }
+    if (!blastMask_.UpdateConstants(context_, cb)) {
+        return false;
+    }
+    const uint32_t flags = std::bit_cast<uint32_t>(cb.mapParams[3]);
+    blastMaskCbActive_ = (flags != 0u);
+    return true;
+}
+
+void D3D11Backend::ClearBlastMaskConstantsIfActive() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!blastMaskCbActive_) {
+        return;
+    }
+    if (!IsInitialized() || IsDeviceLost() || !blastMask_.HasGpuResources()) {
+        blastMaskCbActive_ = false;
+        return;
+    }
+    const BlastMaskConstants zeroCb = MakeBlastMaskConstants(0.0f, 0.0f, 0.0f, 0u);
+    if (blastMask_.UpdateConstants(context_, zeroCb)) {
+        blastMaskCbActive_ = false;
+    }
+}
+
 bool D3D11Backend::EnsureCsmResources(uint32_t resolution) {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !AreShadowShadersReady()) {
@@ -2746,16 +2813,28 @@ bool D3D11Backend::BindFfpPipeline(
 
     const bool bindCsmSrv = ((effectiveCsm.csmFlags[0] & kCsmFlagActive) != 0u) && (csmSrv_ != nullptr);
     const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    ID3D11SamplerState* samplers[3] = {samp0, samp1, csmCmpSampler_};
-    ID3D11ShaderResourceView* srvs[6] = {
+    ID3D11SamplerState* samplers[4] = {
+        samp0,
+        samp1,
+        csmCmpSampler_,
+        usePbr ? nullptr : blastMask_.GetSampler(),
+    };
+    ID3D11ShaderResourceView* srvs[7] = {
         effectiveTex0,
         tex1,
         bindCsmSrv ? csmSrv_ : nullptr,
         usePbr ? pbrMat->normalSrv : nullptr,
         usePbr ? pbrMat->ormSrv : nullptr,
         usePbr ? pbrMat->emissiveSrv : nullptr,
+        usePbr ? nullptr : blastMask_.GetSrv(),
     };
-    ID3D11Buffer* psCbs[4] = {ffpPsCb_, csmTerrainCb_, dynamicLightsCb_, usePbr ? pbrMatCb_ : nullptr};
+    ID3D11Buffer* psCbs[5] = {
+        ffpPsCb_,
+        csmTerrainCb_,
+        dynamicLightsCb_,
+        usePbr ? pbrMatCb_ : nullptr,
+        usePbr ? nullptr : blastMask_.GetConstantBuffer(),
+    };
 
     context_->OMSetRenderTargets(1u, &targetRtv, targetDsv);
     context_->RSSetViewports(1u, &vp);
@@ -2767,9 +2846,9 @@ bool D3D11Backend::BindFfpPipeline(
     context_->VSSetShader(ffpVs_, nullptr, 0u);
     context_->VSSetConstantBuffers(0u, 1u, &ffpVsCb_);
     context_->PSSetShader(usePbr ? pbrPs_ : ffpPs_, nullptr, 0u);
-    context_->PSSetConstantBuffers(1u, usePbr ? 4u : 3u, psCbs);
-    context_->PSSetSamplers(0u, 3u, samplers);
-    context_->PSSetShaderResources(0u, usePbr ? 6u : 3u, srvs);
+    context_->PSSetConstantBuffers(1u, 5u, psCbs);
+    context_->PSSetSamplers(0u, 4u, samplers);
+    context_->PSSetShaderResources(0u, 7u, srvs);
     if (usePbr) {
         ++stats_.pbrDrawsRendered;
     }
@@ -2843,8 +2922,12 @@ void D3D11Backend::UnbindPipelineViews() noexcept {
     if (!context_) {
         return;
     }
-    ID3D11ShaderResourceView* nullSrvs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-    context_->PSSetShaderResources(0u, 6u, nullSrvs);
+    ID3D11ShaderResourceView* nullSrvs[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    ID3D11SamplerState* nullSamps[4] = {nullptr, nullptr, nullptr, nullptr};
+    ID3D11Buffer* nullPsCbs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    context_->PSSetShaderResources(0u, 7u, nullSrvs);
+    context_->PSSetSamplers(0u, 4u, nullSamps);
+    context_->PSSetConstantBuffers(1u, 5u, nullPsCbs);
     context_->OMSetRenderTargets(0u, nullptr, nullptr);
     context_->VSSetShader(nullptr, nullptr, 0u);
     context_->PSSetShader(nullptr, nullptr, 0u);
@@ -3790,6 +3873,15 @@ bool D3D11Backend::ExecuteGrassPass(const GrassFrameInput& input) {
     localInput.csmCmpSampler = csmReadyForGrass ? csmCmpSampler_ : nullptr;
     localInput.csmTerrainCb = csmTerrainCb_;
     localInput.dynamicLightsCb = dynamicLightsCb_;
+    if (localInput.blastMaskCb == nullptr) {
+        localInput.blastMaskCb = blastMask_.GetConstantBuffer();
+    }
+    if (localInput.blastMaskSrv == nullptr) {
+        localInput.blastMaskSrv = blastMask_.GetSrv();
+    }
+    if (localInput.blastMaskSamp == nullptr) {
+        localInput.blastMaskSamp = blastMask_.GetSampler();
+    }
     if (localInput.assetManager == nullptr) {
         localInput.assetManager = &assetManager_;
     }

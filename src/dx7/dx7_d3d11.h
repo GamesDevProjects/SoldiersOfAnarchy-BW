@@ -2,6 +2,7 @@
 
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_assets.h"
+#include "dx7/dx7_blast_mask.h"
 #include "dx7/dx7_config.h"
 #ifdef BW_ENABLE_CAPTURE_AB
 #include "dx7/dx7_capture.h"
@@ -247,6 +248,8 @@ public:
     const Dx7AssetManager& GetAssetManager() const noexcept { return assetManager_; }
     Dx7PbrRegistry& GetPbrRegistry() noexcept { return pbrRegistry_; }
     const Dx7PbrRegistry& GetPbrRegistry() const noexcept { return pbrRegistry_; }
+    Dx7BlastMask& GetBlastMask() noexcept { return blastMask_; }
+    const Dx7BlastMask& GetBlastMask() const noexcept { return blastMask_; }
     DynamicRingStats GetVertexRingStats() const noexcept {
         std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return vertexRing_.GetStats();
@@ -280,6 +283,11 @@ public:
 
     // Updates DynamicLightsCB (b3) via Map(WRITE_DISCARD).
     bool UpdateDynamicLightsConstants(const DynamicLightsConstants& dynCb);
+
+    // Stage 5.6 world-space blast/fire burn mask sync & BlastMaskCB (b5) upload helpers.
+    bool DrainAndSyncBlastMask();
+    bool UpdateBlastMaskConstants(const BlastMaskConstants& cb);
+    void ClearBlastMaskConstantsIfActive() noexcept;
 
     // Lazily allocates (or reallocates on resolution change) the 3-slice D32_FLOAT CSM
     // Texture2DArray, per-cascade DSVs, and R32_FLOAT Texture2DArray SRV.
@@ -604,6 +612,8 @@ private:
     bool CreateBackBufferRtv();
     void CheckDeviceRemoved(HRESULT hr) noexcept;
     void PacePresentFrame(int maxFps) noexcept;
+    static bool OnBridgeBlastSave(void* ctx, const wchar_t* path);
+    static bool OnBridgeBlastLoad(void* ctx, const wchar_t* path);
 
     D3D11BackendOptions options_{};
 
@@ -692,6 +702,10 @@ private:
 
     // Stage 5 procedural 3D GPU grass renderer (internal; never touches g_liveGpuResourceCount).
     Dx7GrassPass grassPass_;
+
+    // Stage 5.6 world-space 1024x1024 blast/fire burn mask (internal; never touches g_liveGpuResourceCount).
+    Dx7BlastMask blastMask_;
+    bool blastMaskCbActive_ = false;
 
     // Stage 5.5 reusable external texture/asset manager (internal; never touches g_liveGpuResourceCount).
     Dx7AssetManager assetManager_;
