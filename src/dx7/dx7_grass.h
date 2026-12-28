@@ -2,6 +2,7 @@
 
 #include "common/bw_dx7_bridge_abi.h"
 #include "dx7/dx7_abi.h"
+#include "dx7/dx7_assets.h"
 #include "dx7/dx7_config.h"
 #include "dx7/dx7_csm.h"
 #include "dx7/dx7_shaders.h"
@@ -9,22 +10,27 @@
 #include <d3d11.h>
 
 #include <cstdint>
+#include <string>
 #include <type_traits>
 #include <vector>
 
 namespace bw::dx7 {
 
 inline constexpr uint32_t kMaxGrassBendersGpu = 64u;
-inline constexpr uint32_t kGrassVertsPerTuft = 27u;
+inline constexpr uint32_t kGrassVertsPerTuft = 36u;
+inline constexpr uint32_t kGrassVerticesPerTuft = kGrassVertsPerTuft;
 inline constexpr uint32_t kGrassTexelsPerTriangle = 9u;
 inline constexpr uint32_t kGrassInitialTriangleCapacity = 2048u;
-inline constexpr uint32_t kGrassMaxTuftsPerTriangle = 16u;
+inline constexpr uint32_t kGrassMaxTuftsPerTriangle = 32u;
+inline constexpr float kGrassAlphaCutoutRef = 0.38f;
+inline constexpr const char* kGrassAtlasAssetKey = "terrain/grass_atlas";
 
 inline constexpr uint32_t kGrassFlagCsmActive     = 1u << 0;
 inline constexpr uint32_t kGrassFlagDynamicLights = 1u << 1;
 inline constexpr uint32_t kGrassFlagFogEnable     = 1u << 2;
 inline constexpr uint32_t kGrassFlagInteractive   = 1u << 3;
 inline constexpr uint32_t kGrassFlagRangeFog      = 1u << 4;
+inline constexpr uint32_t kGrassFlagHasAtlas      = 1u << 5;
 
 struct GrassQualityPreset {
     float baseDensity = 0.0f;    // base tufts per m^2
@@ -111,6 +117,9 @@ struct GrassFrameInput {
     const std::vector<BwDx7GrassBender>* submittedBenders = nullptr;
     const GrassTerrainDrawInput* terrainDraws = nullptr;
     uint32_t terrainDrawCount = 0u;
+    Dx7AssetManager* assetManager = nullptr;
+    std::wstring assetBaseDir;
+    bool useAssetBaseDirOverride = false;
 };
 
 struct GrassPassStats {
@@ -154,7 +163,7 @@ public:
     bool IsReady() const noexcept {
         return vs_ != nullptr && ps_ != nullptr && frameCb_ != nullptr && bendersCb_ != nullptr &&
                triBuffer_ != nullptr && triSrv_ != nullptr && rs_ != nullptr && dss_ != nullptr &&
-               bs_ != nullptr && linearClampSampler_ != nullptr;
+               bs_ != nullptr && linearClampSampler_ != nullptr && atlasSampler_ != nullptr;
     }
 
     bool Execute(
@@ -181,6 +190,7 @@ private:
     ID3D11DepthStencilState* dss_ = nullptr;
     ID3D11BlendState* bs_ = nullptr;
     ID3D11SamplerState* linearClampSampler_ = nullptr;
+    ID3D11SamplerState* atlasSampler_ = nullptr;
 
     std::vector<GrassTriangleGpu> triScratch_;
 };

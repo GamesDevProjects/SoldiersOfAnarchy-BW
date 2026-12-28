@@ -13766,10 +13766,13 @@ void TestStage5GpuGrassHelpersAndWarp() {
         const GrassQualityPreset p1 = GetGrassQualityPreset(1u);
         const GrassQualityPreset p2 = GetGrassQualityPreset(2u);
         const GrassQualityPreset p3 = GetGrassQualityPreset(3u);
+        EXPECT(kGrassVertsPerTuft == 36u && kGrassVerticesPerTuft == 36u);
+        EXPECT(kGrassMaxTuftsPerTriangle == 32u);
+        EXPECT(kGrassFlagHasAtlas == (1u << 5));
         EXPECT(p0.frameCap == 0u && p0.baseDensity == 0.0f);
-        EXPECT(p1.frameCap == 60000u && std::fabs(p1.baseDensity - 2.0f) < 1e-5f && std::fabs(p1.distanceScale - 0.70f) < 1e-5f);
-        EXPECT(p2.frameCap == 120000u && std::fabs(p2.baseDensity - 4.5f) < 1e-5f && std::fabs(p2.distanceScale - 0.85f) < 1e-5f);
-        EXPECT(p3.frameCap == 180000u && std::fabs(p3.baseDensity - 8.0f) < 1e-5f && std::fabs(p3.distanceScale - 1.00f) < 1e-5f);
+        EXPECT(p1.frameCap == 120000u && std::fabs(p1.baseDensity - 4.0f) < 1e-5f && std::fabs(p1.distanceScale - 0.70f) < 1e-5f);
+        EXPECT(p2.frameCap == 240000u && std::fabs(p2.baseDensity - 9.0f) < 1e-5f && std::fabs(p2.distanceScale - 0.85f) < 1e-5f);
+        EXPECT(p3.frameCap == 360000u && std::fabs(p3.baseDensity - 16.0f) < 1e-5f && std::fabs(p3.distanceScale - 1.00f) < 1e-5f);
 
         std::vector<BwDx7GrassBender> submitted;
         for (uint32_t i = 0u; i < 80u; ++i) {
@@ -13838,7 +13841,39 @@ void TestStage5GpuGrassHelpersAndWarp() {
         EXPECT(std::fabs(tris[0].texels[2][1] - 0.8f) < 1e-4f);  // v0.fow.g == 0.8
     }
 
-    // 2. Headless WARP End-to-End GPU Grass Pipeline Tests (REQ-3 & REQ-5).
+    // Locate repo root containing bw_assets/terrain/grass_atlas.png relative to test exe or cwd.
+    auto locateRepoAssetBaseDir = []() -> std::wstring {
+        std::vector<std::filesystem::path> roots;
+        wchar_t exeBuf[MAX_PATH]{};
+        const DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+        if (exeLen > 0u && exeLen < MAX_PATH) {
+            std::filesystem::path cur = std::filesystem::path(exeBuf).parent_path();
+            for (int depth = 0; depth < 5 && !cur.empty(); ++depth) {
+                roots.push_back(cur);
+                const auto parent = cur.parent_path();
+                if (parent == cur) break;
+                cur = parent;
+            }
+        }
+        std::error_code ec;
+        const auto cwd = std::filesystem::current_path(ec);
+        if (!ec && !cwd.empty()) {
+            roots.push_back(cwd);
+            roots.push_back(cwd / L"repos" / L"SoldiersOfAnarchy-BW");
+        }
+        for (const auto& candidate : roots) {
+            const std::wstring dirStr = candidate.wstring();
+            const std::wstring resolved = ResolveAssetPath(dirStr, kGrassAtlasAssetKey);
+            if (!resolved.empty()) {
+                return dirStr;
+            }
+        }
+        return {};
+    };
+    const std::wstring repoAssetBaseDir = locateRepoAssetBaseDir();
+    EXPECT(!repoAssetBaseDir.empty());
+
+    // 2. Headless WARP End-to-End GPU Grass Pipeline Tests (Stage 5 & Stage 5.5).
     ResetBridgeState();
 
     const auto grassInitLogDir = MakeUniqueTempDir(L"grass_fl101_init");
@@ -13943,6 +13978,8 @@ void TestStage5GpuGrassHelpersAndWarp() {
     EXPECT(d3d && mainRtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRtIface, &devIface) == kD3D_OK);
 
     if (backend && devIface && mainRt && base1OliveTex && snowTex) {
+        backend->SetAssetBaseDirOverride(true, repoAssetBaseDir);
+
         // 4x4 Z-up terrain grid covering [-8..+8] x [-8..+8] at z=0 with FVF 0x252.
         struct TerrainV252 {
             float x, y, z;
@@ -14206,6 +14243,52 @@ void TestStage5GpuGrassHelpersAndWarp() {
             EXPECT(backend->GetStats().grassTuftsSubmitted > 0u);
             EXPECT(countDiffPixels(imgNoGrass, imgGrass, 6) > 200u);
 
+            // Confirm Dx7GrassPass loaded the real 1024x1024 botanical atlas via Dx7AssetManager
+            // with preserveAlphaCoverage=true and full mip chain (11 mips).
+            {
+                TextureLoadOptions expectedOpts{};
+                expectedOpts.srgb = false;
+                expectedOpts.generateMips = true;
+                expectedOpts.preserveAlphaCoverage = true;
+                expectedOpts.alphaCoverageRef = kGrassAlphaCutoutRef;
+                uint32_t aw = 0u, ah = 0u, aMips = 0u;
+                DXGI_FORMAT aFmt = DXGI_FORMAT_UNKNOWN;
+                EXPECT(backend->GetAssetManager().TryGetTextureInfo(
+                    repoAssetBaseDir, kGrassAtlasAssetKey, expectedOpts, aw, ah, aMips, aFmt
+                ));
+                EXPECT(aw == 1024u && ah == 1024u && aMips == 11u && aFmt == DXGI_FORMAT_R8G8B8A8_UNORM);
+            }
+
+            // Verify real botanical atlas renders visibly differently from BOTH GrassQuality=0
+            // AND the procedural cutout fallback (when bw_assets/terrain/grass_atlas is absent).
+            {
+                ShadowsConfig scNoCsm{};
+                scNoCsm.enabled = false;
+                GraphicsConfig gcPlain{};
+                gcPlain.ssao = false;
+                gcPlain.fxaa = false;
+                gcPlain.dynamicLights = false;
+                gcPlain.adaptiveFog = false;
+
+                const auto emptyAssetDir = MakeUniqueTempDir(L"grass_no_atlas");
+                std::vector<uint8_t> imgOffPlain, imgAtlasPlain, imgFallbackPlain;
+
+                backend->SetAssetBaseDirOverride(true, repoAssetBaseDir);
+                renderScene(SceneMode::Mission, base1OliveTex, scNoCsm, gcPlain, tcOff, 0.0f, {}, false, imgOffPlain);
+                renderScene(SceneMode::Mission, base1OliveTex, scNoCsm, gcPlain, tcHigh, 0.0f, {}, false, imgAtlasPlain);
+
+                backend->SetAssetBaseDirOverride(true, emptyAssetDir.wstring());
+                renderScene(SceneMode::Mission, base1OliveTex, scNoCsm, gcPlain, tcHigh, 0.0f, {}, false, imgFallbackPlain);
+
+                EXPECT(countDiffPixels(imgOffPlain, imgAtlasPlain, 6) > 250u);
+                EXPECT(countDiffPixels(imgOffPlain, imgFallbackPlain, 6) > 200u);
+                EXPECT(countDiffPixels(imgAtlasPlain, imgFallbackPlain, 6) > 200u);
+
+                backend->SetAssetBaseDirOverride(true, repoAssetBaseDir);
+                std::error_code ec;
+                std::filesystem::remove_all(emptyAssetDir, ec);
+            }
+
             // Verify recording arms solely on terrainCfg.grassQuality > 0 (Shadows/SSAO/FXAA/Lights all OFF).
             ShadowsConfig scOff{};
             scOff.enabled = false;
@@ -14393,6 +14476,69 @@ void TestStage5GpuGrassHelpersAndWarp() {
             EXPECT(countDiffPixels(imgTerrainCsm, imgGrassCsm, 4) > 150u);
         }
 
+        // --- WARP Test 5: 2x Near-Camera Density (dist ~ 8 m vs dist ~ 38 m, matched screen footprint) ---
+        {
+            ShadowsConfig scOff{};
+            scOff.enabled = false;
+            GraphicsConfig gcOff{};
+            gcOff.ssao = false;
+            gcOff.fxaa = false;
+            gcOff.dynamicLights = false;
+            gcOff.adaptiveFog = false;
+
+            TerrainConfig tcOff{};
+            tcOff.microDetail = false;
+            tcOff.grassQuality = 0u;
+            tcOff.grassDistance = 75.0f;
+
+            TerrainConfig tcNearTest = tcOff;
+            tcNearTest.grassQuality = 3u;
+            tcNearTest.grassHeight = 0.40f;
+            tcNearTest.grassDensity = 1.0f;
+            tcNearTest.grassDistance = 75.0f;
+
+            const D3DMATRIX savedView = view;
+            const D3DMATRIX savedProj = proj;
+
+            // Near camera at (0, -8.0, 6.0) -> XY dist ~ 8 m (nearBoostThin = 1.0).
+            view = makeLookAtZUp(0.0f, -8.0f, 6.0f, 0.0f, 0.0f, 0.0f);
+            proj = {};
+            proj.m[0][0] = yScale;
+            proj.m[1][1] = yScale;
+            proj.m[2][2] = zFar / (zFar - zNear);
+            proj.m[2][3] = 1.0f;
+            proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+
+            std::vector<uint8_t> imgNearOff, imgNearOn;
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcOff,      0.0f, {}, false, imgNearOff);
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcNearTest, 0.0f, {}, false, imgNearOn);
+
+            // Far-mid camera at (0, -38.0, 28.5) -> XY dist ~ 38 m (same 36.87 deg viewing angle;
+            // zoom projection by 38/8 so the terrain tile occupies the identical screen footprint
+            // and heightFade remains 1.0, isolating nearBoostThin = lerp(1.0, 0.5, smoothstep(22,42,dist))).
+            view = makeLookAtZUp(0.0f, -38.0f, 28.5f, 0.0f, 0.0f, 0.0f);
+            proj = {};
+            const float yScaleMid = yScale * (38.0f / 8.0f);
+            proj.m[0][0] = yScaleMid;
+            proj.m[1][1] = yScaleMid;
+            proj.m[2][2] = zFar / (zFar - zNear);
+            proj.m[2][3] = 1.0f;
+            proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+
+            std::vector<uint8_t> imgMidOff, imgMidOn;
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcOff,      0.0f, {}, false, imgMidOff);
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcNearTest, 0.0f, {}, false, imgMidOn);
+
+            view = savedView;
+            proj = savedProj;
+
+            const uint32_t nearCoverage = countDiffPixels(imgNearOff, imgNearOn, 6);
+            const uint32_t midCoverage  = countDiffPixels(imgMidOff, imgMidOn, 6);
+            EXPECT(midCoverage > 150u);
+            EXPECT(nearCoverage > midCoverage + 200u);
+        }
+
+        backend->SetAssetBaseDirOverride(false, L"");
         backend->SetShadowsConfigOverride(false, ShadowsConfig{});
         backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
         backend->SetTerrainConfigOverride(false, TerrainConfig{});
@@ -14490,6 +14636,8 @@ void TestStage5GpuGrassHelpersAndWarp() {
                    d3d100->CreateDevice(kIID_IDirect3DTnLHalDevice, rt100Iface, &dev100) == kD3D_OK);
 
             if (be100 && dev100 && rt100 && olive100) {
+                be100->SetAssetBaseDirOverride(true, repoAssetBaseDir);
+
                 struct TerrainV252 {
                     float x, y, z;
                     float nx, ny, nz;
@@ -14673,6 +14821,7 @@ void TestStage5GpuGrassHelpersAndWarp() {
                 EXPECT(countDiff(img100NoGrass, img100GrassCsm, 6) > 200u);
                 EXPECT(countDiff(img100GrassNoCsm, img100GrassCsm, 2) == 0u);
 
+                be100->SetAssetBaseDirOverride(false, L"");
                 be100->SetShadowsConfigOverride(false, ShadowsConfig{});
                 be100->SetGraphicsConfigOverride(false, GraphicsConfig{});
                 be100->SetTerrainConfigOverride(false, TerrainConfig{});

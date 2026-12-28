@@ -357,6 +357,9 @@ public:
     void SetGraphicsConfigOverride(bool enabled, const GraphicsConfig& cfg) noexcept;
     GraphicsConfig GetEffectiveGraphicsConfig() const noexcept;
 
+    void SetAssetBaseDirOverride(bool enabled, const std::wstring& baseDir = L"");
+    std::wstring GetEffectiveAssetBaseDir() const;
+
 #ifdef BW_ENABLE_CAPTURE_AB
     void SetCaptureConfigOverride(bool enabled, const Dx7CaptureConfig& cfg) noexcept;
     Dx7CaptureConfig GetEffectiveCaptureConfig() const noexcept;
@@ -728,6 +731,8 @@ private:
     TerrainConfig terrainConfigOverride_{};
     bool overrideGraphicsConfig_ = false;
     GraphicsConfig graphicsConfigOverride_{};
+    bool overrideAssetBaseDir_ = false;
+    std::wstring assetBaseDirOverride_;
 #ifdef BW_ENABLE_CAPTURE_AB
     bool overrideCaptureConfig_ = false;
     Dx7CaptureConfig captureConfigOverride_{};

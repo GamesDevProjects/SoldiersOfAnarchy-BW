@@ -628,6 +628,20 @@ GraphicsConfig D3D11Backend::GetEffectiveGraphicsConfig() const noexcept {
     return GetDx7Config().graphics;
 }
 
+void D3D11Backend::SetAssetBaseDirOverride(bool enabled, const std::wstring& baseDir) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    overrideAssetBaseDir_ = enabled;
+    assetBaseDirOverride_ = enabled ? baseDir : std::wstring{};
+}
+
+std::wstring D3D11Backend::GetEffectiveAssetBaseDir() const {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (overrideAssetBaseDir_) {
+        return assetBaseDirOverride_;
+    }
+    return GetDx7BaseDirectory();
+}
+
 #ifdef BW_ENABLE_CAPTURE_AB
 void D3D11Backend::SetCaptureConfigOverride(bool enabled, const Dx7CaptureConfig& cfg) noexcept {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
@@ -3618,6 +3632,15 @@ bool D3D11Backend::ExecuteGrassPass(const GrassFrameInput& input) {
     localInput.csmCmpSampler = csmReadyForGrass ? csmCmpSampler_ : nullptr;
     localInput.csmTerrainCb = csmTerrainCb_;
     localInput.dynamicLightsCb = dynamicLightsCb_;
+    if (localInput.assetManager == nullptr) {
+        localInput.assetManager = &assetManager_;
+    }
+    if (overrideAssetBaseDir_) {
+        localInput.assetBaseDir = assetBaseDirOverride_;
+        localInput.useAssetBaseDirOverride = true;
+    } else if (!localInput.useAssetBaseDirOverride && localInput.assetBaseDir.empty()) {
+        localInput.assetBaseDir = GetDx7BaseDirectory();
+    }
 
     UnbindPipelineViews();
     GrassPassStats passStats{};

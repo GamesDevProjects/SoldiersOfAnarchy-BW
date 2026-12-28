@@ -190,10 +190,10 @@ bool ComputeTerrainDrawWorldXyBounds(
 
 GrassQualityPreset GetGrassQualityPreset(uint32_t quality) noexcept {
     switch (quality) {
-        case 1u:  return GrassQualityPreset{2.0f, 0.70f, 60000u};
-        case 2u:  return GrassQualityPreset{4.5f, 0.85f, 120000u};
-        case 3u:  return GrassQualityPreset{8.0f, 1.00f, 180000u};
-        default:  return GrassQualityPreset{0.0f, 0.00f, 0u};
+        case 1u:  return GrassQualityPreset{4.0f,  0.70f, 120000u};
+        case 2u:  return GrassQualityPreset{9.0f,  0.85f, 240000u};
+        case 3u:  return GrassQualityPreset{16.0f, 1.00f, 360000u};
+        default:  return GrassQualityPreset{0.0f,  0.00f, 0u};
     }
 }
 
@@ -434,12 +434,18 @@ bool Dx7GrassPass::Initialize(ID3D11Device* device, D3D_FEATURE_LEVEL featureLev
         return false;
     }
 
-    static constexpr D3D_SHADER_MACRO kGrassDefines[] = {
+    static constexpr D3D_SHADER_MACRO kGrassVsDefines[] = {
         {"BW_GRASS_SHADER", "1"},
         {nullptr, nullptr},
     };
-    static constexpr D3D_SHADER_MACRO kGrass100Defines[] = {
+    static constexpr D3D_SHADER_MACRO kGrassPsDefines[] = {
         {"BW_GRASS_SHADER", "1"},
+        {"BW_GRASS_PS", "1"},
+        {nullptr, nullptr},
+    };
+    static constexpr D3D_SHADER_MACRO kGrassPs100Defines[] = {
+        {"BW_GRASS_SHADER", "1"},
+        {"BW_GRASS_PS", "1"},
         {"BW_NO_TEX2DARRAY_CMP", "1"},
         {nullptr, nullptr},
     };
@@ -448,7 +454,7 @@ bool Dx7GrassPass::Initialize(ID3D11Device* device, D3D_FEATURE_LEVEL featureLev
 
     ID3DBlob* vsBlob = nullptr;
     ID3DBlob* psBlob = nullptr;
-    if (!CompileGrassShaderBlob("GrassVSMain", "vs_4_0", kGrassDefines, &vsBlob)) {
+    if (!CompileGrassShaderBlob("GrassVSMain", "vs_4_0", kGrassVsDefines, &vsBlob)) {
         return false;
     }
     // Mirror CreateFfpPipeline() directly: Texture2DArray::SampleCmpLevelZero requires ps_4_1
@@ -456,7 +462,7 @@ bool Dx7GrassPass::Initialize(ID3D11Device* device, D3D_FEATURE_LEVEL featureLev
     if (!CompileGrassShaderBlob(
             "GrassPSMain",
             supportsPs41 ? "ps_4_1" : "ps_4_0",
-            supportsPs41 ? kGrassDefines : kGrass100Defines,
+            supportsPs41 ? kGrassPsDefines : kGrassPs100Defines,
             &psBlob)) {
         SafeReleaseGrass(vsBlob);
         return false;
@@ -564,10 +570,28 @@ bool Dx7GrassPass::Initialize(ID3D11Device* device, D3D_FEATURE_LEVEL featureLev
         return false;
     }
 
+    D3D11_SAMPLER_DESC atlasSampDesc{};
+    atlasSampDesc.Filter = D3D11_FILTER_ANISOTROPIC;
+    atlasSampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    atlasSampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    atlasSampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    atlasSampDesc.MipLODBias = 0.0f;
+    atlasSampDesc.MaxAnisotropy = 8u;
+    atlasSampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    atlasSampDesc.MinLOD = 0.0f;
+    atlasSampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+    hr = device->CreateSamplerState(&atlasSampDesc, &atlasSampler_);
+    if (FAILED(hr) || !atlasSampler_) {
+        BW_LOG_ERROR("Dx7GrassPass CreateSamplerState(atlas) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        Release();
+        return false;
+    }
+
     return true;
 }
 
 void Dx7GrassPass::Release() noexcept {
+    SafeReleaseGrass(atlasSampler_);
     SafeReleaseGrass(linearClampSampler_);
     SafeReleaseGrass(bs_);
     SafeReleaseGrass(dss_);
@@ -706,6 +730,26 @@ bool Dx7GrassPass::Execute(
     frameCb.grassParams1[2] = std::isfinite(input.fogStart) ? input.fogStart : 0.0f;
     frameCb.grassParams1[3] = std::isfinite(input.fogEnd) ? input.fogEnd : 0.0f;
 
+    ID3D11ShaderResourceView* atlasSrv = nullptr;
+    if (input.assetManager != nullptr) {
+        const std::wstring effectiveBaseDir = input.useAssetBaseDirOverride
+            ? input.assetBaseDir
+            : (!input.assetBaseDir.empty() ? input.assetBaseDir : GetDx7BaseDirectory());
+        if (!effectiveBaseDir.empty()) {
+            TextureLoadOptions atlasOpts{};
+            atlasOpts.srgb = false;
+            atlasOpts.generateMips = true;
+            atlasOpts.preserveAlphaCoverage = true;
+            atlasOpts.alphaCoverageRef = kGrassAlphaCutoutRef;
+            atlasSrv = input.assetManager->GetOrLoadTexture(
+                device,
+                effectiveBaseDir,
+                kGrassAtlasAssetKey,
+                atlasOpts
+            );
+        }
+    }
+
     uint32_t grassFlags = 0u;
     const bool bindCsm = input.csmActive && input.csmSrv != nullptr &&
                          input.csmCmpSampler != nullptr && input.csmTerrainCb != nullptr;
@@ -723,6 +767,9 @@ bool Dx7GrassPass::Execute(
     }
     if (input.terrainCfg.grassInteractive && activeBenderCount > 0u) {
         grassFlags |= kGrassFlagInteractive;
+    }
+    if (atlasSrv != nullptr) {
+        grassFlags |= kGrassFlagHasAtlas;
     }
     frameCb.grassCounts[2] = grassFlags;
     frameCb.grassCounts[3] = input.fogMode;
@@ -755,10 +802,10 @@ bool Dx7GrassPass::Execute(
     ID3D11Buffer* psCbs[4] = {frameCb_, nullptr, input.csmTerrainCb, input.dynamicLightsCb};
     context->PSSetConstantBuffers(0u, 4u, psCbs);
 
-    ID3D11ShaderResourceView* csmSrvSlot = bindCsm ? input.csmSrv : nullptr;
-    ID3D11SamplerState* csmSampSlot = bindCsm ? input.csmCmpSampler : nullptr;
-    context->PSSetShaderResources(2u, 1u, &csmSrvSlot);
-    context->PSSetSamplers(2u, 1u, &csmSampSlot);
+    ID3D11ShaderResourceView* psSrvs[2] = {atlasSrv, bindCsm ? input.csmSrv : nullptr};
+    ID3D11SamplerState* psSamps[2] = {atlasSrv ? atlasSampler_ : nullptr, bindCsm ? input.csmCmpSampler : nullptr};
+    context->PSSetShaderResources(1u, 2u, psSrvs);
+    context->PSSetSamplers(1u, 2u, psSamps);
 
     uint32_t remainingCap = preset.frameCap;
     uint64_t drawCalls = 0u;
@@ -853,13 +900,14 @@ bool Dx7GrassPass::Execute(
     ID3D11ShaderResourceView* nullPsSrvs[3] = {nullptr, nullptr, nullptr};
     ID3D11Buffer* nullVsCbs[2] = {nullptr, nullptr};
     ID3D11Buffer* nullPsCbs[4] = {nullptr, nullptr, nullptr, nullptr};
-    ID3D11SamplerState* nullSampler = nullptr;
+    ID3D11SamplerState* nullVsSampler = nullptr;
+    ID3D11SamplerState* nullPsSamps[2] = {nullptr, nullptr};
     context->VSSetShaderResources(0u, 2u, nullVsSrvs);
     context->PSSetShaderResources(0u, 3u, nullPsSrvs);
     context->VSSetConstantBuffers(0u, 2u, nullVsCbs);
     context->PSSetConstantBuffers(0u, 4u, nullPsCbs);
-    context->VSSetSamplers(0u, 1u, &nullSampler);
-    context->PSSetSamplers(2u, 1u, &nullSampler);
+    context->VSSetSamplers(0u, 1u, &nullVsSampler);
+    context->PSSetSamplers(1u, 2u, nullPsSamps);
     context->VSSetShader(nullptr, nullptr, 0u);
     context->PSSetShader(nullptr, nullptr, 0u);
     context->OMSetRenderTargets(0u, nullptr, nullptr);

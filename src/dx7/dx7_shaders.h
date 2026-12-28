@@ -1127,6 +1127,8 @@ ShadowVSOut ShadowVSMain(VSIn input)
 Texture2D              gTex0          : register(t0);
 #ifndef BW_GRASS_SHADER
 Texture2D              gTex1          : register(t1);
+#elif defined(BW_GRASS_PS)
+Texture2D              gGrassAtlas    : register(t1);
 #else
 Buffer<float4>         gGrassTris     : register(t1);
 #endif
@@ -1134,6 +1136,8 @@ Texture2DArray         gShadowMap     : register(t2);
 SamplerState           gSamp0         : register(s0);
 #ifndef BW_GRASS_SHADER
 SamplerState           gSamp1         : register(s1);
+#elif defined(BW_GRASS_PS)
+SamplerState           gGrassAtlasSamp : register(s1);
 #endif
 SamplerComparisonState gShadowSampler : register(s2);
 
@@ -1665,7 +1669,7 @@ float4 FfpPSMain(VSOut i) : SV_Target
 }
 #else
 // ---------------------------------------------------------------------------
-// Stage 5 Procedural 3D Post-Apocalyptic GPU Grass Shaders (SM 4.0)
+// Stage 5.5 Textured Curved 3D Post-Apocalyptic GPU Grass Shaders (SM 4.0/4.1)
 // Reuses ComputeCsmVisibility (3-cascade PCF), ComputeDynamicLightsContribution
 // (32-slot lights), ComputeFogEquation (Adaptive EXP2 Fog), and TerrainHash21.
 // ---------------------------------------------------------------------------
@@ -1675,6 +1679,7 @@ static const uint GRASS_FLAG_DYNAMIC_LIGHTS = 1u << 1;
 static const uint GRASS_FLAG_FOG_ENABLE     = 1u << 2;
 static const uint GRASS_FLAG_INTERACTIVE    = 1u << 3;
 static const uint GRASS_FLAG_RANGE_FOG      = 1u << 4;
+static const uint GRASS_FLAG_HAS_ATLAS      = 1u << 5;
 
 struct GrassVSOut
 {
@@ -1685,8 +1690,10 @@ struct GrassVSOut
     float3 fowRgb      : TEXCOORD3;
     float4 bladeMeta   : TEXCOORD4; // x = heightT [0..1], y = dryness, z = wildFactor, w = shadeJitter
     float2 depthFog    : TEXCOORD5; // x = viewDepth, y = fogDist
+    float4 uvData      : TEXCOORD6; // xy = atlasUv, zw = (localU, heightT)
 };
 
+#ifndef BW_GRASS_PS
 uint GrassHashU32(uint x)
 {
     x ^= x >> 16u;
@@ -1742,18 +1749,23 @@ float3 RgbToHsvDeg(float3 c)
     return float3(h, s, maxC);
 }
 
-// 9 vertices per blade (3 triangles: baseL/baseR/midL, baseR/midR/midL, midL/midR/tip).
-static const float2 kGrassBladeVerts[9] =
+// 12 vertices per frond card (2 stacked quads = 4 triangles: t = 0.0 -> 0.5 -> 1.0, side = -1 -> +1).
+static const float2 kGrassCardVerts[12] =
 {
-    float2(0.0f, -1.0f), // 0: baseL
-    float2(0.0f,  1.0f), // 1: baseR
-    float2(0.5f, -0.6f), // 2: midL
-    float2(0.0f,  1.0f), // 3: baseR
-    float2(0.5f,  0.6f), // 4: midR
-    float2(0.5f, -0.6f), // 5: midL
-    float2(0.5f, -0.6f), // 6: midL
-    float2(0.5f,  0.6f), // 7: midR
-    float2(1.0f,  0.0f)  // 8: tip
+    // Lower quad (2 triangles)
+    float2(0.0f, -1.0f), // 0
+    float2(0.0f,  1.0f), // 1
+    float2(0.5f, -1.0f), // 2
+    float2(0.0f,  1.0f), // 3
+    float2(0.5f,  1.0f), // 4
+    float2(0.5f, -1.0f), // 5
+    // Upper quad (2 triangles)
+    float2(0.5f, -1.0f), // 6
+    float2(0.5f,  1.0f), // 7
+    float2(1.0f, -1.0f), // 8
+    float2(0.5f,  1.0f), // 9
+    float2(1.0f,  1.0f), // 10
+    float2(1.0f, -1.0f)  // 11
 };
 
 GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
@@ -1798,6 +1810,7 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
     float sizeRand = GrassRand01(baseSeed + 5u);
     float tiltRand = GrassRand01(baseSeed + 6u);
     float shadeJitter = GrassRand01(baseSeed + 29u);
+    float variantRand = GrassRand01(baseSeed + 37u);
 
     // Square-root-folded uniform barycentric sampling over the triangle.
     float su = sqrt(r1);
@@ -1812,11 +1825,12 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
     float2 uv0 = float2(t0.w, t1.w) * b0 + float2(t3.w, t4.w) * b1 + float2(t6.w, t7.w) * b2;
     float3 fowRgb = t2.xyz * b0 + t5.xyz * b1 + t8.xyz * b2;
 
-    // Smooth distance LOD thinning and height fade.
+    // 2x near-camera density with smooth zero-pop-in near-to-mid thinning and far fade.
     float dist = length(baseWorldPos.xy - gGrassCameraPosTime.xy);
     float fadeStart = gGrassParams0.z;
     float fadeEnd = max(gGrassParams0.w, fadeStart + 0.5f);
-    float densityThin = smoothstep(fadeEnd, fadeStart * 0.8f, dist);
+    float nearBoostThin = lerp(1.0f, 0.50f, smoothstep(22.0f, 42.0f, dist));
+    float densityThin = nearBoostThin * smoothstep(fadeEnd, fadeStart * 0.85f, dist);
     float heightFade = smoothstep(fadeEnd, fadeStart, dist);
     if (heightFade <= 0.01f || densityThin <= 0.005f)
     {
@@ -1840,6 +1854,7 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
     float biomeDensity = 0.0f;
     float dryness = 0.25f;
     float biomeHeightScale = 1.0f;
+    bool isCrackTuft = false;
 
     float patchNoise = GrassNoise01(baseWorldPos.xy * 0.18f);
     float crackPatchNoise = 0.65f * GrassNoise01(baseWorldPos.xy * 0.42f)
@@ -1887,10 +1902,18 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
         biomeDensity = gGrassParams1.y * smoothstep(0.62f, 0.86f, crackPatchNoise);
         dryness = 0.65f;
         biomeHeightScale = lerp(0.60f, 0.85f, sizeRand);
+        isCrackTuft = true;
     }
 
     float finalDensity = saturate(biomeDensity * slopeFade * densityThin);
     if (finalDensity <= 0.005f || spawnRand > finalDensity)
+    {
+        return o;
+    }
+
+    // Smooth anti-pop-in height ramp as tufts approach their distance/biome cull threshold.
+    float cullRamp = saturate((finalDensity - spawnRand) / 0.14f);
+    if (cullRamp <= 0.005f)
     {
         return o;
     }
@@ -1900,15 +1923,16 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
     float wildHeightScale = lerp(1.0f, lerp(1.25f, 1.45f, sizeRand), wildFactor);
     dryness = saturate(dryness + 0.25f * wildFactor);
 
-    // Procedural 3-blade curved 2-segment tuft (27 verts: 3 blades x 9 verts).
-    uint bladeIdx = min(vertexId / 9u, 2u);
-    uint bladeVert = vertexId - bladeIdx * 9u;
-    float2 bv = kGrassBladeVerts[bladeVert];
+    // Curved 2-segment textured 3D frond rosette (36 verts: 3 cards x 12 verts = 4 tris/card).
+    uint bladeIdx = min(vertexId / 12u, 2u);
+    uint bladeVert = vertexId - bladeIdx * 12u;
+    float2 bv = kGrassCardVerts[bladeVert];
     float t = bv.x;
     float side = bv.y;
 
     float bladeJitter = GrassRand01(baseSeed + 7u + bladeIdx * 17u);
     float bladeSizeJitter = GrassRand01(baseSeed + 13u + bladeIdx * 31u);
+    float mirrorRand = GrassRand01(baseSeed + 41u + bladeIdx * 19u);
 
     float tuftYaw = yawRand * 6.2831853f;
     float bladeAngle = tuftYaw + (float)bladeIdx * 2.0943951f + (bladeJitter - 0.5f) * 0.45f;
@@ -1916,16 +1940,50 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
     float2 sideDir = float2(-outDir.y, outDir.x);
 
     float grassHeight = gGrassParams0.x;
-    float finalHeight = grassHeight * heightFade * biomeHeightScale
+    float finalHeight = grassHeight * heightFade * cullRamp * biomeHeightScale
                       * lerp(0.78f, 1.22f, sizeRand)
                       * wildHeightScale
                       * lerp(0.85f, 1.15f, bladeSizeJitter);
-    float halfWidth = max(0.022f, 0.072f * finalHeight);
+    float halfWidth = finalHeight * 0.58f;
 
-    // Outward fan tilt (20..35 deg) + natural arch droop for high RTS camera readability.
-    float fanLean = lerp(0.36f, 0.70f, tiltRand);
-    float radialReach = finalHeight * (fanLean * t + 0.28f * t * t);
-    float verticalRise = finalHeight * (t - 0.14f * t * t);
+    // 2x2 botanical atlas cell selection by biome / wildness / crack-tuft.
+    // 0=(0,0) meadow, 1=(1,0) wild, 2=(0,1) broadleaf weed, 3=(1,1) dry seedhead.
+    uint cellIdx = 0u;
+    if (wildFactor > 0.35f)
+    {
+        cellIdx = (variantRand < 0.65f) ? 3u : 1u;
+    }
+    else if (isCrackTuft)
+    {
+        if (variantRand < 0.55f)      cellIdx = 2u;
+        else if (variantRand < 0.90f) cellIdx = 1u;
+        else                          cellIdx = 3u;
+    }
+    else if (dryness > 0.50f)
+    {
+        if (variantRand < 0.40f)      cellIdx = 1u;
+        else if (variantRand < 0.75f) cellIdx = 3u;
+        else                          cellIdx = 0u;
+    }
+    else
+    {
+        if (variantRand < 0.45f)      cellIdx = 0u;
+        else if (variantRand < 0.75f) cellIdx = 1u;
+        else if (variantRand < 0.93f) cellIdx = 2u;
+        else                          cellIdx = 3u;
+    }
+
+    float localU = (mirrorRand >= 0.5f) ? (0.5f - 0.5f * side) : (0.5f + 0.5f * side);
+    float localV = 1.0f - t;
+    float cellCol = (float)(cellIdx & 1u);
+    float cellRow = (float)((cellIdx >> 1u) & 1u);
+    float2 atlasUv = float2(cellCol * 0.5f + 0.002f, cellRow * 0.5f + 0.002f)
+                   + float2(localU, localV) * 0.496f;
+
+    // Outward rosette tilt (24..42 deg) + graceful upper arch for both RTS top-down and low 3D views.
+    float fanLean = lerp(0.42f, 0.78f, tiltRand);
+    float radialReach = finalHeight * (fanLean * t + 0.22f * t * t);
+    float verticalRise = finalHeight * (t - 0.12f * t * t);
     float2 rootOffset = outDir * (0.04f * finalHeight);
 
     // Pause-aware dual-wave world-space wind.
@@ -1986,24 +2044,67 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
     o.bladeMeta = float4(t, dryness, wildFactor, shadeJitter);
     float fogDist = ((grassFlags & GRASS_FLAG_RANGE_FOG) != 0u) ? length(viewPos.xyz) : abs(viewPos.z);
     o.depthFog = float2(abs(viewPos.z), fogDist);
+    o.uvData = float4(atlasUv, localU, t);
     return o;
 }
-
+#else
 float4 GrassPSMain(GrassVSOut i) : SV_Target
 {
     float t = saturate(i.bladeMeta.x);
     float dryness = saturate(i.bladeMeta.y);
     float wildFactor = saturate(i.bladeMeta.z);
     float shadeJitter = i.bladeMeta.w;
+    uint grassFlags = gGrassCounts.z;
 
-    // Ground-matched root-AO blending smoothly into sunlit/dried blade tips.
-    float3 rootColor = i.tileAlbedo * 0.55f;
-    float3 lushTip = saturate(i.tileAlbedo * float3(1.18f, 1.32f, 0.92f) + float3(0.04f, 0.07f, 0.01f));
-    float3 dryTip = saturate(i.tileAlbedo * float3(1.32f, 1.20f, 0.82f) + float3(0.11f, 0.08f, 0.02f));
-    float3 tipColor = lerp(lushTip, dryTip, dryness)
-                    * lerp(0.88f, 1.12f, shadeJitter)
-                    * (1.0f + 0.12f * wildFactor);
-    float3 albedo = lerp(rootColor, tipColor, pow(t, 0.75f));
+    float3 albedo = i.tileAlbedo;
+    if ((grassFlags & GRASS_FLAG_HAS_ATLAS) != 0u)
+    {
+        float4 atlasSample = gGrassAtlas.Sample(gGrassAtlasSamp, i.uvData.xy);
+        clip(atlasSample.a - 0.38f);
+
+        // Brightness-preserving terrain-harmonized botanical shading.
+        float atlasLum = dot(atlasSample.rgb, float3(0.299f, 0.587f, 0.114f));
+        float detailScale = clamp(atlasLum / 0.38f, 0.35f, 1.85f);
+
+        float3 lushTarget = saturate(i.tileAlbedo * float3(1.16f, 1.30f, 0.92f) + float3(0.03f, 0.06f, 0.01f));
+        float3 dryTarget  = saturate(i.tileAlbedo * float3(1.30f, 1.18f, 0.82f) + float3(0.09f, 0.07f, 0.02f));
+        float3 groundTint = lerp(lushTarget, dryTarget, dryness)
+                          * lerp(0.90f, 1.10f, shadeJitter)
+                          * (1.0f + 0.10f * wildFactor);
+
+        float rootAO = lerp(0.62f, 1.08f, pow(t, 0.65f));
+        albedo = saturate(lerp(atlasSample.rgb * 1.18f, groundTint * detailScale, 0.52f) * rootAO);
+    }
+    else
+    {
+        // Procedural multi-blade alpha-cutout fallback when external atlas is absent.
+        float localU = saturate(i.uvData.z);
+        float bladeMask = 0.0f;
+        [unroll]
+        for (int b = 0; b < 5; ++b)
+        {
+            float fb = (float)b;
+            float center0 = 0.14f + fb * 0.18f;
+            float lean = (fb - 2.0f) * 0.06f;
+            float bladeHeight = 0.76f + 0.22f * frac(sin(fb * 12.9898f + shadeJitter * 78.233f) * 43758.5453f);
+            float normT = saturate(t / max(bladeHeight, 0.25f));
+            float center = center0 + lean * normT * normT;
+            float halfW = lerp(0.065f, 0.008f, normT);
+            float edgeDist = abs(localU - center);
+            float inHeight = step(t, bladeHeight);
+            float coverage = smoothstep(halfW + 0.015f, max(halfW - 0.01f, 0.0f), edgeDist) * inHeight;
+            bladeMask = max(bladeMask, coverage);
+        }
+        clip(bladeMask - 0.38f);
+
+        float3 rootColor = i.tileAlbedo * 0.55f;
+        float3 lushTip = saturate(i.tileAlbedo * float3(1.18f, 1.32f, 0.92f) + float3(0.04f, 0.07f, 0.01f));
+        float3 dryTip = saturate(i.tileAlbedo * float3(1.32f, 1.20f, 0.82f) + float3(0.11f, 0.08f, 0.02f));
+        float3 tipColor = lerp(lushTip, dryTip, dryness)
+                        * lerp(0.88f, 1.12f, shadeJitter)
+                        * (1.0f + 0.12f * wildFactor);
+        albedo = lerp(rootColor, tipColor, pow(t, 0.75f));
+    }
 
     // Sun wrap diffuse + backlit tip translucency + 3-cascade CSM shadow.
     float nLenSq = dot(i.worldNormal, i.worldNormal);
@@ -2017,7 +2118,6 @@ float4 GrassPSMain(GrassVSOut i) : SV_Target
     float backScatter = pow(saturate(dot(V, -L)), 3.0f) * t * 0.35f;
 
     float csmVis = 1.0f;
-    uint grassFlags = gGrassCounts.z;
     if ((grassFlags & GRASS_FLAG_CSM_ACTIVE) != 0u)
     {
         csmVis = ComputeCsmVisibility(i.worldPos, N, i.depthFog.x);
@@ -2058,6 +2158,7 @@ float4 GrassPSMain(GrassVSOut i) : SV_Target
 
     return float4(saturate(litColor), 1.0f);
 }
+#endif // !BW_GRASS_PS
 #endif // !BW_GRASS_SHADER
 )HLSL";
 
