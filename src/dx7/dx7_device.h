@@ -2,6 +2,7 @@
 
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_bridge.h"
+#include "dx7/dx7_grass.h"
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
 
@@ -196,6 +197,14 @@ private:
     void ExecuteWorldEndFxaa(D3D11Backend* backend) noexcept;
     void ExecuteWorldEndLootOverlay(D3D11Backend* backend) noexcept;
     void ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcept;
+    void ExecuteRecordedGrassPass(
+        D3D11Backend* backend,
+        ID3D11RenderTargetView* targetRtv,
+        ID3D11DepthStencilView* targetDsv,
+        Dx7Surface* colorTargetSurface,
+        const ReplayContext& bwReplayCtx,
+        size_t cmdEndIndex
+    ) noexcept;
     HRESULT ReplayRecordedRange(
         D3D11Backend* backend,
         ID3D11RenderTargetView* targetRtv,
@@ -272,6 +281,7 @@ private:
     bool worldEndFlushedInScene_ = false;
     bool hasFlushedThisScene_ = false;
     bool ssaoExecutedThisScene_ = false;
+    bool grassExecutedThisScene_ = false;
     bool fxaaExecutedThisScene_ = false;
     bool lootOverlayExecutedThisScene_ = false;
     bool pauseOverlayExecutedThisScene_ = false;
@@ -317,6 +327,8 @@ private:
     std::vector<BwDx7PauseMarker> submittedPauseMarkersScratch_;
     std::vector<ProjectedPauseSegment> projectedPauseSegmentsScratch_;
     std::vector<ProjectedPauseMarker> projectedPauseMarkersScratch_;
+    std::vector<GrassTerrainDrawInput> grassDrawsScratch_;
+    std::vector<BwDx7GrassBender> grassBendersScratch_;
 
     uint64_t processVerticesDraws_ = 0;
     uint64_t recordedFrames_ = 0;

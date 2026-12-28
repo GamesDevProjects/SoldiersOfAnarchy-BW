@@ -11,6 +11,7 @@
 #include "dx7/dx7_ddraw.h"
 #include "dx7/dx7_device.h"
 #include "dx7/dx7_formats.h"
+#include "dx7/dx7_grass.h"
 #include "dx7/dx7_guids.h"
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
@@ -13751,6 +13752,575 @@ void TestCaptureDownsampleAndAsyncStagingRingWarp() {
 }
 #endif // BW_ENABLE_CAPTURE_AB
 
+void TestStage5GpuGrassHelpersAndWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    // 1. Quality presets & pure CPU helpers (SelectNearestGrassBenders, UnpackTerrainDrawTriangles).
+    {
+        const GrassQualityPreset p0 = GetGrassQualityPreset(0u);
+        const GrassQualityPreset p1 = GetGrassQualityPreset(1u);
+        const GrassQualityPreset p2 = GetGrassQualityPreset(2u);
+        const GrassQualityPreset p3 = GetGrassQualityPreset(3u);
+        EXPECT(p0.frameCap == 0u && p0.baseDensity == 0.0f);
+        EXPECT(p1.frameCap == 60000u && std::fabs(p1.baseDensity - 2.0f) < 1e-5f && std::fabs(p1.distanceScale - 0.70f) < 1e-5f);
+        EXPECT(p2.frameCap == 120000u && std::fabs(p2.baseDensity - 4.5f) < 1e-5f && std::fabs(p2.distanceScale - 0.85f) < 1e-5f);
+        EXPECT(p3.frameCap == 180000u && std::fabs(p3.baseDensity - 8.0f) < 1e-5f && std::fabs(p3.distanceScale - 1.00f) < 1e-5f);
+
+        std::vector<BwDx7GrassBender> submitted;
+        for (uint32_t i = 0u; i < 80u; ++i) {
+            BwDx7GrassBender b{};
+            // Place in reverse distance order to verify nearest-64 sorting.
+            const float dist = static_cast<float>(80u - i);
+            b.pos[0] = dist;
+            b.pos[1] = 0.0f;
+            b.pos[2] = 0.0f;
+            b.radius = 2.0f;
+            b.strength = 0.9f;
+            b.flags = (i & 1u) ? kGrassBenderFlagVehicle : 0u;
+            submitted.push_back(b);
+        }
+        // Append invalid entries (NaN, non-positive radius/strength) that must be filtered out.
+        BwDx7GrassBender badNan{{std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f}, 2.0f, 1.0f, 0u};
+        BwDx7GrassBender badRad{{0.1f, 0.0f, 0.0f}, 0.0f, 1.0f, 0u};
+        BwDx7GrassBender badStr{{0.1f, 0.0f, 0.0f}, 2.0f, -0.5f, 0u};
+        submitted.push_back(badNan);
+        submitted.push_back(badRad);
+        submitted.push_back(badStr);
+
+        const float camPos[3] = {0.0f, 0.0f, 0.0f};
+        GrassBendersConstants bCb{};
+        const uint32_t selected = SelectNearestGrassBenders(submitted, camPos, true, bCb);
+        EXPECT(selected == kMaxGrassBendersGpu);
+        EXPECT(bCb.benderInfo[0] == kMaxGrassBendersGpu);
+        EXPECT(std::fabs(bCb.posRadius[0][0] - 1.0f) < 1e-4f);
+        EXPECT(std::fabs(bCb.posRadius[63][0] - 64.0f) < 1e-4f);
+
+        // Disabled interactive flag must clear buffer and return 0.
+        const uint32_t disabledCount = SelectNearestGrassBenders(submitted, camPos, false, bCb);
+        EXPECT(disabledCount == 0u && bCb.benderInfo[0] == 0u);
+
+        // UnpackTerrainDrawTriangles: TRIANGLESTRIP indexed 4-vert 2x2 quad -> 2 tris, area = 4.0.
+        NormalizedFfpVertex qVerts[4]{};
+        auto setVert = [](NormalizedFfpVertex& v, float x, float y, float u, float tv) {
+            v.pos[0] = x; v.pos[1] = y; v.pos[2] = 0.0f; v.pos[3] = 1.0f;
+            v.worldNormal[0] = 0.0f; v.worldNormal[1] = 0.0f; v.worldNormal[2] = 1.0f;
+            v.diffuse[0] = 1.0f; v.diffuse[1] = 0.8f; v.diffuse[2] = 0.6f; v.diffuse[3] = 1.0f;
+            v.uv0[0] = u; v.uv0[1] = tv;
+        };
+        setVert(qVerts[0], 0.0f, 0.0f, 0.0f, 0.0f);
+        setVert(qVerts[1], 2.0f, 0.0f, 1.0f, 0.0f);
+        setVert(qVerts[2], 0.0f, 2.0f, 0.0f, 1.0f);
+        setVert(qVerts[3], 2.0f, 2.0f, 1.0f, 1.0f);
+        const uint16_t stripIdx[4] = {0u, 1u, 2u, 3u};
+
+        GrassTerrainDrawInput td{};
+        td.vertices = qVerts;
+        td.vertexCount = 4u;
+        td.indices = stripIdx;
+        td.indexCount = 4u;
+        td.topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+        td.world = MakeIdentityD3DMatrix();
+        td.world.m[3][0] = 10.0f; // translate +10 X
+        td.hasNormal = true;
+
+        std::vector<GrassTriangleGpu> tris;
+        float totalArea = 0.0f;
+        const uint32_t triCount = UnpackTerrainDrawTriangles(td, tris, totalArea);
+        EXPECT(triCount == 2u && tris.size() == 2u);
+        EXPECT(std::fabs(totalArea - 4.0f) < 1e-4f);
+        EXPECT(std::fabs(tris[0].texels[0][0] - 10.0f) < 1e-4f); // v0.x shifted by +10
+        EXPECT(std::fabs(tris[0].texels[1][2] - 1.0f) < 1e-4f);  // v0.normal.z == 1
+        EXPECT(std::fabs(tris[0].texels[2][1] - 0.8f) < 1e-4f);  // v0.fow.g == 0.8
+    }
+
+    // 2. Headless WARP End-to-End GPU Grass Pipeline Tests (REQ-3 & REQ-5).
+    ResetBridgeState();
+
+    IDirectDraw7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    EXPECT(ddImpl != nullptr);
+    if (!ddImpl) {
+        if (dd) dd->Release();
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    EXPECT(backend != nullptr && backend->AreGrassShadersReady());
+
+    constexpr uint32_t kW = 128u;
+    constexpr uint32_t kH = 128u;
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    DDSURFACEDESC2 rtDesc{};
+    rtDesc.dwSize = sizeof(rtDesc);
+    rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+    rtDesc.dwWidth = kW;
+    rtDesc.dwHeight = kH;
+    rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* mainRtIface = nullptr;
+    EXPECT(dd->CreateSurface(&rtDesc, &mainRtIface, nullptr) == kDD_OK);
+    auto* mainRt = Dx7Surface::FromInterface(mainRtIface);
+
+    DDSURFACEDESC2 zDesc{};
+    zDesc.dwSize = sizeof(zDesc);
+    zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+    zDesc.dwWidth = kW;
+    zDesc.dwHeight = kH;
+    zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+    IDirectDrawSurface7* mainZIface = nullptr;
+    EXPECT(dd->CreateSurface(&zDesc, &mainZIface, nullptr) == kDD_OK);
+    EXPECT(mainRtIface && mainZIface && mainRtIface->AddAttachedSurface(mainZIface) == kDD_OK);
+
+    auto makeSolidTexture = [&](uint8_t r, uint8_t g, uint8_t b) -> IDirectDrawSurface7* {
+        DDSURFACEDESC2 td{};
+        td.dwSize = sizeof(td);
+        td.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        td.ddsCaps.dwCaps = kDDSCAPS_TEXTURE;
+        td.dwWidth = 16u;
+        td.dwHeight = 16u;
+        td.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* surf = nullptr;
+        if (dd->CreateSurface(&td, &surf, nullptr) != kDD_OK || !surf) {
+            return nullptr;
+        }
+        DDSURFACEDESC2 lockDesc{};
+        lockDesc.dwSize = sizeof(lockDesc);
+        if (surf->Lock(nullptr, &lockDesc, kDDLOCK_WAIT, nullptr) == kDD_OK && lockDesc.lpSurface) {
+            // A8R8G8B8 in memory: BGRA bytes (0xAARRGGBB).
+            const DWORD argb = 0xFF000000u | (static_cast<DWORD>(r) << 16u) |
+                               (static_cast<DWORD>(g) << 8u) | static_cast<DWORD>(b);
+            auto* dst = static_cast<uint8_t*>(lockDesc.lpSurface);
+            for (uint32_t y = 0u; y < 16u; ++y) {
+                auto* row = reinterpret_cast<DWORD*>(dst + static_cast<size_t>(y) * lockDesc.lPitch);
+                for (uint32_t x = 0u; x < 16u; ++x) {
+                    row[x] = argb;
+                }
+            }
+            surf->Unlock(nullptr);
+        }
+        return surf;
+    };
+
+    // Retail base_1.png warm olive RGB (0.34, 0.34, 0.16) = (87, 87, 41) & snow (0.80, 0.82, 0.85) = (204, 209, 217).
+    IDirectDrawSurface7* base1OliveTex = makeSolidTexture(87u, 87u, 41u);
+    IDirectDrawSurface7* snowTex = makeSolidTexture(204u, 209u, 217u);
+    EXPECT(base1OliveTex != nullptr && snowTex != nullptr);
+
+    IDirect3DDevice7* devIface = nullptr;
+    EXPECT(d3d && mainRtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRtIface, &devIface) == kD3D_OK);
+
+    if (backend && devIface && mainRt && base1OliveTex && snowTex) {
+        // 4x4 Z-up terrain grid covering [-8..+8] x [-8..+8] at z=0 with FVF 0x252.
+        struct TerrainV252 {
+            float x, y, z;
+            float nx, ny, nz;
+            DWORD diffuse;
+            float u0, v0;
+            float u1, v1;
+        };
+        static_assert(sizeof(TerrainV252) == 44, "0x252 terrain vertex stride");
+
+        constexpr int kGridN = 4;
+        std::vector<TerrainV252> gridVerts;
+        std::vector<uint16_t> gridIndices;
+        for (int gy = 0; gy <= kGridN; ++gy) {
+            for (int gx = 0; gx <= kGridN; ++gx) {
+                const float fx = static_cast<float>(gx) / static_cast<float>(kGridN);
+                const float fy = static_cast<float>(gy) / static_cast<float>(kGridN);
+                TerrainV252 v{};
+                v.x = -8.0f + fx * 16.0f;
+                v.y = -8.0f + fy * 16.0f;
+                v.z = 0.0f;
+                v.nx = 0.0f;
+                v.ny = 0.0f;
+                v.nz = 1.0f;
+                v.diffuse = 0xFFFFFFFFu;
+                v.u0 = fx;
+                v.v0 = fy;
+                v.u1 = fx;
+                v.v1 = fy;
+                gridVerts.push_back(v);
+            }
+        }
+        for (int gy = 0; gy < kGridN; ++gy) {
+            for (int gx = 0; gx < kGridN; ++gx) {
+                const uint16_t i0 = static_cast<uint16_t>(gy * (kGridN + 1) + gx);
+                const uint16_t i1 = static_cast<uint16_t>(i0 + 1u);
+                const uint16_t i2 = static_cast<uint16_t>(i0 + (kGridN + 1));
+                const uint16_t i3 = static_cast<uint16_t>(i2 + 1u);
+                gridIndices.push_back(i0);
+                gridIndices.push_back(i1);
+                gridIndices.push_back(i2);
+                gridIndices.push_back(i1);
+                gridIndices.push_back(i3);
+                gridIndices.push_back(i2);
+            }
+        }
+
+        // Small shadow-casting 3D quad above corner (-5, -3, z=2.5) to exercise CSM alongside grass.
+        struct CasterV112 {
+            float x, y, z;
+            float nx, ny, nz;
+            float u, v;
+        };
+        const CasterV112 casterQuad[6] = {
+            {-6.0f, -4.0f, 2.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+            {-4.0f, -4.0f, 2.5f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+            {-4.0f, -2.0f, 2.5f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+            {-6.0f, -4.0f, 2.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+            {-4.0f, -2.0f, 2.5f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+            {-6.0f, -2.0f, 2.5f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+        };
+
+        // Z-up RTS camera at (0, -9.5, 7.5) looking at (0, 0, 0) with up (0, 0, 1).
+        auto makeLookAtZUp = [](float ex, float ey, float ez, float tx, float ty, float tz) -> D3DMATRIX {
+            float zx = tx - ex, zy = ty - ey, zz = tz - ez;
+            const float zInv = 1.0f / std::sqrt(zx * zx + zy * zy + zz * zz);
+            zx *= zInv; zy *= zInv; zz *= zInv;
+
+            // LH xAxis = normalize(cross(up, zAxis)), up = (0, 0, 1)
+            float xx = -zy, xy = zx, xz = 0.0f;
+            const float xInv = 1.0f / std::sqrt(xx * xx + xy * xy + xz * xz);
+            xx *= xInv; xy *= xInv; xz *= xInv;
+
+            // yAxis = cross(zAxis, xAxis)
+            const float yx = zy * xz - zz * xy;
+            const float yy = zz * xx - zx * xz;
+            const float yz = zx * xy - zy * xx;
+
+            D3DMATRIX m = MakeIdentityD3DMatrix();
+            m.m[0][0] = xx; m.m[0][1] = yx; m.m[0][2] = zx; m.m[0][3] = 0.0f;
+            m.m[1][0] = xy; m.m[1][1] = yy; m.m[1][2] = zy; m.m[1][3] = 0.0f;
+            m.m[2][0] = xz; m.m[2][1] = yz; m.m[2][2] = zz; m.m[2][3] = 0.0f;
+            m.m[3][0] = -(ex * xx + ey * xy + ez * xz);
+            m.m[3][1] = -(ex * yx + ey * yy + ez * yz);
+            m.m[3][2] = -(ex * zx + ey * zy + ez * zz);
+            m.m[3][3] = 1.0f;
+            return m;
+        };
+
+        D3DMATRIX idMat = MakeIdentityD3DMatrix();
+        D3DMATRIX view = makeLookAtZUp(0.0f, -9.5f, 7.5f, 0.0f, 0.0f, 0.0f);
+        D3DMATRIX proj{};
+        const float yScale = 1.0f / std::tan(3.14159265f / 6.0f); // 60 deg FOV
+        const float zNear = 0.5f;
+        const float zFar = 100.0f;
+        proj.m[0][0] = yScale;
+        proj.m[1][1] = yScale;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+        const D3DVIEWPORT7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        auto countDiffPixels = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, int threshold) -> uint32_t {
+            if (a.size() != b.size()) return 0u;
+            uint32_t diff = 0u;
+            for (size_t i = 0u; i + 3u < a.size(); i += 4u) {
+                const int dr = std::abs(static_cast<int>(a[i + 0u]) - static_cast<int>(b[i + 0u]));
+                const int dg = std::abs(static_cast<int>(a[i + 1u]) - static_cast<int>(b[i + 1u]));
+                const int db = std::abs(static_cast<int>(a[i + 2u]) - static_cast<int>(b[i + 2u]));
+                if (dr >= threshold || dg >= threshold || db >= threshold) {
+                    ++diff;
+                }
+            }
+            return diff;
+        };
+
+        auto renderScene = [&](
+            SceneMode sceneMode,
+            IDirectDrawSurface7* terrainTex,
+            const ShadowsConfig& sc,
+            const GraphicsConfig& gc,
+            const TerrainConfig& tc,
+            float simTimeSec,
+            const std::vector<BwDx7GrassBender>& benders,
+            bool submitDynLight,
+            std::vector<uint8_t>& outRgba
+        ) {
+            backend->SetShadowsConfigOverride(true, sc);
+            backend->SetGraphicsConfigOverride(true, gc);
+            backend->SetTerrainConfigOverride(true, tc);
+
+            SetBridgeSceneMode(static_cast<uint32_t>(sceneMode));
+            SetBridgeSimTime(simTimeSec);
+
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+            devIface->SetViewport(const_cast<D3DVIEWPORT7*>(&vp));
+            devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGCOLOR, 0xFF708090u);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGTABLEMODE, kD3DFOG_EXP2);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGDENSITY, FloatToDwordBits(0.008f));
+            devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF666666u);
+
+            D3DLIGHT7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.85f, 0.82f, 0.74f, 1.0f};
+            sun.dcvAmbient = {0.20f, 0.22f, 0.22f, 1.0f};
+            sun.dvDirection = {0.35f, 0.45f, -0.82f};
+            devIface->SetLight(0u, &sun);
+            devIface->LightEnable(0u, TRUE);
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF182028u, 1.0f, 0u) == kD3D_OK);
+
+            // Terrain draw (0x252 under LandscapeTerrain pass tag).
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+            devIface->SetTexture(0u, terrainTex);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLORARG2, kD3DTA_DIFFUSE);
+            devIface->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+            EXPECT(devIface->DrawIndexedPrimitive(
+                kD3DPT_TRIANGLELIST,
+                0x252u,
+                gridVerts.data(),
+                static_cast<DWORD>(gridVerts.size()),
+                gridIndices.data(),
+                static_cast<DWORD>(gridIndices.size()),
+                0u
+            ) == kD3D_OK);
+
+            // Optional 3D shadow caster under Default pass tag.
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
+            devIface->SetTexture(0u, nullptr);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+            EXPECT(devIface->DrawPrimitive(
+                kD3DPT_TRIANGLELIST,
+                0x112u,
+                const_cast<CasterV112*>(casterQuad),
+                6u,
+                0u
+            ) == kD3D_OK);
+
+            if (submitDynLight) {
+                BwDx7DynamicLight warm{};
+                warm.type = kDynamicLightTypePoint;
+                warm.sourceId = 5501u;
+                warm.pos[0] = 2.0f;
+                warm.pos[1] = 0.0f;
+                warm.pos[2] = 1.5f;
+                warm.radius = 6.0f;
+                warm.color[0] = 1.0f;
+                warm.color[1] = 0.55f;
+                warm.color[2] = 0.15f;
+                warm.intensity = 1.4f;
+                SubmitBridgeLight(&warm);
+            }
+            if (!benders.empty()) {
+                SubmitBridgeGrassBenders(benders.data(), static_cast<uint32_t>(benders.size()));
+            }
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(backend->ReadbackTexture2D(mainRt->GetGpuTexture(), 0u, outRgba, rw, rh));
+            EXPECT(rw == kW && rh == kH);
+        };
+
+        // --- WARP Test 1: Lush Mission Grass on retail base_1 olive + full pipeline (CSM+Lights+SSAO+FXAA) ---
+        {
+            ShadowsConfig scFull{};
+            scFull.enabled = true;
+            scFull.resolution = 1024u;
+            GraphicsConfig gcFull{};
+            gcFull.ssao = true;
+            gcFull.ssaoStrength = 0.55f;
+            gcFull.fxaa = true;
+            gcFull.dynamicLights = true;
+            gcFull.dynamicLightIntensity = 1.0f;
+            gcFull.adaptiveFog = true;
+
+            TerrainConfig tcOff{};
+            tcOff.microDetail = false;
+            tcOff.grassQuality = 0u;
+            tcOff.grassHeight = 0.40f;
+
+            TerrainConfig tcHigh = tcOff;
+            tcHigh.grassQuality = 3u;
+            tcHigh.grassHeight = 0.40f;
+
+            const uint64_t passesBefore = backend->GetStats().grassPassesRendered;
+            std::vector<uint8_t> imgNoGrass, imgGrass;
+            renderScene(SceneMode::Mission, base1OliveTex, scFull, gcFull, tcOff, 0.0f, {}, true, imgNoGrass);
+            EXPECT(backend->GetStats().grassPassesRendered == passesBefore);
+
+            renderScene(SceneMode::Mission, base1OliveTex, scFull, gcFull, tcHigh, 0.0f, {}, true, imgGrass);
+            EXPECT(backend->GetStats().grassPassesRendered == passesBefore + 1u);
+            EXPECT(backend->GetStats().grassTuftsSubmitted > 0u);
+            EXPECT(countDiffPixels(imgNoGrass, imgGrass, 6) > 200u);
+
+            // Verify recording arms solely on terrainCfg.grassQuality > 0 (Shadows/SSAO/FXAA/Lights all OFF).
+            ShadowsConfig scOff{};
+            scOff.enabled = false;
+            GraphicsConfig gcOff{};
+            gcOff.ssao = false;
+            gcOff.fxaa = false;
+            gcOff.dynamicLights = false;
+            gcOff.adaptiveFog = false;
+
+            const uint64_t passesSoloBefore = backend->GetStats().grassPassesRendered;
+            std::vector<uint8_t> imgSoloOff, imgSoloOn;
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcOff, 0.0f, {}, false, imgSoloOff);
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcHigh, 0.0f, {}, false, imgSoloOn);
+            EXPECT(backend->GetStats().grassPassesRendered == passesSoloBefore + 1u);
+            EXPECT(countDiffPixels(imgSoloOff, imgSoloOn, 6) > 200u);
+        }
+
+        // --- WARP Test 2: Exclusions (Snow V>0.6 S<0.08, SceneMode::Bunker, vanillaOverride / F9) ---
+        {
+            ShadowsConfig scOff{};
+            scOff.enabled = false;
+            GraphicsConfig gcOff{};
+            gcOff.ssao = false;
+            gcOff.fxaa = false;
+            gcOff.dynamicLights = false;
+            gcOff.adaptiveFog = false;
+
+            TerrainConfig tcOff{};
+            tcOff.microDetail = false;
+            tcOff.grassQuality = 0u;
+            TerrainConfig tcHigh = tcOff;
+            tcHigh.grassQuality = 3u;
+            tcHigh.grassHeight = 0.40f;
+
+            // 2A: Snow exclusion (RGB 0.80/0.82/0.85 -> V=0.85, S=0.059) must render zero grass pixels.
+            std::vector<uint8_t> imgSnowOff, imgSnowOn;
+            renderScene(SceneMode::Mission, snowTex, scOff, gcOff, tcOff, 0.0f, {}, false, imgSnowOff);
+            renderScene(SceneMode::Mission, snowTex, scOff, gcOff, tcHigh, 0.0f, {}, false, imgSnowOn);
+            EXPECT(countDiffPixels(imgSnowOff, imgSnowOn, 1) == 0u);
+
+            // 2B: Bunker scene mode must skip grass completely.
+            const uint64_t passesBunkerBefore = backend->GetStats().grassPassesRendered;
+            std::vector<uint8_t> imgBunkerOff, imgBunkerOn;
+            renderScene(SceneMode::Bunker, base1OliveTex, scOff, gcOff, tcOff, 0.0f, {}, false, imgBunkerOff);
+            renderScene(SceneMode::Bunker, base1OliveTex, scOff, gcOff, tcHigh, 0.0f, {}, false, imgBunkerOn);
+            EXPECT(backend->GetStats().grassPassesRendered == passesBunkerBefore);
+            EXPECT(countDiffPixels(imgBunkerOff, imgBunkerOn, 1) == 0u);
+
+#ifdef BW_ENABLE_CAPTURE_AB
+            // 2C: vanillaOverride (F9 live Vanilla preview & Pass A) must skip grass completely.
+            Dx7CaptureConfig capCfg{};
+            capCfg.enabled = true;
+            backend->SetCaptureConfigOverride(true, capCfg);
+            Dx7CaptureController& capCtrl = backend->GetCaptureController();
+            capCtrl.SetLiveVanillaPreview(true);
+
+            const uint64_t passesVanBefore = backend->GetStats().grassPassesRendered;
+            std::vector<uint8_t> imgVanOff, imgVanOn;
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcOff, 0.0f, {}, false, imgVanOff);
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcHigh, 0.0f, {}, false, imgVanOn);
+            EXPECT(backend->GetStats().grassPassesRendered == passesVanBefore);
+            EXPECT(countDiffPixels(imgVanOff, imgVanOn, 1) == 0u);
+
+            capCtrl.SetLiveVanillaPreview(false);
+            backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+#endif
+        }
+
+        // --- WARP Test 3: Parameterization (GrassHeight), Wind (simTimeSec), Interactive Bending ---
+        {
+            ShadowsConfig scOff{};
+            scOff.enabled = false;
+            GraphicsConfig gcOff{};
+            gcOff.ssao = false;
+            gcOff.fxaa = false;
+            gcOff.dynamicLights = false;
+            gcOff.adaptiveFog = false;
+
+            // 3A: GrassHeight=0.80 vs GrassHeight=0.25 visibly alters rendered pixels.
+            TerrainConfig tcShort{};
+            tcShort.microDetail = false;
+            tcShort.grassQuality = 3u;
+            tcShort.grassHeight = 0.25f;
+            tcShort.grassWind = 1.5f;
+            tcShort.grassInteractive = true;
+
+            TerrainConfig tcTall = tcShort;
+            tcTall.grassHeight = 0.80f;
+
+            std::vector<uint8_t> imgShort, imgTall;
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcShort, 0.0f, {}, false, imgShort);
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcTall, 0.0f, {}, false, imgTall);
+            EXPECT(countDiffPixels(imgShort, imgTall, 6) > 100u);
+
+            // 3B: simTimeSec=0.0 is deterministic; advancing simTimeSec to 1.5 with GrassWind=1.5 visibly shifts pixels.
+            TerrainConfig tcWind = tcShort;
+            tcWind.grassHeight = 0.55f;
+            tcWind.grassWind = 1.5f;
+
+            std::vector<uint8_t> imgT0a, imgT0b, imgT15;
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcWind, 0.0f, {}, false, imgT0a);
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcWind, 0.0f, {}, false, imgT0b);
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcWind, 1.5f, {}, false, imgT15);
+            EXPECT(countDiffPixels(imgT0a, imgT0b, 1) == 0u);
+            EXPECT(countDiffPixels(imgT0a, imgT15, 6) > 100u);
+
+            // 3C: Submitting a BwDx7GrassBender at tile center visibly alters grass pixels vs no bender.
+            BwDx7GrassBender centerVehicle{};
+            centerVehicle.pos[0] = 0.0f;
+            centerVehicle.pos[1] = 0.0f;
+            centerVehicle.pos[2] = 0.0f;
+            centerVehicle.radius = 3.5f;
+            centerVehicle.strength = 1.2f;
+            centerVehicle.flags = kGrassBenderFlagVehicle;
+
+            std::vector<uint8_t> imgWithBender, imgInteractiveOff;
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcWind, 0.0f, {centerVehicle}, false, imgWithBender);
+            EXPECT(countDiffPixels(imgT0a, imgWithBender, 6) > 50u);
+
+            TerrainConfig tcNoInt = tcWind;
+            tcNoInt.grassInteractive = false;
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcNoInt, 0.0f, {centerVehicle}, false, imgInteractiveOff);
+            EXPECT(countDiffPixels(imgT0a, imgInteractiveOff, 1) == 0u);
+        }
+
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+        backend->SetTerrainConfigOverride(false, TerrainConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (base1OliveTex) base1OliveTex->Release();
+    if (snowTex) snowTex->Release();
+    if (mainZIface) mainZIface->Release();
+    if (mainRtIface) mainRtIface->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    ResetBridgeState();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -14102,6 +14672,7 @@ int main() {
     TestCaptureDownsampleAndAsyncStagingRingWarp();
 #endif
     TestPauseBannerAndTacticalOverlayWarp();
+    TestStage5GpuGrassHelpersAndWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

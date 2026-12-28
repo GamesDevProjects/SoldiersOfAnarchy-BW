@@ -463,6 +463,10 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
         return false;
     }
 
+    if (!grassPass_.Initialize(device_, featureLevel_)) {
+        BW_LOG_WARN("D3D11Backend::Initialize: procedural GPU grass pass failed to initialize; continuing without GPU grass");
+    }
+
     BW_LOG_INFO(
         "D3D11 backend ready: adapter='%s', driver=%s, featureLevel=%s, debugLayer=%d, multithread=%d",
         adapterName_.c_str(),
@@ -489,6 +493,7 @@ void D3D11Backend::Shutdown() {
     ReleaseCaptureScratchTargets();
 #endif
     ReleaseSwapChain();
+    grassPass_.Release();
     ReleasePostProcessPipeline();
     ReleaseFfpPipeline();
     ReleasePresentPipeline();
@@ -598,6 +603,14 @@ TerrainConfig D3D11Backend::GetEffectiveTerrainConfig() const noexcept {
         return terrainConfigOverride_;
     }
     return GetDx7Config().terrain;
+}
+
+void D3D11Backend::MaybeReloadGrassConfig() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (overrideTerrainConfig_) {
+        return;
+    }
+    (void)MaybeReloadDx7GrassConfig();
 }
 
 void D3D11Backend::SetGraphicsConfigOverride(bool enabled, const GraphicsConfig& cfg) noexcept {
@@ -3553,6 +3566,60 @@ bool D3D11Backend::ExecuteSsaoPass(
     targetSurface->MarkGpuAuthoritative();
     ++stats_.ssaoPassesRendered;
     return true;
+}
+
+bool D3D11Backend::ExecuteGrassPass(const GrassFrameInput& input) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !grassPass_.IsReady()) {
+        return false;
+    }
+    if (!input.targetRtv || !input.targetDsv || !input.terrainDraws || input.terrainDrawCount == 0u) {
+        return false;
+    }
+
+    const bool csmReadyForGrass =
+        input.csmActive &&
+        input.csmFrame != nullptr &&
+        input.csmFrame->valid &&
+        csmSrv_ != nullptr &&
+        csmCmpSampler_ != nullptr &&
+        csmTerrainCb_ != nullptr;
+
+    CsmTerrainConstants grassCsmCb{};
+    PopulateCsmTerrainConstants(
+        csmReadyForGrass ? input.csmFrame : nullptr,
+        csmReadyForGrass,
+        /*isTerrainDraw=*/false,
+        /*isTransformed2D=*/false,
+        /*hasNormal=*/true,
+        grassCsmCb,
+        &input.terrainCfg,
+        input.cameraWorldPos,
+        input.sunDir,
+        input.dynamicLightsActive
+    );
+    if (csmTerrainCb_ != nullptr && !UpdateCsmTerrainConstants(grassCsmCb)) {
+        return false;
+    }
+
+    GrassFrameInput localInput = input;
+    localInput.csmActive = csmReadyForGrass;
+    localInput.csmSrv = csmReadyForGrass ? csmSrv_ : nullptr;
+    localInput.csmCmpSampler = csmReadyForGrass ? csmCmpSampler_ : nullptr;
+    localInput.csmTerrainCb = csmTerrainCb_;
+    localInput.dynamicLightsCb = dynamicLightsCb_;
+
+    UnbindPipelineViews();
+    GrassPassStats passStats{};
+    const bool drew = grassPass_.Execute(device_, context_, localInput, &passStats);
+    UnbindPipelineViews();
+
+    if (drew) {
+        stats_.grassPassesRendered += passStats.passesRendered;
+        stats_.grassDrawCalls += passStats.drawCallsIssued;
+        stats_.grassTuftsSubmitted += passStats.tuftsSubmitted;
+    }
+    return drew;
 }
 
 bool D3D11Backend::ExecuteFxaaPass(

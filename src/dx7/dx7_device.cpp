@@ -738,6 +738,10 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
         }
 #endif
         const dx7_bridge::SceneMode mode = GetBridgeSceneMode();
+        if (backend != nullptr &&
+            (mode == dx7_bridge::SceneMode::Mission || mode == dx7_bridge::SceneMode::Unknown)) {
+            backend->MaybeReloadGrassConfig();
+        }
         const bool explicitNonMission =
             (mode != dx7_bridge::SceneMode::Mission && mode != dx7_bridge::SceneMode::Unknown);
         // Note: in live soa.exe RenderFrame (0x624B80), BeginScene() runs BEFORE
@@ -1429,10 +1433,12 @@ bool Dx7Direct3DDevice::ShouldRecordCurrentPass(D3D11Backend* backend) const noe
         backend->AreShadowShadersReady() &&
         backend->GetEffectiveShadowsConfig().enabled;
     const GraphicsConfig gfxCfg = backend->GetEffectiveGraphicsConfig();
+    const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
     const bool stage4Wanted =
         gfxCfg.dynamicLights ||
         gfxCfg.ssao ||
-        gfxCfg.fxaa;
+        gfxCfg.fxaa ||
+        (isMissionMode && backend->AreGrassShadersReady() && terrainCfg.grassQuality > 0u);
 #ifdef BW_ENABLE_CAPTURE_AB
     const bool captureWanted =
         isWorldMode &&
@@ -1857,6 +1863,7 @@ void Dx7Direct3DDevice::ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcep
 
 void Dx7Direct3DDevice::ResetScenePostProcessState() noexcept {
     ssaoExecutedThisScene_ = false;
+    grassExecutedThisScene_ = false;
     fxaaExecutedThisScene_ = false;
     lootOverlayExecutedThisScene_ = false;
     pauseOverlayExecutedThisScene_ = false;
@@ -1944,6 +1951,219 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
     return kD3D_OK;
 }
 
+void Dx7Direct3DDevice::ExecuteRecordedGrassPass(
+    D3D11Backend* backend,
+    ID3D11RenderTargetView* targetRtv,
+    ID3D11DepthStencilView* targetDsv,
+    Dx7Surface* colorTargetSurface,
+    const ReplayContext& bwReplayCtx,
+    size_t cmdEndIndex
+) noexcept {
+    if (!backend || !targetRtv || !targetDsv || !colorTargetSurface) {
+        return;
+    }
+
+    try {
+        grassDrawsScratch_.clear();
+        const RecordedDrawData* firstTerrainDraw = nullptr;
+        const RecordedDrawData* firstFogDraw = nullptr;
+        const RecordedDrawData* firstSunDraw = nullptr;
+
+        const size_t limit = std::min(cmdEndIndex, recordedCommands_.size());
+        for (size_t idx = 0u; idx < limit; ++idx) {
+            const RecordedCommand& c = recordedCommands_[idx];
+            if (c.kind != RecordedCmdKind::Draw) {
+                continue;
+            }
+            const RecordedDrawData& draw = recordedDraws_[c.payloadIndex];
+            if (!draw.isTerrainDraw || draw.isTransformed2D || draw.vertexCount < 3u || !draw.snapTextures[0]) {
+                continue;
+            }
+            if (draw.topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
+                draw.topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) {
+                continue;
+            }
+
+            Dx7Surface* texSurf = Dx7Surface::FromInterface(draw.snapTextures[0]);
+            if (!texSurf || texSurf == renderTarget_ || IsDepthFormat(texSurf->GetPixelFormatEnum())) {
+                continue;
+            }
+            ID3D11ShaderResourceView* tileSrv = backend->SyncSurfaceTexture(texSurf, false);
+            if (!tileSrv) {
+                continue;
+            }
+
+            const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
+                recordedArena_.data() + draw.vertexOffset
+            );
+            const uint16_t* idxs = (draw.indexCount > 0u)
+                ? reinterpret_cast<const uint16_t*>(recordedArena_.data() + draw.indexOffset)
+                : nullptr;
+
+            GrassTerrainDrawInput item{};
+            item.vertices = verts;
+            item.vertexCount = draw.vertexCount;
+            item.indices = idxs;
+            item.indexCount = draw.indexCount;
+            item.topology = draw.topology;
+            item.world = draw.state.world;
+            item.texCoordIndex0 = draw.state.stages[0].texCoordIndex & 0x7u;
+            item.hasNormal = DescribeFvf(draw.fvf).hasNormal;
+            item.tileSrv = tileSrv;
+            grassDrawsScratch_.push_back(item);
+
+            if (!firstTerrainDraw) {
+                firstTerrainDraw = &draw;
+            }
+            if (!firstFogDraw && draw.state.renderStates[kD3DRENDERSTATE_FOGENABLE] != 0u) {
+                firstFogDraw = &draw;
+            }
+            if (!firstSunDraw &&
+                (draw.state.lightSetMask & 1u) != 0u &&
+                (draw.state.lightEnabledMask & 1u) != 0u &&
+                draw.state.lights[0].dltType == kD3DLIGHT_DIRECTIONAL) {
+                firstSunDraw = &draw;
+            }
+        }
+
+        if (grassDrawsScratch_.empty() || !firstTerrainDraw) {
+            return;
+        }
+
+        GrassFrameInput input{};
+        input.targetRtv = targetRtv;
+        input.targetDsv = targetDsv;
+
+        if (capturedCameraPriority_ > 0u) {
+            input.view = capturedCameraView_;
+            input.proj = capturedCameraProj_;
+            input.viewport = capturedCameraViewport_;
+        } else if (sceneCameraPriority_ > 0u) {
+            input.view = sceneCameraView_;
+            input.proj = sceneCameraProj_;
+            input.viewport = sceneCameraViewport_;
+        } else {
+            input.view = firstTerrainDraw->state.view;
+            input.proj = firstTerrainDraw->state.projection;
+            input.viewport = firstTerrainDraw->state.viewport;
+        }
+
+        D3DMATRIX invView{};
+        if (InvertD3DMatrix(input.view, invView) &&
+            std::isfinite(invView.m[3][0]) &&
+            std::isfinite(invView.m[3][1]) &&
+            std::isfinite(invView.m[3][2])) {
+            input.cameraWorldPos[0] = invView.m[3][0];
+            input.cameraWorldPos[1] = invView.m[3][1];
+            input.cameraWorldPos[2] = invView.m[3][2];
+        } else if (bwReplayCtx.csmFrame != nullptr && bwReplayCtx.csmFrame->valid) {
+            input.cameraWorldPos[0] = bwReplayCtx.csmFrame->cameraWorldPos[0];
+            input.cameraWorldPos[1] = bwReplayCtx.csmFrame->cameraWorldPos[1];
+            input.cameraWorldPos[2] = bwReplayCtx.csmFrame->cameraWorldPos[2];
+        }
+
+        // Extract directional sun & ambient light from terrain draw or live state.
+        const FfpState* sunState = firstSunDraw ? &firstSunDraw->state : nullptr;
+        if (!sunState &&
+            (liveState_.lightSetMask & 1u) != 0u &&
+            (liveState_.lightEnabledMask & 1u) != 0u &&
+            liveState_.lights[0].dltType == kD3DLIGHT_DIRECTIONAL) {
+            sunState = &liveState_;
+        }
+        if (sunState != nullptr) {
+            const D3DLIGHT7& sun = sunState->lights[0];
+            const float lenSq =
+                sun.dvDirection.x * sun.dvDirection.x +
+                sun.dvDirection.y * sun.dvDirection.y +
+                sun.dvDirection.z * sun.dvDirection.z;
+            if (std::isfinite(lenSq) && lenSq > 1.0e-8f) {
+                const float invLen = 1.0f / std::sqrt(lenSq);
+                input.sunDir[0] = sun.dvDirection.x * invLen;
+                input.sunDir[1] = sun.dvDirection.y * invLen;
+                input.sunDir[2] = sun.dvDirection.z * invLen;
+            }
+            float globalAmb[4]{};
+            UnpackD3DColorRgba(sunState->renderStates[kD3DRENDERSTATE_AMBIENT], globalAmb);
+            const float dr = std::max(0.0f, sun.dcvDiffuse.r);
+            const float dg = std::max(0.0f, sun.dcvDiffuse.g);
+            const float db = std::max(0.0f, sun.dcvDiffuse.b);
+            const float ar = std::max(0.0f, globalAmb[0] + sun.dcvAmbient.r);
+            const float ag = std::max(0.0f, globalAmb[1] + sun.dcvAmbient.g);
+            const float ab = std::max(0.0f, globalAmb[2] + sun.dcvAmbient.b);
+            if ((dr + dg + db + ar + ag + ab) > 0.05f) {
+                input.sunDiffuse[0] = dr;
+                input.sunDiffuse[1] = dg;
+                input.sunDiffuse[2] = db;
+                input.sunAmbient[0] = ar;
+                input.sunAmbient[1] = ag;
+                input.sunAmbient[2] = ab;
+            }
+        } else if (hasCapturedSun_) {
+            const float lenSq =
+                capturedSunDir_.x * capturedSunDir_.x +
+                capturedSunDir_.y * capturedSunDir_.y +
+                capturedSunDir_.z * capturedSunDir_.z;
+            if (std::isfinite(lenSq) && lenSq > 1.0e-8f) {
+                const float invLen = 1.0f / std::sqrt(lenSq);
+                input.sunDir[0] = capturedSunDir_.x * invLen;
+                input.sunDir[1] = capturedSunDir_.y * invLen;
+                input.sunDir[2] = capturedSunDir_.z * invLen;
+            }
+        }
+
+        // Match terrain Adaptive EXP2 (or EXP/LINEAR) fog parameters.
+        if (firstFogDraw != nullptr) {
+            const FfpState& fs = firstFogDraw->state;
+            const uint32_t tableMode = fs.renderStates[kD3DRENDERSTATE_FOGTABLEMODE];
+            const uint32_t vtxMode = fs.renderStates[kD3DRENDERSTATE_FOGVERTEXMODE];
+            const uint32_t fogMode = (tableMode != 0u) ? tableMode : vtxMode;
+            if (fogMode != 0u) {
+                float fogRgba[4]{};
+                UnpackD3DColorRgba(fs.renderStates[kD3DRENDERSTATE_FOGCOLOR], fogRgba);
+                input.fogEnable = true;
+                input.fogMode = fogMode;
+                input.fogColor[0] = fogRgba[0];
+                input.fogColor[1] = fogRgba[1];
+                input.fogColor[2] = fogRgba[2];
+                input.fogStart = DwordBitsToFloat(fs.renderStates[kD3DRENDERSTATE_FOGSTART]);
+                input.fogEnd = DwordBitsToFloat(fs.renderStates[kD3DRENDERSTATE_FOGEND]);
+                float density = DwordBitsToFloat(fs.renderStates[kD3DRENDERSTATE_FOGDENSITY]);
+                const float adaptiveOverride = ComputeDrawAdaptiveFogDensityOverride(
+                    fs,
+                    hasCapturedSun_,
+                    capturedSunDir_,
+                    bwReplayCtx.isMissionFlush,
+                    renderTarget_ == mainBackbuffer_,
+                    /*isTransformed2D=*/false,
+                    bwReplayCtx.graphicsCfg.adaptiveFog
+                );
+                if (adaptiveOverride >= 0.0f && std::isfinite(adaptiveOverride)) {
+                    density = adaptiveOverride;
+                }
+                input.fogDensity = density;
+            }
+        }
+
+        input.simTimeSec = GetBridgeSimTime();
+        input.terrainCfg = bwReplayCtx.terrainCfg;
+        input.csmActive = bwReplayCtx.csmActiveForReplay;
+        input.csmFrame = bwReplayCtx.csmFrame;
+        input.dynamicLightsActive = (bwReplayCtx.activeDynamicLightCount > 0u);
+
+        grassBendersScratch_ = CopyBridgeSubmittedGrassBenders();
+        input.submittedBenders = &grassBendersScratch_;
+        input.terrainDraws = grassDrawsScratch_.data();
+        input.terrainDrawCount = static_cast<uint32_t>(grassDrawsScratch_.size());
+
+        if (backend->ExecuteGrassPass(input)) {
+            grassExecutedThisScene_ = true;
+            colorTargetSurface->MarkGpuAuthoritative();
+        }
+    } catch (...) {
+        // Best-effort visual pass: never break frame rendering on allocation failure.
+    }
+}
+
 HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     D3D11Backend* backend,
     ID3D11RenderTargetView* targetRtv,
@@ -1961,7 +2181,8 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     }
 
     HRESULT replayHr = kD3D_OK;
-    for (const RecordedCommand& cmd : recordedCommands_) {
+    for (size_t cmdIdx = 0u; cmdIdx < recordedCommands_.size(); ++cmdIdx) {
+        const RecordedCommand& cmd = recordedCommands_[cmdIdx];
         if (cmd.kind == RecordedCmdKind::WorldGeometryEnd) {
             // Explicit world-geometry boundary marker: run depth-based contact-shadow SSAO
             // once per scene right after opaque terrain/buildings/units and BEFORE particles/HUD.
@@ -1987,6 +2208,31 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
                         bwReplayCtx->graphicsCfg.ssaoStrength)) {
                     ssaoExecutedThisScene_ = true;
                 }
+            }
+
+            // Stage 5 procedural 3D GPU grass pass: runs immediately AFTER SSAO (and outside
+            // the ssao guard so grass works with SSAO on or off), strictly BEFORE particles,
+            // weather, LightFX, FXAA, overlays, and 2D HUD. Strictly skipped in vanillaOverride
+            // (Pass A / F9 Vanilla preview), Bunker, Start, and RTT targets.
+            if (!vanillaOverride &&
+                mutateSceneState &&
+                bwReplayCtx != nullptr &&
+                bwReplayCtx->isMissionFlush &&
+                bwReplayCtx->terrainCfg.grassQuality > 0u &&
+                !grassExecutedThisScene_ &&
+                colorTargetSurface != nullptr &&
+                colorTargetSurface == mainBackbuffer_ &&
+                targetRtv != nullptr &&
+                targetDsv != nullptr &&
+                backend->AreGrassShadersReady()) {
+                ExecuteRecordedGrassPass(
+                    backend,
+                    targetRtv,
+                    targetDsv,
+                    colorTargetSurface,
+                    *bwReplayCtx,
+                    cmdIdx
+                );
             }
             continue;
         }
@@ -2274,6 +2520,9 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
 
     // Pass 2: Upload active Stage 4 dynamic lights (up to 32) once for this world flush,
     // then replay every recorded Clear, WorldGeometryEnd, and Draw command in exact order.
+    if (isMissionFlush && renderTarget_ == mainBackbuffer_) {
+        backend->MaybeReloadGrassConfig();
+    }
     const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
     const GraphicsConfig graphicsCfg = backend->GetEffectiveGraphicsConfig();
 

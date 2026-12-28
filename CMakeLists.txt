@@ -190,6 +190,8 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_csm.h
     src/dx7/dx7_csm.cpp
     src/dx7/dx7_shaders.h
+    src/dx7/dx7_grass.h
+    src/dx7/dx7_grass.cpp
     src/dx7/dx7_d3d11.h
     src/dx7/dx7_d3d11.cpp
     src/dx7/dx7_surface.h

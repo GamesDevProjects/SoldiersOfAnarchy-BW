@@ -5,6 +5,7 @@
 #ifdef BW_ENABLE_CAPTURE_AB
 #include "dx7/dx7_capture.h"
 #endif
+#include "dx7/dx7_grass.h"
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
 
@@ -46,6 +47,9 @@ struct D3D11SurfaceSyncStats {
     uint64_t pauseSegmentsRendered = 0;
     uint64_t pauseMarkersRendered = 0;
     uint64_t pauseBannersRendered = 0;
+    uint64_t grassPassesRendered = 0;
+    uint64_t grassDrawCalls = 0;
+    uint64_t grassTuftsSubmitted = 0;
 };
 
 struct DynamicRingStats {
@@ -186,6 +190,9 @@ public:
         return postVs_ != nullptr && ssaoPs_ != nullptr && ssaoBlurPs_ != nullptr &&
                ssaoCompositePs_ != nullptr && fxaaPs_ != nullptr &&
                ssaoCb_ != nullptr && fxaaCb_ != nullptr && ssaoMultiplyBs_ != nullptr;
+    }
+    bool AreGrassShadersReady() const noexcept {
+        return grassPass_.IsReady();
     }
     bool AreLootOverlayShadersReady() const noexcept {
         return lootOverlayVs_ != nullptr && lootOverlayPs_ != nullptr &&
@@ -341,6 +348,7 @@ public:
 
     void SetTerrainConfigOverride(bool enabled, const TerrainConfig& cfg) noexcept;
     TerrainConfig GetEffectiveTerrainConfig() const noexcept;
+    void MaybeReloadGrassConfig() noexcept;
 
     void SetGraphicsConfigOverride(bool enabled, const GraphicsConfig& cfg) noexcept;
     GraphicsConfig GetEffectiveGraphicsConfig() const noexcept;
@@ -426,6 +434,10 @@ public:
         const D3DVIEWPORT7& viewport,
         float ssaoStrength
     );
+
+    // Executes Stage 5 procedural 3D GPU grass pass onto the main scene target/depth at
+    // WorldGeometryEnd immediately after SSAO and strictly before particles/weather/FXAA/HUD.
+    bool ExecuteGrassPass(const GrassFrameInput& input);
 
     // Copies targetSurface mip 0 to a lazy scratch texture and runs single-pass FXAA back
     // into targetSurface strictly over the 3D world viewport at WorldEnd (before 2D GUI/HUD).
@@ -652,6 +664,9 @@ private:
     ID3D11Buffer* ssaoCb_ = nullptr;
     ID3D11Buffer* fxaaCb_ = nullptr;
     ID3D11BlendState* ssaoMultiplyBs_ = nullptr;
+
+    // Stage 5 procedural 3D GPU grass renderer (internal; never touches g_liveGpuResourceCount).
+    Dx7GrassPass grassPass_;
 
     // Stage 4 batched screen-space loot highlight overlay (internal; never touches g_liveGpuResourceCount).
     ID3D11VertexShader* lootOverlayVs_ = nullptr;
