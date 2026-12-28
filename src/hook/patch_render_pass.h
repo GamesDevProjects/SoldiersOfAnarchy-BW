@@ -26,6 +26,11 @@ struct Dx7BridgeDispatch {
     dx7_bridge::SubmitGrassBendersFn submitGrassBenders = nullptr;
     dx7_bridge::SetModelTagFn setModelTag = nullptr;
     dx7_bridge::TagTextureSurfaceFn tagTextureSurface = nullptr;
+    dx7_bridge::SetMapBoundsFn setMapBounds = nullptr;
+    dx7_bridge::SubmitBlastStampsFn submitBlastStamps = nullptr;
+    dx7_bridge::ClearBlastMaskFn clearBlastMask = nullptr;
+    dx7_bridge::SaveBlastMaskFn saveBlastMask = nullptr;
+    dx7_bridge::LoadBlastMaskFn loadBlastMask = nullptr;
 
     bool HasAnyExport() const noexcept {
         return setSceneMode != nullptr ||
@@ -40,9 +45,22 @@ struct Dx7BridgeDispatch {
                setSimTime != nullptr ||
                submitGrassBenders != nullptr ||
                setModelTag != nullptr ||
-               tagTextureSurface != nullptr;
+               tagTextureSurface != nullptr ||
+               setMapBounds != nullptr ||
+               submitBlastStamps != nullptr ||
+               clearBlastMask != nullptr ||
+               saveBlastMask != nullptr ||
+               loadBlastMask != nullptr;
     }
 };
+
+using BridgeProcLookupFn = FARPROC(*)(HMODULE, const char*) noexcept;
+
+// Resolves the optional bw_dx7_* exports using a custom proc lookup callback (exposed for unit tests).
+Dx7BridgeDispatch ResolveDx7BridgeExportsWithLookup(
+    HMODULE ddrawModule,
+    BridgeProcLookupFn lookup
+) noexcept;
 
 // Resolves the optional bw_dx7_* exports from a loaded ddraw.dll module handle.
 // Returns an all-null dispatch table when module is null or lacks our exports (e.g. dgVoodoo2).
@@ -104,6 +122,13 @@ public:
     void RestoreModelTag(uint32_t previousHash) noexcept;
     void TagTextureSurface(void* ddsSurface7, const char* vfsPath) noexcept;
 
+    // Stage 5.6 dynamic blast/fire burn mask & sidecar save/load helpers.
+    void SetMapBounds(float worldWidth, float worldHeight) noexcept;
+    void SubmitBlastStamps(const BwDx7BlastStamp* stamps, uint32_t count) noexcept;
+    void ClearBlastMask() noexcept;
+    bool SaveBlastMask(const wchar_t* sidecarPath) noexcept;
+    bool LoadBlastMask(const wchar_t* sidecarPath) noexcept;
+
     dx7_bridge::SceneMode CurrentSceneMode() const noexcept;
     dx7_bridge::PassTag CurrentPassTag() const noexcept;
     bool HasWorldGeometryEndFired() const noexcept;
@@ -129,6 +154,11 @@ private:
     std::atomic<dx7_bridge::SubmitGrassBendersFn> fnSubmitGrassBenders_{nullptr};
     std::atomic<dx7_bridge::SetModelTagFn> fnSetModelTag_{nullptr};
     std::atomic<dx7_bridge::TagTextureSurfaceFn> fnTagTextureSurface_{nullptr};
+    std::atomic<dx7_bridge::SetMapBoundsFn> fnSetMapBounds_{nullptr};
+    std::atomic<dx7_bridge::SubmitBlastStampsFn> fnSubmitBlastStamps_{nullptr};
+    std::atomic<dx7_bridge::ClearBlastMaskFn> fnClearBlastMask_{nullptr};
+    std::atomic<dx7_bridge::SaveBlastMaskFn> fnSaveBlastMask_{nullptr};
+    std::atomic<dx7_bridge::LoadBlastMaskFn> fnLoadBlastMask_{nullptr};
     std::atomic<uint32_t> resolveCount_{0u};
 
     std::atomic<uint32_t> currentSceneMode_{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};

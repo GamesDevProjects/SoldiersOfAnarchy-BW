@@ -127,6 +127,8 @@ constexpr float kGraphicsDynamicLightIntensityMin = 0.0f;
 constexpr float kGraphicsDynamicLightIntensityMax = 2.5f;
 constexpr int kControlsLootKeyMin = 1;
 constexpr int kControlsLootKeyMax = 254;
+constexpr float kTerrainGrassBlastRadiusScaleMin = 0.25f;
+constexpr float kTerrainGrassBlastRadiusScaleMax = 3.0f;
 
 constexpr int kDisplayResolutionMinW = 640;
 constexpr int kDisplayResolutionMinH = 480;
@@ -163,6 +165,15 @@ void SanitizePathfindingConfig(PathfindingConfig& pf) {
     pf.maxJobsPerTick = std::clamp(pf.maxJobsPerTick, kPathMaxJobsMin, kPathMaxJobsMax);
     pf.vehicleWaitTimeoutMs = std::clamp(pf.vehicleWaitTimeoutMs, kPathVehicleWaitMinMs, kPathVehicleWaitMaxMs);
     pf.infantryYieldRetries = std::clamp(pf.infantryYieldRetries, kPathInfantryYieldMin, kPathInfantryYieldMax);
+}
+
+void SanitizeTerrainConfig(TerrainConfig& t) {
+    if (!std::isfinite(t.grassBlastRadiusScale)) t.grassBlastRadiusScale = 1.0f;
+    t.grassBlastRadiusScale = std::clamp(
+        t.grassBlastRadiusScale,
+        kTerrainGrassBlastRadiusScaleMin,
+        kTerrainGrassBlastRadiusScaleMax
+    );
 }
 
 void SanitizeCameraConfig(Config& cfg) {
@@ -248,7 +259,16 @@ constexpr const char* kDefaultIni =
     "VehicleWaitTimeoutMs=2000\n"
     "DeadlockStagger=1\n"
     "AntiOscillation=1\n"
-    "InfantryYieldRetries=2\n";
+    "InfantryYieldRetries=2\n"
+    "\n"
+    "[Terrain]\n"
+    "MicroDetail=1\n"
+    "GrassQuality=3\n"
+    "GrassBlastCutout=1\n"
+    "GrassBlastRadiusScale=1.0\n"
+    "TerrainScorchStrength=0.45\n"
+    "BlastPersistence=1\n"
+    "BlastDebugLog=0\n";
 
 } // namespace
 
@@ -436,6 +456,16 @@ Config ParseConfigText(const std::string& text) {
             } else if (key == "infantryyieldretries") {
                 cfg.pathfinding.infantryYieldRetries = ParseInt(val, cfg.pathfinding.infantryYieldRetries);
             }
+        } else if (section == "terrain") {
+            if (key == "grassblastcutout") {
+                cfg.terrain.grassBlastCutout = ParseBool(val, cfg.terrain.grassBlastCutout);
+            } else if (key == "grassblastradiusscale") {
+                cfg.terrain.grassBlastRadiusScale = ParseFloat(val, cfg.terrain.grassBlastRadiusScale);
+            } else if (key == "blastpersistence") {
+                cfg.terrain.blastPersistence = ParseBool(val, cfg.terrain.blastPersistence);
+            } else if (key == "blastdebuglog") {
+                cfg.terrain.blastDebugLog = ParseBool(val, cfg.terrain.blastDebugLog);
+            }
         }
     }
 
@@ -448,6 +478,7 @@ Config ParseConfigText(const std::string& text) {
     SanitizeGraphicsConfig(cfg.graphics);
     SanitizeControlsConfig(cfg.controls);
     SanitizePathfindingConfig(cfg.pathfinding);
+    SanitizeTerrainConfig(cfg.terrain);
     return cfg;
 }
 

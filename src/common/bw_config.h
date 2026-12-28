@@ -67,6 +67,13 @@ struct PathfindingConfig {
     int infantryYieldRetries = 2;     // clamped 0..8
 };
 
+struct TerrainConfig {
+    bool grassBlastCutout = true;       // master enable for blast/fire grass cutout
+    float grassBlastRadiusScale = 1.0f; // clamped 0.25..3.0
+    bool blastPersistence = true;       // enable <savePath>.bwscorch sidecar save/load
+    bool blastDebugLog = false;         // optional diagnostic logging for blast stamps
+};
+
 struct Config {
     bool enabled = true;
     bool liveLog = true;
@@ -92,6 +99,7 @@ struct Config {
     GraphicsConfig graphics{};
     ControlsConfig controls{};
     PathfindingConfig pathfinding{};
+    TerrainConfig terrain{};
     bool logVerbose = false;
 };
 

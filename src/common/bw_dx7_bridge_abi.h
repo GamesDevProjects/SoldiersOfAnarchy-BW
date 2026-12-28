@@ -68,6 +68,18 @@ static_assert(sizeof(BwDx7GrassBender) == 24, "BwDx7GrassBender must be 24 bytes
 static_assert(std::is_trivially_copyable_v<BwDx7GrassBender>, "BwDx7GrassBender must be POD");
 static_assert(std::is_standard_layout_v<BwDx7GrassBender>, "BwDx7GrassBender must have standard layout");
 
+// Stage 5.6 C ABI POD struct for world-space explosion & fire burn mask stamps.
+struct BwDx7BlastStamp {
+    float pos[2];        // world-space center (x, y)
+    float radius;        // outer influence radius in world units (> 0)
+    float strength;      // peak burn intensity [0..1]
+    uint32_t seed;       // deterministic hash for organic ragged perimeter noise
+    uint32_t flags;      // bit 0: 1 = fire/char, 0 = explosive blast
+};
+static_assert(sizeof(BwDx7BlastStamp) == 24, "BwDx7BlastStamp must be 24 bytes");
+static_assert(std::is_trivially_copyable_v<BwDx7BlastStamp>, "BwDx7BlastStamp must be POD");
+static_assert(std::is_standard_layout_v<BwDx7BlastStamp>, "BwDx7BlastStamp must have standard layout");
+
 namespace bw::dx7_bridge {
 
 // Semantic scene modes pushed from version.dll (patch_render_pass) to ddraw.dll.
@@ -87,7 +99,8 @@ enum class PassTag : uint32_t {
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage4 = 2u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage5 = 3u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage6 = 4u;
-inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage6;
+inline constexpr uint32_t kBwDx7BridgeAbiVersionStage56 = 5u;
+inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage56;
 
 inline constexpr uint32_t kDynamicLightTypePoint = 0u;
 inline constexpr uint32_t kDynamicLightTypeSpot = 1u;
@@ -105,12 +118,14 @@ inline constexpr uint32_t kPauseMarkerKindSelectedDest = 1u;
 inline constexpr uint32_t kPauseMarkerKindFailed = 2u;
 
 inline constexpr uint32_t kGrassBenderFlagVehicle = 1u << 0;
+inline constexpr uint32_t kBlastStampFlagFire = 1u;
 
 inline constexpr uint32_t kMaxSubmittedDynamicLights = 128u;
 inline constexpr uint32_t kMaxSubmittedLootMarkers = 256u;
 inline constexpr uint32_t kMaxSubmittedPauseSegments = 2048u;
 inline constexpr uint32_t kMaxSubmittedPauseMarkers = 256u;
 inline constexpr uint32_t kMaxSubmittedGrassBenders = 256u;
+inline constexpr uint32_t kMaxSubmittedBlastStampsPerCall = 128u;
 
 // Undecorated WINAPI export names exposed by ddraw.dll.
 inline constexpr const char* kExportGetAbiVersion = "bw_dx7_get_abi_version";
@@ -128,6 +143,11 @@ inline constexpr const char* kExportSetSimTime = "bw_dx7_set_sim_time";
 inline constexpr const char* kExportSubmitGrassBenders = "bw_dx7_submit_grass_benders";
 inline constexpr const char* kExportSetModelTag = "bw_dx7_set_model_tag";
 inline constexpr const char* kExportTagTextureSurface = "bw_dx7_tag_texture_surface";
+inline constexpr const char* kExportSetMapBounds = "bw_dx7_set_map_bounds";
+inline constexpr const char* kExportSubmitBlastStamps = "bw_dx7_submit_blast_stamps";
+inline constexpr const char* kExportClearBlastMask = "bw_dx7_clear_blast_mask";
+inline constexpr const char* kExportSaveBlastMask = "bw_dx7_save_blast_mask";
+inline constexpr const char* kExportLoadBlastMask = "bw_dx7_load_blast_mask";
 
 // Win32 x86 __stdcall (WINAPI) function pointer typedefs for dynamic GetProcAddress resolution.
 using GetAbiVersionFn = uint32_t(WINAPI*)(void);
@@ -150,6 +170,11 @@ using SetSimTimeFn = void(WINAPI*)(float simTimeSec);
 using SubmitGrassBendersFn = void(WINAPI*)(const BwDx7GrassBender* benders, uint32_t count);
 using SetModelTagFn = void(WINAPI*)(uint32_t modelTagHash);
 using TagTextureSurfaceFn = void(WINAPI*)(void* ddsSurface7, const char* vfsPath);
+using SetMapBoundsFn = void(WINAPI*)(float worldWidth, float worldHeight);
+using SubmitBlastStampsFn = void(WINAPI*)(const BwDx7BlastStamp* stamps, uint32_t count);
+using ClearBlastMaskFn = void(WINAPI*)(void);
+using SaveBlastMaskFn = uint32_t(WINAPI*)(const wchar_t* sidecarPath);
+using LoadBlastMaskFn = uint32_t(WINAPI*)(const wchar_t* sidecarPath);
 
 constexpr bool IsStage4BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage4;
@@ -161,6 +186,10 @@ constexpr bool IsStage5BridgeAbiCompatible(uint32_t abiVersion) noexcept {
 
 constexpr bool IsStage6BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage6;
+}
+
+constexpr bool IsStage56BridgeAbiCompatible(uint32_t abiVersion) noexcept {
+    return abiVersion >= kBwDx7BridgeAbiVersionStage56;
 }
 
 // Deterministic 32-bit FNV-1a lowercase ASCII hash for model tags (0 = untagged / wildcard).

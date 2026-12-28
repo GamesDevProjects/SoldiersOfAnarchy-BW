@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -698,6 +699,8 @@ void TestDx7ConfigAndLogging() {
     EXPECT(std::fabs(def.terrain.grassWind - 1.0f) < 0.001f);
     EXPECT(std::fabs(def.terrain.grassCrackTufts - 0.35f) < 0.001f);
     EXPECT(def.terrain.grassInteractive == true);
+    EXPECT(def.terrain.grassBlastCutout == true);
+    EXPECT(std::fabs(def.terrain.terrainScorchStrength - 0.45f) < 0.001f);
     EXPECT(def.graphics.maxFps == 0);
     EXPECT(def.graphics.fxaa == true);
     EXPECT(def.graphics.ssao == true);
@@ -739,6 +742,8 @@ void TestDx7ConfigAndLogging() {
         "GrassWind = 1.80\n"
         "GrassCrackTufts = 0.75\n"
         "GrassInteractive = 0\n"
+        "GrassBlastCutout = 0\n"
+        "TerrainScorchStrength = 0.72\n"
         "[Graphics]\n"
         "MaxFps = 144\n"
         "Fxaa = 0\n"
@@ -773,6 +778,8 @@ void TestDx7ConfigAndLogging() {
     EXPECT(std::fabs(custom.terrain.grassWind - 1.80f) < 0.001f);
     EXPECT(std::fabs(custom.terrain.grassCrackTufts - 0.75f) < 0.001f);
     EXPECT(custom.terrain.grassInteractive == false);
+    EXPECT(custom.terrain.grassBlastCutout == false);
+    EXPECT(std::fabs(custom.terrain.terrainScorchStrength - 0.72f) < 0.001f);
     EXPECT(custom.graphics.maxFps == 144);
     EXPECT(custom.graphics.fxaa == false);
     EXPECT(custom.graphics.ssao == false);
@@ -805,6 +812,8 @@ void TestDx7ConfigAndLogging() {
         "GrassWind=10.0\n"
         "GrassCrackTufts=-0.5\n"
         "GrassInteractive=maybe\n"
+        "GrassBlastCutout=maybe\n"
+        "TerrainScorchStrength=-0.5\n"
         "[Graphics]\n"
         "MaxFps=999\n"
         "SsaoStrength=9.0\n"
@@ -830,6 +839,8 @@ void TestDx7ConfigAndLogging() {
     EXPECT(std::fabs(clamped.terrain.grassWind - 3.0f) < 0.001f);
     EXPECT(std::fabs(clamped.terrain.grassCrackTufts - 0.0f) < 0.001f);
     EXPECT(clamped.terrain.grassInteractive == true);
+    EXPECT(clamped.terrain.grassBlastCutout == true);
+    EXPECT(std::fabs(clamped.terrain.terrainScorchStrength - 0.0f) < 0.001f);
     EXPECT(clamped.graphics.maxFps == 500);
     EXPECT(std::fabs(clamped.graphics.ssaoStrength - 1.5f) < 0.001f);
     EXPECT(std::fabs(clamped.graphics.dynamicLightIntensity - 0.0f) < 0.001f);
@@ -837,7 +848,7 @@ void TestDx7ConfigAndLogging() {
 
     const bw::dx7::Dx7Config negFps = bw::dx7::ParseDx7ConfigText(
         "[Terrain]\nGrassQuality=-2\nGrassHeight=5.0\nGrassDensity=0.05\nGrassDistance=500.0\n"
-        "GrassWind=-1.0\nGrassCrackTufts=4.0\n"
+        "GrassWind=-1.0\nGrassCrackTufts=4.0\nTerrainScorchStrength=2.5\n"
         "[Graphics]\nMaxFps=-10\nSsaoStrength=nan\nDynamicLightIntensity=inf\n");
     EXPECT(negFps.terrain.grassQuality == 0u);
     EXPECT(std::fabs(negFps.terrain.grassHeight - 1.50f) < 0.001f);
@@ -845,19 +856,25 @@ void TestDx7ConfigAndLogging() {
     EXPECT(std::fabs(negFps.terrain.grassDistance - 180.0f) < 0.001f);
     EXPECT(std::fabs(negFps.terrain.grassWind - 0.0f) < 0.001f);
     EXPECT(std::fabs(negFps.terrain.grassCrackTufts - 1.50f) < 0.001f);
+    EXPECT(std::fabs(negFps.terrain.terrainScorchStrength - 1.0f) < 0.001f);
     EXPECT(negFps.graphics.maxFps == 0);
     EXPECT(std::fabs(negFps.graphics.ssaoStrength - 0.55f) < 0.001f);
     EXPECT(std::fabs(negFps.graphics.dynamicLightIntensity - 1.0f) < 0.001f);
 
     const bw::dx7::Dx7Config badGrassTokens = bw::dx7::ParseDx7ConfigText(
         "[Terrain]\nGrassQuality=maybe\nGrassHeight=nan\nGrassDensity=inf\n"
-        "GrassDistance=-inf\nGrassWind=nan\nGrassCrackTufts=abc\n");
+        "GrassDistance=-inf\nGrassWind=nan\nGrassCrackTufts=abc\nTerrainScorchStrength=nan\n");
     EXPECT(badGrassTokens.terrain.grassQuality == 3u);
     EXPECT(std::fabs(badGrassTokens.terrain.grassHeight - 0.40f) < 0.001f);
     EXPECT(std::fabs(badGrassTokens.terrain.grassDensity - 1.0f) < 0.001f);
     EXPECT(std::fabs(badGrassTokens.terrain.grassDistance - 75.0f) < 0.001f);
     EXPECT(std::fabs(badGrassTokens.terrain.grassWind - 1.0f) < 0.001f);
     EXPECT(std::fabs(badGrassTokens.terrain.grassCrackTufts - 0.35f) < 0.001f);
+    EXPECT(std::fabs(badGrassTokens.terrain.terrainScorchStrength - 0.45f) < 0.001f);
+
+    const bw::dx7::Dx7Config infScorch = bw::dx7::ParseDx7ConfigText(
+        "[Terrain]\nTerrainScorchStrength=inf\n");
+    EXPECT(std::fabs(infScorch.terrain.terrainScorchStrength - 0.45f) < 0.001f);
 
     // Legacy 2-cascade INI upgrade: Cascade1Distance > default Cascade2Distance without Cascade2Distance
     // must automatically push Cascade2Distance strictly above Cascade1Distance (c0 < c1 < c2).
@@ -931,6 +948,7 @@ void TestDx7ConfigAndLogging() {
                 << "[Terrain]\nMicroDetail=1\nMicroDetailStrength=0.99\n"
                 << "GrassQuality=1\nGrassHeight=0.85\nGrassDensity=1.75\n"
                 << "GrassDistance=140.0\nGrassWind=2.25\nGrassCrackTufts=0.15\nGrassInteractive=1\n"
+                << "GrassBlastCutout=1\nTerrainScorchStrength=0.25\n"
                 << "[Graphics]\nMaxFps=30\nFxaa=1\n";
         }
 
@@ -944,7 +962,7 @@ void TestDx7ConfigAndLogging() {
         EXPECT(std::fabs(liveCfg.terrain.microDetailStrength - 0.35f) < 0.001f);
         EXPECT(liveCfg.graphics.maxFps == 144);
         EXPECT(liveCfg.graphics.fxaa == false);
-        // All 7 grass fields must be updated!
+        // All 7 grass fields + 2 Stage 5.6 blast/scorch fields must be updated!
         EXPECT(liveCfg.terrain.grassQuality == 1u);
         EXPECT(std::fabs(liveCfg.terrain.grassHeight - 0.85f) < 0.001f);
         EXPECT(std::fabs(liveCfg.terrain.grassDensity - 1.75f) < 0.001f);
@@ -952,6 +970,8 @@ void TestDx7ConfigAndLogging() {
         EXPECT(std::fabs(liveCfg.terrain.grassWind - 2.25f) < 0.001f);
         EXPECT(std::fabs(liveCfg.terrain.grassCrackTufts - 0.15f) < 0.001f);
         EXPECT(liveCfg.terrain.grassInteractive == true);
+        EXPECT(liveCfg.terrain.grassBlastCutout == true);
+        EXPECT(std::fabs(liveCfg.terrain.terrainScorchStrength - 0.25f) < 0.001f);
 
         // Throttled (~500 ms) LastWriteTime live hot-reload check.
         uint64_t lastCheckMs = 0u;
@@ -959,18 +979,21 @@ void TestDx7ConfigAndLogging() {
         FILETIME lastWriteTime{};
         bw::dx7::Dx7Config throttledCfg = diskCfg;
 
-        // First check at t=1000 loads reloadIni (GrassHeight=0.85).
+        // First check at t=1000 loads reloadIni (GrassHeight=0.85, GrassBlastCutout=1, Scorch=0.25).
         EXPECT(bw::dx7::MaybeReloadDx7GrassConfigAt(
             reloadIni.wstring(), 1000u, lastCheckMs, hasLastWriteTime, lastWriteTime, throttledCfg));
         EXPECT(hasLastWriteTime);
         EXPECT(std::fabs(throttledCfg.terrain.grassHeight - 0.85f) < 0.001f);
+        EXPECT(throttledCfg.terrain.grassBlastCutout == true);
+        EXPECT(std::fabs(throttledCfg.terrain.terrainScorchStrength - 0.25f) < 0.001f);
         EXPECT(throttledCfg.renderer.anisotropy == 8u);
 
         // Rewrite file and advance FILETIME deterministically by +2 seconds.
         {
             std::ofstream ofs(reloadIni, std::ios::binary | std::ios::trunc);
             ofs << "[Renderer]\nAnisotropy=2\n"
-                << "[Terrain]\nGrassQuality=3\nGrassHeight=1.20\nGrassInteractive=0\n";
+                << "[Terrain]\nMicroDetail=1\nGrassQuality=3\nGrassHeight=1.20\nGrassInteractive=0\n"
+                << "GrassBlastCutout=0\nTerrainScorchStrength=0.90\n";
         }
         ULARGE_INTEGER ftVal{};
         ftVal.LowPart = lastWriteTime.dwLowDateTime;
@@ -991,13 +1014,18 @@ void TestDx7ConfigAndLogging() {
         EXPECT(!bw::dx7::MaybeReloadDx7GrassConfigAt(
             reloadIni.wstring(), 1200u, lastCheckMs, hasLastWriteTime, lastWriteTime, throttledCfg));
         EXPECT(std::fabs(throttledCfg.terrain.grassHeight - 0.85f) < 0.001f);
+        EXPECT(throttledCfg.terrain.grassBlastCutout == true);
+        EXPECT(std::fabs(throttledCfg.terrain.terrainScorchStrength - 0.25f) < 0.001f);
 
-        // At t=1500 (>= 500 ms elapsed): detects newer LastWriteTime and reloads ONLY grass fields!
+        // At t=1500 (>= 500 ms elapsed): detects newer LastWriteTime and reloads grass + blast/scorch fields!
         EXPECT(bw::dx7::MaybeReloadDx7GrassConfigAt(
             reloadIni.wstring(), 1500u, lastCheckMs, hasLastWriteTime, lastWriteTime, throttledCfg));
         EXPECT(throttledCfg.terrain.grassQuality == 3u);
         EXPECT(std::fabs(throttledCfg.terrain.grassHeight - 1.20f) < 0.001f);
         EXPECT(throttledCfg.terrain.grassInteractive == false);
+        EXPECT(throttledCfg.terrain.grassBlastCutout == false);
+        EXPECT(std::fabs(throttledCfg.terrain.terrainScorchStrength - 0.90f) < 0.001f);
+        EXPECT(throttledCfg.terrain.microDetail == false);
         EXPECT(throttledCfg.renderer.anisotropy == 8u);
 
         // At t=2100 with unchanged LastWriteTime: skips reload cleanly!
@@ -1071,6 +1099,11 @@ void TestDdrawDllExports() {
     bool foundSubmitLootMarkers = false;
     bool foundSetSimTime = false;
     bool foundSubmitGrassBenders = false;
+    bool foundSetMapBounds = false;
+    bool foundSubmitBlastStamps = false;
+    bool foundClearBlastMask = false;
+    bool foundSaveBlastMask = false;
+    bool foundLoadBlastMask = false;
     if (expDir.VirtualAddress != 0) {
         const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + expDir.VirtualAddress);
         const auto* nameRvas = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
@@ -1090,6 +1123,11 @@ void TestDdrawDllExports() {
             if (std::strcmp(name, bw::dx7_bridge::kExportSubmitLootMarkers) == 0) foundSubmitLootMarkers = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportSetSimTime) == 0) foundSetSimTime = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportSubmitGrassBenders) == 0) foundSubmitGrassBenders = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSetMapBounds) == 0) foundSetMapBounds = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSubmitBlastStamps) == 0) foundSubmitBlastStamps = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportClearBlastMask) == 0) foundClearBlastMask = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSaveBlastMask) == 0) foundSaveBlastMask = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportLoadBlastMask) == 0) foundLoadBlastMask = true;
         }
     }
     EXPECT(foundCreate);
@@ -1106,6 +1144,11 @@ void TestDdrawDllExports() {
     EXPECT(foundSubmitLootMarkers);
     EXPECT(foundSetSimTime);
     EXPECT(foundSubmitGrassBenders);
+    EXPECT(foundSetMapBounds);
+    EXPECT(foundSubmitBlastStamps);
+    EXPECT(foundClearBlastMask);
+    EXPECT(foundSaveBlastMask);
+    EXPECT(foundLoadBlastMask);
 
     using DirectDrawCreateFn = HRESULT(WINAPI*)(GUID*, bw::dx7::IDirectDraw**, IUnknown*);
     using DirectDrawCreateExFn = HRESULT(WINAPI*)(GUID*, LPVOID*, REFIID, IUnknown*);
@@ -1136,6 +1179,16 @@ void TestDdrawDllExports() {
         GetProcAddress(mod, bw::dx7_bridge::kExportSetSimTime));
     const auto pSubmitGrassBenders = reinterpret_cast<bw::dx7_bridge::SubmitGrassBendersFn>(
         GetProcAddress(mod, bw::dx7_bridge::kExportSubmitGrassBenders));
+    const auto pSetMapBounds = reinterpret_cast<bw::dx7_bridge::SetMapBoundsFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSetMapBounds));
+    const auto pSubmitBlastStamps = reinterpret_cast<bw::dx7_bridge::SubmitBlastStampsFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSubmitBlastStamps));
+    const auto pClearBlastMask = reinterpret_cast<bw::dx7_bridge::ClearBlastMaskFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportClearBlastMask));
+    const auto pSaveBlastMask = reinterpret_cast<bw::dx7_bridge::SaveBlastMaskFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSaveBlastMask));
+    const auto pLoadBlastMask = reinterpret_cast<bw::dx7_bridge::LoadBlastMaskFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportLoadBlastMask));
     EXPECT(pCreate != nullptr);
     EXPECT(pCreateEx != nullptr);
     EXPECT(pEnumExA != nullptr);
@@ -1153,11 +1206,17 @@ void TestDdrawDllExports() {
     EXPECT(pSubmitLootMarkers != nullptr);
     EXPECT(pSetSimTime != nullptr);
     EXPECT(pSubmitGrassBenders != nullptr);
+    EXPECT(pSetMapBounds != nullptr);
+    EXPECT(pSubmitBlastStamps != nullptr);
+    EXPECT(pClearBlastMask != nullptr);
+    EXPECT(pSaveBlastMask != nullptr);
+    EXPECT(pLoadBlastMask != nullptr);
 
     // Bridge exports must operate lock-free before DirectDraw initialization and report 0 when CSM is not ready.
     if (pSetSceneMode && pSetPassTag && pIsCsmActive && pShouldSkipShadowRtt &&
         pMarkWorldGeoEnd && pMarkWorldEnd && pSubmitLight && pSubmitLootMarkers &&
-        pSetSimTime && pSubmitGrassBenders) {
+        pSetSimTime && pSubmitGrassBenders && pSetMapBounds && pSubmitBlastStamps &&
+        pClearBlastMask && pSaveBlastMask && pLoadBlastMask) {
         pSetSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
         pSetPassTag(static_cast<uint32_t>(bw::dx7_bridge::PassTag::LandscapeTerrain));
         EXPECT(pIsCsmActive() == 0u);
@@ -1167,6 +1226,13 @@ void TestDdrawDllExports() {
         pSubmitGrassBenders(&testBender, 1u);
         pSubmitGrassBenders(nullptr, 0u);
         pSetSimTime(0.0f);
+        pSetMapBounds(256.0f, 256.0f);
+        BwDx7BlastStamp testStamp{{12.0f, 24.0f}, 3.5f, 0.9f, 77u, bw::dx7_bridge::kBlastStampFlagFire};
+        pSubmitBlastStamps(&testStamp, 1u);
+        pSubmitBlastStamps(nullptr, 0u);
+        pClearBlastMask();
+        EXPECT(pSaveBlastMask(L"dummy.bwscorch") == 0u);
+        EXPECT(pLoadBlastMask(L"dummy.bwscorch") == 0u);
         pMarkWorldGeoEnd();
         pMarkWorldEnd();
         BwDx7DynamicLight testLight{};
@@ -15986,6 +16052,220 @@ void TestStage6PbrMaterialsAndWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestStage56BridgeBlastOpsAndCallbacks() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    ResetBridgeState();
+    ClearBlastPersistenceCallbacks(nullptr);
+
+    // 1. Empty drain returns false.
+    {
+        PendingBlastOps ops{};
+        EXPECT(!DrainPendingBlastOps(ops));
+        EXPECT(!ops.hasClear);
+        EXPECT(!ops.hasBounds);
+        EXPECT(ops.stamps.empty());
+    }
+
+    // 2. Map bounds validation (16..16384 finite only).
+    {
+        const float nanVal = std::numeric_limits<float>::quiet_NaN();
+        const float infVal = std::numeric_limits<float>::infinity();
+        SetBridgeMapBounds(0.0f, 256.0f);
+        SetBridgeMapBounds(15.9f, 256.0f);
+        SetBridgeMapBounds(256.0f, 16384.5f);
+        SetBridgeMapBounds(-100.0f, 256.0f);
+        SetBridgeMapBounds(nanVal, 256.0f);
+        SetBridgeMapBounds(256.0f, infVal);
+
+        PendingBlastOps ops{};
+        EXPECT(!DrainPendingBlastOps(ops));
+
+        SetBridgeMapBounds(16.0f, 16384.0f);
+        EXPECT(DrainPendingBlastOps(ops));
+        EXPECT(!ops.hasClear);
+        EXPECT(ops.hasBounds);
+        EXPECT(std::fabs(ops.worldWidth - 16.0f) < 1e-5f);
+        EXPECT(std::fabs(ops.worldHeight - 16384.0f) < 1e-5f);
+        EXPECT(ops.stamps.empty());
+        // Consumed atomically.
+        EXPECT(!DrainPendingBlastOps(ops));
+    }
+
+    // 3. Stamp submission validation, clamping, flag masking, per-call cap, and queue cap.
+    {
+        const float nanVal = std::numeric_limits<float>::quiet_NaN();
+        const float infVal = std::numeric_limits<float>::infinity();
+        SubmitBridgeBlastStamps(nullptr, 5u);
+        BwDx7BlastStamp mixed[] = {
+            {{10.0f, 20.0f}, 3.5f, 1.8f, 11u, 0xFFFFu},       // valid -> strength clamped to 1.0, flags masked to 1
+            {{nanVal, 20.0f}, 3.5f, 0.8f, 12u, 0u},           // drop: NaN pos
+            {{10.0f, infVal}, 3.5f, 0.8f, 13u, 0u},           // drop: Inf pos
+            {{10.0f, 20.0f}, 0.0f, 0.8f, 14u, 0u},            // drop: radius <= 0
+            {{10.0f, 20.0f}, -2.0f, 0.8f, 15u, 0u},           // drop: radius < 0
+            {{10.0f, 20.0f}, 2.0f, 0.0f, 16u, 0u},            // drop: strength <= 0
+            {{10.0f, 20.0f}, 2.0f, nanVal, 17u, 0u},          // drop: NaN strength
+            {{30.0f, 40.0f}, 2.5f, 0.6f, 18u, 0u},            // valid -> blast (flags == 0)
+        };
+        SubmitBridgeBlastStamps(mixed, 0u);
+        PendingBlastOps ops{};
+        EXPECT(!DrainPendingBlastOps(ops));
+
+        SubmitBridgeBlastStamps(mixed, static_cast<uint32_t>(std::size(mixed)));
+        // BeginBridgeFrame MUST NOT wipe unconsumed blast ops!
+        BeginBridgeFrame();
+
+        EXPECT(DrainPendingBlastOps(ops));
+        EXPECT(!ops.hasClear);
+        EXPECT(!ops.hasBounds);
+        EXPECT(ops.stamps.size() == 2u);
+        if (ops.stamps.size() == 2u) {
+            EXPECT(std::fabs(ops.stamps[0].pos[0] - 10.0f) < 1e-5f);
+            EXPECT(std::fabs(ops.stamps[0].strength - 1.0f) < 1e-5f);
+            EXPECT(ops.stamps[0].seed == 11u);
+            EXPECT(ops.stamps[0].flags == kBlastStampFlagFire);
+            EXPECT(std::fabs(ops.stamps[1].pos[0] - 30.0f) < 1e-5f);
+            EXPECT(std::fabs(ops.stamps[1].strength - 0.6f) < 1e-5f);
+            EXPECT(ops.stamps[1].seed == 18u);
+            EXPECT(ops.stamps[1].flags == 0u);
+        }
+
+        // Single call capped at kMaxSubmittedBlastStampsPerCall (128).
+        std::vector<BwDx7BlastStamp> batch(200u, BwDx7BlastStamp{{5.0f, 5.0f}, 2.0f, 0.5f, 1u, 0u});
+        SubmitBridgeBlastStamps(batch.data(), static_cast<uint32_t>(batch.size()));
+        EXPECT(DrainPendingBlastOps(ops));
+        EXPECT(ops.stamps.size() == kMaxSubmittedBlastStampsPerCall);
+
+        // Total queue capped at kMaxPendingBlastStamps (2048).
+        for (uint32_t call = 0u; call < 25u; ++call) {
+            SubmitBridgeBlastStamps(batch.data(), static_cast<uint32_t>(batch.size()));
+        }
+        EXPECT(DrainPendingBlastOps(ops));
+        EXPECT(ops.stamps.size() == kMaxPendingBlastStamps);
+    }
+
+    // 4. Causal ordering: ClearBridgeBlastMask discards older stamps while preserving
+    //    subsequent stamps and map bounds, and ResetBridgeState wipes all pending ops.
+    {
+        BwDx7BlastStamp oldStamp{{1.0f, 1.0f}, 2.0f, 0.8f, 100u, 0u};
+        BwDx7BlastStamp newStamp{{9.0f, 9.0f}, 3.0f, 0.9f, 200u, kBlastStampFlagFire};
+        SetBridgeMapBounds(256.0f, 320.0f);
+        SubmitBridgeBlastStamps(&oldStamp, 1u);
+        ClearBridgeBlastMask();
+        SubmitBridgeBlastStamps(&newStamp, 1u);
+        BeginBridgeFrame();
+
+        PendingBlastOps ops{};
+        EXPECT(DrainPendingBlastOps(ops));
+        EXPECT(ops.hasClear);
+        EXPECT(ops.hasBounds);
+        EXPECT(std::fabs(ops.worldWidth - 256.0f) < 1e-5f);
+        EXPECT(std::fabs(ops.worldHeight - 320.0f) < 1e-5f);
+        EXPECT(ops.stamps.size() == 1u);
+        if (ops.stamps.size() == 1u) {
+            EXPECT(ops.stamps[0].seed == 200u);
+        }
+
+        // ResetBridgeState clears pending ops cleanly.
+        SetBridgeMapBounds(512.0f, 512.0f);
+        ClearBridgeBlastMask();
+        SubmitBridgeBlastStamps(&newStamp, 1u);
+        ResetBridgeState();
+        EXPECT(!DrainPendingBlastOps(ops));
+    }
+
+    // 5. Save/Load persistence callback registration and dispatch.
+    {
+        EXPECT(!SaveBridgeBlastMask(L"test.bwscorch"));
+        EXPECT(!LoadBridgeBlastMask(L"test.bwscorch"));
+
+        struct PersistenceMock {
+            int saveCalls = 0;
+            int loadCalls = 0;
+            std::wstring lastSave;
+            std::wstring lastLoad;
+            bool saveResult = true;
+            bool loadResult = true;
+        } mockCtx{};
+
+        auto saveCb = +[](void* ctx, const wchar_t* path) -> bool {
+            auto* m = static_cast<PersistenceMock*>(ctx);
+            ++m->saveCalls;
+            m->lastSave = path ? path : L"";
+            return m->saveResult;
+        };
+        auto loadCb = +[](void* ctx, const wchar_t* path) -> bool {
+            auto* m = static_cast<PersistenceMock*>(ctx);
+            ++m->loadCalls;
+            m->lastLoad = path ? path : L"";
+            return m->loadResult;
+        };
+
+        SetBlastPersistenceCallbacks(&mockCtx, saveCb, loadCb);
+
+        // Null/empty paths must fail safely without invoking callbacks.
+        EXPECT(!SaveBridgeBlastMask(nullptr));
+        EXPECT(!SaveBridgeBlastMask(L""));
+        EXPECT(!LoadBridgeBlastMask(nullptr));
+        EXPECT(!LoadBridgeBlastMask(L""));
+        EXPECT(mockCtx.saveCalls == 0 && mockCtx.loadCalls == 0);
+
+        EXPECT(SaveBridgeBlastMask(L"SaveGames\\slot1.sav.bwscorch"));
+        EXPECT(mockCtx.saveCalls == 1 && mockCtx.lastSave == L"SaveGames\\slot1.sav.bwscorch");
+        EXPECT(LoadBridgeBlastMask(L"SaveGames\\slot1.sav.bwscorch"));
+        EXPECT(mockCtx.loadCalls == 1 && mockCtx.lastLoad == L"SaveGames\\slot1.sav.bwscorch");
+
+        mockCtx.saveResult = false;
+        mockCtx.loadResult = false;
+        EXPECT(!SaveBridgeBlastMask(L"SaveGames\\bad.sav.bwscorch"));
+        EXPECT(!LoadBridgeBlastMask(L"SaveGames\\bad.sav.bwscorch"));
+        EXPECT(mockCtx.saveCalls == 2 && mockCtx.loadCalls == 2);
+
+        // Mismatched expectedCtx does not clear callbacks.
+        int otherCtx = 0;
+        ClearBlastPersistenceCallbacks(&otherCtx);
+        mockCtx.saveResult = true;
+        EXPECT(SaveBridgeBlastMask(L"SaveGames\\still_bound.sav.bwscorch"));
+        EXPECT(mockCtx.saveCalls == 3);
+
+        // Matching expectedCtx unregisters cleanly.
+        ClearBlastPersistenceCallbacks(&mockCtx);
+        EXPECT(!SaveBridgeBlastMask(L"SaveGames\\after_clear.sav.bwscorch"));
+        EXPECT(!LoadBridgeBlastMask(L"SaveGames\\after_clear.sav.bwscorch"));
+        EXPECT(mockCtx.saveCalls == 3 && mockCtx.loadCalls == 2);
+    }
+
+    // 6. Concurrent producer/consumer stress test for mutex safety.
+    {
+        std::atomic<bool> done{false};
+        size_t drainedCount = 0u;
+        std::thread producer([&]() {
+            for (uint32_t i = 0u; i < 400u; ++i) {
+                BwDx7BlastStamp st{{static_cast<float>(i), 10.0f}, 2.0f, 0.8f, i, 0u};
+                SubmitBridgeBlastStamps(&st, 1u);
+                if ((i % 50u) == 0u) {
+                    SetBridgeMapBounds(256.0f, 256.0f);
+                }
+            }
+            done.store(true, std::memory_order_release);
+        });
+        PendingBlastOps ops{};
+        while (!done.load(std::memory_order_acquire)) {
+            if (DrainPendingBlastOps(ops)) {
+                drainedCount += ops.stamps.size();
+            }
+        }
+        producer.join();
+        if (DrainPendingBlastOps(ops)) {
+            drainedCount += ops.stamps.size();
+        }
+        EXPECT(drainedCount == 400u);
+    }
+
+    ResetBridgeState();
+}
+
 } // namespace
 
 int main() {
@@ -16045,6 +16325,7 @@ int main() {
     TestStage5GpuGrassHelpersAndWarp();
     TestStage55AssetLoaderAndWarp();
     TestStage6PbrMaterialsAndWarp();
+    TestStage56BridgeBlastOpsAndCallbacks();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

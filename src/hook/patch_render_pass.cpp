@@ -19,6 +19,10 @@ HMODULE DefaultQueryDdrawModule() noexcept {
     return GetModuleHandleA("ddraw.dll");
 }
 
+FARPROC DefaultBridgeProcLookup(HMODULE module, const char* procName) noexcept {
+    return GetProcAddress(module, procName);
+}
+
 bool IsWorldSceneMode(dx7_bridge::SceneMode mode) noexcept {
     return mode == dx7_bridge::SceneMode::Mission ||
            mode == dx7_bridge::SceneMode::Bunker;
@@ -170,45 +174,60 @@ void UnregisterPreWorldGeometryEndCallback(PreWorldGeometryEndCallback cb) noexc
     }
 }
 
-Dx7BridgeDispatch ResolveDx7BridgeExports(HMODULE ddrawModule) noexcept {
+Dx7BridgeDispatch ResolveDx7BridgeExportsWithLookup(
+    HMODULE ddrawModule,
+    BridgeProcLookupFn lookup
+) noexcept {
     Dx7BridgeDispatch dispatch{};
-    if (!ddrawModule) {
+    if (!ddrawModule || !lookup) {
         return dispatch;
     }
     dispatch.setSceneMode = reinterpret_cast<dx7_bridge::SetSceneModeFn>(
-        GetProcAddress(ddrawModule, dx7_bridge::kExportSetSceneMode));
+        lookup(ddrawModule, dx7_bridge::kExportSetSceneMode));
     dispatch.setPassTag = reinterpret_cast<dx7_bridge::SetPassTagFn>(
-        GetProcAddress(ddrawModule, dx7_bridge::kExportSetPassTag));
+        lookup(ddrawModule, dx7_bridge::kExportSetPassTag));
     dispatch.shouldSkipStockShadowRtt = reinterpret_cast<dx7_bridge::ShouldSkipStockShadowRttFn>(
-        GetProcAddress(ddrawModule, dx7_bridge::kExportShouldSkipStockShadowRtt));
+        lookup(ddrawModule, dx7_bridge::kExportShouldSkipStockShadowRtt));
 
     const auto getAbiVersion = reinterpret_cast<dx7_bridge::GetAbiVersionFn>(
-        GetProcAddress(ddrawModule, dx7_bridge::kExportGetAbiVersion));
+        lookup(ddrawModule, dx7_bridge::kExportGetAbiVersion));
     const uint32_t abiVersion = getAbiVersion ? getAbiVersion() : 0u;
     if (dx7_bridge::IsStage4BridgeAbiCompatible(abiVersion)) {
         dispatch.markWorldGeometryEnd = reinterpret_cast<dx7_bridge::MarkWorldGeometryEndFn>(
-            GetProcAddress(ddrawModule, dx7_bridge::kExportMarkWorldGeometryEnd));
+            lookup(ddrawModule, dx7_bridge::kExportMarkWorldGeometryEnd));
         dispatch.markWorldEnd = reinterpret_cast<dx7_bridge::MarkWorldEndFn>(
-            GetProcAddress(ddrawModule, dx7_bridge::kExportMarkWorldEnd));
+            lookup(ddrawModule, dx7_bridge::kExportMarkWorldEnd));
         dispatch.submitLight = reinterpret_cast<dx7_bridge::SubmitLightFn>(
-            GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitLight));
+            lookup(ddrawModule, dx7_bridge::kExportSubmitLight));
         dispatch.submitLootMarkers = reinterpret_cast<dx7_bridge::SubmitLootMarkersFn>(
-            GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitLootMarkers));
+            lookup(ddrawModule, dx7_bridge::kExportSubmitLootMarkers));
         dispatch.setPauseBanner = reinterpret_cast<dx7_bridge::SetPauseBannerFn>(
-            GetProcAddress(ddrawModule, dx7_bridge::kExportSetPauseBanner));
+            lookup(ddrawModule, dx7_bridge::kExportSetPauseBanner));
         dispatch.submitPauseOverlay = reinterpret_cast<dx7_bridge::SubmitPauseOverlayFn>(
-            GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitPauseOverlay));
+            lookup(ddrawModule, dx7_bridge::kExportSubmitPauseOverlay));
         if (dx7_bridge::IsStage5BridgeAbiCompatible(abiVersion)) {
             dispatch.setSimTime = reinterpret_cast<dx7_bridge::SetSimTimeFn>(
-                GetProcAddress(ddrawModule, dx7_bridge::kExportSetSimTime));
+                lookup(ddrawModule, dx7_bridge::kExportSetSimTime));
             dispatch.submitGrassBenders = reinterpret_cast<dx7_bridge::SubmitGrassBendersFn>(
-                GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitGrassBenders));
+                lookup(ddrawModule, dx7_bridge::kExportSubmitGrassBenders));
         }
         if (dx7_bridge::IsStage6BridgeAbiCompatible(abiVersion)) {
             dispatch.setModelTag = reinterpret_cast<dx7_bridge::SetModelTagFn>(
-                GetProcAddress(ddrawModule, dx7_bridge::kExportSetModelTag));
+                lookup(ddrawModule, dx7_bridge::kExportSetModelTag));
             dispatch.tagTextureSurface = reinterpret_cast<dx7_bridge::TagTextureSurfaceFn>(
-                GetProcAddress(ddrawModule, dx7_bridge::kExportTagTextureSurface));
+                lookup(ddrawModule, dx7_bridge::kExportTagTextureSurface));
+        }
+        if (dx7_bridge::IsStage56BridgeAbiCompatible(abiVersion)) {
+            dispatch.setMapBounds = reinterpret_cast<dx7_bridge::SetMapBoundsFn>(
+                lookup(ddrawModule, dx7_bridge::kExportSetMapBounds));
+            dispatch.submitBlastStamps = reinterpret_cast<dx7_bridge::SubmitBlastStampsFn>(
+                lookup(ddrawModule, dx7_bridge::kExportSubmitBlastStamps));
+            dispatch.clearBlastMask = reinterpret_cast<dx7_bridge::ClearBlastMaskFn>(
+                lookup(ddrawModule, dx7_bridge::kExportClearBlastMask));
+            dispatch.saveBlastMask = reinterpret_cast<dx7_bridge::SaveBlastMaskFn>(
+                lookup(ddrawModule, dx7_bridge::kExportSaveBlastMask));
+            dispatch.loadBlastMask = reinterpret_cast<dx7_bridge::LoadBlastMaskFn>(
+                lookup(ddrawModule, dx7_bridge::kExportLoadBlastMask));
         }
     } else if (dispatch.HasAnyExport() || getAbiVersion != nullptr) {
         BW_LOG_WARN(
@@ -218,6 +237,10 @@ Dx7BridgeDispatch ResolveDx7BridgeExports(HMODULE ddrawModule) noexcept {
         );
     }
     return dispatch;
+}
+
+Dx7BridgeDispatch ResolveDx7BridgeExports(HMODULE ddrawModule) noexcept {
+    return ResolveDx7BridgeExportsWithLookup(ddrawModule, &DefaultBridgeProcLookup);
 }
 
 RenderPassBridgeClient::RenderPassBridgeClient() noexcept
@@ -250,6 +273,11 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
                 fnSubmitGrassBenders_.store(nullptr, std::memory_order_release);
                 fnSetModelTag_.store(nullptr, std::memory_order_release);
                 fnTagTextureSurface_.store(nullptr, std::memory_order_release);
+                fnSetMapBounds_.store(nullptr, std::memory_order_release);
+                fnSubmitBlastStamps_.store(nullptr, std::memory_order_release);
+                fnClearBlastMask_.store(nullptr, std::memory_order_release);
+                fnSaveBlastMask_.store(nullptr, std::memory_order_release);
+                fnLoadBlastMask_.store(nullptr, std::memory_order_release);
                 cachedModule_.store(nullptr, std::memory_order_release);
             }
         }
@@ -273,6 +301,11 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
             fnSubmitGrassBenders_.store(resolved.submitGrassBenders, std::memory_order_release);
             fnSetModelTag_.store(resolved.setModelTag, std::memory_order_release);
             fnTagTextureSurface_.store(resolved.tagTextureSurface, std::memory_order_release);
+            fnSetMapBounds_.store(resolved.setMapBounds, std::memory_order_release);
+            fnSubmitBlastStamps_.store(resolved.submitBlastStamps, std::memory_order_release);
+            fnClearBlastMask_.store(resolved.clearBlastMask, std::memory_order_release);
+            fnSaveBlastMask_.store(resolved.saveBlastMask, std::memory_order_release);
+            fnLoadBlastMask_.store(resolved.loadBlastMask, std::memory_order_release);
             resolveCount_.fetch_add(1u, std::memory_order_relaxed);
             cachedModule_.store(cur, std::memory_order_release);
         }
@@ -292,6 +325,11 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
         fnSubmitGrassBenders_.load(std::memory_order_acquire),
         fnSetModelTag_.load(std::memory_order_acquire),
         fnTagTextureSurface_.load(std::memory_order_acquire),
+        fnSetMapBounds_.load(std::memory_order_acquire),
+        fnSubmitBlastStamps_.load(std::memory_order_acquire),
+        fnClearBlastMask_.load(std::memory_order_acquire),
+        fnSaveBlastMask_.load(std::memory_order_acquire),
+        fnLoadBlastMask_.load(std::memory_order_acquire),
     };
 }
 
@@ -310,6 +348,11 @@ void RenderPassBridgeClient::Reset() noexcept {
     fnSubmitGrassBenders_.store(nullptr, std::memory_order_release);
     fnSetModelTag_.store(nullptr, std::memory_order_release);
     fnTagTextureSurface_.store(nullptr, std::memory_order_release);
+    fnSetMapBounds_.store(nullptr, std::memory_order_release);
+    fnSubmitBlastStamps_.store(nullptr, std::memory_order_release);
+    fnClearBlastMask_.store(nullptr, std::memory_order_release);
+    fnSaveBlastMask_.store(nullptr, std::memory_order_release);
+    fnLoadBlastMask_.store(nullptr, std::memory_order_release);
     cachedModule_.store(nullptr, std::memory_order_release);
     resolveCount_.store(0u, std::memory_order_release);
     currentSceneMode_.store(static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown), std::memory_order_release);
@@ -496,6 +539,46 @@ void RenderPassBridgeClient::TagTextureSurface(void* ddsSurface7, const char* vf
     if (d.tagTextureSurface) {
         d.tagTextureSurface(ddsSurface7, vfsPath);
     }
+}
+
+void RenderPassBridgeClient::SetMapBounds(float worldWidth, float worldHeight) noexcept {
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.setMapBounds) {
+        d.setMapBounds(worldWidth, worldHeight);
+    }
+}
+
+void RenderPassBridgeClient::SubmitBlastStamps(const BwDx7BlastStamp* stamps, uint32_t count) noexcept {
+    if (!stamps || count == 0u) {
+        return;
+    }
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.submitBlastStamps) {
+        d.submitBlastStamps(stamps, count);
+    }
+}
+
+void RenderPassBridgeClient::ClearBlastMask() noexcept {
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.clearBlastMask) {
+        d.clearBlastMask();
+    }
+}
+
+bool RenderPassBridgeClient::SaveBlastMask(const wchar_t* sidecarPath) noexcept {
+    if (!sidecarPath || sidecarPath[0] == L'\0') {
+        return false;
+    }
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    return d.saveBlastMask ? (d.saveBlastMask(sidecarPath) != 0u) : false;
+}
+
+bool RenderPassBridgeClient::LoadBlastMask(const wchar_t* sidecarPath) noexcept {
+    if (!sidecarPath || sidecarPath[0] == L'\0') {
+        return false;
+    }
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    return d.loadBlastMask ? (d.loadBlastMask(sidecarPath) != 0u) : false;
 }
 
 dx7_bridge::SceneMode RenderPassBridgeClient::CurrentSceneMode() const noexcept {

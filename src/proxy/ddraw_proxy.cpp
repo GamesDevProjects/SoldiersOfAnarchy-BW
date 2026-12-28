@@ -115,6 +115,26 @@ extern "C" void WINAPI bw_dx7_tag_texture_surface(void* ddsSurface7, const char*
     bw::dx7::TagBridgeTextureSurface(ddsSurface7, vfsPath);
 }
 
+extern "C" void WINAPI bw_dx7_set_map_bounds(float worldWidth, float worldHeight) {
+    bw::dx7::SetBridgeMapBounds(worldWidth, worldHeight);
+}
+
+extern "C" void WINAPI bw_dx7_submit_blast_stamps(const BwDx7BlastStamp* stamps, uint32_t count) {
+    bw::dx7::SubmitBridgeBlastStamps(stamps, count);
+}
+
+extern "C" void WINAPI bw_dx7_clear_blast_mask(void) {
+    bw::dx7::ClearBridgeBlastMask();
+}
+
+extern "C" uint32_t WINAPI bw_dx7_save_blast_mask(const wchar_t* sidecarPath) {
+    return bw::dx7::SaveBridgeBlastMask(sidecarPath) ? 1u : 0u;
+}
+
+extern "C" uint32_t WINAPI bw_dx7_load_blast_mask(const wchar_t* sidecarPath) {
+    return bw::dx7::LoadBridgeBlastMask(sidecarPath) ? 1u : 0u;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);

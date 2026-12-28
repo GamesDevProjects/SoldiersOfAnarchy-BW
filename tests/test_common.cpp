@@ -208,6 +208,10 @@ void TestConfigParser() {
     EXPECT(defaults.pathfinding.deadlockStagger == true);
     EXPECT(defaults.pathfinding.antiOscillation == true);
     EXPECT(defaults.pathfinding.infantryYieldRetries == 2);
+    EXPECT(defaults.terrain.grassBlastCutout == true);
+    EXPECT(std::fabs(defaults.terrain.grassBlastRadiusScale - 1.0f) < 1e-6f);
+    EXPECT(defaults.terrain.blastPersistence == true);
+    EXPECT(defaults.terrain.blastDebugLog == false);
     EXPECT(defaults.logVerbose == false);
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Borderless)) == "borderless");
     EXPECT(std::string(bw::DisplayModeName(bw::DisplayMode::Windowed)) == "windowed");
@@ -650,6 +654,14 @@ void TestConfigParser() {
     EXPECT(written.find("DeadlockStagger=1") != std::string::npos);
     EXPECT(written.find("AntiOscillation=1") != std::string::npos);
     EXPECT(written.find("InfantryYieldRetries=2") != std::string::npos);
+    EXPECT(written.find("[Terrain]") != std::string::npos);
+    EXPECT(written.find("MicroDetail=1") != std::string::npos);
+    EXPECT(written.find("GrassQuality=3") != std::string::npos);
+    EXPECT(written.find("GrassBlastCutout=1") != std::string::npos);
+    EXPECT(written.find("GrassBlastRadiusScale=1.0") != std::string::npos);
+    EXPECT(written.find("TerrainScorchStrength=0.45") != std::string::npos);
+    EXPECT(written.find("BlastPersistence=1") != std::string::npos);
+    EXPECT(written.find("BlastDebugLog=0") != std::string::npos);
     EXPECT(written.find("\xE2\x80\x94") == std::string::npos); // zero em dashes
 
     const bw::Config reloaded = bw::LoadConfig(iniPath.wstring());
@@ -682,6 +694,58 @@ void TestConfigParser() {
     EXPECT(reloaded.controls.controlPreset == bw::ControlPreset::Modern);
     EXPECT(reloaded.controls.lootHighlight == true);
     EXPECT(reloaded.controls.lootHighlightKey == 18);
+    EXPECT(reloaded.terrain.grassBlastCutout == true);
+    EXPECT(std::fabs(reloaded.terrain.grassBlastRadiusScale - 1.0f) < 1e-6f);
+    EXPECT(reloaded.terrain.blastPersistence == true);
+    EXPECT(reloaded.terrain.blastDebugLog == false);
+
+    // [Terrain] Stage 5.6 blast/scorch key parsing, clamping, and invalid fallbacks.
+    {
+        const bw::Config tCustom = bw::ParseConfigText(
+            "[Terrain]\n"
+            "MicroDetail = 0\n"
+            "GrassQuality = 2\n"
+            "GrassBlastCutout = 0\n"
+            "GrassBlastRadiusScale = 1.75\n"
+            "TerrainScorchStrength = 0.80\n"
+            "BlastPersistence = false\n"
+            "BlastDebugLog = 1\n"
+        );
+        EXPECT(tCustom.terrain.grassBlastCutout == false);
+        EXPECT(std::fabs(tCustom.terrain.grassBlastRadiusScale - 1.75f) < 1e-6f);
+        EXPECT(tCustom.terrain.blastPersistence == false);
+        EXPECT(tCustom.terrain.blastDebugLog == true);
+
+        const bw::Config tMin = bw::ParseConfigText("[Terrain]\nGrassBlastRadiusScale = 0.25\n");
+        EXPECT(std::fabs(tMin.terrain.grassBlastRadiusScale - 0.25f) < 1e-6f);
+
+        const bw::Config tMax = bw::ParseConfigText("[Terrain]\nGrassBlastRadiusScale = 3.0\n");
+        EXPECT(std::fabs(tMax.terrain.grassBlastRadiusScale - 3.0f) < 1e-6f);
+
+        const bw::Config tClampLow = bw::ParseConfigText("[Terrain]\nGrassBlastRadiusScale = 0.05\n");
+        EXPECT(std::fabs(tClampLow.terrain.grassBlastRadiusScale - 0.25f) < 1e-6f);
+
+        const bw::Config tClampNeg = bw::ParseConfigText("[Terrain]\nGrassBlastRadiusScale = -4.0\n");
+        EXPECT(std::fabs(tClampNeg.terrain.grassBlastRadiusScale - 0.25f) < 1e-6f);
+
+        const bw::Config tClampHigh = bw::ParseConfigText("[Terrain]\nGrassBlastRadiusScale = 12.5\n");
+        EXPECT(std::fabs(tClampHigh.terrain.grassBlastRadiusScale - 3.0f) < 1e-6f);
+
+        const bw::Config tBad = bw::ParseConfigText(
+            "[Terrain]\n"
+            "GrassBlastCutout = maybe\n"
+            "GrassBlastRadiusScale = nan\n"
+            "BlastPersistence = invalid\n"
+            "BlastDebugLog = bogus\n"
+        );
+        EXPECT(tBad.terrain.grassBlastCutout == true);
+        EXPECT(std::fabs(tBad.terrain.grassBlastRadiusScale - 1.0f) < 1e-6f);
+        EXPECT(tBad.terrain.blastPersistence == true);
+        EXPECT(tBad.terrain.blastDebugLog == false);
+
+        const bw::Config tInf = bw::ParseConfigText("[Terrain]\nGrassBlastRadiusScale = inf\n");
+        EXPECT(std::fabs(tInf.terrain.grassBlastRadiusScale - 1.0f) < 1e-6f);
+    }
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -5204,7 +5268,8 @@ void TestRenderPassPatchLogic() {
     using namespace bw::dx7_bridge;
 
     // 1. ABI enum sanitization & version compatibility helper.
-    EXPECT(kBwDx7BridgeAbiVersion == 4u);
+    EXPECT(kBwDx7BridgeAbiVersion == 5u);
+    EXPECT(kBwDx7BridgeAbiVersionStage56 == 5u);
     EXPECT(!IsStage4BridgeAbiCompatible(0u));
     EXPECT(!IsStage4BridgeAbiCompatible(1u));
     EXPECT(IsStage4BridgeAbiCompatible(2u));
@@ -5216,6 +5281,21 @@ void TestRenderPassPatchLogic() {
     EXPECT(IsStage5BridgeAbiCompatible(3u));
     EXPECT(IsStage5BridgeAbiCompatible(kBwDx7BridgeAbiVersion));
     EXPECT(IsStage5BridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
+    EXPECT(!IsStage6BridgeAbiCompatible(3u));
+    EXPECT(IsStage6BridgeAbiCompatible(4u));
+    EXPECT(IsStage6BridgeAbiCompatible(kBwDx7BridgeAbiVersion));
+    EXPECT(!IsStage56BridgeAbiCompatible(0u));
+    EXPECT(!IsStage56BridgeAbiCompatible(3u));
+    EXPECT(!IsStage56BridgeAbiCompatible(4u));
+    EXPECT(IsStage56BridgeAbiCompatible(5u));
+    EXPECT(IsStage56BridgeAbiCompatible(kBwDx7BridgeAbiVersion));
+    EXPECT(IsStage56BridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
+
+    static_assert(sizeof(BwDx7BlastStamp) == 24, "BwDx7BlastStamp size");
+    static_assert(std::is_trivially_copyable_v<BwDx7BlastStamp>, "BwDx7BlastStamp POD");
+    static_assert(std::is_standard_layout_v<BwDx7BlastStamp>, "BwDx7BlastStamp standard layout");
+    EXPECT(kBlastStampFlagFire == 1u);
+    EXPECT(kMaxSubmittedBlastStampsPerCall == 128u);
 
     EXPECT(SanitizeSceneMode(0u) == SceneMode::Unknown);
     EXPECT(SanitizeSceneMode(1u) == SceneMode::Start);
@@ -5584,6 +5664,13 @@ void TestRenderPassPatchLogic() {
                         EXPECT(resolved.submitLootMarkers != nullptr);
                         EXPECT(resolved.setSimTime != nullptr);
                         EXPECT(resolved.submitGrassBenders != nullptr);
+                        EXPECT(resolved.setModelTag != nullptr);
+                        EXPECT(resolved.tagTextureSurface != nullptr);
+                        EXPECT(resolved.setMapBounds != nullptr);
+                        EXPECT(resolved.submitBlastStamps != nullptr);
+                        EXPECT(resolved.clearBlastMask != nullptr);
+                        EXPECT(resolved.saveBlastMask != nullptr);
+                        EXPECT(resolved.loadBlastMask != nullptr);
                         FreeLibrary(ddrawMod);
                     }
                 }
@@ -11287,13 +11374,161 @@ void TestStage6PbrBridgeAndConfig() {
                bw::ComputeDiff3dModelTagHash("Objects\\Units\\Ural\\ural_h.diff3d"));
     }
 
-    // 3. Bridge ABI v4 compatibility predicates.
+    // 3. Bridge ABI v5 compatibility predicates, ResolveDx7BridgeExports v5 vs v4 gating,
+    //    and RenderPassBridgeClient Stage 5.6 forwarding.
     {
-        EXPECT(bw::dx7_bridge::kBwDx7BridgeAbiVersion == 4u);
-        EXPECT(!bw::dx7_bridge::IsStage6BridgeAbiCompatible(3u));
-        EXPECT(bw::dx7_bridge::IsStage6BridgeAbiCompatible(4u));
-        EXPECT(bw::dx7_bridge::IsStage5BridgeAbiCompatible(4u));
-        EXPECT(bw::dx7_bridge::IsStage4BridgeAbiCompatible(4u));
+        using namespace bw::dx7_bridge;
+        EXPECT(kBwDx7BridgeAbiVersion == 5u);
+        EXPECT(!IsStage6BridgeAbiCompatible(3u));
+        EXPECT(IsStage6BridgeAbiCompatible(4u));
+        EXPECT(IsStage6BridgeAbiCompatible(5u));
+        EXPECT(IsStage5BridgeAbiCompatible(5u));
+        EXPECT(IsStage4BridgeAbiCompatible(5u));
+        EXPECT(!IsStage56BridgeAbiCompatible(4u));
+        EXPECT(IsStage56BridgeAbiCompatible(5u));
+
+        // Exercise ResolveDx7BridgeExportsWithLookup gating for ABI v4 vs ABI v5.
+        struct AbiGateMock {
+            uint32_t reportedAbi = 0u;
+            float lastW = 0.0f;
+            float lastH = 0.0f;
+            uint32_t stampCalls = 0u;
+            uint32_t lastStampCount = 0u;
+            uint32_t clearCalls = 0u;
+            std::wstring lastSavePath;
+            std::wstring lastLoadPath;
+            uint32_t saveRet = 1u;
+            uint32_t loadRet = 1u;
+        };
+        static AbiGateMock s_abi;
+        s_abi = AbiGateMock{};
+
+        struct AbiGateFns {
+            static uint32_t WINAPI GetAbi() { return s_abi.reportedAbi; }
+            static void WINAPI DummyScene(uint32_t) {}
+            static void WINAPI DummyPass(uint32_t) {}
+            static uint32_t WINAPI DummySkip() { return 0u; }
+            static void WINAPI DummyVoid() {}
+            static void WINAPI DummyLight(const BwDx7DynamicLight*) {}
+            static void WINAPI DummyLoot(const BwDx7LootMarker*, uint32_t) {}
+            static void WINAPI DummyBanner(const BwDx7PauseBannerState*) {}
+            static void WINAPI DummyOverlay(const BwDx7PauseSegment*, uint32_t, const BwDx7PauseMarker*, uint32_t) {}
+            static void WINAPI DummySimTime(float) {}
+            static void WINAPI DummyBenders(const BwDx7GrassBender*, uint32_t) {}
+            static void WINAPI DummyModelTag(uint32_t) {}
+            static void WINAPI DummyTexTag(void*, const char*) {}
+            static void WINAPI OnSetBounds(float w, float h) { s_abi.lastW = w; s_abi.lastH = h; }
+            static void WINAPI OnSubmitStamps(const BwDx7BlastStamp* st, uint32_t c) {
+                ++s_abi.stampCalls;
+                s_abi.lastStampCount = st ? c : 0u;
+            }
+            static void WINAPI OnClearMask() { ++s_abi.clearCalls; }
+            static uint32_t WINAPI OnSaveMask(const wchar_t* p) {
+                s_abi.lastSavePath = p ? p : L"";
+                return s_abi.saveRet;
+            }
+            static uint32_t WINAPI OnLoadMask(const wchar_t* p) {
+                s_abi.lastLoadPath = p ? p : L"";
+                return s_abi.loadRet;
+            }
+
+            static FARPROC Lookup(HMODULE, const char* name) noexcept {
+                if (std::strcmp(name, kExportGetAbiVersion) == 0) return reinterpret_cast<FARPROC>(&GetAbi);
+                if (std::strcmp(name, kExportSetSceneMode) == 0) return reinterpret_cast<FARPROC>(&DummyScene);
+                if (std::strcmp(name, kExportSetPassTag) == 0) return reinterpret_cast<FARPROC>(&DummyPass);
+                if (std::strcmp(name, kExportShouldSkipStockShadowRtt) == 0) return reinterpret_cast<FARPROC>(&DummySkip);
+                if (std::strcmp(name, kExportMarkWorldGeometryEnd) == 0) return reinterpret_cast<FARPROC>(&DummyVoid);
+                if (std::strcmp(name, kExportMarkWorldEnd) == 0) return reinterpret_cast<FARPROC>(&DummyVoid);
+                if (std::strcmp(name, kExportSubmitLight) == 0) return reinterpret_cast<FARPROC>(&DummyLight);
+                if (std::strcmp(name, kExportSubmitLootMarkers) == 0) return reinterpret_cast<FARPROC>(&DummyLoot);
+                if (std::strcmp(name, kExportSetPauseBanner) == 0) return reinterpret_cast<FARPROC>(&DummyBanner);
+                if (std::strcmp(name, kExportSubmitPauseOverlay) == 0) return reinterpret_cast<FARPROC>(&DummyOverlay);
+                if (std::strcmp(name, kExportSetSimTime) == 0) return reinterpret_cast<FARPROC>(&DummySimTime);
+                if (std::strcmp(name, kExportSubmitGrassBenders) == 0) return reinterpret_cast<FARPROC>(&DummyBenders);
+                if (std::strcmp(name, kExportSetModelTag) == 0) return reinterpret_cast<FARPROC>(&DummyModelTag);
+                if (std::strcmp(name, kExportTagTextureSurface) == 0) return reinterpret_cast<FARPROC>(&DummyTexTag);
+                if (std::strcmp(name, kExportSetMapBounds) == 0) return reinterpret_cast<FARPROC>(&OnSetBounds);
+                if (std::strcmp(name, kExportSubmitBlastStamps) == 0) return reinterpret_cast<FARPROC>(&OnSubmitStamps);
+                if (std::strcmp(name, kExportClearBlastMask) == 0) return reinterpret_cast<FARPROC>(&OnClearMask);
+                if (std::strcmp(name, kExportSaveBlastMask) == 0) return reinterpret_cast<FARPROC>(&OnSaveMask);
+                if (std::strcmp(name, kExportLoadBlastMask) == 0) return reinterpret_cast<FARPROC>(&OnLoadMask);
+                return nullptr;
+            }
+            static HMODULE QueryV4() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5604u)); }
+            static HMODULE QueryV5() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5605u)); }
+            static bw::Dx7BridgeDispatch ResolveViaLookup(HMODULE m) noexcept {
+                return bw::ResolveDx7BridgeExportsWithLookup(m, &Lookup);
+            }
+        };
+
+        const auto fakeMod = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5600u));
+
+        // ABI v4: Stage 4/5/6 exports resolve, all 5 Stage 5.6 exports stay gated off (nullptr).
+        s_abi.reportedAbi = 4u;
+        const bw::Dx7BridgeDispatch d4 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
+        EXPECT(d4.setSceneMode != nullptr);
+        EXPECT(d4.markWorldEnd != nullptr);
+        EXPECT(d4.submitGrassBenders != nullptr);
+        EXPECT(d4.setModelTag != nullptr);
+        EXPECT(d4.tagTextureSurface != nullptr);
+        EXPECT(d4.setMapBounds == nullptr);
+        EXPECT(d4.submitBlastStamps == nullptr);
+        EXPECT(d4.clearBlastMask == nullptr);
+        EXPECT(d4.saveBlastMask == nullptr);
+        EXPECT(d4.loadBlastMask == nullptr);
+
+        // RenderPassBridgeClient on ABI v4 safely no-ops and returns false for Save/Load.
+        bw::RenderPassBridgeClient v4Client(&AbiGateFns::QueryV4, &AbiGateFns::ResolveViaLookup);
+        BwDx7BlastStamp stamp{{12.0f, 34.0f}, 3.5f, 0.9f, 42u, kBlastStampFlagFire};
+        v4Client.SetMapBounds(256.0f, 256.0f);
+        v4Client.SubmitBlastStamps(&stamp, 1u);
+        v4Client.ClearBlastMask();
+        EXPECT(!v4Client.SaveBlastMask(L"test.sav.bwscorch"));
+        EXPECT(!v4Client.LoadBlastMask(L"test.sav.bwscorch"));
+        EXPECT(s_abi.lastW == 0.0f && s_abi.stampCalls == 0u && s_abi.clearCalls == 0u);
+
+        // ABI v5: all Stage 4/5/6 and Stage 5.6 exports resolve and dispatch cleanly.
+        s_abi.reportedAbi = 5u;
+        const bw::Dx7BridgeDispatch d5 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
+        EXPECT(d5.setModelTag != nullptr);
+        EXPECT(d5.tagTextureSurface != nullptr);
+        EXPECT(d5.setMapBounds != nullptr);
+        EXPECT(d5.submitBlastStamps != nullptr);
+        EXPECT(d5.clearBlastMask != nullptr);
+        EXPECT(d5.saveBlastMask != nullptr);
+        EXPECT(d5.loadBlastMask != nullptr);
+
+        bw::RenderPassBridgeClient v5Client(&AbiGateFns::QueryV5, &AbiGateFns::ResolveViaLookup);
+        v5Client.SetMapBounds(512.0f, 384.0f);
+        EXPECT(std::fabs(s_abi.lastW - 512.0f) < 1e-5f);
+        EXPECT(std::fabs(s_abi.lastH - 384.0f) < 1e-5f);
+
+        v5Client.SubmitBlastStamps(nullptr, 1u);
+        v5Client.SubmitBlastStamps(&stamp, 0u);
+        EXPECT(s_abi.stampCalls == 0u);
+        v5Client.SubmitBlastStamps(&stamp, 1u);
+        EXPECT(s_abi.stampCalls == 1u && s_abi.lastStampCount == 1u);
+
+        v5Client.ClearBlastMask();
+        EXPECT(s_abi.clearCalls == 1u);
+
+        EXPECT(!v5Client.SaveBlastMask(nullptr));
+        EXPECT(!v5Client.SaveBlastMask(L""));
+        EXPECT(!v5Client.LoadBlastMask(nullptr));
+        EXPECT(!v5Client.LoadBlastMask(L""));
+        EXPECT(s_abi.lastSavePath.empty() && s_abi.lastLoadPath.empty());
+
+        s_abi.saveRet = 1u;
+        s_abi.loadRet = 1u;
+        EXPECT(v5Client.SaveBlastMask(L"SaveGames\\q.sav.bwscorch"));
+        EXPECT(s_abi.lastSavePath == L"SaveGames\\q.sav.bwscorch");
+        EXPECT(v5Client.LoadBlastMask(L"SaveGames\\q.sav.bwscorch"));
+        EXPECT(s_abi.lastLoadPath == L"SaveGames\\q.sav.bwscorch");
+
+        s_abi.saveRet = 0u;
+        s_abi.loadRet = 0u;
+        EXPECT(!v5Client.SaveBlastMask(L"SaveGames\\fail.sav.bwscorch"));
+        EXPECT(!v5Client.LoadBlastMask(L"SaveGames\\fail.sav.bwscorch"));
     }
 }
 

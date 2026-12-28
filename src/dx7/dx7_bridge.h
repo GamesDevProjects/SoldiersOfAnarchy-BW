@@ -21,6 +21,23 @@ struct BridgeFrameMarkers {
 
 using BridgeBoundaryCallback = void(*)(BridgeBoundaryEvent evt, void* userData) noexcept;
 
+// Stage 5.6 pending blast/fire burn mask operations drained atomically in causal order
+// (clear -> bounds -> stamps).
+struct PendingBlastOps {
+    bool hasClear = false;
+    bool hasBounds = false;
+    float worldWidth = 0.0f;
+    float worldHeight = 0.0f;
+    std::vector<BwDx7BlastStamp> stamps;
+};
+
+inline constexpr size_t kMaxPendingBlastStamps = 2048u;
+inline constexpr float kMinBlastMapBound = 16.0f;
+inline constexpr float kMaxBlastMapBound = 16384.0f;
+
+using BlastSaveCallback = bool(*)(void* ctx, const wchar_t* path);
+using BlastLoadCallback = bool(*)(void* ctx, const wchar_t* path);
+
 // Lock-free atomic scene mode and pass tag state shared between ddraw.dll C ABI exports
 // and the D3D7/D3D11 renderer (Dx7Direct3DDevice / D3D11Backend).
 void SetBridgeSceneMode(uint32_t mode) noexcept;
@@ -66,6 +83,22 @@ std::vector<BwDx7GrassBender> CopyBridgeSubmittedGrassBenders();
 void SetBridgeModelTag(uint32_t modelTagHash) noexcept;
 uint32_t GetBridgeModelTag() noexcept;
 void TagBridgeTextureSurface(void* ddsSurface7, const char* vfsPath) noexcept;
+
+// Stage 5.6 world-space blast/fire burn mask state and persistence callback hooks.
+// Unconsumed pending blast ops survive BeginBridgeFrame() and are only consumed by
+// DrainPendingBlastOps() or cleared by ResetBridgeState().
+void SetBridgeMapBounds(float worldWidth, float worldHeight) noexcept;
+void SubmitBridgeBlastStamps(const BwDx7BlastStamp* stamps, uint32_t count) noexcept;
+void ClearBridgeBlastMask() noexcept;
+bool SaveBridgeBlastMask(const wchar_t* sidecarPath) noexcept;
+bool LoadBridgeBlastMask(const wchar_t* sidecarPath) noexcept;
+bool DrainPendingBlastOps(PendingBlastOps& outOps);
+void SetBlastPersistenceCallbacks(
+    void* ctx,
+    BlastSaveCallback saveCb,
+    BlastLoadCallback loadCb
+) noexcept;
+void ClearBlastPersistenceCallbacks(void* expectedCtx) noexcept;
 
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept;
 BwDx7PauseBannerState GetBridgePauseBanner() noexcept;

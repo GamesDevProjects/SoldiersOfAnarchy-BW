@@ -191,7 +191,9 @@ bool CopyGrassConfigFields(const TerrainConfig& src, TerrainConfig& dst) noexcep
         dst.grassDistance != src.grassDistance ||
         dst.grassWind != src.grassWind ||
         dst.grassCrackTufts != src.grassCrackTufts ||
-        dst.grassInteractive != src.grassInteractive;
+        dst.grassInteractive != src.grassInteractive ||
+        dst.grassBlastCutout != src.grassBlastCutout ||
+        dst.terrainScorchStrength != src.terrainScorchStrength;
 
     dst.grassQuality = src.grassQuality;
     dst.grassHeight = src.grassHeight;
@@ -200,6 +202,8 @@ bool CopyGrassConfigFields(const TerrainConfig& src, TerrainConfig& dst) noexcep
     dst.grassWind = src.grassWind;
     dst.grassCrackTufts = src.grassCrackTufts;
     dst.grassInteractive = src.grassInteractive;
+    dst.grassBlastCutout = src.grassBlastCutout;
+    dst.terrainScorchStrength = src.terrainScorchStrength;
     return changed;
 }
 
@@ -266,6 +270,8 @@ void SanitizeDx7Config(Dx7Config& cfg) {
     cfg.terrain.grassDistance = std::clamp(cfg.terrain.grassDistance, 20.0f, 180.0f);
     cfg.terrain.grassWind = std::clamp(cfg.terrain.grassWind, 0.0f, 3.0f);
     cfg.terrain.grassCrackTufts = std::clamp(cfg.terrain.grassCrackTufts, 0.0f, 1.5f);
+    if (!std::isfinite(cfg.terrain.terrainScorchStrength)) cfg.terrain.terrainScorchStrength = 0.45f;
+    cfg.terrain.terrainScorchStrength = std::clamp(cfg.terrain.terrainScorchStrength, 0.0f, 1.0f);
 
     cfg.graphics.maxFps = std::clamp(cfg.graphics.maxFps, 0, 500);
     if (!std::isfinite(cfg.graphics.ssaoStrength)) cfg.graphics.ssaoStrength = 0.55f;
@@ -421,6 +427,10 @@ Dx7Config ParseDx7ConfigText(const std::string& text) {
                 cfg.terrain.grassCrackTufts = ParseFloat(val, cfg.terrain.grassCrackTufts);
             } else if (key == "grassinteractive") {
                 cfg.terrain.grassInteractive = ParseBool(val, cfg.terrain.grassInteractive);
+            } else if (key == "grassblastcutout") {
+                cfg.terrain.grassBlastCutout = ParseBool(val, cfg.terrain.grassBlastCutout);
+            } else if (key == "terrainscorchstrength") {
+                cfg.terrain.terrainScorchStrength = ParseFloat(val, cfg.terrain.terrainScorchStrength);
             }
         } else if (section == "graphics") {
             if (key == "maxfps") {
@@ -484,7 +494,8 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         "Renderer(Anisotropy=%u, VSync=%d, DebugLayer=%d) "
         "Shadows(Enabled=%d, Res=%u, C0=%.1f, C1=%.1f, C2=%.1f, Soft=%.2f, Str=%.2f, SkipRtt=%d) "
         "Terrain(MicroDetail=%d, Str=%.2f, Norm=%.2f, Scale=%.2f, Fade=%.1f..%.1f, "
-        "GrassQ=%u, GrassH=%.2f, GrassDens=%.2f, GrassDist=%.1f, GrassWind=%.2f, GrassCrack=%.2f, GrassInt=%d) "
+        "GrassQ=%u, GrassH=%.2f, GrassDens=%.2f, GrassDist=%.1f, GrassWind=%.2f, GrassCrack=%.2f, GrassInt=%d, "
+        "BlastCut=%d, Scorch=%.2f) "
 #ifdef BW_ENABLE_CAPTURE_AB
         "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d) "
         "Capture(Enabled=%d, ToggleKey=%d, ShotKey=%d, VideoKey=%d, Video=%dp@%dfps)",
@@ -515,6 +526,8 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         cfg.terrain.grassWind,
         cfg.terrain.grassCrackTufts,
         cfg.terrain.grassInteractive ? 1 : 0,
+        cfg.terrain.grassBlastCutout ? 1 : 0,
+        cfg.terrain.terrainScorchStrength,
         cfg.graphics.maxFps,
         cfg.graphics.fxaa ? 1 : 0,
         cfg.graphics.ssao ? 1 : 0,
@@ -652,14 +665,16 @@ bool MaybeReloadDx7GrassConfig() noexcept {
         if (changed) {
             BW_LOG_INFO(
                 "DX7 grass config hot-reloaded: GrassQ=%u, GrassH=%.2f, GrassDens=%.2f, "
-                "GrassDist=%.1f, GrassWind=%.2f, GrassCrack=%.2f, GrassInt=%d",
+                "GrassDist=%.1f, GrassWind=%.2f, GrassCrack=%.2f, GrassInt=%d, BlastCut=%d, Scorch=%.2f",
                 updatedTerrain.grassQuality,
                 updatedTerrain.grassHeight,
                 updatedTerrain.grassDensity,
                 updatedTerrain.grassDistance,
                 updatedTerrain.grassWind,
                 updatedTerrain.grassCrackTufts,
-                updatedTerrain.grassInteractive ? 1 : 0
+                updatedTerrain.grassInteractive ? 1 : 0,
+                updatedTerrain.grassBlastCutout ? 1 : 0,
+                updatedTerrain.terrainScorchStrength
             );
         }
         return true;

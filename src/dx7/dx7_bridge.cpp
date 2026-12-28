@@ -40,6 +40,18 @@ std::mutex g_boundaryCbMutex;
 BridgeBoundaryCallback g_boundaryCb = nullptr;
 void* g_boundaryCbUserData = nullptr;
 
+std::mutex g_blastDataMutex;
+bool g_pendingBlastClear = false;
+bool g_pendingBlastBoundsValid = false;
+float g_pendingBlastWorldWidth = 0.0f;
+float g_pendingBlastWorldHeight = 0.0f;
+std::vector<BwDx7BlastStamp> g_pendingBlastStamps;
+
+std::mutex g_blastCbMutex;
+void* g_blastCbCtx = nullptr;
+BlastSaveCallback g_blastSaveCb = nullptr;
+BlastLoadCallback g_blastLoadCb = nullptr;
+
 bool IsFiniteVec3(const float v[3]) noexcept {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
@@ -325,6 +337,127 @@ void TagBridgeTextureSurface(void* ddsSurface7, const char* vfsPath) noexcept {
     }
 }
 
+void SetBridgeMapBounds(float worldWidth, float worldHeight) noexcept {
+    if (!std::isfinite(worldWidth) || !std::isfinite(worldHeight) ||
+        worldWidth < kMinBlastMapBound || worldWidth > kMaxBlastMapBound ||
+        worldHeight < kMinBlastMapBound || worldHeight > kMaxBlastMapBound) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_blastDataMutex);
+    g_pendingBlastBoundsValid = true;
+    g_pendingBlastWorldWidth = worldWidth;
+    g_pendingBlastWorldHeight = worldHeight;
+}
+
+void SubmitBridgeBlastStamps(const BwDx7BlastStamp* stamps, uint32_t count) noexcept {
+    if (!stamps || count == 0u) {
+        return;
+    }
+    const uint32_t capped = std::min(count, dx7_bridge::kMaxSubmittedBlastStampsPerCall);
+    try {
+        std::lock_guard<std::mutex> lock(g_blastDataMutex);
+        for (uint32_t i = 0u; i < capped; ++i) {
+            if (g_pendingBlastStamps.size() >= kMaxPendingBlastStamps) {
+                break;
+            }
+            const BwDx7BlastStamp& s = stamps[i];
+            if (!std::isfinite(s.pos[0]) || !std::isfinite(s.pos[1]) ||
+                !std::isfinite(s.radius) || s.radius <= 0.0f ||
+                !std::isfinite(s.strength) || s.strength <= 0.0f) {
+                continue;
+            }
+            BwDx7BlastStamp clean = s;
+            clean.strength = std::clamp(clean.strength, 0.0f, 1.0f);
+            clean.flags &= dx7_bridge::kBlastStampFlagFire;
+            g_pendingBlastStamps.push_back(clean);
+        }
+    } catch (...) {
+        // Never throw across C ABI boundary.
+    }
+}
+
+void ClearBridgeBlastMask() noexcept {
+    std::lock_guard<std::mutex> lock(g_blastDataMutex);
+    g_pendingBlastClear = true;
+    g_pendingBlastStamps.clear();
+}
+
+bool SaveBridgeBlastMask(const wchar_t* sidecarPath) noexcept {
+    if (!sidecarPath || sidecarPath[0] == L'\0') {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_blastCbMutex);
+    if (!g_blastSaveCb) {
+        return false;
+    }
+    try {
+        return g_blastSaveCb(g_blastCbCtx, sidecarPath);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool LoadBridgeBlastMask(const wchar_t* sidecarPath) noexcept {
+    if (!sidecarPath || sidecarPath[0] == L'\0') {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_blastCbMutex);
+    if (!g_blastLoadCb) {
+        return false;
+    }
+    try {
+        return g_blastLoadCb(g_blastCbCtx, sidecarPath);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool DrainPendingBlastOps(PendingBlastOps& outOps) {
+    outOps.hasClear = false;
+    outOps.hasBounds = false;
+    outOps.worldWidth = 0.0f;
+    outOps.worldHeight = 0.0f;
+    outOps.stamps.clear();
+
+    std::lock_guard<std::mutex> lock(g_blastDataMutex);
+    const bool any = g_pendingBlastClear || g_pendingBlastBoundsValid || !g_pendingBlastStamps.empty();
+    if (!any) {
+        return false;
+    }
+    outOps.hasClear = g_pendingBlastClear;
+    outOps.hasBounds = g_pendingBlastBoundsValid;
+    outOps.worldWidth = g_pendingBlastWorldWidth;
+    outOps.worldHeight = g_pendingBlastWorldHeight;
+    outOps.stamps.swap(g_pendingBlastStamps);
+
+    g_pendingBlastClear = false;
+    g_pendingBlastBoundsValid = false;
+    g_pendingBlastWorldWidth = 0.0f;
+    g_pendingBlastWorldHeight = 0.0f;
+    g_pendingBlastStamps.clear();
+    return true;
+}
+
+void SetBlastPersistenceCallbacks(
+    void* ctx,
+    BlastSaveCallback saveCb,
+    BlastLoadCallback loadCb
+) noexcept {
+    std::lock_guard<std::mutex> lock(g_blastCbMutex);
+    g_blastCbCtx = ctx;
+    g_blastSaveCb = saveCb;
+    g_blastLoadCb = loadCb;
+}
+
+void ClearBlastPersistenceCallbacks(void* expectedCtx) noexcept {
+    std::lock_guard<std::mutex> lock(g_blastCbMutex);
+    if (expectedCtx == nullptr || g_blastCbCtx == expectedCtx) {
+        g_blastCbCtx = nullptr;
+        g_blastSaveCb = nullptr;
+        g_blastLoadCb = nullptr;
+    }
+}
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept {
     BridgeFrameMarkers out{};
     out.worldGeometryEndMarked = g_worldGeometryEndMarked.load(std::memory_order_acquire);
@@ -393,6 +526,14 @@ void ResetBridgeState() noexcept {
         g_submittedPauseSegments.clear();
         g_submittedPauseMarkers.clear();
         g_submittedGrassBenders.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_blastDataMutex);
+        g_pendingBlastClear = false;
+        g_pendingBlastBoundsValid = false;
+        g_pendingBlastWorldWidth = 0.0f;
+        g_pendingBlastWorldHeight = 0.0f;
+        g_pendingBlastStamps.clear();
     }
     ClearBridgeShadowConfigOverrideForTest();
 }

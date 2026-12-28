@@ -38,6 +38,8 @@ struct TerrainConfig {
     float grassWind = 1.0f;         // wind sway multiplier (clamped 0.0..3.0)
     float grassCrackTufts = 0.35f;  // post-apocalyptic asphalt/concrete crack tuft scale (clamped 0.0..1.5)
     bool grassInteractive = true;   // unit/vehicle grass bending
+    bool grassBlastCutout = true;   // dynamic blast/fire grass cutout & static crater fade
+    float terrainScorchStrength = 0.45f; // terrain soot/char intensity (clamped 0.0..1.0)
 };
 
 struct GraphicsConfig {
@@ -101,12 +103,14 @@ void LogDx7ConfigSummary(const Dx7Config& cfg);
 // Minimum polling interval for live [Terrain] grass INI hot-reload (~500 ms).
 inline constexpr uint64_t kGrassConfigReloadIntervalMs = 500u;
 
-// Reloads ONLY the 7 [Terrain] grass fields from iniPath into ioConfig, leaving all
-// non-grass settings untouched. Returns true iff the file was opened and parsed.
+// Reloads ONLY the live-tunable [Terrain] grass and blast/scorch fields from iniPath into
+// ioConfig, leaving microDetail and all non-grass settings untouched. Returns true iff the
+// file was opened and parsed.
 bool ReloadDx7GrassConfigFromFile(const std::wstring& iniPath, Dx7Config& ioConfig);
 
 // Pure/testable throttled hot-reload helper checking LastWriteTime at most every
-// kGrassConfigReloadIntervalMs and updating ONLY the 7 [Terrain] grass fields on change.
+// kGrassConfigReloadIntervalMs and updating ONLY the live-tunable [Terrain] grass and
+// blast/scorch fields on change.
 bool MaybeReloadDx7GrassConfigAt(
     const std::wstring& iniPath,
     uint64_t nowMs,
@@ -116,8 +120,9 @@ bool MaybeReloadDx7GrassConfigAt(
     Dx7Config& ioConfig
 ) noexcept;
 
-// Safe throttled (~500 ms via GetTickCount64) live INI hot-reload for runtime grass tuning.
-// Updates ONLY the 7 [Terrain] grass fields in the active runtime Dx7Config when LastWriteTime changes.
+// Safe throttled (~500 ms via GetTickCount64) live INI hot-reload for runtime grass and
+// blast/scorch tuning. Updates ONLY those [Terrain] fields in the active runtime Dx7Config
+// when LastWriteTime changes.
 bool MaybeReloadDx7GrassConfig() noexcept;
 
 // Thread-safe one-time initialization for ddraw.dll (opens soa_bw_dx7.log and loads soa_bw.ini).
