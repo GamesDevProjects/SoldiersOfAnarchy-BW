@@ -14,6 +14,7 @@
 #include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_dynamic_lights.h"
+#include "hook/patch_grass_bridge.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_lod.h"
 #include "hook/patch_loot_highlight.h"
@@ -5202,11 +5203,18 @@ void TestRenderPassPatchLogic() {
     using namespace bw::dx7_bridge;
 
     // 1. ABI enum sanitization & version compatibility helper.
-    EXPECT(kBwDx7BridgeAbiVersion == 2u);
+    EXPECT(kBwDx7BridgeAbiVersion == 3u);
     EXPECT(!IsStage4BridgeAbiCompatible(0u));
     EXPECT(!IsStage4BridgeAbiCompatible(1u));
+    EXPECT(IsStage4BridgeAbiCompatible(2u));
     EXPECT(IsStage4BridgeAbiCompatible(kBwDx7BridgeAbiVersion));
     EXPECT(IsStage4BridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
+    EXPECT(!IsStage5BridgeAbiCompatible(0u));
+    EXPECT(!IsStage5BridgeAbiCompatible(1u));
+    EXPECT(!IsStage5BridgeAbiCompatible(2u));
+    EXPECT(IsStage5BridgeAbiCompatible(3u));
+    EXPECT(IsStage5BridgeAbiCompatible(kBwDx7BridgeAbiVersion));
+    EXPECT(IsStage5BridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
 
     EXPECT(SanitizeSceneMode(0u) == SceneMode::Unknown);
     EXPECT(SanitizeSceneMode(1u) == SceneMode::Start);
@@ -5573,6 +5581,8 @@ void TestRenderPassPatchLogic() {
                         EXPECT(resolved.markWorldEnd != nullptr);
                         EXPECT(resolved.submitLight != nullptr);
                         EXPECT(resolved.submitLootMarkers != nullptr);
+                        EXPECT(resolved.setSimTime != nullptr);
+                        EXPECT(resolved.submitGrassBenders != nullptr);
                         FreeLibrary(ddrawMod);
                     }
                 }
@@ -5650,6 +5660,116 @@ void TestRenderPassPatchLogic() {
         // Restore global callbacks & client state cleanly.
         bw::SetPreWorldEndCallback(nullptr);
         bw::SetPreWorldEndLootCallback(nullptr);
+        globalClient.Reset();
+    }
+
+    // 6. Stage 5 PreWorldGeometryEnd callbacks and SetSimTime / SubmitGrassBenders dispatch.
+    {
+        struct PreWorldGeoMock {
+            std::vector<std::string> events;
+            SceneMode lastMode = SceneMode::Unknown;
+            float lastSimTime = -1.0f;
+            uint32_t lastBenderCount = 999u;
+        };
+        static PreWorldGeoMock s_geo;
+        s_geo = PreWorldGeoMock{};
+
+        struct GeoFns {
+            static HMODULE Query() noexcept {
+                return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x3500u));
+            }
+            static void WINAPI OnScene(uint32_t) {}
+            static void WINAPI OnWorldGeoEnd() { s_geo.events.push_back("mark_geo_end"); }
+            static void WINAPI OnSimTime(float t) { s_geo.lastSimTime = t; }
+            static void WINAPI OnBenders(const BwDx7GrassBender* b, uint32_t c) {
+                s_geo.lastBenderCount = b ? c : 0u;
+            }
+            static bw::Dx7BridgeDispatch Resolve(HMODULE) noexcept {
+                bw::Dx7BridgeDispatch d{};
+                d.setSceneMode = &OnScene;
+                d.markWorldGeometryEnd = &OnWorldGeoEnd;
+                d.setSimTime = &OnSimTime;
+                d.submitGrassBenders = &OnBenders;
+                return d;
+            }
+        };
+
+        // 6a. Forwarding SetSimTime / SubmitGrassBenders via RenderPassBridgeClient.
+        bw::RenderPassBridgeClient s5Client(&GeoFns::Query, &GeoFns::Resolve);
+        s5Client.SetSimTime(12.5f);
+        EXPECT(std::fabs(s_geo.lastSimTime - 12.5f) < 1e-5f);
+        BwDx7GrassBender bender{{1.0f, 2.0f, 3.0f}, 0.70f, 0.75f, 0u};
+        s5Client.SubmitGrassBenders(&bender, 1u);
+        EXPECT(s_geo.lastBenderCount == 1u);
+        s5Client.SubmitGrassBenders(nullptr, 0u);
+        EXPECT(s_geo.lastBenderCount == 0u);
+
+        // 6b. ABI v2 (Stage 5 pointers null) degrades gracefully to safe no-op.
+        struct V2OnlyFns {
+            static HMODULE Query() noexcept {
+                return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x3600u));
+            }
+            static bw::Dx7BridgeDispatch Resolve(HMODULE) noexcept {
+                bw::Dx7BridgeDispatch d{};
+                d.setSceneMode = &GeoFns::OnScene;
+                d.markWorldGeometryEnd = &GeoFns::OnWorldGeoEnd;
+                return d;
+            }
+        };
+        bw::RenderPassBridgeClient v2Client(&V2OnlyFns::Query, &V2OnlyFns::Resolve);
+        v2Client.SetSimTime(99.0f);
+        v2Client.SubmitGrassBenders(&bender, 1u);
+        EXPECT(std::fabs(s_geo.lastSimTime - 12.5f) < 1e-5f);
+        EXPECT(s_geo.lastBenderCount == 0u);
+
+        // 6c. RegisterPreWorldGeometryEndCallback / UnregisterPreWorldGeometryEndCallback ordering.
+        auto cbA = +[](SceneMode mode) noexcept {
+            s_geo.events.push_back("cbA");
+            s_geo.lastMode = mode;
+        };
+        auto cbB = +[](SceneMode) noexcept {
+            s_geo.events.push_back("cbB");
+        };
+
+        bw::RenderPassBridgeClient& globalClient = bw::GetRenderPassBridgeClient();
+        globalClient.Reset();
+        EXPECT(!bw::RegisterPreWorldGeometryEndCallback(nullptr));
+        EXPECT(bw::RegisterPreWorldGeometryEndCallback(cbA));
+        EXPECT(bw::RegisterPreWorldGeometryEndCallback(cbA)); // idempotent
+        EXPECT(bw::RegisterPreWorldGeometryEndCallback(cbB));
+
+        s_geo.events.clear();
+        globalClient.BeginWorldRenderFrame();
+        {
+            bw::ScopedSceneMode missionScope(globalClient, SceneMode::Mission);
+            EXPECT(globalClient.NotifyWorldGeometryEndOnce());
+            EXPECT((s_geo.events == std::vector<std::string>{"cbA", "cbB"}));
+            EXPECT(s_geo.lastMode == SceneMode::Mission);
+            // Duplicate notify in same frame must not re-fire callbacks.
+            EXPECT(!globalClient.NotifyWorldGeometryEndOnce());
+            EXPECT(s_geo.events.size() == 2u);
+        }
+
+        // Unregistering cbA leaves cbB active (and receives Bunker mode).
+        bw::UnregisterPreWorldGeometryEndCallback(cbA);
+        s_geo.events.clear();
+        globalClient.BeginWorldRenderFrame();
+        {
+            bw::ScopedSceneMode bunkerScope(globalClient, SceneMode::Bunker);
+            EXPECT(globalClient.NotifyWorldGeometryEndOnce());
+            EXPECT((s_geo.events == std::vector<std::string>{"cbB"}));
+        }
+
+        // Start menu must not fire PreWorldGeometryEnd callbacks.
+        s_geo.events.clear();
+        globalClient.BeginWorldRenderFrame();
+        {
+            bw::ScopedSceneMode startScope(globalClient, SceneMode::Start);
+            EXPECT(!globalClient.NotifyWorldGeometryEndOnce());
+            EXPECT(s_geo.events.empty());
+        }
+
+        bw::UnregisterPreWorldGeometryEndCallback(cbB);
         globalClient.Reset();
     }
 }
@@ -10913,6 +11033,233 @@ void TestLodPatchLogic() {
     EXPECT(!bw::VerifyTerrainTileBakeLimitSite(wrongBakeLimit, sizeof(wrongBakeLimit)));
 }
 
+void TestGrassBridgeLogic() {
+    using namespace bw::dx7_bridge;
+
+    // 1. ABI v3 POD size & constant checks.
+    EXPECT(sizeof(BwDx7GrassBender) == 24u);
+    EXPECT(kGrassBenderFlagVehicle == 1u);
+    EXPECT(kMaxSubmittedGrassBenders == 256u);
+
+    // 2. Pause-aware MissionSimClock: advance, freeze during ActivePause, resume,
+    //    reset on landscape pointer change, explicit reset, and 86400s wrap.
+    {
+        bw::MissionSimClock clock{};
+        const void* const landA = reinterpret_cast<const void*>(0x10001000u);
+        const void* const landB = reinterpret_cast<const void*>(0x20002000u);
+
+        EXPECT(clock.GetSeconds() == 0.0f);
+        EXPECT(clock.GetLastLandscape() == nullptr);
+
+        clock.Advance(landA, 500u, false);
+        clock.Advance(landA, 250u, false);
+        EXPECT(std::fabs(clock.GetSeconds() - 0.75f) < 1e-5f);
+        EXPECT(clock.GetLastLandscape() == landA);
+
+        // Tactical Active Pause freezes simTimeSec cleanly.
+        clock.Advance(landA, 1000u, true);
+        clock.Advance(landA, 2500u, true);
+        EXPECT(std::fabs(clock.GetSeconds() - 0.75f) < 1e-5f);
+
+        // Resuming Active Pause continues smoothly from 0.75s.
+        clock.Advance(landA, 250u, false);
+        EXPECT(std::fabs(clock.GetSeconds() - 1.00f) < 1e-5f);
+
+        // Switching landscape pointer resets accumulated simTimeSec to 0 before adding dt.
+        clock.Advance(landB, 100u, false);
+        EXPECT(std::fabs(clock.GetSeconds() - 0.10f) < 1e-5f);
+        EXPECT(clock.GetLastLandscape() == landB);
+
+        // Explicit Reset clears both time and landscape pointer.
+        clock.Reset();
+        EXPECT(clock.GetSeconds() == 0.0f);
+        EXPECT(clock.GetLastLandscape() == nullptr);
+
+        // 86400s wrap preserves float32 precision.
+        clock.Advance(landA, 86400000u, false);
+        clock.Advance(landA, 500u, false);
+        EXPECT(std::fabs(clock.GetSeconds() - 0.50f) < 1e-3f);
+    }
+
+    // 3. CollectGrassBenders filtering, exact radii/strengths/flags, and bad-data rejection.
+    {
+        struct FakeObj {
+            uint8_t bytes[0x100]{};
+        };
+        struct FakeObjLib {
+            uint8_t bytes[0x80]{};
+        };
+
+        auto initObj = [](FakeObj& o, uint32_t typeId, uint8_t active, uint8_t dead,
+                          float x, float y, float z) {
+            std::memset(o.bytes, 0, sizeof(o.bytes));
+            std::memcpy(o.bytes + bw::kGrassObjTypeIdOffset, &typeId, sizeof(typeId));
+            o.bytes[bw::kGrassObjDeadFlagOffset] = dead;
+            std::memcpy(o.bytes + bw::kGrassObjPosXOffset, &x, sizeof(x));
+            std::memcpy(o.bytes + bw::kGrassObjPosYOffset, &y, sizeof(y));
+            std::memcpy(o.bytes + bw::kGrassObjPosZOffset, &z, sizeof(z));
+            o.bytes[bw::kGrassObjActiveFlagOffset] = active;
+        };
+
+        const float nanVal = std::numeric_limits<float>::quiet_NaN();
+        const float infVal = std::numeric_limits<float>::infinity();
+
+        FakeObj infantry{};
+        FakeObj vehicle{};
+        FakeObj special{};
+        FakeObj deadInfantry{};
+        FakeObj inactiveVehicle{};
+        FakeObj groundItem{};
+        FakeObj supplyCrate{};
+        FakeObj mineObj{};
+        FakeObj timeBomb{};
+        FakeObj followMine{};
+        FakeObj nanUnit{};
+        FakeObj infUnit{};
+
+        initObj(infantry,        bw::kGrassUnitTypeInfantry, 1u, 0u, 10.0f, 20.0f, 1.5f);
+        initObj(vehicle,         bw::kGrassUnitTypeVehicle,  1u, 0u, 30.0f, 40.0f, 2.0f);
+        initObj(special,         bw::kGrassUnitTypeSpecial,  1u, 0u, 50.0f, 60.0f, 8.5f);
+        initObj(deadInfantry,    bw::kGrassUnitTypeInfantry, 1u, 1u, 11.0f, 21.0f, 1.0f);
+        initObj(inactiveVehicle, bw::kGrassUnitTypeVehicle,  0u, 0u, 31.0f, 41.0f, 1.0f);
+        initObj(groundItem,      bw::kLootObjTypeGroundItem, 1u, 0u, 12.0f, 22.0f, 1.0f);
+        initObj(supplyCrate,     bw::kLootObjTypeSupplyCrate,1u, 0u, 13.0f, 23.0f, 1.0f);
+        initObj(mineObj,         bw::kLootObjTypeMine,       1u, 0u, 14.0f, 24.0f, 1.0f);
+        initObj(timeBomb,        bw::kLootObjTypeTimeBomb,   1u, 0u, 15.0f, 25.0f, 1.0f);
+        initObj(followMine,      bw::kLootObjTypeFollowMine, 1u, 0u, 16.0f, 26.0f, 1.0f);
+        initObj(nanUnit,         bw::kGrassUnitTypeInfantry, 1u, 0u, nanVal, 20.0f, 1.0f);
+        initObj(infUnit,         bw::kGrassUnitTypeVehicle,  1u, 0u, 10.0f, infVal, 1.0f);
+
+        std::vector<const void*> ptrs = {
+            nullptr,
+            &deadInfantry,
+            &infantry,
+            &inactiveVehicle,
+            &groundItem,
+            &supplyCrate,
+            &mineObj,
+            &timeBomb,
+            &followMine,
+            &nanUnit,
+            &vehicle,
+            &infUnit,
+            &special,
+        };
+
+        FakeObjLib lib{};
+        const uintptr_t beginAddr = reinterpret_cast<uintptr_t>(ptrs.data());
+        const uintptr_t endAddr = reinterpret_cast<uintptr_t>(ptrs.data() + ptrs.size());
+        std::memcpy(lib.bytes + bw::kGrassObjLibVecBeginOffset, &beginAddr, sizeof(beginAddr));
+        std::memcpy(lib.bytes + bw::kGrassObjLibVecEndOffset, &endAddr, sizeof(endAddr));
+
+        BwDx7GrassBender out[16]{};
+        const uint32_t count = bw::CollectGrassBenders(&lib, out, 16u);
+        EXPECT(count == 3u);
+        if (count == 3u) {
+            // Infantry (typeId 0)
+            EXPECT(std::fabs(out[0].pos[0] - 10.0f) < 1e-5f);
+            EXPECT(std::fabs(out[0].pos[1] - 20.0f) < 1e-5f);
+            EXPECT(std::fabs(out[0].pos[2] - 1.5f) < 1e-5f);
+            EXPECT(std::fabs(out[0].radius - 0.70f) < 1e-5f);
+            EXPECT(std::fabs(out[0].strength - 0.75f) < 1e-5f);
+            EXPECT(out[0].flags == 0u);
+
+            // Vehicle (typeId 4)
+            EXPECT(std::fabs(out[1].pos[0] - 30.0f) < 1e-5f);
+            EXPECT(std::fabs(out[1].pos[1] - 40.0f) < 1e-5f);
+            EXPECT(std::fabs(out[1].pos[2] - 2.0f) < 1e-5f);
+            EXPECT(std::fabs(out[1].radius - 2.50f) < 1e-5f);
+            EXPECT(std::fabs(out[1].strength - 1.00f) < 1e-5f);
+            EXPECT(out[1].flags == kGrassBenderFlagVehicle);
+
+            // Special / Heli (typeId 13)
+            EXPECT(std::fabs(out[2].pos[0] - 50.0f) < 1e-5f);
+            EXPECT(std::fabs(out[2].pos[1] - 60.0f) < 1e-5f);
+            EXPECT(std::fabs(out[2].pos[2] - 8.5f) < 1e-5f);
+            EXPECT(std::fabs(out[2].radius - 3.20f) < 1e-5f);
+            EXPECT(std::fabs(out[2].strength - 0.90f) < 1e-5f);
+            EXPECT(out[2].flags == kGrassBenderFlagVehicle);
+        }
+
+        // Output cap respected (small maxBenders and kMaxSubmittedGrassBenders).
+        EXPECT(bw::CollectGrassBenders(&lib, out, 2u) == 2u);
+        std::vector<const void*> manyPtrs(300u, &infantry);
+        const uintptr_t manyBegin = reinterpret_cast<uintptr_t>(manyPtrs.data());
+        const uintptr_t manyEnd = reinterpret_cast<uintptr_t>(manyPtrs.data() + manyPtrs.size());
+        FakeObjLib manyLib{};
+        std::memcpy(manyLib.bytes + bw::kGrassObjLibVecBeginOffset, &manyBegin, sizeof(manyBegin));
+        std::memcpy(manyLib.bytes + bw::kGrassObjLibVecEndOffset, &manyEnd, sizeof(manyEnd));
+        std::vector<BwDx7GrassBender> manyOut(300u);
+        EXPECT(bw::CollectGrassBenders(&manyLib, manyOut.data(), 300u) == kMaxSubmittedGrassBenders);
+
+        // Corrupt / malformed vector bounds rejected cleanly.
+        EXPECT(bw::CollectGrassBenders(nullptr, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&lib, nullptr, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&lib, out, 0u) == 0u);
+
+        FakeObjLib badLib{};
+        // Inverted begin > end.
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecBeginOffset, &endAddr, sizeof(endAddr));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecEndOffset, &beginAddr, sizeof(beginAddr));
+        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+
+        // Misaligned begin.
+        const uintptr_t misalignedBegin = beginAddr + 1u;
+        const uintptr_t misalignedEnd = endAddr + 1u;
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecBeginOffset, &misalignedBegin, sizeof(misalignedBegin));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecEndOffset, &misalignedEnd, sizeof(misalignedEnd));
+        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+
+        // Unaligned span.
+        const uintptr_t badSpanEnd = beginAddr + 6u;
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecBeginOffset, &beginAddr, sizeof(beginAddr));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecEndOffset, &badSpanEnd, sizeof(badSpanEnd));
+        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+
+        // Oversized vector (> kGrassMaxObjectLibraryEntries).
+        const uintptr_t hugeEnd = beginAddr + (bw::kGrassMaxObjectLibraryEntries + 1u) * sizeof(void*);
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecBeginOffset, &beginAddr, sizeof(beginAddr));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecEndOffset, &hugeEnd, sizeof(hugeEnd));
+        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+
+        // SEH safety: unreadable objectLibrary, unreadable vector buffer, and unreadable object entry.
+        const void* const badLibPtr = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x100u));
+        EXPECT(bw::CollectGrassBenders(badLibPtr, out, 16u) == 0u);
+
+        const uintptr_t unmappedBegin = 0x1000u;
+        const uintptr_t unmappedEnd = unmappedBegin + 4u * sizeof(void*);
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecBeginOffset, &unmappedBegin, sizeof(unmappedBegin));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecEndOffset, &unmappedEnd, sizeof(unmappedEnd));
+        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+
+        const void* corruptEntryPtrs[2] = { &infantry, reinterpret_cast<const void*>(static_cast<uintptr_t>(0x200u)) };
+        const uintptr_t corruptBegin = reinterpret_cast<uintptr_t>(corruptEntryPtrs);
+        const uintptr_t corruptEnd = reinterpret_cast<uintptr_t>(corruptEntryPtrs + 2);
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecBeginOffset, &corruptBegin, sizeof(corruptBegin));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVecEndOffset, &corruptEnd, sizeof(corruptEnd));
+        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+    }
+
+    // 4. OnMissionStartFinal reset handler works cleanly even when ActivePause=0 (not installed)
+    //    and clears global simTimeSec + lastLandscape without touching ActivePause.
+    {
+        bw::ResetMissionSimTime();
+        EXPECT(bw::GetMissionSimTimeSec() == 0.0f);
+        EXPECT(bw::GetObservedLandscapeWorld() == nullptr);
+        EXPECT(!bw::IsActivePauseEngaged());
+        void* const fakeMission = reinterpret_cast<void*>(0x12340000u);
+        bw::NotifyActivePauseMissionStartFinal(fakeMission); // safe no-op when ActivePause=0
+        bw::HandleGrassBridgeMissionStartFinal(fakeMission);
+        EXPECT(bw::GetMissionSimTimeSec() == 0.0f);
+        EXPECT(bw::GetObservedLandscapeWorld() == nullptr);
+    }
+
+    // 5. Disabled global config prevents installation cleanly.
+    bw::Config disabledCfg{};
+    disabledCfg.enabled = false;
+    EXPECT(!bw::InstallGrassBridgePatch(disabledCfg));
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -10964,6 +11311,7 @@ int main() {
     TestRenderPassPatchLogic();
     TestDynamicLightsHarvestersLogic();
     TestLootHighlightLogic();
+    TestGrassBridgeLogic();
     TestLodPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();

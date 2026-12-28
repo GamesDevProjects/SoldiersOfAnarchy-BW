@@ -55,6 +55,13 @@ void SubmitBridgePauseOverlay(
     uint32_t markerCount
 ) noexcept;
 
+// Stage 5 pause-aware simulation time (preserved across BeginBridgeFrame, cleared by ResetBridgeState)
+// and per-frame grass benders (cleared on BeginBridgeFrame and ResetBridgeState).
+void SetBridgeSimTime(float simTimeSec) noexcept;
+float GetBridgeSimTime() noexcept;
+void SubmitBridgeGrassBenders(const BwDx7GrassBender* benders, uint32_t count) noexcept;
+std::vector<BwDx7GrassBender> CopyBridgeSubmittedGrassBenders();
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept;
 BwDx7PauseBannerState GetBridgePauseBanner() noexcept;
 std::vector<BwDx7DynamicLight> CopyBridgeSubmittedLights();

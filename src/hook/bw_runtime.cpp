@@ -8,6 +8,7 @@
 #include "hook/patch_camera.h"
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_dynamic_lights.h"
+#include "hook/patch_grass_bridge.h"
 #include "hook/patch_live_log.h"
 #include "hook/patch_lod.h"
 #include "hook/patch_loot_highlight.h"
@@ -314,6 +315,7 @@ void Runtime::Initialize() {
     InstallRenderPassPatch(g_config);
     InstallDynamicLightsPatch(g_config);
     InstallLootHighlightPatch(g_config);
+    InstallGrassBridgePatch(g_config);
     InstallLodPatch(g_config);
     InstallPathfindingRouterPatch(g_config);
     InstallPathfindingMoveScriptPatch(g_config);
@@ -346,6 +348,7 @@ void Runtime::Shutdown() {
     UninstallPathfindingMoveScriptPatch();
     UninstallPathfindingRouterPatch();
     UninstallLodPatch();
+    UninstallGrassBridgePatch();
     UninstallLootHighlightPatch();
     UninstallDynamicLightsPatch();
     UninstallRenderPassPatch();

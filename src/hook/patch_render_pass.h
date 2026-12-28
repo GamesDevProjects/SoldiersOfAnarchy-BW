@@ -22,6 +22,8 @@ struct Dx7BridgeDispatch {
     dx7_bridge::SubmitLootMarkersFn submitLootMarkers = nullptr;
     dx7_bridge::SetPauseBannerFn setPauseBanner = nullptr;
     dx7_bridge::SubmitPauseOverlayFn submitPauseOverlay = nullptr;
+    dx7_bridge::SetSimTimeFn setSimTime = nullptr;
+    dx7_bridge::SubmitGrassBendersFn submitGrassBenders = nullptr;
 
     bool HasAnyExport() const noexcept {
         return setSceneMode != nullptr ||
@@ -32,7 +34,9 @@ struct Dx7BridgeDispatch {
                submitLight != nullptr ||
                submitLootMarkers != nullptr ||
                setPauseBanner != nullptr ||
-               submitPauseOverlay != nullptr;
+               submitPauseOverlay != nullptr ||
+               setSimTime != nullptr ||
+               submitGrassBenders != nullptr;
     }
 };
 
@@ -87,6 +91,10 @@ public:
         uint32_t markerCount
     ) noexcept;
 
+    // Stage 5 pause-aware simulation time and interactive grass bender submission helpers.
+    void SetSimTime(float simTimeSec) noexcept;
+    void SubmitGrassBenders(const BwDx7GrassBender* benders, uint32_t count) noexcept;
+
     dx7_bridge::SceneMode CurrentSceneMode() const noexcept;
     dx7_bridge::PassTag CurrentPassTag() const noexcept;
     bool HasWorldGeometryEndFired() const noexcept;
@@ -108,6 +116,8 @@ private:
     std::atomic<dx7_bridge::SubmitLootMarkersFn> fnSubmitLootMarkers_{nullptr};
     std::atomic<dx7_bridge::SetPauseBannerFn> fnSetPauseBanner_{nullptr};
     std::atomic<dx7_bridge::SubmitPauseOverlayFn> fnSubmitPauseOverlay_{nullptr};
+    std::atomic<dx7_bridge::SetSimTimeFn> fnSetSimTime_{nullptr};
+    std::atomic<dx7_bridge::SubmitGrassBendersFn> fnSubmitGrassBenders_{nullptr};
     std::atomic<uint32_t> resolveCount_{0u};
 
     std::atomic<uint32_t> currentSceneMode_{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};
@@ -167,6 +177,12 @@ void SetPreWorldEndLootCallback(PreWorldEndLootCallback cb) noexcept;
 // Independent pre-WorldEnd callback for tactical active pause route & banner updates.
 using PreWorldEndPauseCallback = void(*)(dx7_bridge::SceneMode mode) noexcept;
 void SetPreWorldEndPauseCallback(PreWorldEndPauseCallback cb) noexcept;
+
+// Pre-WorldGeometryEnd callbacks invoked right before MarkWorldGeometryEnd() in Mission/Bunker
+// (used by Stage 5 pause-aware simTime & interactive grass bender submission).
+using PreWorldGeometryEndCallback = void(*)(dx7_bridge::SceneMode mode) noexcept;
+bool RegisterPreWorldGeometryEndCallback(PreWorldGeometryEndCallback cb) noexcept;
+void UnregisterPreWorldGeometryEndCallback(PreWorldGeometryEndCallback cb) noexcept;
 
 // Evaluates StockShadowRttGen detour behavior: early-returns S_OK when bridge requests skip,
 // otherwise scopes PassTag to Default while invoking orig(self) so internal 128x128 RTT

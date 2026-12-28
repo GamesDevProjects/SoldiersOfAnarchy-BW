@@ -99,6 +99,14 @@ extern "C" void WINAPI bw_dx7_submit_pause_overlay(
     bw::dx7::SubmitBridgePauseOverlay(segments, segmentCount, markers, markerCount);
 }
 
+extern "C" void WINAPI bw_dx7_set_sim_time(float simTimeSec) {
+    bw::dx7::SetBridgeSimTime(simTimeSec);
+}
+
+extern "C" void WINAPI bw_dx7_submit_grass_benders(const BwDx7GrassBender* benders, uint32_t count) {
+    bw::dx7::SubmitBridgeGrassBenders(benders, count);
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);

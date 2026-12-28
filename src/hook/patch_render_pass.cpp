@@ -6,6 +6,7 @@
 
 #include <MinHook.h>
 
+#include <array>
 #include <atomic>
 
 namespace bw {
@@ -47,6 +48,28 @@ RenderPassBridgeClient g_bridgeClient;
 std::atomic<PreWorldEndCallback> g_preWorldEndCallback{nullptr};
 std::atomic<PreWorldEndLootCallback> g_preWorldEndLootCallback{nullptr};
 std::atomic<PreWorldEndPauseCallback> g_preWorldEndPauseCallback{nullptr};
+
+constexpr size_t kMaxPreWorldGeometryEndCallbacks = 8u;
+std::mutex g_preWorldGeoEndCallbacksMutex;
+std::array<PreWorldGeometryEndCallback, kMaxPreWorldGeometryEndCallbacks> g_preWorldGeoEndCallbacks{};
+size_t g_preWorldGeoEndCallbackCount = 0u;
+
+void InvokePreWorldGeometryEndCallbacks(dx7_bridge::SceneMode mode) noexcept {
+    std::array<PreWorldGeometryEndCallback, kMaxPreWorldGeometryEndCallbacks> snapshot{};
+    size_t count = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_preWorldGeoEndCallbacksMutex);
+        count = g_preWorldGeoEndCallbackCount;
+        for (size_t i = 0u; i < count; ++i) {
+            snapshot[i] = g_preWorldGeoEndCallbacks[i];
+        }
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (snapshot[i]) {
+            snapshot[i](mode);
+        }
+    }
+}
 
 HRESULT __fastcall HookedMissionRender(void* self, void* /*edx*/) {
     RenderMethodFn orig = g_origMissionRender.load(std::memory_order_acquire);
@@ -114,6 +137,39 @@ void SetPreWorldEndPauseCallback(PreWorldEndPauseCallback cb) noexcept {
     g_preWorldEndPauseCallback.store(cb, std::memory_order_release);
 }
 
+bool RegisterPreWorldGeometryEndCallback(PreWorldGeometryEndCallback cb) noexcept {
+    if (!cb) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_preWorldGeoEndCallbacksMutex);
+    for (size_t i = 0u; i < g_preWorldGeoEndCallbackCount; ++i) {
+        if (g_preWorldGeoEndCallbacks[i] == cb) {
+            return true;
+        }
+    }
+    if (g_preWorldGeoEndCallbackCount >= kMaxPreWorldGeometryEndCallbacks) {
+        return false;
+    }
+    g_preWorldGeoEndCallbacks[g_preWorldGeoEndCallbackCount++] = cb;
+    return true;
+}
+
+void UnregisterPreWorldGeometryEndCallback(PreWorldGeometryEndCallback cb) noexcept {
+    if (!cb) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_preWorldGeoEndCallbacksMutex);
+    for (size_t i = 0u; i < g_preWorldGeoEndCallbackCount; ++i) {
+        if (g_preWorldGeoEndCallbacks[i] == cb) {
+            for (size_t j = i + 1u; j < g_preWorldGeoEndCallbackCount; ++j) {
+                g_preWorldGeoEndCallbacks[j - 1u] = g_preWorldGeoEndCallbacks[j];
+            }
+            g_preWorldGeoEndCallbacks[--g_preWorldGeoEndCallbackCount] = nullptr;
+            break;
+        }
+    }
+}
+
 Dx7BridgeDispatch ResolveDx7BridgeExports(HMODULE ddrawModule) noexcept {
     Dx7BridgeDispatch dispatch{};
     if (!ddrawModule) {
@@ -142,11 +198,17 @@ Dx7BridgeDispatch ResolveDx7BridgeExports(HMODULE ddrawModule) noexcept {
             GetProcAddress(ddrawModule, dx7_bridge::kExportSetPauseBanner));
         dispatch.submitPauseOverlay = reinterpret_cast<dx7_bridge::SubmitPauseOverlayFn>(
             GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitPauseOverlay));
+        if (dx7_bridge::IsStage5BridgeAbiCompatible(abiVersion)) {
+            dispatch.setSimTime = reinterpret_cast<dx7_bridge::SetSimTimeFn>(
+                GetProcAddress(ddrawModule, dx7_bridge::kExportSetSimTime));
+            dispatch.submitGrassBenders = reinterpret_cast<dx7_bridge::SubmitGrassBendersFn>(
+                GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitGrassBenders));
+        }
     } else if (dispatch.HasAnyExport() || getAbiVersion != nullptr) {
         BW_LOG_WARN(
             "RenderPass: ddraw.dll bridge ABI version %u < %u; disabling Stage 4 bridge exports while keeping Stage 1-3 active.",
             static_cast<unsigned>(abiVersion),
-            static_cast<unsigned>(dx7_bridge::kBwDx7BridgeAbiVersion)
+            static_cast<unsigned>(dx7_bridge::kBwDx7BridgeAbiVersionStage4)
         );
     }
     return dispatch;
@@ -178,6 +240,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
                 fnSubmitLootMarkers_.store(nullptr, std::memory_order_release);
                 fnSetPauseBanner_.store(nullptr, std::memory_order_release);
                 fnSubmitPauseOverlay_.store(nullptr, std::memory_order_release);
+                fnSetSimTime_.store(nullptr, std::memory_order_release);
+                fnSubmitGrassBenders_.store(nullptr, std::memory_order_release);
                 cachedModule_.store(nullptr, std::memory_order_release);
             }
         }
@@ -197,6 +261,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
             fnSubmitLootMarkers_.store(resolved.submitLootMarkers, std::memory_order_release);
             fnSetPauseBanner_.store(resolved.setPauseBanner, std::memory_order_release);
             fnSubmitPauseOverlay_.store(resolved.submitPauseOverlay, std::memory_order_release);
+            fnSetSimTime_.store(resolved.setSimTime, std::memory_order_release);
+            fnSubmitGrassBenders_.store(resolved.submitGrassBenders, std::memory_order_release);
             resolveCount_.fetch_add(1u, std::memory_order_relaxed);
             cachedModule_.store(cur, std::memory_order_release);
         }
@@ -212,6 +278,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
         fnSubmitLootMarkers_.load(std::memory_order_acquire),
         fnSetPauseBanner_.load(std::memory_order_acquire),
         fnSubmitPauseOverlay_.load(std::memory_order_acquire),
+        fnSetSimTime_.load(std::memory_order_acquire),
+        fnSubmitGrassBenders_.load(std::memory_order_acquire),
     };
 }
 
@@ -226,6 +294,8 @@ void RenderPassBridgeClient::Reset() noexcept {
     fnSubmitLootMarkers_.store(nullptr, std::memory_order_release);
     fnSetPauseBanner_.store(nullptr, std::memory_order_release);
     fnSubmitPauseOverlay_.store(nullptr, std::memory_order_release);
+    fnSetSimTime_.store(nullptr, std::memory_order_release);
+    fnSubmitGrassBenders_.store(nullptr, std::memory_order_release);
     cachedModule_.store(nullptr, std::memory_order_release);
     resolveCount_.store(0u, std::memory_order_release);
     currentSceneMode_.store(static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown), std::memory_order_release);
@@ -288,12 +358,16 @@ void RenderPassBridgeClient::BeginWorldRenderFrame() noexcept {
 }
 
 bool RenderPassBridgeClient::NotifyWorldGeometryEndOnce() noexcept {
-    if (!IsWorldSceneMode(CurrentSceneMode())) {
+    const dx7_bridge::SceneMode mode = CurrentSceneMode();
+    if (!IsWorldSceneMode(mode)) {
         return false;
     }
     bool expected = false;
     if (!worldGeometryEndFired_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return false;
+    }
+    if (this == &g_bridgeClient) {
+        InvokePreWorldGeometryEndCallbacks(mode);
     }
     const Dx7BridgeDispatch d = RefreshAndGet();
     if (d.markWorldGeometryEnd) {
@@ -365,6 +439,20 @@ void RenderPassBridgeClient::SubmitPauseOverlay(
     const Dx7BridgeDispatch d = RefreshAndGet();
     if (d.submitPauseOverlay) {
         d.submitPauseOverlay(segments, segmentCount, markers, markerCount);
+    }
+}
+
+void RenderPassBridgeClient::SetSimTime(float simTimeSec) noexcept {
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.setSimTime) {
+        d.setSimTime(simTimeSec);
+    }
+}
+
+void RenderPassBridgeClient::SubmitGrassBenders(const BwDx7GrassBender* benders, uint32_t count) noexcept {
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.submitGrassBenders) {
+        d.submitGrassBenders(benders, count);
     }
 }
 

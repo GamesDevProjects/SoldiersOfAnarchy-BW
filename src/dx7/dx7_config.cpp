@@ -3,6 +3,7 @@
 #include "common/bw_logger.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -20,8 +21,13 @@ namespace {
 
 std::mutex g_runtimeMutex;
 bool g_runtimeInitialized = false;
+std::atomic<bool> g_runtimeInitializedAtomic{false};
 Dx7Config g_activeConfig{};
 std::wstring g_baseDirectory;
+std::wstring g_iniPath;
+bool g_hasIniLastWriteTime = false;
+FILETIME g_iniLastWriteTime{};
+std::atomic<uint64_t> g_lastGrassReloadCheckMs{0u};
 
 std::string Trim(std::string s) {
     auto notSpace = [](unsigned char c) { return !std::isspace(c); };
@@ -150,6 +156,53 @@ std::wstring ParseWidePath(const std::string& v, const std::wstring& fallback) {
 }
 #endif
 
+uint32_t ParseGrassQuality(const std::string& v, uint32_t fallback) {
+    const std::string trimmed = Trim(v);
+    if (trimmed.empty()) return fallback;
+    if (trimmed.front() == '-') {
+        int negVal = 0;
+        const char* const begin = trimmed.data();
+        const char* const end = begin + trimmed.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, negVal);
+        if (ec != std::errc{} || ptr != end) {
+            return fallback;
+        }
+        return 0u;
+    }
+    std::string pos = trimmed;
+    if (pos.front() == '+') {
+        pos.erase(pos.begin());
+        if (pos.empty() || pos.front() == '+' || pos.front() == '-') {
+            return fallback;
+        }
+    }
+    return ParseUint32(pos, fallback);
+}
+
+bool SameFileTime(const FILETIME& a, const FILETIME& b) noexcept {
+    return a.dwLowDateTime == b.dwLowDateTime && a.dwHighDateTime == b.dwHighDateTime;
+}
+
+bool CopyGrassConfigFields(const TerrainConfig& src, TerrainConfig& dst) noexcept {
+    const bool changed =
+        dst.grassQuality != src.grassQuality ||
+        dst.grassHeight != src.grassHeight ||
+        dst.grassDensity != src.grassDensity ||
+        dst.grassDistance != src.grassDistance ||
+        dst.grassWind != src.grassWind ||
+        dst.grassCrackTufts != src.grassCrackTufts ||
+        dst.grassInteractive != src.grassInteractive;
+
+    dst.grassQuality = src.grassQuality;
+    dst.grassHeight = src.grassHeight;
+    dst.grassDensity = src.grassDensity;
+    dst.grassDistance = src.grassDistance;
+    dst.grassWind = src.grassWind;
+    dst.grassCrackTufts = src.grassCrackTufts;
+    dst.grassInteractive = src.grassInteractive;
+    return changed;
+}
+
 uint32_t SnapAnisotropy(uint32_t value) {
     if (value <= 1u) return 1u;
     if (value <= 2u) return 2u;
@@ -200,6 +253,19 @@ void SanitizeDx7Config(Dx7Config& cfg) {
     if (cfg.terrain.microDetailFadeEnd < cfg.terrain.microDetailFadeStart + 1.0f) {
         cfg.terrain.microDetailFadeEnd = std::min(1000.0f, cfg.terrain.microDetailFadeStart + 1.0f);
     }
+
+    cfg.terrain.grassQuality = std::min(cfg.terrain.grassQuality, 3u);
+    if (!std::isfinite(cfg.terrain.grassHeight)) cfg.terrain.grassHeight = 0.40f;
+    if (!std::isfinite(cfg.terrain.grassDensity)) cfg.terrain.grassDensity = 1.0f;
+    if (!std::isfinite(cfg.terrain.grassDistance)) cfg.terrain.grassDistance = 75.0f;
+    if (!std::isfinite(cfg.terrain.grassWind)) cfg.terrain.grassWind = 1.0f;
+    if (!std::isfinite(cfg.terrain.grassCrackTufts)) cfg.terrain.grassCrackTufts = 0.35f;
+
+    cfg.terrain.grassHeight = std::clamp(cfg.terrain.grassHeight, 0.10f, 1.50f);
+    cfg.terrain.grassDensity = std::clamp(cfg.terrain.grassDensity, 0.25f, 2.00f);
+    cfg.terrain.grassDistance = std::clamp(cfg.terrain.grassDistance, 20.0f, 180.0f);
+    cfg.terrain.grassWind = std::clamp(cfg.terrain.grassWind, 0.0f, 3.0f);
+    cfg.terrain.grassCrackTufts = std::clamp(cfg.terrain.grassCrackTufts, 0.0f, 1.5f);
 
     cfg.graphics.maxFps = std::clamp(cfg.graphics.maxFps, 0, 500);
     if (!std::isfinite(cfg.graphics.ssaoStrength)) cfg.graphics.ssaoStrength = 0.55f;
@@ -341,6 +407,20 @@ Dx7Config ParseDx7ConfigText(const std::string& text) {
                 cfg.terrain.microDetailFadeStart = ParseFloat(val, cfg.terrain.microDetailFadeStart);
             } else if (key == "microdetailfadeend") {
                 cfg.terrain.microDetailFadeEnd = ParseFloat(val, cfg.terrain.microDetailFadeEnd);
+            } else if (key == "grassquality") {
+                cfg.terrain.grassQuality = ParseGrassQuality(val, cfg.terrain.grassQuality);
+            } else if (key == "grassheight") {
+                cfg.terrain.grassHeight = ParseFloat(val, cfg.terrain.grassHeight);
+            } else if (key == "grassdensity") {
+                cfg.terrain.grassDensity = ParseFloat(val, cfg.terrain.grassDensity);
+            } else if (key == "grassdistance") {
+                cfg.terrain.grassDistance = ParseFloat(val, cfg.terrain.grassDistance);
+            } else if (key == "grasswind") {
+                cfg.terrain.grassWind = ParseFloat(val, cfg.terrain.grassWind);
+            } else if (key == "grasscracktufts") {
+                cfg.terrain.grassCrackTufts = ParseFloat(val, cfg.terrain.grassCrackTufts);
+            } else if (key == "grassinteractive") {
+                cfg.terrain.grassInteractive = ParseBool(val, cfg.terrain.grassInteractive);
             }
         } else if (section == "graphics") {
             if (key == "maxfps") {
@@ -401,7 +481,8 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         buf, sizeof(buf),
         "Renderer(Anisotropy=%u, VSync=%d, DebugLayer=%d) "
         "Shadows(Enabled=%d, Res=%u, C0=%.1f, C1=%.1f, C2=%.1f, Soft=%.2f, Str=%.2f, SkipRtt=%d) "
-        "Terrain(MicroDetail=%d, Str=%.2f, Norm=%.2f, Scale=%.2f, Fade=%.1f..%.1f) "
+        "Terrain(MicroDetail=%d, Str=%.2f, Norm=%.2f, Scale=%.2f, Fade=%.1f..%.1f, "
+        "GrassQ=%u, GrassH=%.2f, GrassDens=%.2f, GrassDist=%.1f, GrassWind=%.2f, GrassCrack=%.2f, GrassInt=%d) "
 #ifdef BW_ENABLE_CAPTURE_AB
         "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d) "
         "Capture(Enabled=%d, ToggleKey=%d, ShotKey=%d, VideoKey=%d, Video=%dp@%dfps)",
@@ -425,6 +506,13 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         cfg.terrain.microDetailScale,
         cfg.terrain.microDetailFadeStart,
         cfg.terrain.microDetailFadeEnd,
+        cfg.terrain.grassQuality,
+        cfg.terrain.grassHeight,
+        cfg.terrain.grassDensity,
+        cfg.terrain.grassDistance,
+        cfg.terrain.grassWind,
+        cfg.terrain.grassCrackTufts,
+        cfg.terrain.grassInteractive ? 1 : 0,
         cfg.graphics.maxFps,
         cfg.graphics.fxaa ? 1 : 0,
         cfg.graphics.ssao ? 1 : 0,
@@ -450,6 +538,133 @@ void LogDx7ConfigSummary(const Dx7Config& cfg) {
     BW_LOG_INFO("DX7 config: %s", summary.c_str());
 }
 
+bool ReloadDx7GrassConfigFromFile(const std::wstring& iniPath, Dx7Config& ioConfig) {
+    if (iniPath.empty()) {
+        return false;
+    }
+    std::ifstream ifs(iniPath.c_str(), std::ios::binary);
+    if (!ifs.is_open()) {
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const Dx7Config parsed = ParseDx7ConfigText(oss.str());
+    CopyGrassConfigFields(parsed.terrain, ioConfig.terrain);
+    return true;
+}
+
+bool MaybeReloadDx7GrassConfigAt(
+    const std::wstring& iniPath,
+    uint64_t nowMs,
+    uint64_t& ioLastCheckMs,
+    bool& ioHasLastWriteTime,
+    FILETIME& ioLastWriteTime,
+    Dx7Config& ioConfig
+) noexcept {
+    if (iniPath.empty()) {
+        return false;
+    }
+    if (ioLastCheckMs != 0u && nowMs >= ioLastCheckMs &&
+        (nowMs - ioLastCheckMs) < kGrassConfigReloadIntervalMs) {
+        return false;
+    }
+    ioLastCheckMs = nowMs;
+
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (!GetFileAttributesExW(iniPath.c_str(), GetFileExInfoStandard, &attr)) {
+        return false;
+    }
+    if (ioHasLastWriteTime && SameFileTime(attr.ftLastWriteTime, ioLastWriteTime)) {
+        return false;
+    }
+
+    try {
+        Dx7Config temp{};
+        if (!ReloadDx7GrassConfigFromFile(iniPath, temp)) {
+            return false;
+        }
+        CopyGrassConfigFields(temp.terrain, ioConfig.terrain);
+        ioLastWriteTime = attr.ftLastWriteTime;
+        ioHasLastWriteTime = true;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool MaybeReloadDx7GrassConfig() noexcept {
+    if (!g_runtimeInitializedAtomic.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    const uint64_t nowMs = GetTickCount64();
+    uint64_t prevMs = g_lastGrassReloadCheckMs.load(std::memory_order_acquire);
+    if (prevMs != 0u && nowMs >= prevMs && (nowMs - prevMs) < kGrassConfigReloadIntervalMs) {
+        return false;
+    }
+    if (!g_lastGrassReloadCheckMs.compare_exchange_strong(prevMs, nowMs, std::memory_order_acq_rel)) {
+        return false;
+    }
+
+    std::wstring iniPath;
+    bool hasLastWriteTime = false;
+    FILETIME lastWriteTime{};
+    {
+        std::lock_guard<std::mutex> lock(g_runtimeMutex);
+        if (!g_runtimeInitialized || g_iniPath.empty()) {
+            return false;
+        }
+        iniPath = g_iniPath;
+        hasLastWriteTime = g_hasIniLastWriteTime;
+        lastWriteTime = g_iniLastWriteTime;
+    }
+
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (!GetFileAttributesExW(iniPath.c_str(), GetFileExInfoStandard, &attr)) {
+        return false;
+    }
+    if (hasLastWriteTime && SameFileTime(attr.ftLastWriteTime, lastWriteTime)) {
+        return false;
+    }
+
+    try {
+        Dx7Config temp{};
+        if (!ReloadDx7GrassConfigFromFile(iniPath, temp)) {
+            return false;
+        }
+
+        bool changed = false;
+        TerrainConfig updatedTerrain{};
+        {
+            std::lock_guard<std::mutex> lock(g_runtimeMutex);
+            if (!g_runtimeInitialized) {
+                return false;
+            }
+            changed = CopyGrassConfigFields(temp.terrain, g_activeConfig.terrain);
+            g_iniLastWriteTime = attr.ftLastWriteTime;
+            g_hasIniLastWriteTime = true;
+            updatedTerrain = g_activeConfig.terrain;
+        }
+
+        if (changed) {
+            BW_LOG_INFO(
+                "DX7 grass config hot-reloaded: GrassQ=%u, GrassH=%.2f, GrassDens=%.2f, "
+                "GrassDist=%.1f, GrassWind=%.2f, GrassCrack=%.2f, GrassInt=%d",
+                updatedTerrain.grassQuality,
+                updatedTerrain.grassHeight,
+                updatedTerrain.grassDensity,
+                updatedTerrain.grassDistance,
+                updatedTerrain.grassWind,
+                updatedTerrain.grassCrackTufts,
+                updatedTerrain.grassInteractive ? 1 : 0
+            );
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 void InitDx7Runtime(HMODULE dllModule) {
     std::lock_guard<std::mutex> lock(g_runtimeMutex);
     if (g_runtimeInitialized) {
@@ -458,9 +673,22 @@ void InitDx7Runtime(HMODULE dllModule) {
 
     const std::wstring baseDir = ResolveDx7BaseDirectory(dllModule);
     g_baseDirectory = baseDir;
+    g_iniPath = baseDir + L"\\soa_bw.ini";
     bw::Logger::Init(baseDir + L"\\soa_bw_dx7.log");
-    g_activeConfig = LoadDx7Config(baseDir + L"\\soa_bw.ini");
+    g_activeConfig = LoadDx7Config(g_iniPath);
+
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if (GetFileAttributesExW(g_iniPath.c_str(), GetFileExInfoStandard, &attr)) {
+        g_iniLastWriteTime = attr.ftLastWriteTime;
+        g_hasIniLastWriteTime = true;
+    } else {
+        g_iniLastWriteTime = FILETIME{};
+        g_hasIniLastWriteTime = false;
+    }
+    g_lastGrassReloadCheckMs.store(GetTickCount64(), std::memory_order_release);
+
     g_runtimeInitialized = true;
+    g_runtimeInitializedAtomic.store(true, std::memory_order_release);
 
     BW_LOG_INFO("Soldiers of Anarchy: Basov Works D3D11 Renderer v1.0.0 (ddraw.dll) initialized");
     LogDx7ConfigSummary(g_activeConfig);
@@ -474,9 +702,15 @@ void ShutdownDx7Runtime() {
     BW_LOG_INFO("Soldiers of Anarchy: Basov Works D3D11 Renderer (ddraw.dll) shutdown");
     bw::Logger::Shutdown();
     g_runtimeInitialized = false;
+    g_runtimeInitializedAtomic.store(false, std::memory_order_release);
+    g_iniPath.clear();
+    g_hasIniLastWriteTime = false;
+    g_iniLastWriteTime = FILETIME{};
+    g_lastGrassReloadCheckMs.store(0u, std::memory_order_release);
 }
 
 Dx7Config GetDx7Config() {
+    MaybeReloadDx7GrassConfig();
     std::lock_guard<std::mutex> lock(g_runtimeMutex);
     return g_activeConfig;
 }

@@ -31,6 +31,13 @@ struct TerrainConfig {
     float microDetailScale = 1.6f;
     float microDetailFadeStart = 35.0f;
     float microDetailFadeEnd = 95.0f;
+    uint32_t grassQuality = 3u;     // 0=Off, 1=Low, 2=Medium, 3=High (clamped 0..3)
+    float grassHeight = 0.40f;      // meters / world units (clamped 0.10..1.50)
+    float grassDensity = 1.0f;      // multiplier (clamped 0.25..2.00)
+    float grassDistance = 75.0f;    // fade-out end distance (clamped 20.0..180.0)
+    float grassWind = 1.0f;         // wind sway multiplier (clamped 0.0..3.0)
+    float grassCrackTufts = 0.35f;  // post-apocalyptic asphalt/concrete crack tuft scale (clamped 0.0..1.5)
+    bool grassInteractive = true;   // unit/vehicle grass bending
 };
 
 struct GraphicsConfig {
@@ -89,6 +96,28 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg);
 
 // Logs the config summary via bw::Logger.
 void LogDx7ConfigSummary(const Dx7Config& cfg);
+
+// Minimum polling interval for live [Terrain] grass INI hot-reload (~500 ms).
+inline constexpr uint64_t kGrassConfigReloadIntervalMs = 500u;
+
+// Reloads ONLY the 7 [Terrain] grass fields from iniPath into ioConfig, leaving all
+// non-grass settings untouched. Returns true iff the file was opened and parsed.
+bool ReloadDx7GrassConfigFromFile(const std::wstring& iniPath, Dx7Config& ioConfig);
+
+// Pure/testable throttled hot-reload helper checking LastWriteTime at most every
+// kGrassConfigReloadIntervalMs and updating ONLY the 7 [Terrain] grass fields on change.
+bool MaybeReloadDx7GrassConfigAt(
+    const std::wstring& iniPath,
+    uint64_t nowMs,
+    uint64_t& ioLastCheckMs,
+    bool& ioHasLastWriteTime,
+    FILETIME& ioLastWriteTime,
+    Dx7Config& ioConfig
+) noexcept;
+
+// Safe throttled (~500 ms via GetTickCount64) live INI hot-reload for runtime grass tuning.
+// Updates ONLY the 7 [Terrain] grass fields in the active runtime Dx7Config when LastWriteTime changes.
+bool MaybeReloadDx7GrassConfig() noexcept;
 
 // Thread-safe one-time initialization for ddraw.dll (opens soa_bw_dx7.log and loads soa_bw.ini).
 void InitDx7Runtime(HMODULE dllModule);

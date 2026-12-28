@@ -688,6 +688,13 @@ void TestDx7ConfigAndLogging() {
     EXPECT(std::fabs(def.terrain.microDetailScale - 1.6f) < 0.001f);
     EXPECT(std::fabs(def.terrain.microDetailFadeStart - 35.0f) < 0.001f);
     EXPECT(std::fabs(def.terrain.microDetailFadeEnd - 95.0f) < 0.001f);
+    EXPECT(def.terrain.grassQuality == 3u);
+    EXPECT(std::fabs(def.terrain.grassHeight - 0.40f) < 0.001f);
+    EXPECT(std::fabs(def.terrain.grassDensity - 1.0f) < 0.001f);
+    EXPECT(std::fabs(def.terrain.grassDistance - 75.0f) < 0.001f);
+    EXPECT(std::fabs(def.terrain.grassWind - 1.0f) < 0.001f);
+    EXPECT(std::fabs(def.terrain.grassCrackTufts - 0.35f) < 0.001f);
+    EXPECT(def.terrain.grassInteractive == true);
     EXPECT(def.graphics.maxFps == 0);
     EXPECT(def.graphics.fxaa == true);
     EXPECT(def.graphics.ssao == true);
@@ -722,6 +729,13 @@ void TestDx7ConfigAndLogging() {
         "MicroDetailScale = 2.4\n"
         "MicroDetailFadeStart = 45.0\n"
         "MicroDetailFadeEnd = 120.0\n"
+        "GrassQuality = 2\n"
+        "GrassHeight = 0.65\n"
+        "GrassDensity = 1.50\n"
+        "GrassDistance = 110.0\n"
+        "GrassWind = 1.80\n"
+        "GrassCrackTufts = 0.75\n"
+        "GrassInteractive = 0\n"
         "[Graphics]\n"
         "MaxFps = 144\n"
         "Fxaa = 0\n"
@@ -749,6 +763,13 @@ void TestDx7ConfigAndLogging() {
     EXPECT(std::fabs(custom.terrain.microDetailScale - 2.4f) < 0.001f);
     EXPECT(std::fabs(custom.terrain.microDetailFadeStart - 45.0f) < 0.001f);
     EXPECT(std::fabs(custom.terrain.microDetailFadeEnd - 120.0f) < 0.001f);
+    EXPECT(custom.terrain.grassQuality == 2u);
+    EXPECT(std::fabs(custom.terrain.grassHeight - 0.65f) < 0.001f);
+    EXPECT(std::fabs(custom.terrain.grassDensity - 1.50f) < 0.001f);
+    EXPECT(std::fabs(custom.terrain.grassDistance - 110.0f) < 0.001f);
+    EXPECT(std::fabs(custom.terrain.grassWind - 1.80f) < 0.001f);
+    EXPECT(std::fabs(custom.terrain.grassCrackTufts - 0.75f) < 0.001f);
+    EXPECT(custom.terrain.grassInteractive == false);
     EXPECT(custom.graphics.maxFps == 144);
     EXPECT(custom.graphics.fxaa == false);
     EXPECT(custom.graphics.ssao == false);
@@ -774,6 +795,13 @@ void TestDx7ConfigAndLogging() {
         "MicroDetailScale=inf\n"
         "MicroDetailFadeStart=100.0\n"
         "MicroDetailFadeEnd=50.0\n"
+        "GrassQuality=99\n"
+        "GrassHeight=0.01\n"
+        "GrassDensity=9.5\n"
+        "GrassDistance=5.0\n"
+        "GrassWind=10.0\n"
+        "GrassCrackTufts=-0.5\n"
+        "GrassInteractive=maybe\n"
         "[Graphics]\n"
         "MaxFps=999\n"
         "SsaoStrength=9.0\n"
@@ -792,16 +820,41 @@ void TestDx7ConfigAndLogging() {
     EXPECT(std::fabs(clamped.terrain.microDetailStrength - 0.0f) < 0.001f);
     EXPECT(std::fabs(clamped.terrain.microDetailScale - 1.6f) < 0.001f);
     EXPECT(clamped.terrain.microDetailFadeEnd >= clamped.terrain.microDetailFadeStart + 1.0f);
+    EXPECT(clamped.terrain.grassQuality == 3u);
+    EXPECT(std::fabs(clamped.terrain.grassHeight - 0.10f) < 0.001f);
+    EXPECT(std::fabs(clamped.terrain.grassDensity - 2.00f) < 0.001f);
+    EXPECT(std::fabs(clamped.terrain.grassDistance - 20.0f) < 0.001f);
+    EXPECT(std::fabs(clamped.terrain.grassWind - 3.0f) < 0.001f);
+    EXPECT(std::fabs(clamped.terrain.grassCrackTufts - 0.0f) < 0.001f);
+    EXPECT(clamped.terrain.grassInteractive == true);
     EXPECT(clamped.graphics.maxFps == 500);
     EXPECT(std::fabs(clamped.graphics.ssaoStrength - 1.5f) < 0.001f);
     EXPECT(std::fabs(clamped.graphics.dynamicLightIntensity - 0.0f) < 0.001f);
     EXPECT(clamped.graphics.adaptiveFog == true);
 
     const bw::dx7::Dx7Config negFps = bw::dx7::ParseDx7ConfigText(
+        "[Terrain]\nGrassQuality=-2\nGrassHeight=5.0\nGrassDensity=0.05\nGrassDistance=500.0\n"
+        "GrassWind=-1.0\nGrassCrackTufts=4.0\n"
         "[Graphics]\nMaxFps=-10\nSsaoStrength=nan\nDynamicLightIntensity=inf\n");
+    EXPECT(negFps.terrain.grassQuality == 0u);
+    EXPECT(std::fabs(negFps.terrain.grassHeight - 1.50f) < 0.001f);
+    EXPECT(std::fabs(negFps.terrain.grassDensity - 0.25f) < 0.001f);
+    EXPECT(std::fabs(negFps.terrain.grassDistance - 180.0f) < 0.001f);
+    EXPECT(std::fabs(negFps.terrain.grassWind - 0.0f) < 0.001f);
+    EXPECT(std::fabs(negFps.terrain.grassCrackTufts - 1.50f) < 0.001f);
     EXPECT(negFps.graphics.maxFps == 0);
     EXPECT(std::fabs(negFps.graphics.ssaoStrength - 0.55f) < 0.001f);
     EXPECT(std::fabs(negFps.graphics.dynamicLightIntensity - 1.0f) < 0.001f);
+
+    const bw::dx7::Dx7Config badGrassTokens = bw::dx7::ParseDx7ConfigText(
+        "[Terrain]\nGrassQuality=maybe\nGrassHeight=nan\nGrassDensity=inf\n"
+        "GrassDistance=-inf\nGrassWind=nan\nGrassCrackTufts=abc\n");
+    EXPECT(badGrassTokens.terrain.grassQuality == 3u);
+    EXPECT(std::fabs(badGrassTokens.terrain.grassHeight - 0.40f) < 0.001f);
+    EXPECT(std::fabs(badGrassTokens.terrain.grassDensity - 1.0f) < 0.001f);
+    EXPECT(std::fabs(badGrassTokens.terrain.grassDistance - 75.0f) < 0.001f);
+    EXPECT(std::fabs(badGrassTokens.terrain.grassWind - 1.0f) < 0.001f);
+    EXPECT(std::fabs(badGrassTokens.terrain.grassCrackTufts - 0.35f) < 0.001f);
 
     // Legacy 2-cascade INI upgrade: Cascade1Distance > default Cascade2Distance without Cascade2Distance
     // must automatically push Cascade2Distance strictly above Cascade1Distance (c0 < c1 < c2).
@@ -854,9 +907,120 @@ void TestDx7ConfigAndLogging() {
     EXPECT(logContent.find("Anisotropy=8") != std::string::npos);
     EXPECT(logContent.find("Res=4096") != std::string::npos);
     EXPECT(logContent.find("C2=260.5") != std::string::npos);
+    EXPECT(logContent.find("GrassQ=2, GrassH=0.65") != std::string::npos);
     EXPECT(logContent.find("Graphics(MaxFps=144") != std::string::npos);
     EXPECT(!ContainsEmDash(logContent));
     EXPECT(!ContainsEmDash(bw::dx7::FormatDx7ConfigSummary(diskCfg)));
+
+    // Live grass hot-reload: ReloadDx7GrassConfigFromFile updates ONLY the 7 grass fields,
+    // leaving non-grass settings untouched, and returns false on missing file.
+    {
+        bw::dx7::Dx7Config liveCfg = diskCfg;
+        EXPECT(!bw::dx7::ReloadDx7GrassConfigFromFile((tempDir / L"does_not_exist.ini").wstring(), liveCfg));
+        EXPECT(liveCfg.terrain.grassQuality == 2u);
+        EXPECT(std::fabs(liveCfg.terrain.grassHeight - 0.65f) < 0.001f);
+
+        const auto reloadIni = tempDir / L"hot_reload.ini";
+        {
+            std::ofstream ofs(reloadIni, std::ios::binary);
+            ofs << "[Renderer]\nAnisotropy=1\nVSync=1\n"
+                << "[Shadows]\nEnabled=1\nResolution=1024\n"
+                << "[Terrain]\nMicroDetail=1\nMicroDetailStrength=0.99\n"
+                << "GrassQuality=1\nGrassHeight=0.85\nGrassDensity=1.75\n"
+                << "GrassDistance=140.0\nGrassWind=2.25\nGrassCrackTufts=0.15\nGrassInteractive=1\n"
+                << "[Graphics]\nMaxFps=30\nFxaa=1\n";
+        }
+
+        EXPECT(bw::dx7::ReloadDx7GrassConfigFromFile(reloadIni.wstring(), liveCfg));
+        // Non-grass fields must remain untouched!
+        EXPECT(liveCfg.renderer.anisotropy == 8u);
+        EXPECT(liveCfg.renderer.vsync == false);
+        EXPECT(liveCfg.shadows.enabled == false);
+        EXPECT(liveCfg.shadows.resolution == 4096u);
+        EXPECT(liveCfg.terrain.microDetail == false);
+        EXPECT(std::fabs(liveCfg.terrain.microDetailStrength - 0.35f) < 0.001f);
+        EXPECT(liveCfg.graphics.maxFps == 144);
+        EXPECT(liveCfg.graphics.fxaa == false);
+        // All 7 grass fields must be updated!
+        EXPECT(liveCfg.terrain.grassQuality == 1u);
+        EXPECT(std::fabs(liveCfg.terrain.grassHeight - 0.85f) < 0.001f);
+        EXPECT(std::fabs(liveCfg.terrain.grassDensity - 1.75f) < 0.001f);
+        EXPECT(std::fabs(liveCfg.terrain.grassDistance - 140.0f) < 0.001f);
+        EXPECT(std::fabs(liveCfg.terrain.grassWind - 2.25f) < 0.001f);
+        EXPECT(std::fabs(liveCfg.terrain.grassCrackTufts - 0.15f) < 0.001f);
+        EXPECT(liveCfg.terrain.grassInteractive == true);
+
+        // Throttled (~500 ms) LastWriteTime live hot-reload check.
+        uint64_t lastCheckMs = 0u;
+        bool hasLastWriteTime = false;
+        FILETIME lastWriteTime{};
+        bw::dx7::Dx7Config throttledCfg = diskCfg;
+
+        // First check at t=1000 loads reloadIni (GrassHeight=0.85).
+        EXPECT(bw::dx7::MaybeReloadDx7GrassConfigAt(
+            reloadIni.wstring(), 1000u, lastCheckMs, hasLastWriteTime, lastWriteTime, throttledCfg));
+        EXPECT(hasLastWriteTime);
+        EXPECT(std::fabs(throttledCfg.terrain.grassHeight - 0.85f) < 0.001f);
+        EXPECT(throttledCfg.renderer.anisotropy == 8u);
+
+        // Rewrite file and advance FILETIME deterministically by +2 seconds.
+        {
+            std::ofstream ofs(reloadIni, std::ios::binary | std::ios::trunc);
+            ofs << "[Renderer]\nAnisotropy=2\n"
+                << "[Terrain]\nGrassQuality=3\nGrassHeight=1.20\nGrassInteractive=0\n";
+        }
+        ULARGE_INTEGER ftVal{};
+        ftVal.LowPart = lastWriteTime.dwLowDateTime;
+        ftVal.HighPart = lastWriteTime.dwHighDateTime;
+        ftVal.QuadPart += 20'000'000ULL; // +2.0 seconds in 100ns ticks
+        FILETIME newerFt{};
+        newerFt.dwLowDateTime = ftVal.LowPart;
+        newerFt.dwHighDateTime = ftVal.HighPart;
+        HANDLE hFile = CreateFileW(reloadIni.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        EXPECT(hFile != INVALID_HANDLE_VALUE);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            EXPECT(SetFileTime(hFile, nullptr, nullptr, &newerFt) != FALSE);
+            CloseHandle(hFile);
+        }
+
+        // Within 500 ms window (t=1200): throttled, must not reload yet!
+        EXPECT(!bw::dx7::MaybeReloadDx7GrassConfigAt(
+            reloadIni.wstring(), 1200u, lastCheckMs, hasLastWriteTime, lastWriteTime, throttledCfg));
+        EXPECT(std::fabs(throttledCfg.terrain.grassHeight - 0.85f) < 0.001f);
+
+        // At t=1500 (>= 500 ms elapsed): detects newer LastWriteTime and reloads ONLY grass fields!
+        EXPECT(bw::dx7::MaybeReloadDx7GrassConfigAt(
+            reloadIni.wstring(), 1500u, lastCheckMs, hasLastWriteTime, lastWriteTime, throttledCfg));
+        EXPECT(throttledCfg.terrain.grassQuality == 3u);
+        EXPECT(std::fabs(throttledCfg.terrain.grassHeight - 1.20f) < 0.001f);
+        EXPECT(throttledCfg.terrain.grassInteractive == false);
+        EXPECT(throttledCfg.renderer.anisotropy == 8u);
+
+        // At t=2100 with unchanged LastWriteTime: skips reload cleanly!
+        EXPECT(!bw::dx7::MaybeReloadDx7GrassConfigAt(
+            reloadIni.wstring(), 2100u, lastCheckMs, hasLastWriteTime, lastWriteTime, throttledCfg));
+    }
+
+    // SetTerrainConfigOverride on D3D11Backend overrides grass fields independently of runtime config.
+    {
+        bw::dx7::D3D11Backend backend{};
+        bw::dx7::TerrainConfig ov{};
+        ov.grassQuality = 1u;
+        ov.grassHeight = 1.15f;
+        ov.grassInteractive = false;
+        backend.SetTerrainConfigOverride(true, ov);
+        const bw::dx7::TerrainConfig eff = backend.GetEffectiveTerrainConfig();
+        EXPECT(eff.grassQuality == 1u);
+        EXPECT(std::fabs(eff.grassHeight - 1.15f) < 0.001f);
+        EXPECT(eff.grassInteractive == false);
+
+        backend.SetTerrainConfigOverride(false, bw::dx7::TerrainConfig{});
+        const bw::dx7::TerrainConfig restored = backend.GetEffectiveTerrainConfig();
+        EXPECT(restored.grassQuality == 3u);
+        EXPECT(std::fabs(restored.grassHeight - 0.40f) < 0.001f);
+        EXPECT(restored.grassInteractive == true);
+    }
 #ifndef BW_ENABLE_CAPTURE_AB
     // When capture is compiled out, a [Capture] section in INI must be ignored cleanly.
     const bw::dx7::Dx7Config ignoredCapCfg = bw::dx7::ParseDx7ConfigText(
@@ -902,6 +1066,8 @@ void TestDdrawDllExports() {
     bool foundMarkWorldEnd = false;
     bool foundSubmitLight = false;
     bool foundSubmitLootMarkers = false;
+    bool foundSetSimTime = false;
+    bool foundSubmitGrassBenders = false;
     if (expDir.VirtualAddress != 0) {
         const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + expDir.VirtualAddress);
         const auto* nameRvas = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
@@ -919,6 +1085,8 @@ void TestDdrawDllExports() {
             if (std::strcmp(name, bw::dx7_bridge::kExportMarkWorldEnd) == 0) foundMarkWorldEnd = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportSubmitLight) == 0) foundSubmitLight = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportSubmitLootMarkers) == 0) foundSubmitLootMarkers = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSetSimTime) == 0) foundSetSimTime = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSubmitGrassBenders) == 0) foundSubmitGrassBenders = true;
         }
     }
     EXPECT(foundCreate);
@@ -933,6 +1101,8 @@ void TestDdrawDllExports() {
     EXPECT(foundMarkWorldEnd);
     EXPECT(foundSubmitLight);
     EXPECT(foundSubmitLootMarkers);
+    EXPECT(foundSetSimTime);
+    EXPECT(foundSubmitGrassBenders);
 
     using DirectDrawCreateFn = HRESULT(WINAPI*)(GUID*, bw::dx7::IDirectDraw**, IUnknown*);
     using DirectDrawCreateExFn = HRESULT(WINAPI*)(GUID*, LPVOID*, REFIID, IUnknown*);
@@ -959,6 +1129,10 @@ void TestDdrawDllExports() {
         GetProcAddress(mod, bw::dx7_bridge::kExportSubmitLight));
     const auto pSubmitLootMarkers = reinterpret_cast<bw::dx7_bridge::SubmitLootMarkersFn>(
         GetProcAddress(mod, bw::dx7_bridge::kExportSubmitLootMarkers));
+    const auto pSetSimTime = reinterpret_cast<bw::dx7_bridge::SetSimTimeFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSetSimTime));
+    const auto pSubmitGrassBenders = reinterpret_cast<bw::dx7_bridge::SubmitGrassBendersFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSubmitGrassBenders));
     EXPECT(pCreate != nullptr);
     EXPECT(pCreateEx != nullptr);
     EXPECT(pEnumExA != nullptr);
@@ -974,14 +1148,22 @@ void TestDdrawDllExports() {
     EXPECT(pMarkWorldEnd != nullptr);
     EXPECT(pSubmitLight != nullptr);
     EXPECT(pSubmitLootMarkers != nullptr);
+    EXPECT(pSetSimTime != nullptr);
+    EXPECT(pSubmitGrassBenders != nullptr);
 
     // Bridge exports must operate lock-free before DirectDraw initialization and report 0 when CSM is not ready.
     if (pSetSceneMode && pSetPassTag && pIsCsmActive && pShouldSkipShadowRtt &&
-        pMarkWorldGeoEnd && pMarkWorldEnd && pSubmitLight && pSubmitLootMarkers) {
+        pMarkWorldGeoEnd && pMarkWorldEnd && pSubmitLight && pSubmitLootMarkers &&
+        pSetSimTime && pSubmitGrassBenders) {
         pSetSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
         pSetPassTag(static_cast<uint32_t>(bw::dx7_bridge::PassTag::LandscapeTerrain));
         EXPECT(pIsCsmActive() == 0u);
         EXPECT(pShouldSkipShadowRtt() == 0u);
+        pSetSimTime(42.25f);
+        BwDx7GrassBender testBender{{5.0f, 6.0f, 1.0f}, 2.50f, 1.00f, bw::dx7_bridge::kGrassBenderFlagVehicle};
+        pSubmitGrassBenders(&testBender, 1u);
+        pSubmitGrassBenders(nullptr, 0u);
+        pSetSimTime(0.0f);
         pMarkWorldGeoEnd();
         pMarkWorldEnd();
         BwDx7DynamicLight testLight{};
@@ -9904,14 +10086,60 @@ void TestStage4AdaptiveFogMaxFpsAndBridge() {
             EXPECT(markers[1].kind == kLootMarkerKindCrate);
         }
 
-        // BeginBridgeFrame clears per-frame lights, loot markers, and marked flags (preserving monotonic counts).
+        // Stage 5 ABI v3: simTimeSec & grass bender submit/copy/filter/cap/frame-reset behavior.
+        EXPECT(GetBridgeSimTime() == 0.0f);
+        EXPECT(CopyBridgeSubmittedGrassBenders().empty());
+
+        SetBridgeSimTime(17.5f);
+        EXPECT(std::fabs(GetBridgeSimTime() - 17.5f) < 1e-5f);
+        // NaN / Inf ignored (preserves stored simTimeSec); negative clamped to 0.0f.
+        SetBridgeSimTime(std::numeric_limits<float>::quiet_NaN());
+        SetBridgeSimTime(std::numeric_limits<float>::infinity());
+        EXPECT(std::fabs(GetBridgeSimTime() - 17.5f) < 1e-5f);
+        SetBridgeSimTime(-5.0f);
+        EXPECT(GetBridgeSimTime() == 0.0f);
+        SetBridgeSimTime(33.25f);
+
+        BwDx7GrassBender rawBenders[6] = {
+            {{10.0f, 20.0f, 1.0f}, 0.70f, 0.75f, 0u},
+            {{30.0f, 40.0f, 2.0f}, 2.50f, 1.00f, 0xFFFFu}, // extra bits masked to kGrassBenderFlagVehicle
+            {{std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f}, 1.0f, 1.0f, 0u}, // NaN pos -> filtered
+            {{1.0f, 2.0f, 3.0f}, 0.0f, 1.0f, 0u}, // radius <= 0 -> filtered
+            {{1.0f, 2.0f, 3.0f}, 1.0f, 0.0f, 0u}, // strength <= 0 -> filtered
+            {{1.0f, 2.0f, 3.0f}, std::numeric_limits<float>::infinity(), 1.0f, 0u}, // Inf radius -> filtered
+        };
+        SubmitBridgeGrassBenders(rawBenders, 6u);
+        const auto benders = CopyBridgeSubmittedGrassBenders();
+        EXPECT(benders.size() == 2u);
+        if (benders.size() == 2u) {
+            EXPECT(benders[0].flags == 0u);
+            EXPECT(std::fabs(benders[0].radius - 0.70f) < 1e-5f);
+            EXPECT(benders[1].flags == kGrassBenderFlagVehicle);
+            EXPECT(std::fabs(benders[1].radius - 2.50f) < 1e-5f);
+        }
+
+        // Cap at kMaxSubmittedGrassBenders (256).
+        std::vector<BwDx7GrassBender> manyBenders(300u, rawBenders[0]);
+        SubmitBridgeGrassBenders(manyBenders.data(), static_cast<uint32_t>(manyBenders.size()));
+        EXPECT(CopyBridgeSubmittedGrassBenders().size() == kMaxSubmittedGrassBenders);
+
+        // BeginBridgeFrame clears per-frame lights, loot markers, grass benders, and marked flags,
+        // while preserving monotonic counts and simTimeSec.
         BeginBridgeFrame();
         EXPECT(CopyBridgeSubmittedLights().empty());
         EXPECT(CopyBridgeSubmittedLootMarkers().empty());
+        EXPECT(CopyBridgeSubmittedGrassBenders().empty());
+        EXPECT(std::fabs(GetBridgeSimTime() - 33.25f) < 1e-5f);
         const BridgeFrameMarkers m2 = GetBridgeFrameMarkers();
         EXPECT(!m2.worldGeometryEndMarked && !m2.worldEndMarked);
         EXPECT(m2.worldGeometryEndCount == 1u && m2.worldEndCount == 1u);
+
+        // ResetBridgeState clears BOTH grass benders AND simTimeSec.
+        SubmitBridgeGrassBenders(rawBenders, 2u);
+        EXPECT(CopyBridgeSubmittedGrassBenders().size() == 2u);
         ResetBridgeState();
+        EXPECT(GetBridgeSimTime() == 0.0f);
+        EXPECT(CopyBridgeSubmittedGrassBenders().empty());
     }
 
     // 4. Headless WARP end-to-end verification of Adaptive Fog (both Recorded Shadows=1 and Immediate Shadows=0)

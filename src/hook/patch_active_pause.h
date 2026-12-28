@@ -114,6 +114,15 @@ bool ShouldFreezePartialPauseQuery(
 // Pure helper: Landscape::Tick receives dt=0 while active paused (keeping CRouter::Tick alive).
 uint32_t EffectiveLandscapeDeltaMs(uint32_t dt, bool activePauseEngaged);
 
+// Returns true iff Tactical Active Pause is currently engaged for the active SP mission.
+// Safe to call when ActivePause=0 (returns false immediately).
+bool IsActivePauseEngaged() noexcept;
+
+// Notifies ActivePause of a retail OnMissionStartFinal event (owned by patch_grass_bridge
+// so kMissionStartFinal is always hooked once with zero double-hook when ActivePause=1).
+// Safe no-op when ActivePause=0.
+void NotifyActivePauseMissionStartFinal(void* mission) noexcept;
+
 // Thread-safe state machine owning single-player active pause state for a single mission.
 class ActivePauseController {
 public:

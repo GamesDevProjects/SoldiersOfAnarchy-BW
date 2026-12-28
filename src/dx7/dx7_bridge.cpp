@@ -29,8 +29,10 @@ std::vector<BwDx7DynamicLight> g_submittedLights;
 std::vector<BwDx7LootMarker> g_submittedLootMarkers;
 std::vector<BwDx7PauseSegment> g_submittedPauseSegments;
 std::vector<BwDx7PauseMarker> g_submittedPauseMarkers;
+std::vector<BwDx7GrassBender> g_submittedGrassBenders;
 std::atomic<uint32_t> g_pauseBannerActive{0u};
 std::atomic<uint32_t> g_pauseBannerLanguage{dx7_bridge::kPauseBannerLangEn};
+std::atomic<float> g_simTimeSec{0.0f};
 
 std::mutex g_boundaryCbMutex;
 BridgeBoundaryCallback g_boundaryCb = nullptr;
@@ -123,6 +125,7 @@ void BeginBridgeFrame() noexcept {
     g_submittedLootMarkers.clear();
     g_submittedPauseSegments.clear();
     g_submittedPauseMarkers.clear();
+    g_submittedGrassBenders.clear();
 }
 
 void MarkBridgeWorldGeometryEnd() noexcept {
@@ -258,6 +261,45 @@ void SubmitBridgePauseOverlay(
     }
 }
 
+void SetBridgeSimTime(float simTimeSec) noexcept {
+    if (!std::isfinite(simTimeSec)) {
+        return;
+    }
+    const float clamped = (simTimeSec < 0.0f) ? 0.0f : simTimeSec;
+    g_simTimeSec.store(clamped, std::memory_order_release);
+}
+
+float GetBridgeSimTime() noexcept {
+    return g_simTimeSec.load(std::memory_order_acquire);
+}
+
+void SubmitBridgeGrassBenders(const BwDx7GrassBender* benders, uint32_t count) noexcept {
+    std::lock_guard<std::mutex> lock(g_stage4DataMutex);
+    g_submittedGrassBenders.clear();
+    if (!benders || count == 0u) {
+        return;
+    }
+
+    const uint32_t capped = std::min(count, dx7_bridge::kMaxSubmittedGrassBenders);
+    g_submittedGrassBenders.reserve(capped);
+    for (uint32_t i = 0u; i < capped; ++i) {
+        const BwDx7GrassBender& b = benders[i];
+        if (!IsFiniteVec3(b.pos) ||
+            !std::isfinite(b.radius) || b.radius <= 0.0f ||
+            !std::isfinite(b.strength) || b.strength <= 0.0f) {
+            continue;
+        }
+        BwDx7GrassBender clean = b;
+        clean.flags &= dx7_bridge::kGrassBenderFlagVehicle;
+        g_submittedGrassBenders.push_back(clean);
+    }
+}
+
+std::vector<BwDx7GrassBender> CopyBridgeSubmittedGrassBenders() {
+    std::lock_guard<std::mutex> lock(g_stage4DataMutex);
+    return g_submittedGrassBenders;
+}
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept {
     BridgeFrameMarkers out{};
     out.worldGeometryEndMarked = g_worldGeometryEndMarked.load(std::memory_order_acquire);
@@ -317,12 +359,14 @@ void ResetBridgeState() noexcept {
     g_worldEndCount.store(0u, std::memory_order_release);
     g_pauseBannerActive.store(0u, std::memory_order_release);
     g_pauseBannerLanguage.store(dx7_bridge::kPauseBannerLangEn, std::memory_order_release);
+    g_simTimeSec.store(0.0f, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_stage4DataMutex);
         g_submittedLights.clear();
         g_submittedLootMarkers.clear();
         g_submittedPauseSegments.clear();
         g_submittedPauseMarkers.clear();
+        g_submittedGrassBenders.clear();
     }
     ClearBridgeShadowConfigOverrideForTest();
 }

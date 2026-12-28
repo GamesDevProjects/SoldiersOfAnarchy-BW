@@ -7,6 +7,7 @@
 #include "hook/bw_game_state.h"
 #include "hook/bw_input_guard.h"
 #include "hook/bw_runtime.h"
+#include "hook/patch_grass_bridge.h"
 #include "hook/patch_loot_highlight.h"
 #include "hook/patch_render_pass.h"
 
@@ -30,10 +31,8 @@ namespace {
 using MissionCommandForwardFn = void(__thiscall*)(void* mission, uint32_t cmd, uint32_t a1, uint32_t a2);
 using MissionIsPartialPausedFn = bool(__thiscall*)(void* mission);
 using KiMissionTickFn = void(__thiscall*)(void* kiMission, uint32_t dt);
-using LandscapeTickFn = void(__thiscall*)(void* landscape, uint32_t dt);
 using WeatherTickFn = void(__thiscall*)(void* weather, uint32_t dt);
 using GlobalEffectsTickFn = void(__thiscall*)(void* effects, uint32_t dt);
-using MissionStartFinalFn = void(__thiscall*)(void* mission);
 using CRouterDeliverPathFn = void(__thiscall*)(void* router);
 using CommandoMoveToFn = void(__thiscall*)(
     void* unit,
@@ -59,16 +58,13 @@ std::atomic<uintptr_t> g_pauseSpReturnAddr{0};
 std::atomic<uintptr_t> g_missionTimerPartialPauseReturnAddr{0};
 std::atomic<uintptr_t> g_objectLibrarySlotAddr{0};
 std::atomic<uintptr_t> g_playerLibrarySlotAddr{0};
-std::atomic<void*> g_lastLandscapeWorld{nullptr};
 std::atomic<uint32_t> g_bannerLanguage{dx7_bridge::kPauseBannerLangEn};
 
 void* g_missionCommandForwardTarget = nullptr;
 void* g_missionIsPartialPausedTarget = nullptr;
 void* g_kiMissionTickTarget = nullptr;
-void* g_landscapeTickTarget = nullptr;
 void* g_weatherTickTarget = nullptr;
 void* g_globalEffectsTickTarget = nullptr;
-void* g_missionStartFinalTarget = nullptr;
 void* g_routerDeliverPathTarget = nullptr;
 void* g_commandoMoveToTarget = nullptr;
 void* g_commandoStopMoveTarget = nullptr;
@@ -76,10 +72,8 @@ void* g_commandoStopMoveTarget = nullptr;
 std::atomic<MissionCommandForwardFn> g_origMissionCommandForward{nullptr};
 std::atomic<MissionIsPartialPausedFn> g_origMissionIsPartialPaused{nullptr};
 std::atomic<KiMissionTickFn> g_origKiMissionTick{nullptr};
-std::atomic<LandscapeTickFn> g_origLandscapeTick{nullptr};
 std::atomic<WeatherTickFn> g_origWeatherTick{nullptr};
 std::atomic<GlobalEffectsTickFn> g_origGlobalEffectsTick{nullptr};
-std::atomic<MissionStartFinalFn> g_origMissionStartFinal{nullptr};
 std::atomic<CRouterDeliverPathFn> g_origRouterDeliverPath{nullptr};
 std::atomic<CommandoMoveToFn> g_origCommandoMoveTo{nullptr};
 std::atomic<CommandoStopMoveFn> g_origCommandoStopMove{nullptr};
@@ -199,7 +193,7 @@ void SafeInspectDeliveredPathForFailure(void* router) noexcept {
         }
         targetX = static_cast<float>(tx) + 0.5f;
         targetY = static_cast<float>(ty) + 0.5f;
-        const void* const world = g_lastLandscapeWorld.load(std::memory_order_acquire);
+        const void* const world = GetObservedLandscapeWorld();
         targetZ = SamplePauseTerrainHeight(world, targetX, targetY, 0.0f) + kPauseOverlayTerrainLift;
         failed = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -238,7 +232,7 @@ void OnPreWorldEndPause(dx7_bridge::SceneMode mode) noexcept {
 
         const uintptr_t objSlot = g_objectLibrarySlotAddr.load(std::memory_order_acquire);
         const uintptr_t playerSlot = g_playerLibrarySlotAddr.load(std::memory_order_acquire);
-        const void* const world = g_lastLandscapeWorld.load(std::memory_order_acquire);
+        const void* const world = GetObservedLandscapeWorld();
 
         if (objSlot != 0u && playerSlot != 0u) {
             SafeCollectPauseOverlayFromSlots(
@@ -299,7 +293,6 @@ void* GetEngagedActiveMission() {
 }
 
 void OnMissionLifecycleChanged(void* previousMission, void* currentMission) {
-    g_lastLandscapeWorld.store(nullptr, std::memory_order_release);
     if (g_controller.OnMissionLifecycleChanged(previousMission, currentMission)) {
         BW_LOG_INFO(
             "ActivePause: reset on mission lifecycle change (prev=0x%08X, curr=0x%08X).",
@@ -395,18 +388,6 @@ void __fastcall HookedKiMissionTick(void* kiMission, void* /*edx*/, uint32_t dt)
     }
 }
 
-void __fastcall HookedLandscapeTick(void* landscape, void* /*edx*/, uint32_t dt) {
-    if (landscape != nullptr) {
-        g_lastLandscapeWorld.store(landscape, std::memory_order_release);
-    }
-    const uint32_t effectiveDt =
-        EffectiveLandscapeDeltaMs(dt, GetEngagedActiveMission() != nullptr);
-    LandscapeTickFn orig = g_origLandscapeTick.load(std::memory_order_acquire);
-    if (orig) {
-        orig(landscape, effectiveDt);
-    }
-}
-
 void __fastcall HookedWeatherTick(void* weather, void* /*edx*/, uint32_t dt) {
     if (GetEngagedActiveMission() != nullptr) {
         return;
@@ -424,20 +405,6 @@ void __fastcall HookedGlobalEffectsTick(void* effects, void* /*edx*/, uint32_t d
     GlobalEffectsTickFn orig = g_origGlobalEffectsTick.load(std::memory_order_acquire);
     if (orig) {
         orig(effects, dt);
-    }
-}
-
-void __fastcall HookedOnMissionStartFinal(void* mission, void* /*edx*/) {
-    if (g_controller.OnMissionStartFinal(mission)) {
-        BW_LOG_INFO(
-            "ActivePause: reset on OnMissionStartFinal (mission=0x%08X).",
-            static_cast<unsigned>(reinterpret_cast<uintptr_t>(mission))
-        );
-    }
-    ClearPauseVisuals();
-    MissionStartFinalFn orig = g_origMissionStartFinal.load(std::memory_order_acquire);
-    if (orig) {
-        orig(mission);
     }
 }
 
@@ -468,7 +435,7 @@ void __fastcall HookedCommandoMoveTo(
         orig(unit, x, y, moveMode, a3, source, stacking);
     }
     if (GetEngagedActiveMission() != nullptr && SafeIsLocalPlayerUnit(unit)) {
-        const void* const world = g_lastLandscapeWorld.load(std::memory_order_acquire);
+        const void* const world = GetObservedLandscapeWorld();
         const bool isPlayerSource = (source == 6u || source == 7u);
         if (isPlayerSource && !SafeCheckPlayableMapBounds(world, x, y)) {
             const float z = SamplePauseTerrainHeight(world, x, y, 0.0f) + kPauseOverlayTerrainLift;
@@ -596,6 +563,23 @@ bool ShouldFreezePartialPauseQuery(
 
 uint32_t EffectiveLandscapeDeltaMs(uint32_t dt, bool activePauseEngaged) {
     return activePauseEngaged ? 0u : dt;
+}
+
+bool IsActivePauseEngaged() noexcept {
+    return GetEngagedActiveMission() != nullptr;
+}
+
+void NotifyActivePauseMissionStartFinal(void* mission) noexcept {
+    if (!g_installed.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (g_controller.OnMissionStartFinal(mission)) {
+        BW_LOG_INFO(
+            "ActivePause: reset on OnMissionStartFinal (mission=0x%08X).",
+            static_cast<unsigned>(reinterpret_cast<uintptr_t>(mission))
+        );
+    }
+    ClearPauseVisuals();
 }
 
 PauseCommandDecision ActivePauseController::HandlePauseCommand(
@@ -1144,29 +1128,23 @@ bool InstallActivePausePatch(const Config& cfg) {
         exeBase, sig::kMissionTimerPartialPause.section, sig::kMissionTimerPartialPause.pattern);
     const auto kiMissionTickAddr = ScanModuleSectionUnique(
         exeBase, sig::kKiMissionTick.section, sig::kKiMissionTick.pattern);
-    const auto landscapeTickAddr = ScanModuleSectionUnique(
-        exeBase, sig::kLandscapeTick.section, sig::kLandscapeTick.pattern);
     const auto weatherTickAddr = ScanModuleSectionUnique(
         exeBase, sig::kWeatherTick.section, sig::kWeatherTick.pattern);
     const auto globalEffectsTickAddr = ScanModuleSectionUnique(
         exeBase, sig::kGlobalEffectsTick.section, sig::kGlobalEffectsTick.pattern);
-    const auto missionStartFinalAddr = ScanModuleSectionUnique(
-        exeBase, sig::kMissionStartFinal.section, sig::kMissionStartFinal.pattern);
 
     if (!pauseSpCallBlockAddr || !netBindings.IsResolved() || netBindings.pauseSpMpBranchAddr == 0 ||
         !missionCommandForwardAddr || !missionTimerPartialPauseAddr || !kiMissionTickAddr ||
-        !landscapeTickAddr || !weatherTickAddr || !globalEffectsTickAddr || !missionStartFinalAddr) {
+        !weatherTickAddr || !globalEffectsTickAddr) {
         BW_LOG_WARN(
-            "ActivePause: failed to resolve required signatures (SP_CALL=%d, SP_MP=%d, CMD_FWD=%d, TIMER=%d, KI=%d, LAND=%d, WTH=%d, GFX=%d, START=%d).",
+            "ActivePause: failed to resolve required signatures (SP_CALL=%d, SP_MP=%d, CMD_FWD=%d, TIMER=%d, KI=%d, WTH=%d, GFX=%d).",
             pauseSpCallBlockAddr.has_value() ? 1 : 0,
             (netBindings.IsResolved() && netBindings.pauseSpMpBranchAddr != 0) ? 1 : 0,
             missionCommandForwardAddr.has_value() ? 1 : 0,
             missionTimerPartialPauseAddr.has_value() ? 1 : 0,
             kiMissionTickAddr.has_value() ? 1 : 0,
-            landscapeTickAddr.has_value() ? 1 : 0,
             weatherTickAddr.has_value() ? 1 : 0,
-            globalEffectsTickAddr.has_value() ? 1 : 0,
-            missionStartFinalAddr.has_value() ? 1 : 0
+            globalEffectsTickAddr.has_value() ? 1 : 0
         );
         g_installed.store(false, std::memory_order_release);
         return false;
@@ -1202,7 +1180,6 @@ bool InstallActivePausePatch(const Config& cfg) {
     g_controller.Reset();
     g_failedClickTracker.Clear();
     g_pendingOrderTracker.Clear();
-    g_lastLandscapeWorld.store(nullptr, std::memory_order_release);
     g_enabled.store(true, std::memory_order_release);
     g_showRoutes.store(cfg.activePauseShowRoutes, std::memory_order_release);
     g_pauseSpReturnAddr.store(*pauseSpCallBlockAddr + sig::kPauseSpReturnOffset, std::memory_order_release);
@@ -1270,14 +1247,10 @@ bool InstallActivePausePatch(const Config& cfg) {
                     g_missionIsPartialPausedTarget, g_origMissionIsPartialPaused, "Mission::IsPartialPaused") ||
         !installOne(*kiMissionTickAddr, reinterpret_cast<void*>(&HookedKiMissionTick),
                     g_kiMissionTickTarget, g_origKiMissionTick, "KIMission::Tick") ||
-        !installOne(*landscapeTickAddr, reinterpret_cast<void*>(&HookedLandscapeTick),
-                    g_landscapeTickTarget, g_origLandscapeTick, "Landscape::Tick") ||
         !installOne(*weatherTickAddr, reinterpret_cast<void*>(&HookedWeatherTick),
                     g_weatherTickTarget, g_origWeatherTick, "Weather::Tick") ||
         !installOne(*globalEffectsTickAddr, reinterpret_cast<void*>(&HookedGlobalEffectsTick),
-                    g_globalEffectsTickTarget, g_origGlobalEffectsTick, "GlobalEffects::Tick") ||
-        !installOne(*missionStartFinalAddr, reinterpret_cast<void*>(&HookedOnMissionStartFinal),
-                    g_missionStartFinalTarget, g_origMissionStartFinal, "OnMissionStartFinal")) {
+                    g_globalEffectsTickTarget, g_origGlobalEffectsTick, "GlobalEffects::Tick")) {
         UninstallActivePausePatch();
         return false;
     }
@@ -1351,17 +1324,14 @@ void UninstallActivePausePatch() {
     removeOne(g_commandoStopMoveTarget, g_origCommandoStopMove);
     removeOne(g_commandoMoveToTarget, g_origCommandoMoveTo);
     removeOne(g_routerDeliverPathTarget, g_origRouterDeliverPath);
-    removeOne(g_missionStartFinalTarget, g_origMissionStartFinal);
     removeOne(g_globalEffectsTickTarget, g_origGlobalEffectsTick);
     removeOne(g_weatherTickTarget, g_origWeatherTick);
-    removeOne(g_landscapeTickTarget, g_origLandscapeTick);
     removeOne(g_kiMissionTickTarget, g_origKiMissionTick);
     removeOne(g_missionIsPartialPausedTarget, g_origMissionIsPartialPaused);
     removeOne(g_missionCommandForwardTarget, g_origMissionCommandForward);
 
     UnregisterMissionLifecycleCallback(&OnMissionLifecycleChanged);
 
-    g_lastLandscapeWorld.store(nullptr, std::memory_order_release);
     g_objectLibrarySlotAddr.store(0u, std::memory_order_release);
     g_playerLibrarySlotAddr.store(0u, std::memory_order_release);
     g_pauseSpReturnAddr.store(0, std::memory_order_release);
