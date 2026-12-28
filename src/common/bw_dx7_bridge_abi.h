@@ -29,6 +29,34 @@ static_assert(sizeof(BwDx7LootMarker) == 16, "BwDx7LootMarker must be 16 bytes")
 static_assert(std::is_trivially_copyable_v<BwDx7LootMarker>, "BwDx7LootMarker must be POD");
 static_assert(std::is_standard_layout_v<BwDx7LootMarker>, "BwDx7LootMarker must have standard layout");
 
+struct BwDx7PauseBannerState {
+    uint32_t active;     // 0 = hidden, 1 = visible pulsing PAUSE / ПАУЗА banner at TopCenter
+    uint32_t language;   // 0 = EN ("PAUSE"), 1 = RU ("ПАУЗА")
+    uint32_t reserved0;
+    uint32_t reserved1;
+};
+static_assert(sizeof(BwDx7PauseBannerState) == 16, "BwDx7PauseBannerState must be 16 bytes");
+static_assert(std::is_trivially_copyable_v<BwDx7PauseBannerState>, "BwDx7PauseBannerState must be POD");
+static_assert(std::is_standard_layout_v<BwDx7PauseBannerState>, "BwDx7PauseBannerState must have standard layout");
+
+struct BwDx7PauseSegment {
+    float p0[3];         // world-space start (x, y, z)
+    float p1[3];         // world-space end (x, y, z)
+    uint32_t flags;      // bit 0: 1 = selected unit, 0 = unselected ally unit
+};
+static_assert(sizeof(BwDx7PauseSegment) == 28, "BwDx7PauseSegment must be 28 bytes");
+static_assert(std::is_trivially_copyable_v<BwDx7PauseSegment>, "BwDx7PauseSegment must be POD");
+static_assert(std::is_standard_layout_v<BwDx7PauseSegment>, "BwDx7PauseSegment must have standard layout");
+
+struct BwDx7PauseMarker {
+    float pos[3];        // world-space position (x, y, z)
+    uint32_t kind;       // 0 = unselected ally destination, 1 = selected unit destination, 2 = unreachable/failed click
+    float alpha;         // [0..1] opacity multiplier (1.0 for active destinations, fading for failed clicks)
+};
+static_assert(sizeof(BwDx7PauseMarker) == 20, "BwDx7PauseMarker must be 20 bytes");
+static_assert(std::is_trivially_copyable_v<BwDx7PauseMarker>, "BwDx7PauseMarker must be POD");
+static_assert(std::is_standard_layout_v<BwDx7PauseMarker>, "BwDx7PauseMarker must have standard layout");
+
 namespace bw::dx7_bridge {
 
 // Semantic scene modes pushed from version.dll (patch_render_pass) to ddraw.dll.
@@ -53,8 +81,19 @@ inline constexpr uint32_t kDynamicLightTypeSpot = 1u;
 inline constexpr uint32_t kLootMarkerKindItem = 0u;
 inline constexpr uint32_t kLootMarkerKindCrate = 1u;
 
+inline constexpr uint32_t kPauseBannerLangEn = 0u;
+inline constexpr uint32_t kPauseBannerLangRu = 1u;
+
+inline constexpr uint32_t kPauseSegmentFlagSelected = 1u << 0;
+
+inline constexpr uint32_t kPauseMarkerKindAllyDest = 0u;
+inline constexpr uint32_t kPauseMarkerKindSelectedDest = 1u;
+inline constexpr uint32_t kPauseMarkerKindFailed = 2u;
+
 inline constexpr uint32_t kMaxSubmittedDynamicLights = 128u;
 inline constexpr uint32_t kMaxSubmittedLootMarkers = 256u;
+inline constexpr uint32_t kMaxSubmittedPauseSegments = 2048u;
+inline constexpr uint32_t kMaxSubmittedPauseMarkers = 256u;
 
 // Undecorated WINAPI export names exposed by ddraw.dll.
 inline constexpr const char* kExportGetAbiVersion = "bw_dx7_get_abi_version";
@@ -66,6 +105,8 @@ inline constexpr const char* kExportMarkWorldGeometryEnd = "bw_dx7_mark_world_ge
 inline constexpr const char* kExportMarkWorldEnd = "bw_dx7_mark_world_end";
 inline constexpr const char* kExportSubmitLight = "bw_dx7_submit_light";
 inline constexpr const char* kExportSubmitLootMarkers = "bw_dx7_submit_loot_markers";
+inline constexpr const char* kExportSetPauseBanner = "bw_dx7_set_pause_banner";
+inline constexpr const char* kExportSubmitPauseOverlay = "bw_dx7_submit_pause_overlay";
 
 // Win32 x86 __stdcall (WINAPI) function pointer typedefs for dynamic GetProcAddress resolution.
 using GetAbiVersionFn = uint32_t(WINAPI*)(void);
@@ -77,6 +118,13 @@ using MarkWorldGeometryEndFn = void(WINAPI*)(void);
 using MarkWorldEndFn = void(WINAPI*)(void);
 using SubmitLightFn = void(WINAPI*)(const BwDx7DynamicLight* light);
 using SubmitLootMarkersFn = void(WINAPI*)(const BwDx7LootMarker* markers, uint32_t count);
+using SetPauseBannerFn = void(WINAPI*)(const BwDx7PauseBannerState* state);
+using SubmitPauseOverlayFn = void(WINAPI*)(
+    const BwDx7PauseSegment* segments,
+    uint32_t segmentCount,
+    const BwDx7PauseMarker* markers,
+    uint32_t markerCount
+);
 
 constexpr bool IsStage4BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersion;

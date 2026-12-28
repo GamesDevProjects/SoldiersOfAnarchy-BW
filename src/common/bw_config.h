@@ -22,6 +22,13 @@ enum class HudScale {
 const char* HudScaleName(HudScale scale);
 float HudScaleDesignHeight(HudScale scale);
 
+enum class VideoScaling {
+    Fit,    // Scale fullscreen videos preserving aspect ratio (4:3 pillarbox, centered)
+    Center, // Center fullscreen videos at native 1:1 pixel size (clamped if screen is smaller)
+};
+
+const char* VideoScalingName(VideoScaling scaling);
+
 enum class ControlPreset {
     Modern,
     Classic,
@@ -69,7 +76,9 @@ struct Config {
     bool fixRefusedFrames = true;
     bool widescreenHud = true;
     HudScale hudScale = HudScale::Large;
+    VideoScaling videoScaling = VideoScaling::Fit;
     bool activePause = true;
+    bool activePauseShowRoutes = false;
     bool fixMissingSounds = true;
     bool fixMission5bVoice = true;
     bool cameraExpandLimits = true;

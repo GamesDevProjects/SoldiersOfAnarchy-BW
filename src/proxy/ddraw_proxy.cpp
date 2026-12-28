@@ -86,6 +86,19 @@ extern "C" void WINAPI bw_dx7_submit_loot_markers(const BwDx7LootMarker* markers
     bw::dx7::SubmitBridgeLootMarkers(markers, count);
 }
 
+extern "C" void WINAPI bw_dx7_set_pause_banner(const BwDx7PauseBannerState* state) {
+    bw::dx7::SetBridgePauseBanner(state);
+}
+
+extern "C" void WINAPI bw_dx7_submit_pause_overlay(
+    const BwDx7PauseSegment* segments,
+    uint32_t segmentCount,
+    const BwDx7PauseMarker* markers,
+    uint32_t markerCount
+) {
+    bw::dx7::SubmitBridgePauseOverlay(segments, segmentCount, markers, markerCount);
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);

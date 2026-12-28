@@ -27,6 +27,8 @@ constexpr std::array<ActionKeyPair, kModernRemapActionCount> kModernOverrides{{
     {kActionDollyIn,        0x00000057u, 0x00000026u}, // W / Up
     {kActionDollyOut,       0x00000053u, 0x00000028u}, // S / Down
     {kActionFreelook,       kMouseButtonMiddle, kKeyUnbound}, // MMB / Alt freed
+    {kActionFollowMode,     kVkKeyP, kKeyUnbound},            // P (moved from Space)
+    {kActionPause,          kVkSpace, kVkPause},              // Space / Pause
     {kActionSelectChar,     0x0000004Bu, kKeyUnbound}, // K
     {kActionSelectVehicle,  0x000000BCu, kKeyUnbound}, // Comma
     {kActionSelectNext,     0x00000047u, kKeyUnbound}, // G
@@ -463,8 +465,8 @@ KeymapMigrationResult MigrateRuntimeBindingsInPlace(
     }
 
     if (targetPreset == ControlPreset::Modern) {
-        // Classic -> Modern: update 18 unchanged-cardinality actions in-place, and
-        // erase AK_FREELOOK secondary (Alt) in-place by shifting trailing elements left.
+        // Classic -> Modern: update remapped actions in-place, erase AK_FREELOOK secondary (Alt)
+        // in-place, and signal retail FillDefaults to add AK_PAUSE secondary (Pause) via retail's allocator.
         RuntimeBinding* it = begin;
         while (it < end) {
             if (it->actionId == kActionFreelook && it->primary == 0) {
@@ -491,17 +493,25 @@ KeymapMigrationResult MigrateRuntimeBindingsInPlace(
         }
 
         result.status = KeymapMigrationStatus::MigratedToModern;
-        result.needsRetailFill = false;
+        result.needsRetailFill = true;
         return result;
     }
 
-    // Modern -> Classic: update 18 unchanged-cardinality actions in-place, and signal
-    // retail FillDefaults to restore AK_FREELOOK secondary (Alt) via retail's allocator.
-    for (RuntimeBinding* it = begin; it < end; ++it) {
-        if (it->actionId == kActionFreelook) {
+    // Modern -> Classic: update remapped actions in-place, erase AK_PAUSE secondary (Pause)
+    // in-place, and signal retail FillDefaults to restore AK_FREELOOK secondary (Alt).
+    RuntimeBinding* it = begin;
+    while (it < end) {
+        if (it->actionId == kActionPause && it->primary == 0) {
+            const size_t tailCount = static_cast<size_t>(end - (it + 1));
+            if (tailCount > 0) {
+                std::memmove(it, it + 1, tailCount * sizeof(RuntimeBinding));
+            }
+            --end;
+            ++result.erasedEntries;
             continue;
         }
-        if (IsRemappedAction(it->actionId, classicDefaults, modernDefaults)) {
+        if (it->actionId != kActionFreelook &&
+            IsRemappedAction(it->actionId, classicDefaults, modernDefaults)) {
             const ActionKeyPair* dst = FindActionInPreset(classicDefaults, it->actionId);
             if (dst) {
                 const uint32_t newKey = (it->primary != 0) ? dst->primary : dst->secondary;
@@ -511,6 +521,7 @@ KeymapMigrationResult MigrateRuntimeBindingsInPlace(
                 }
             }
         }
+        ++it;
     }
 
     result.status = KeymapMigrationStatus::MigratedToClassic;
@@ -522,7 +533,7 @@ std::array<ActionKeyPair, kRetailActionKeyCount> BuildTemporaryFillDefaultsTable
     const RuntimeBinding* begin,
     const RuntimeBinding* end,
     const std::array<ActionKeyPair, kRetailActionKeyCount>& activePreset,
-    bool allowFreelookSecondaryFill
+    bool allowSecondaryFillForTarget
 ) {
     auto masked = activePreset;
     if (!begin || !end || end <= begin) {
@@ -535,7 +546,11 @@ std::array<ActionKeyPair, kRetailActionKeyCount> BuildTemporaryFillDefaultsTable
     }
 
     for (auto& entry : masked) {
-        if (allowFreelookSecondaryFill && entry.actionId == kActionFreelook) {
+        const bool isSecondaryRestoreTarget =
+            allowSecondaryFillForTarget &&
+            entry.secondary != kKeyUnbound &&
+            (entry.actionId == kActionFreelook || entry.actionId == kActionPause);
+        if (isSecondaryRestoreTarget) {
             continue;
         }
         if (boundActionIds.find(entry.actionId) != boundActionIds.end()) {

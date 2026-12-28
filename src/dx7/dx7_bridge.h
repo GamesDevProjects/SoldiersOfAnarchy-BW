@@ -47,10 +47,22 @@ void MarkBridgeWorldGeometryEnd() noexcept;
 void MarkBridgeWorldEnd() noexcept;
 void SubmitBridgeLight(const BwDx7DynamicLight* light) noexcept;
 void SubmitBridgeLootMarkers(const BwDx7LootMarker* markers, uint32_t count) noexcept;
+void SetBridgePauseBanner(const BwDx7PauseBannerState* state) noexcept;
+void SubmitBridgePauseOverlay(
+    const BwDx7PauseSegment* segments,
+    uint32_t segmentCount,
+    const BwDx7PauseMarker* markers,
+    uint32_t markerCount
+) noexcept;
 
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept;
+BwDx7PauseBannerState GetBridgePauseBanner() noexcept;
 std::vector<BwDx7DynamicLight> CopyBridgeSubmittedLights();
 std::vector<BwDx7LootMarker> CopyBridgeSubmittedLootMarkers();
+void CopyBridgeSubmittedPauseOverlay(
+    std::vector<BwDx7PauseSegment>& outSegments,
+    std::vector<BwDx7PauseMarker>& outMarkers
+);
 
 // Registers/unregisters the active renderer callback notified on WorldGeometryEnd / WorldEnd.
 void SetBridgeBoundaryCallback(BridgeBoundaryCallback cb, void* userData) noexcept;

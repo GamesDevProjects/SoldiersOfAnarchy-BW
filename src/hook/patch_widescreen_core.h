@@ -43,6 +43,19 @@ inline constexpr uint32_t kExcludedPhysicalHeightScaleVa = 0x006418EFu;
 inline constexpr uint8_t kStockRenderClearFlags = 0x02u;   // D3DCLEAR_ZBUFFER
 inline constexpr uint8_t kPatchedRenderClearFlags = 0x03u; // D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER
 
+// Verified CBinkPlayer struct offsets (RU = EN v1.1.2.178, 0x006BC650 / 0x006BCC70 / 0x006BD680).
+inline constexpr size_t kBinkPlayerHandleOffset = 0x14u;     // HBINK (uint32_t width at +0, height at +4)
+inline constexpr size_t kBinkPlayerRectOffset = 0x28u;       // float[4] {left, top, right, bottom} in design space
+inline constexpr size_t kBinkPlayerFullscreenOffset = 0x38u; // uint8_t isFullscreen (1 for Intro2, 0 for Bunker panels)
+
+struct BinkVideoRectF {
+    float left = 0.0f;
+    float top = 0.0f;
+    float right = 800.0f;
+    float bottom = 600.0f;
+};
+static_assert(sizeof(BinkVideoRectF) == 16, "BinkVideoRectF must match 4-float CBinkPlayer rect");
+
 // Retail engine event payloads passed by HandleMessage to EventDispatcher.
 struct AxisEvent {
     uint32_t axis = 0;
@@ -186,6 +199,19 @@ void UninstallFontGlyphSpacingFix();
 
 // Validates "6A 02" (push D3DCLEAR_ZBUFFER) at RENDER_CLEAR_CALL + 0x11.
 bool VerifyRenderClearPushSite(const uint8_t* pushBytes, size_t availableBytes);
+
+// Computes the design-space target rectangle for fullscreen CBinkPlayer playback so
+// CBinkPlayer::Render's physicalW/ds.w and physicalH/ds.h scaling produces either an
+// aspect-preserving full-screen fit (VideoScaling::Fit) or a native 1:1 centered box
+// (VideoScaling::Center, clamped to the viewport if smaller than the video).
+BinkVideoRectF ComputeFullscreenBinkRect(
+    VideoScaling scaling,
+    uint32_t videoW,
+    uint32_t videoH,
+    uint32_t physicalW,
+    uint32_t physicalH,
+    const DesignSpace& ds
+);
 
 // Returns a const reference to the active process-stable DesignSpace instance.
 const DesignSpace& GetActiveDesignSpace();

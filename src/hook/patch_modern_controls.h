@@ -10,10 +10,13 @@
 namespace bw {
 
 inline constexpr size_t kRetailActionKeyCount = 67;
-inline constexpr size_t kModernRemapActionCount = 19;
+inline constexpr size_t kModernRemapActionCount = 21;
 inline constexpr uint32_t kKeyUnbound = 0xFFFFFFFFu;
 inline constexpr uint32_t kMouseButtonMiddle = 0x80000002u;
 inline constexpr uint32_t kVkAlt = 0x00000012u;
+inline constexpr uint32_t kVkPause = 0x00000013u;
+inline constexpr uint32_t kVkSpace = 0x00000020u;
+inline constexpr uint32_t kVkKeyP = 0x00000050u;
 
 // Well-known retail action IDs (identical in RU & EN v1.1.2.178).
 inline constexpr uint32_t kActionPanLeft = 0x00000067u;
@@ -23,6 +26,8 @@ inline constexpr uint32_t kActionTruckRight = 0x00000066u;
 inline constexpr uint32_t kActionDollyIn = 0x00000068u;
 inline constexpr uint32_t kActionDollyOut = 0x00000062u;
 inline constexpr uint32_t kActionFreelook = 0x80000002u;
+inline constexpr uint32_t kActionFollowMode = 0x00000020u;
+inline constexpr uint32_t kActionPause = 0x00000419u;
 inline constexpr uint32_t kActionSelectChar = 0x00000407u;
 inline constexpr uint32_t kActionSelectVehicle = 0x00000408u;
 inline constexpr uint32_t kActionSelectAll = 0x00000409u;
@@ -97,10 +102,10 @@ std::optional<uint32_t> DecodeAndCrossCheckKeymapTableVa(
 // Validates sentinel entries, non-null AK_* names, and unique action IDs in the 67-entry table.
 bool ValidateRetailActionTable(const RetailActionKey* table, size_t count);
 
-// Returns the immutable 19-action modern remap overrides.
+// Returns the immutable 21-action modern remap overrides.
 const std::array<ActionKeyPair, kModernRemapActionCount>& GetModernRemapOverrides();
 
-// Builds the full 67-entry modern default preset by applying the 19-action remap onto
+// Builds the full 67-entry modern default preset by applying the 21-action remap onto
 // a snapshotted 67-entry classic table.
 std::array<ActionKeyPair, kRetailActionKeyCount> BuildModernPresetDefaults(
     const std::array<ActionKeyPair, kRetailActionKeyCount>& classicDefaults
@@ -130,12 +135,13 @@ KeymapMigrationResult MigrateRuntimeBindingsInPlace(
 
 // Builds a temporary 67-entry default table for retail FillDefaults immediately after KeymapLoad:
 // masks out primary/secondary for any action that already has >= 1 binding in [begin, end),
-// except AK_FREELOOK when `allowFreelookSecondaryFill` is true (modern -> classic restoration).
+// except secondary-restoration targets (AK_PAUSE on classic -> modern, AK_FREELOOK on modern -> classic)
+// when `allowSecondaryFillForTarget` is true.
 std::array<ActionKeyPair, kRetailActionKeyCount> BuildTemporaryFillDefaultsTable(
     const RuntimeBinding* begin,
     const RuntimeBinding* end,
     const std::array<ActionKeyPair, kRetailActionKeyCount>& activePreset,
-    bool allowFreelookSecondaryFill
+    bool allowSecondaryFillForTarget
 );
 
 // Installs modern controls table patching and KeymapLoad reversible migration hook.

@@ -20,6 +20,8 @@ struct Dx7BridgeDispatch {
     dx7_bridge::MarkWorldEndFn markWorldEnd = nullptr;
     dx7_bridge::SubmitLightFn submitLight = nullptr;
     dx7_bridge::SubmitLootMarkersFn submitLootMarkers = nullptr;
+    dx7_bridge::SetPauseBannerFn setPauseBanner = nullptr;
+    dx7_bridge::SubmitPauseOverlayFn submitPauseOverlay = nullptr;
 
     bool HasAnyExport() const noexcept {
         return setSceneMode != nullptr ||
@@ -28,7 +30,9 @@ struct Dx7BridgeDispatch {
                markWorldGeometryEnd != nullptr ||
                markWorldEnd != nullptr ||
                submitLight != nullptr ||
-               submitLootMarkers != nullptr;
+               submitLootMarkers != nullptr ||
+               setPauseBanner != nullptr ||
+               submitPauseOverlay != nullptr;
     }
 };
 
@@ -72,9 +76,16 @@ public:
     bool NotifyWorldGeometryEndOnce() noexcept;
     bool NotifyWorldEndOnce() noexcept;
 
-    // Stage 4 dynamic light & loot marker submission helpers.
+    // Stage 4 dynamic light, loot marker, and tactical active pause submission helpers.
     void SubmitLight(const BwDx7DynamicLight* light) noexcept;
     void SubmitLootMarkers(const BwDx7LootMarker* markers, uint32_t count) noexcept;
+    void SetPauseBanner(const BwDx7PauseBannerState* state) noexcept;
+    void SubmitPauseOverlay(
+        const BwDx7PauseSegment* segments,
+        uint32_t segmentCount,
+        const BwDx7PauseMarker* markers,
+        uint32_t markerCount
+    ) noexcept;
 
     dx7_bridge::SceneMode CurrentSceneMode() const noexcept;
     dx7_bridge::PassTag CurrentPassTag() const noexcept;
@@ -95,6 +106,8 @@ private:
     std::atomic<dx7_bridge::MarkWorldEndFn> fnMarkWorldEnd_{nullptr};
     std::atomic<dx7_bridge::SubmitLightFn> fnSubmitLight_{nullptr};
     std::atomic<dx7_bridge::SubmitLootMarkersFn> fnSubmitLootMarkers_{nullptr};
+    std::atomic<dx7_bridge::SetPauseBannerFn> fnSetPauseBanner_{nullptr};
+    std::atomic<dx7_bridge::SubmitPauseOverlayFn> fnSubmitPauseOverlay_{nullptr};
     std::atomic<uint32_t> resolveCount_{0u};
 
     std::atomic<uint32_t> currentSceneMode_{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};
@@ -150,6 +163,10 @@ void SetPreWorldEndCallback(PreWorldEndCallback cb) noexcept;
 // (used by Stage 4C FoW-safe loot marker collection so it never collides with dynamic lights).
 using PreWorldEndLootCallback = void(*)(dx7_bridge::SceneMode mode) noexcept;
 void SetPreWorldEndLootCallback(PreWorldEndLootCallback cb) noexcept;
+
+// Independent pre-WorldEnd callback for tactical active pause route & banner updates.
+using PreWorldEndPauseCallback = void(*)(dx7_bridge::SceneMode mode) noexcept;
+void SetPreWorldEndPauseCallback(PreWorldEndPauseCallback cb) noexcept;
 
 // Evaluates StockShadowRttGen detour behavior: early-returns S_OK when bridge requests skip,
 // otherwise scopes PassTag to Default while invoking orig(self) so internal 128x128 RTT

@@ -50,6 +50,13 @@ std::optional<HudScale> ParseHudScale(const std::string& v) {
     return std::nullopt;
 }
 
+std::optional<VideoScaling> ParseVideoScaling(const std::string& v) {
+    const std::string low = ToLower(Trim(v));
+    if (low == "fit" || low == "scale" || low == "aspect") return VideoScaling::Fit;
+    if (low == "center" || low == "centered" || low == "native") return VideoScaling::Center;
+    return std::nullopt;
+}
+
 std::optional<ControlPreset> ParseControlPreset(const std::string& v) {
     const std::string low = ToLower(Trim(v));
     if (low == "modern") return ControlPreset::Modern;
@@ -199,10 +206,12 @@ constexpr const char* kDefaultIni =
     "FixRefusedFrames=1\n"
     "WidescreenHud=1\n"
     "HudScale=large\n"
+    "VideoScaling=fit\n"
     "\n"
     "[QoL]\n"
     "SkipIntro=0\n"
     "ActivePause=1\n"
+    "ActivePauseShowRoutes=0\n"
     "FixMissingSounds=1\n"
     "FixMission5bVoice=1\n"
     "\n"
@@ -267,6 +276,14 @@ float HudScaleDesignHeight(HudScale scale) {
         case HudScale::Native: return 1080.0f;
     }
     return 600.0f;
+}
+
+const char* VideoScalingName(VideoScaling scaling) {
+    switch (scaling) {
+        case VideoScaling::Fit: return "fit";
+        case VideoScaling::Center: return "center";
+    }
+    return "fit";
 }
 
 const char* ControlPresetName(ControlPreset preset) {
@@ -341,10 +358,15 @@ Config ParseConfigText(const std::string& text) {
                 if (const auto parsed = ParseHudScale(val)) {
                     cfg.hudScale = *parsed;
                 }
+            } else if (key == "videoscaling") {
+                if (const auto parsed = ParseVideoScaling(val)) {
+                    cfg.videoScaling = *parsed;
+                }
             }
         } else if (section == "qol") {
             if (key == "skipintro") cfg.skipIntro = ParseBool(val, cfg.skipIntro);
             else if (key == "activepause") cfg.activePause = ParseBool(val, cfg.activePause);
+            else if (key == "activepauseshowroutes") cfg.activePauseShowRoutes = ParseBool(val, cfg.activePauseShowRoutes);
             else if (key == "fixmissingsounds") cfg.fixMissingSounds = ParseBool(val, cfg.fixMissingSounds);
             else if (key == "fixmission5bvoice") cfg.fixMission5bVoice = ParseBool(val, cfg.fixMission5bVoice);
         } else if (section == "graphics") {

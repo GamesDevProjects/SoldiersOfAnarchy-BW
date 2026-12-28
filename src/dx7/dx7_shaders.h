@@ -2093,6 +2093,37 @@ struct ProjectedLootMarker {
     uint32_t kind = dx7_bridge::kLootMarkerKindItem;
 };
 
+struct ProjectedPauseSegment {
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    uint32_t flags = 0u;
+};
+
+struct ProjectedPauseMarker {
+    float screenX = 0.0f;
+    float screenY = 0.0f;
+    uint32_t kind = dx7_bridge::kPauseMarkerKindAllyDest;
+    float alpha = 1.0f;
+};
+
+// Pure slow-breathing fade curve for the TopCenter PAUSE / ПАУЗА banner.
+// Starts at peak alpha (0.94) at elapsedSeconds == 0 and smoothly breathes down to 0.38
+// and back over a 2.8-second period.
+inline float ComputePauseBannerPulseAlpha(double elapsedSeconds) noexcept {
+    constexpr double kPeriodSeconds = 2.8;
+    constexpr double kTwoPi = 6.28318530717958647692;
+    constexpr float kMinAlpha = 0.38f;
+    constexpr float kMaxAlpha = 0.94f;
+    if (!std::isfinite(elapsedSeconds) || elapsedSeconds < 0.0) {
+        return kMaxAlpha;
+    }
+    const double wrapped = std::fmod(elapsedSeconds, kPeriodSeconds);
+    const double wave = 0.5 + 0.5 * std::cos((wrapped / kPeriodSeconds) * kTwoPi);
+    return kMinAlpha + (kMaxAlpha - kMinAlpha) * static_cast<float>(wave);
+}
+
 inline constexpr const char kLootOverlayHlslSource[] = R"HLSL(
 // Soldiers of Anarchy: Basov Works - Clean-Room Stage 4 Loot Overlay Shader (SM 4.0)
 

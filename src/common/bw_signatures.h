@@ -805,6 +805,20 @@ inline constexpr SignatureSpec kPlayerLibrarySlot{
 };
 inline constexpr uintptr_t kPlayerLibrarySlotDispOffset = 0x02u;
 
+// CY2KKIBasicPartyObject::Commando_MoveTo (0x582620 RU & EN) and Commando_StopMove (0x582D00 RU & EN)
+// used strictly as passive read-only observers during tactical active pause.
+inline constexpr SignatureSpec kCommandoMoveTo{
+    "COMMANDO_MOVE_TO",
+    ".text",
+    "64 A1 00 00 00 00 6A FF 68 ?? ?? 7A 00 50 64 89 25 00 00 00 00 53 55 8B 6C 24 28 56 57 83 FD 06 8B F9 74 05 83 FD 07"
+};
+
+inline constexpr SignatureSpec kCommandoStopMove{
+    "COMMANDO_STOP_MOVE",
+    ".text",
+    "64 A1 00 00 00 00 6A FF 68 ?? ?? 7A 00 50 64 89 25 00 00 00 00 53 55 56 8B F1 57 8B 06 FF 90 FC 02 00 00 8A 5C 24 24 8B 6C 24 20"
+};
+
 // Decodes the 32-bit global CY2KKIObjectLibrary* slot VA from a kObjectLibrarySlot match.
 inline std::optional<uint32_t> DecodeObjectLibrarySlotVa(
     const uint8_t* matchBytes,
@@ -846,7 +860,7 @@ inline std::optional<uint32_t> DecodePlayerLibrarySlotVa(
 
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 112> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 114> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -959,6 +973,8 @@ inline constexpr std::array<SignatureSpec, 112> kAllSignatures{{
     kResourceResolvePath,
     kObjectLibrarySlot,
     kPlayerLibrarySlot,
+    kCommandoMoveTo,
+    kCommandoStopMove,
 }};
 
 } // namespace bw::sig

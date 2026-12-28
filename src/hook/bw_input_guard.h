@@ -44,6 +44,10 @@ bool IsAnyEditFocused();
 // retail MissionInputAllowed(mission) is true, and no modal UI is open.
 bool IsMissionHotkeyAllowed(void* mission = nullptr);
 
+// Returns true when an active mission has a modal UI dialog open (e.g. Esc / Options / Save).
+// Returns false safely when UiModalQuery is unresolved or mission is null.
+bool IsMissionModalUiOpen(void* mission = nullptr);
+
 // Installs verified RU+EN hooks on CEdit::FocusGain, CEdit::FocusLoss, and CEdit::~CEdit,
 // and resolves MissionInputAllowed + UiModalQuery for shared hotkey gating.
 bool InstallInputGuardPatch(const Config& cfg);

@@ -966,10 +966,22 @@ local function write_settings_to_ini(values)
   end
   ini_set(ini, "Controls", "ControlPreset", cp)
   ini_set(ini, "QoL", "ActivePause", values.active_pause and "1" or "0")
+  ini_set(ini, "QoL", "ActivePauseShowRoutes", values.active_pause_show_routes and "1" or "0")
   ini_set(ini, "Pathfinding", "Enabled", values.pathfinding and "1" or "0")
   ini_set(ini, "Controls", "LootHighlight", values.loot_highlight and "1" or "0")
   ini_set(ini, "Camera", "CameraExpandLimits", values.camera_limits and "1" or "0")
-  ini_set(ini, "QoL", "SkipIntro", values.skip_intro and "1" or "0")
+
+  local vm = tostring(values.video_mode or "fit")
+  if vm == "skip" then
+    ini_set(ini, "QoL", "SkipIntro", "1")
+    ini_set(ini, "Display", "VideoScaling", "fit")
+  elseif vm == "center" then
+    ini_set(ini, "QoL", "SkipIntro", "0")
+    ini_set(ini, "Display", "VideoScaling", "center")
+  else
+    ini_set(ini, "QoL", "SkipIntro", "0")
+    ini_set(ini, "Display", "VideoScaling", "fit")
+  end
 
   local ok, err = bw.config.write_ini(ini_path, ini)
   if not ok then
@@ -1051,10 +1063,25 @@ local function load_settings_from_ini(defaults)
     end
   end
   out.active_pause = parse_bool(ini_get(ini, "QoL", "ActivePause"), out.active_pause)
+  out.active_pause_show_routes = parse_bool(ini_get(ini, "QoL", "ActivePauseShowRoutes"), out.active_pause_show_routes)
   out.pathfinding = parse_bool(ini_get(ini, "Pathfinding", "Enabled"), out.pathfinding)
   out.loot_highlight = parse_bool(ini_get(ini, "Controls", "LootHighlight"), out.loot_highlight)
   out.camera_limits = parse_bool(ini_get(ini, "Camera", "CameraExpandLimits"), out.camera_limits)
-  out.skip_intro = parse_bool(ini_get(ini, "QoL", "SkipIntro"), out.skip_intro)
+
+  local skip_intro = parse_bool(ini_get(ini, "QoL", "SkipIntro"), false)
+  if skip_intro then
+    out.video_mode = "skip"
+  else
+    local vs = ini_get(ini, "Display", "VideoScaling")
+    if vs then
+      local low = string.lower(vs)
+      if low == "center" or low == "centered" or low == "native" then
+        out.video_mode = "center"
+      else
+        out.video_mode = "fit"
+      end
+    end
+  end
 
   return out
 end
@@ -1290,8 +1317,8 @@ return {
             kind = "selector",
             label = { en = "Control Preset", ru = "Схема управления" },
             desc = {
-              en = "Modern moves camera pan to WASD and rotation to Q/E; Classic keeps 2002 defaults.",
-              ru = "Современная переносит камеру на WASD и поворот на Q/E; Классическая сохраняет раскладку 2002 года.",
+              en = "Modern moves camera pan to WASD, rotation to Q/E, and pause to Space; Classic keeps 2002 defaults.",
+              ru = "Современная переносит камеру на WASD, поворот на Q/E и паузу на Пробел; Классическая сохраняет раскладку 2002 года.",
             },
             default = "modern",
             options = {
@@ -1308,6 +1335,16 @@ return {
               ru = "Позволяет свободно двигать камеру и отдавать приказы во время паузы в одиночной игре.",
             },
             default = true,
+          },
+          {
+            id = "active_pause_show_routes",
+            kind = "toggle",
+            label = { en = "Pause Route Lines", ru = "Маршруты на паузе" },
+            desc = {
+              en = "Draw planned path lines in addition to destination markers during active pause.",
+              ru = "Отображать линии маршрутов вместе с точками назначения во время активной паузы.",
+            },
+            default = false,
           },
           {
             id = "pathfinding",
@@ -1340,14 +1377,19 @@ return {
             default = true,
           },
           {
-            id = "skip_intro",
-            kind = "toggle",
-            label = { en = "Skip Intro Videos", ru = "Пропуск вступительных роликов" },
+            id = "video_mode",
+            kind = "selector",
+            label = { en = "Videos", ru = "Видеоролики" },
             desc = {
-              en = "Boots straight to the main menu without playing startup logo videos.",
-              ru = "Запускает сразу главное меню, пропуская вступительные заставки и логотипы.",
+              en = "Fullscreen intro and cutscene playback: centered 1:1, scaled 4:3, or skip startup intros.",
+              ru = "Режим полноэкранных роликов: по центру 1:1, растянуть с сохранением 4:3 или не показывать заставки.",
             },
-            default = false,
+            default = "fit",
+            options = {
+              { value = "center", label = { en = "Center",      ru = "Центрировать" } },
+              { value = "fit",    label = { en = "Scale (4:3)", ru = "Растянуть" } },
+              { value = "skip",   label = { en = "Off",         ru = "Не показывать" } },
+            },
           },
         },
       },

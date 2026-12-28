@@ -192,6 +192,22 @@ bool IsMissionHotkeyAllowed(void* mission) {
     return ShouldAllowMissionHotkey(ctx);
 }
 
+bool IsMissionModalUiOpen(void* mission) {
+    void* const activeMission = mission ? mission : GetActiveMission();
+    if (!activeMission) {
+        return false;
+    }
+    UiModalQueryFn uiModalQueryFn = g_uiModalQuery.load(std::memory_order_acquire);
+    if (!uiModalQueryFn) {
+        return false;
+    }
+    void* const uiContainer = ReadPtrField<void*>(activeMission, kGuardMissionUiContainerOffset);
+    if (!uiContainer) {
+        return false;
+    }
+    return uiModalQueryFn(uiContainer);
+}
+
 bool InstallInputGuardPatch(const Config& cfg) {
     if (!cfg.enabled) {
         return false;

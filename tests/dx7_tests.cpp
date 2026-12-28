@@ -12358,6 +12358,129 @@ void TestWindowsSdkDx7AbiCrossCheck() {
     EXPECT(sizeof(bw::dx7::D3DMATERIAL7) == sizeof(::D3DMATERIAL7));
 }
 
+void TestPauseBannerAndTacticalOverlayWarp() {
+    using namespace bw::dx7;
+
+    // 1. Slow breathing pulse alpha curve (2.8s period, smooth [0.38..0.94]).
+    const float a0 = ComputePauseBannerPulseAlpha(0.0);
+    const float aQuarter = ComputePauseBannerPulseAlpha(0.7);
+    const float aHalf = ComputePauseBannerPulseAlpha(1.4);
+    const float aFull = ComputePauseBannerPulseAlpha(2.8);
+    EXPECT(std::fabs(a0 - 0.94f) < 1e-4f);
+    EXPECT(std::fabs(aQuarter - 0.66f) < 1e-3f);
+    EXPECT(std::fabs(aHalf - 0.38f) < 1e-4f);
+    EXPECT(std::fabs(aFull - 0.94f) < 1e-4f);
+
+    // 2. Bridge state round-trip and BeginBridgeFrame clearing.
+    ResetBridgeState();
+    BwDx7PauseBannerState ban{1u, bw::dx7_bridge::kPauseBannerLangRu, 0u, 0u};
+    SetBridgePauseBanner(&ban);
+    const BwDx7PauseBannerState gotBan = GetBridgePauseBanner();
+    EXPECT(gotBan.active == 1u && gotBan.language == bw::dx7_bridge::kPauseBannerLangRu);
+
+    BwDx7PauseSegment segs[2]{};
+    segs[0] = {{0.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}, bw::dx7_bridge::kPauseSegmentFlagSelected};
+    segs[1] = {{5.0f, 5.0f, 0.0f}, {15.0f, 5.0f, 0.0f}, 0u};
+    BwDx7PauseMarker mk[2]{};
+    mk[0] = {{10.0f, 0.0f, 0.0f}, bw::dx7_bridge::kPauseMarkerKindSelectedDest, 1.0f};
+    mk[1] = {{15.0f, 5.0f, 0.0f}, bw::dx7_bridge::kPauseMarkerKindFailed, 0.75f};
+    SubmitBridgePauseOverlay(segs, 2u, mk, 2u);
+
+    std::vector<BwDx7PauseSegment> outSegs;
+    std::vector<BwDx7PauseMarker> outMarkers;
+    CopyBridgeSubmittedPauseOverlay(outSegs, outMarkers);
+    EXPECT(outSegs.size() == 2u && outMarkers.size() == 2u);
+
+    BeginBridgeFrame();
+    CopyBridgeSubmittedPauseOverlay(outSegs, outMarkers);
+    EXPECT(outSegs.empty() && outMarkers.empty());
+    EXPECT(GetBridgePauseBanner().active == 1u); // banner persists until explicitly cleared/Reset
+    ResetBridgeState();
+    EXPECT(GetBridgePauseBanner().active == 0u);
+
+    // 3. WARP rendering test for ExecutePauseOverlayPass + RenderPauseBannerToTarget (EN & RU).
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    D3D11Backend backend;
+    EXPECT(backend.Initialize(opts));
+
+    constexpr uint32_t kW = 640u;
+    constexpr uint32_t kH = 480u;
+    auto reg = std::make_shared<SurfaceRegistry>();
+    bw::dx7::DDSURFACEDESC2 targetDesc{};
+    targetDesc.dwSize = sizeof(targetDesc);
+    targetDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT;
+    targetDesc.dwWidth = kW;
+    targetDesc.dwHeight = kH;
+    targetDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+    Dx7Surface* target = nullptr;
+    EXPECT(SUCCEEDED(Dx7Surface::Create(reg, targetDesc, kW, kH, 32u, &target)));
+    EXPECT(target != nullptr);
+    ID3D11RenderTargetView* rtv = target ? backend.EnsureSurfaceRtv(target) : nullptr;
+    EXPECT(rtv != nullptr);
+
+    if (rtv) {
+        const float clearBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        backend.GetContext()->ClearRenderTargetView(rtv, clearBlack);
+
+        bw::dx7::D3DVIEWPORT7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+        const ProjectedPauseSegment pSegs[2] = {
+            {80.0f, 240.0f, 220.0f, 240.0f, bw::dx7_bridge::kPauseSegmentFlagSelected},
+            {80.0f, 320.0f, 220.0f, 320.0f, 0u},
+        };
+        const ProjectedPauseMarker pMarkers[3] = {
+            {220.0f, 240.0f, bw::dx7_bridge::kPauseMarkerKindSelectedDest, 1.0f},
+            {220.0f, 320.0f, bw::dx7_bridge::kPauseMarkerKindAllyDest, 1.0f},
+            {420.0f, 280.0f, bw::dx7_bridge::kPauseMarkerKindFailed, 1.0f},
+        };
+        EXPECT(backend.ExecutePauseOverlayPass(target, vp, pSegs, 2u, pMarkers, 3u));
+
+        // Verify EN and RU TopCenter pause banners render crisply onto the target.
+        BwDx7PauseBannerState enBan{1u, bw::dx7_bridge::kPauseBannerLangEn, 0u, 0u};
+        EXPECT(backend.RenderPauseBannerToTarget(rtv, kW, kH, enBan, 0.90f));
+        BwDx7PauseBannerState ruBan{1u, bw::dx7_bridge::kPauseBannerLangRu, 0u, 0u};
+        EXPECT(backend.RenderPauseBannerToTarget(rtv, kW, kH, ruBan, 0.85f));
+
+        const auto st = backend.GetStats();
+        EXPECT(st.pauseOverlayPassesRendered == 1u);
+        EXPECT(st.pauseSegmentsRendered == 2u);
+        EXPECT(st.pauseMarkersRendered == 3u);
+        EXPECT(st.pauseBannersRendered == 2u);
+
+        // Read back target and verify non-black pixels at TopCenter banner, green selected line, and red X.
+        std::vector<uint8_t> rb;
+        uint32_t rw = 0u, rh = 0u;
+        EXPECT(backend.ReadbackTexture2D(target->GpuCacheRef().texture, 0u, rb, rw, rh));
+        EXPECT(rw == kW && rh == kH);
+
+        uint32_t topBannerLit = 0u;
+        for (uint32_t y = 8u; y < 70u; ++y) {
+            for (uint32_t x = kW / 2u - 80u; x < kW / 2u + 80u; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * rw + x) * 4u;
+                if (rb[idx + 0u] > 40u || rb[idx + 1u] > 40u || rb[idx + 2u] > 40u) {
+                    ++topBannerLit;
+                }
+            }
+        }
+        EXPECT(topBannerLit > 100u);
+
+        // Selected green line midpoint (150, 240) should have dominant green channel.
+        const size_t selIdx = (240u * rw + 150u) * 4u;
+        EXPECT(rb[selIdx + 1u] > 150u && rb[selIdx + 1u] > rb[selIdx + 0u]);
+
+        // Failed red X center (420, 280) should have dominant red channel.
+        const size_t failIdx = (280u * rw + 420u) * 4u;
+        EXPECT(rb[failIdx + 0u] > 150u && rb[failIdx + 0u] > rb[failIdx + 1u]);
+    }
+
+    if (target) {
+        target->GpuCacheRef().ReleaseAll();
+        target->Release();
+    }
+    backend.Shutdown();
+    EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -12404,6 +12527,7 @@ int main() {
     TestStage4LootOverlayProjectionAndWarp();
     TestStage4ForcedDepthSrvFailureWarp();
     TestStage4FullIntegrationWarp();
+    TestPauseBannerAndTacticalOverlayWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

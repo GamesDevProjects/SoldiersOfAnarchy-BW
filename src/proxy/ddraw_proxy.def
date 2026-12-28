@@ -12,3 +12,5 @@ EXPORTS
     bw_dx7_mark_world_end
     bw_dx7_submit_light
     bw_dx7_submit_loot_markers
+    bw_dx7_set_pause_banner
+    bw_dx7_submit_pause_overlay

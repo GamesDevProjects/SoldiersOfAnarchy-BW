@@ -32,6 +32,7 @@ constexpr uint8_t kModFld = 0x05u;   // D9 05: fld dword ptr [disp32]
 
 using InitializeFontsFn = HRESULT(__thiscall*)(void* app, void* fontManager);
 using EventDispatcherFn = HRESULT(__thiscall*)(void* self, uint32_t eventType, void* eventData);
+using BinkPlayerRenderFn = HRESULT(__thiscall*)(void* self);
 using CreateFontAFn = HFONT(WINAPI*)(
     int cHeight,
     int cWidth,
@@ -290,6 +291,7 @@ X87Disp32Patcher g_x87Patcher{};
 
 std::atomic<bool> g_installed{false};
 std::atomic<HudScale> g_hudScale{HudScale::Large};
+std::atomic<VideoScaling> g_videoScaling{VideoScaling::Fit};
 std::atomic<uint32_t> g_physicalW{0};
 std::atomic<uint32_t> g_physicalH{0};
 
@@ -298,8 +300,10 @@ std::array<uintptr_t, 4> g_handleMessageRetAddrs{0, 0, 0, 0};
 
 void* g_initFontsTarget = nullptr;
 void* g_eventDispatcherTarget = nullptr;
+void* g_binkPlayerTarget = nullptr;
 std::atomic<InitializeFontsFn> g_origInitializeFonts{nullptr};
 std::atomic<EventDispatcherFn> g_origEventDispatcher{nullptr};
+std::atomic<BinkPlayerRenderFn> g_origBinkPlayerRender{nullptr};
 
 uintptr_t g_createFontMovDispAddr = 0;
 std::atomic<uint32_t> g_origCreateFontIatSlotVa{0};
@@ -470,6 +474,38 @@ HRESULT __fastcall HookedEventDispatcher(void* self, void* /*edx*/, uint32_t eve
         localButton
     );
     return orig(self, eventType, payload);
+}
+
+HRESULT __fastcall HookedBinkPlayerRender(void* self, void* /*edx*/) {
+    BinkPlayerRenderFn orig = g_origBinkPlayerRender.load(std::memory_order_acquire);
+    if (!orig) {
+        return E_FAIL;
+    }
+
+    if (self && ReadField<uint8_t>(self, kBinkPlayerFullscreenOffset) != 0u) {
+        void* const hbink = ReadField<void*>(self, kBinkPlayerHandleOffset);
+        if (hbink) {
+            uint32_t videoW = ReadField<uint32_t>(hbink, 0u);
+            uint32_t videoH = ReadField<uint32_t>(hbink, 4u);
+            if (videoW < 16u || videoW > 8192u || videoH < 16u || videoH > 8192u) {
+                videoW = 640u;
+                videoH = 480u;
+            }
+            const uint32_t physW = g_physicalW.load(std::memory_order_acquire);
+            const uint32_t physH = g_physicalH.load(std::memory_order_acquire);
+            const BinkVideoRectF rect = ComputeFullscreenBinkRect(
+                g_videoScaling.load(std::memory_order_acquire),
+                videoW,
+                videoH,
+                physW,
+                physH,
+                g_designSpace
+            );
+            WriteField(self, kBinkPlayerRectOffset, rect);
+        }
+    }
+
+    return orig(self);
 }
 
 } // namespace
@@ -786,6 +822,44 @@ bool VerifyRenderClearPushSite(const uint8_t* pushBytes, size_t availableBytes) 
     return pushBytes[0] == 0x6Au && pushBytes[1] == kStockRenderClearFlags;
 }
 
+BinkVideoRectF ComputeFullscreenBinkRect(
+    VideoScaling scaling,
+    uint32_t videoW,
+    uint32_t videoH,
+    uint32_t physicalW,
+    uint32_t physicalH,
+    const DesignSpace& ds
+) {
+    if (!std::isfinite(ds.w) || !std::isfinite(ds.h) || ds.w <= 0.0f || ds.h <= 0.0f) {
+        return BinkVideoRectF{0.0f, 0.0f, kStockDesignWidth, kStockDesignHeight};
+    }
+
+    const float vidW = (videoW > 0u) ? static_cast<float>(videoW) : 640.0f;
+    const float vidH = (videoH > 0u) ? static_cast<float>(videoH) : 480.0f;
+
+    const float physW = (physicalW > 0u) ? static_cast<float>(physicalW) : ds.w;
+    const float physH = (physicalH > 0u) ? static_cast<float>(physicalH) : ds.h;
+
+    const float fitScale = std::min(physW / vidW, physH / vidH);
+    const float scale = (scaling == VideoScaling::Center)
+        ? std::min(1.0f, fitScale)
+        : fitScale;
+
+    const float drawW = vidW * scale;
+    const float drawH = vidH * scale;
+    const float px0 = (physW - drawW) * 0.5f;
+    const float py0 = (physH - drawH) * 0.5f;
+
+    const float pxToDesignX = ds.w / physW;
+    const float pxToDesignY = ds.h / physH;
+    return BinkVideoRectF{
+        px0 * pxToDesignX,
+        py0 * pxToDesignY,
+        (px0 + drawW) * pxToDesignX,
+        (py0 + drawH) * pxToDesignY,
+    };
+}
+
 const DesignSpace& GetActiveDesignSpace() {
     return g_designSpace;
 }
@@ -818,14 +892,17 @@ bool InstallWidescreenCorePatch(const Config& cfg) {
         exeBase, sig::kInitializeFonts.section, sig::kInitializeFonts.pattern);
     const auto renderClearAddr = ScanModuleSectionUnique(
         exeBase, sig::kRenderClearCall.section, sig::kRenderClearCall.pattern);
+    const auto binkPlayerAddr = ScanModuleSectionUnique(
+        exeBase, sig::kBinkPlayer.section, sig::kBinkPlayer.pattern);
 
-    if (!handleMessageAddr || !eventDispatcherAddr || !initFontsAddr || !renderClearAddr) {
+    if (!handleMessageAddr || !eventDispatcherAddr || !initFontsAddr || !renderClearAddr || !binkPlayerAddr) {
         BW_LOG_WARN(
-            "WidescreenCore: failed to resolve core signatures (HM=%d, ED=%d, FONTS=%d, CLEAR=%d).",
+            "WidescreenCore: failed to resolve core signatures (HM=%d, ED=%d, FONTS=%d, CLEAR=%d, BINK=%d).",
             handleMessageAddr.has_value() ? 1 : 0,
             eventDispatcherAddr.has_value() ? 1 : 0,
             initFontsAddr.has_value() ? 1 : 0,
-            renderClearAddr.has_value() ? 1 : 0
+            renderClearAddr.has_value() ? 1 : 0,
+            binkPlayerAddr.has_value() ? 1 : 0
         );
         g_installed.store(false, std::memory_order_release);
         return false;
@@ -901,6 +978,7 @@ bool InstallWidescreenCorePatch(const Config& cfg) {
     // 4. Initialize state (DesignSpace starts at stock 800x600 until InitializeFonts runs).
     ResetDesignSpace(g_designSpace);
     g_hudScale.store(cfg.hudScale, std::memory_order_release);
+    g_videoScaling.store(cfg.videoScaling, std::memory_order_release);
     g_physicalW.store(0, std::memory_order_release);
     g_physicalH.store(0, std::memory_order_release);
     g_initializeFontsAddr.store(*initFontsAddr, std::memory_order_release);
@@ -960,17 +1038,20 @@ bool InstallWidescreenCorePatch(const Config& cfg) {
     };
 
     if (!installHook(*initFontsAddr, reinterpret_cast<void*>(&HookedInitializeFonts), g_initFontsTarget, g_origInitializeFonts, "InitializeFonts") ||
-        !installHook(*eventDispatcherAddr, reinterpret_cast<void*>(&HookedEventDispatcher), g_eventDispatcherTarget, g_origEventDispatcher, "EventDispatcher")) {
+        !installHook(*eventDispatcherAddr, reinterpret_cast<void*>(&HookedEventDispatcher), g_eventDispatcherTarget, g_origEventDispatcher, "EventDispatcher") ||
+        !installHook(*binkPlayerAddr, reinterpret_cast<void*>(&HookedBinkPlayerRender), g_binkPlayerTarget, g_origBinkPlayerRender, "BinkPlayerRender")) {
         UninstallWidescreenCorePatch();
         return false;
     }
 
     BW_LOG_INFO(
-        "WidescreenCore: active (HudScale=%s, x87Sites=%zu, InitFonts=0x%08X, EventDispatcher=0x%08X, ClearByte=0x%08X).",
+        "WidescreenCore: active (HudScale=%s, VideoScaling=%s, x87Sites=%zu, InitFonts=0x%08X, EventDispatcher=0x%08X, BinkPlayer=0x%08X, ClearByte=0x%08X).",
         HudScaleName(cfg.hudScale),
+        VideoScalingName(cfg.videoScaling),
         g_x87Patcher.PatchedCount(),
         static_cast<unsigned>(*initFontsAddr),
         static_cast<unsigned>(*eventDispatcherAddr),
+        static_cast<unsigned>(*binkPlayerAddr),
         static_cast<unsigned>(clearFlagsAddr)
     );
     return true;
@@ -990,6 +1071,7 @@ void UninstallWidescreenCorePatch() {
         origAtomic.store(nullptr, std::memory_order_release);
     };
 
+    removeHook(g_binkPlayerTarget, g_origBinkPlayerRender);
     removeHook(g_eventDispatcherTarget, g_origEventDispatcher);
     removeHook(g_initFontsTarget, g_origInitializeFonts);
 

@@ -69,7 +69,8 @@ When **Control Preset: Modern** is active (default, switchable back to Classic i
 | AI stances (Aggressive / Defensive / Passive) | `T`, `Y`, `U` |
 | Selection helpers | `G`, `N`, `K`, `,`, `B` |
 | Highlight visible loot | Hold `Alt` |
-| Tactical Active Pause | `Pause` |
+| Tactical Active Pause | `Space` or `Pause` |
+| Follow unit camera | `P` |
 
 ## Configuration (`soa_bw.ini`)
 
