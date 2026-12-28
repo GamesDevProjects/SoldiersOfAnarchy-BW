@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dx7/dx7_abi.h"
+#include "dx7/dx7_assets.h"
 #include "dx7/dx7_config.h"
 #ifdef BW_ENABLE_CAPTURE_AB
 #include "dx7/dx7_capture.h"
@@ -237,6 +238,8 @@ public:
 
     D3D11StateCache& GetStateCache() noexcept { return stateCache_; }
     const D3D11StateCache& GetStateCache() const noexcept { return stateCache_; }
+    Dx7AssetManager& GetAssetManager() noexcept { return assetManager_; }
+    const Dx7AssetManager& GetAssetManager() const noexcept { return assetManager_; }
     DynamicRingStats GetVertexRingStats() const noexcept {
         std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return vertexRing_.GetStats();
@@ -668,6 +671,9 @@ private:
 
     // Stage 5 procedural 3D GPU grass renderer (internal; never touches g_liveGpuResourceCount).
     Dx7GrassPass grassPass_;
+
+    // Stage 5.5 reusable external texture/asset manager (internal; never touches g_liveGpuResourceCount).
+    Dx7AssetManager assetManager_;
 
     // Stage 4 batched screen-space loot highlight overlay (internal; never touches g_liveGpuResourceCount).
     ID3D11VertexShader* lootOverlayVs_ = nullptr;

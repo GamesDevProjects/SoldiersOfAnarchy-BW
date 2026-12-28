@@ -493,6 +493,7 @@ void D3D11Backend::Shutdown() {
     ReleaseCaptureScratchTargets();
 #endif
     ReleaseSwapChain();
+    assetManager_.ReleaseAll();
     grassPass_.Release();
     ReleasePostProcessPipeline();
     ReleaseFfpPipeline();

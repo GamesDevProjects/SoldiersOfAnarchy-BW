@@ -1,6 +1,7 @@
 #include "common/bw_dx7_bridge_abi.h"
 #include "common/bw_logger.h"
 #include "dx7/dx7_abi.h"
+#include "dx7/dx7_assets.h"
 #include "dx7/dx7_bridge.h"
 #ifdef BW_ENABLE_CAPTURE_AB
 #include "dx7/dx7_capture.h"
@@ -14993,6 +14994,594 @@ void TestPauseBannerAndTacticalOverlayWarp() {
     EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
 }
 
+// Minimal self-contained uncompressed-DEFLATE RGBA8 PNG encoder for unit tests (zero WIC dependency).
+std::vector<uint8_t> EncodeTestRgbaPng(uint32_t width, uint32_t height, const std::vector<uint8_t>& rgba) {
+    auto appendU32Be = [](std::vector<uint8_t>& dst, uint32_t v) {
+        dst.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+        dst.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        dst.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        dst.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+
+    auto crc32 = [](const uint8_t* data, size_t len) -> uint32_t {
+        uint32_t c = 0xFFFFFFFFu;
+        for (size_t i = 0u; i < len; ++i) {
+            c ^= data[i];
+            for (int b = 0; b < 8; ++b) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+            }
+        }
+        return c ^ 0xFFFFFFFFu;
+    };
+
+    auto appendChunk = [&](std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& payload) {
+        appendU32Be(out, static_cast<uint32_t>(payload.size()));
+        const size_t typePos = out.size();
+        out.insert(out.end(), type, type + 4);
+        out.insert(out.end(), payload.begin(), payload.end());
+        const uint32_t crc = crc32(out.data() + typePos, 4u + payload.size());
+        appendU32Be(out, crc);
+    };
+
+    // Build raw filtered scanlines (filter byte 0 per row).
+    std::vector<uint8_t> raw;
+    raw.reserve(static_cast<size_t>(height) * (1u + static_cast<size_t>(width) * 4u));
+    for (uint32_t y = 0u; y < height; ++y) {
+        raw.push_back(0u);
+        const size_t rowOff = static_cast<size_t>(y) * width * 4u;
+        raw.insert(raw.end(), rgba.begin() + rowOff, rgba.begin() + rowOff + static_cast<size_t>(width) * 4u);
+    }
+
+    // Wrap raw scanlines in valid zlib stored blocks (max 65535 bytes per block).
+    std::vector<uint8_t> zlibData;
+    zlibData.push_back(0x78u);
+    zlibData.push_back(0x01u);
+    size_t pos = 0u;
+    while (pos < raw.size()) {
+        const size_t chunk = std::min<size_t>(65535u, raw.size() - pos);
+        const bool isFinal = (pos + chunk == raw.size());
+        zlibData.push_back(isFinal ? 0x01u : 0x00u);
+        const uint16_t len16 = static_cast<uint16_t>(chunk);
+        const uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zlibData.push_back(static_cast<uint8_t>(len16 & 0xFFu));
+        zlibData.push_back(static_cast<uint8_t>((len16 >> 8u) & 0xFFu));
+        zlibData.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
+        zlibData.push_back(static_cast<uint8_t>((nlen16 >> 8u) & 0xFFu));
+        zlibData.insert(zlibData.end(), raw.begin() + pos, raw.begin() + pos + chunk);
+        pos += chunk;
+    }
+
+    uint32_t s1 = 1u;
+    uint32_t s2 = 0u;
+    for (uint8_t b : raw) {
+        s1 = (s1 + b) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    appendU32Be(zlibData, (s2 << 16u) | s1);
+
+    std::vector<uint8_t> png = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    std::vector<uint8_t> ihdr;
+    appendU32Be(ihdr, width);
+    appendU32Be(ihdr, height);
+    ihdr.push_back(8u); // bit depth
+    ihdr.push_back(6u); // RGBA
+    ihdr.push_back(0u); // compression
+    ihdr.push_back(0u); // filter
+    ihdr.push_back(0u); // interlace
+    appendChunk(png, "IHDR", ihdr);
+    appendChunk(png, "IDAT", zlibData);
+    appendChunk(png, "IEND", {});
+    return png;
+}
+
+std::vector<uint8_t> BuildSyntheticDds(
+    uint32_t width,
+    uint32_t height,
+    uint32_t mipCount,
+    bool useDx10,
+    uint32_t legacyFourCc,
+    bool legacyRgba32,
+    bool legacyBgra32,
+    DXGI_FORMAT dx10Format,
+    const std::vector<uint8_t>& pixelPayload
+) {
+    struct LocalDdsPf {
+        uint32_t dwSize = 32u;
+        uint32_t dwFlags = 0u;
+        uint32_t dwFourCC = 0u;
+        uint32_t dwRGBBitCount = 0u;
+        uint32_t dwRBitMask = 0u;
+        uint32_t dwGBitMask = 0u;
+        uint32_t dwBBitMask = 0u;
+        uint32_t dwABitMask = 0u;
+    };
+    struct LocalDdsHeader {
+        uint32_t dwSize = 124u;
+        uint32_t dwFlags = 0x1u | 0x2u | 0x4u | 0x1000u;
+        uint32_t dwHeight = 0u;
+        uint32_t dwWidth = 0u;
+        uint32_t dwPitchOrLinearSize = 0u;
+        uint32_t dwDepth = 0u;
+        uint32_t dwMipMapCount = 1u;
+        uint32_t dwReserved1[11]{};
+        LocalDdsPf ddspf{};
+        uint32_t dwCaps = 0x1000u;
+        uint32_t dwCaps2 = 0u;
+        uint32_t dwCaps3 = 0u;
+        uint32_t dwCaps4 = 0u;
+        uint32_t dwReserved2 = 0u;
+    };
+    struct LocalDx10Header {
+        uint32_t dxgiFormat = 0u;
+        uint32_t resourceDimension = 3u;
+        uint32_t miscFlag = 0u;
+        uint32_t arraySize = 1u;
+        uint32_t miscFlags2 = 0u;
+    };
+
+    LocalDdsHeader hdr{};
+    hdr.dwWidth = width;
+    hdr.dwHeight = height;
+    hdr.dwMipMapCount = mipCount;
+    if (mipCount > 1u) {
+        hdr.dwFlags |= 0x20000u;
+        hdr.dwCaps |= 0x400008u;
+    }
+
+    if (useDx10) {
+        hdr.ddspf.dwFlags = 0x4u;
+        hdr.ddspf.dwFourCC = static_cast<uint32_t>('D') | (static_cast<uint32_t>('X') << 8u) |
+                             (static_cast<uint32_t>('1') << 16u) | (static_cast<uint32_t>('0') << 24u);
+    } else if (legacyFourCc != 0u) {
+        hdr.ddspf.dwFlags = 0x4u;
+        hdr.ddspf.dwFourCC = legacyFourCc;
+    } else if (legacyRgba32 || legacyBgra32) {
+        hdr.ddspf.dwFlags = 0x41u;
+        hdr.ddspf.dwRGBBitCount = 32u;
+        hdr.ddspf.dwRBitMask = legacyRgba32 ? 0x000000FFu : 0x00FF0000u;
+        hdr.ddspf.dwGBitMask = 0x0000FF00u;
+        hdr.ddspf.dwBBitMask = legacyRgba32 ? 0x00FF0000u : 0x000000FFu;
+        hdr.ddspf.dwABitMask = 0xFF000000u;
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(4u + sizeof(hdr) + (useDx10 ? sizeof(LocalDx10Header) : 0u) + pixelPayload.size());
+    const uint8_t magic[4] = {'D', 'D', 'S', ' '};
+    out.insert(out.end(), magic, magic + 4);
+    const auto* hdrBytes = reinterpret_cast<const uint8_t*>(&hdr);
+    out.insert(out.end(), hdrBytes, hdrBytes + sizeof(hdr));
+    if (useDx10) {
+        LocalDx10Header dx10{};
+        dx10.dxgiFormat = static_cast<uint32_t>(dx10Format);
+        const auto* dx10Bytes = reinterpret_cast<const uint8_t*>(&dx10);
+        out.insert(out.end(), dx10Bytes, dx10Bytes + sizeof(dx10));
+    }
+    out.insert(out.end(), pixelPayload.begin(), pixelPayload.end());
+    return out;
+}
+
+bool WriteBinaryFile(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return ofs.good();
+}
+
+bool BumpFileLastWriteTimeSeconds(const std::filesystem::path& path, int64_t deltaSeconds) {
+    HANDLE hFile = CreateFileW(
+        path.c_str(),
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    FILETIME ftCreate{};
+    FILETIME ftAccess{};
+    FILETIME ftWrite{};
+    if (!GetFileTime(hFile, &ftCreate, &ftAccess, &ftWrite)) {
+        CloseHandle(hFile);
+        return false;
+    }
+    ULARGE_INTEGER uli{};
+    uli.LowPart = ftWrite.dwLowDateTime;
+    uli.HighPart = ftWrite.dwHighDateTime;
+    uli.QuadPart += static_cast<uint64_t>(deltaSeconds * 10000000LL);
+    ftWrite.dwLowDateTime = uli.LowPart;
+    ftWrite.dwHighDateTime = uli.HighPart;
+    const BOOL ok = SetFileTime(hFile, nullptr, nullptr, &ftWrite);
+    CloseHandle(hFile);
+    return ok != FALSE;
+}
+
+void TestStage55AssetLoaderAndWarp() {
+    using namespace bw::dx7;
+
+    const auto tempDir = MakeUniqueTempDir(L"s55_assets");
+    const std::wstring baseDir = tempDir.wstring();
+    const auto assetsTerrainDir = tempDir / L"bw_assets" / L"terrain";
+    std::error_code ec;
+    std::filesystem::create_directories(assetsTerrainDir, ec);
+
+    // 1. ResolveAssetPath: path traversal rejection & extension priority (.dds -> .png -> .tga -> .jpg -> .bmp).
+    EXPECT(ResolveAssetPath(L"", "terrain/grass").empty());
+    EXPECT(ResolveAssetPath(baseDir, "").empty());
+    EXPECT(ResolveAssetPath(baseDir, "/terrain/grass").empty());
+    EXPECT(ResolveAssetPath(baseDir, "\\terrain\\grass").empty());
+    EXPECT(ResolveAssetPath(baseDir, "../secret.png").empty());
+    EXPECT(ResolveAssetPath(baseDir, "terrain/../secret.png").empty());
+    EXPECT(ResolveAssetPath(baseDir, "terrain\\..\\secret.png").empty());
+    EXPECT(ResolveAssetPath(baseDir, "C:/Windows/win.ini").empty());
+    EXPECT(ResolveAssetPath(baseDir, "C:terrain/grass.png").empty());
+    EXPECT(ResolveAssetPath(baseDir, "terrain/grass:ads").empty());
+    EXPECT(ResolveAssetPath(baseDir, "terrain//grass").empty());
+    EXPECT(ResolveAssetPath(baseDir, "terrain/.").empty());
+    EXPECT(ResolveAssetPath(baseDir, "terrain/..").empty());
+    EXPECT(ResolveAssetPath(baseDir, "terrain/grass/").empty());
+    EXPECT(ResolveAssetPath(baseDir, "terrain/grass.").empty());
+
+    const std::vector<uint8_t> dummy = {'O', 'K'};
+    EXPECT(WriteBinaryFile(assetsTerrainDir / L"prio.bmp", dummy));
+    EXPECT(WriteBinaryFile(assetsTerrainDir / L"prio.jpg", dummy));
+    EXPECT(WriteBinaryFile(assetsTerrainDir / L"prio.tga", dummy));
+    EXPECT(WriteBinaryFile(assetsTerrainDir / L"prio.png", dummy));
+    EXPECT(WriteBinaryFile(assetsTerrainDir / L"prio.dds", dummy));
+
+    EXPECT(ResolveAssetPath(baseDir, "terrain/prio") == (assetsTerrainDir / L"prio.dds").wstring());
+    std::filesystem::remove(assetsTerrainDir / L"prio.dds", ec);
+    EXPECT(ResolveAssetPath(baseDir, "terrain/prio") == (assetsTerrainDir / L"prio.png").wstring());
+    std::filesystem::remove(assetsTerrainDir / L"prio.png", ec);
+    EXPECT(ResolveAssetPath(baseDir, "terrain/prio") == (assetsTerrainDir / L"prio.tga").wstring());
+    std::filesystem::remove(assetsTerrainDir / L"prio.tga", ec);
+    EXPECT(ResolveAssetPath(baseDir, "terrain/prio") == (assetsTerrainDir / L"prio.jpg").wstring());
+    std::filesystem::remove(assetsTerrainDir / L"prio.jpg", ec);
+    EXPECT(ResolveAssetPath(baseDir, "terrain/prio") == (assetsTerrainDir / L"prio.bmp").wstring());
+    std::filesystem::remove(assetsTerrainDir / L"prio.bmp", ec);
+    EXPECT(ResolveAssetPath(baseDir, "terrain/prio").empty());
+
+    // Explicit extension and dotted parent folder.
+    EXPECT(WriteBinaryFile(assetsTerrainDir / L"explicit.dds", dummy));
+    EXPECT(ResolveAssetPath(baseDir, "terrain/explicit.png").empty());
+    EXPECT(ResolveAssetPath(baseDir, "terrain/explicit.dds") == (assetsTerrainDir / L"explicit.dds").wstring());
+    EXPECT(WriteBinaryFile(tempDir / L"bw_assets" / L"v1.2" / L"leaf.png", dummy));
+    EXPECT(ResolveAssetPath(baseDir, "v1.2/leaf") == (tempDir / L"bw_assets" / L"v1.2" / L"leaf.png").wstring());
+
+    // 2. PNG decoding, premultiplied-safe RGB mip filtering, and foliage alpha-coverage preservation.
+    {
+        // Build a 64x64 non-uniform multi-blade foliage tuft with tapering blade tips and
+        // anti-aliased edges on transparent black so mip 2 (16x16) has a realistic alpha distribution.
+        constexpr uint32_t kW = 64u;
+        constexpr uint32_t kH = 64u;
+        std::vector<uint8_t> foliageRgba(kW * kH * 4u, 0u);
+        for (uint32_t y = 0u; y < kH; ++y) {
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kH); // 0=top, 1=root
+            for (uint32_t x = 0u; x < kW; ++x) {
+                const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kW);
+                float maxAlpha = 0.0f;
+                // 7 tapered grass blades across the tuft width.
+                static constexpr float kBladeCenters[7] = {0.14f, 0.26f, 0.38f, 0.50f, 0.62f, 0.74f, 0.86f};
+                static constexpr float kBladeTops[7] = {0.32f, 0.16f, 0.08f, 0.05f, 0.12f, 0.22f, 0.36f};
+                for (int b = 0; b < 7; ++b) {
+                    if (v < kBladeTops[b]) continue;
+                    const float t = (v - kBladeTops[b]) / (1.0f - kBladeTops[b]); // 0=tip, 1=root
+                    const float halfWidth = 0.008f + 0.030f * t;
+                    const float bend = (static_cast<float>(b - 3) * 0.015f) * (1.0f - t) * (1.0f - t);
+                    const float dist = std::fabs(u - (kBladeCenters[b] + bend));
+                    if (dist <= halfWidth) {
+                        maxAlpha = 1.0f;
+                    } else if (dist <= halfWidth + 0.012f) {
+                        const float edge = 1.0f - (dist - halfWidth) / 0.012f;
+                        maxAlpha = std::max(maxAlpha, edge);
+                    }
+                }
+                const uint8_t a = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(maxAlpha * 255.0f)), 0, 255));
+                const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                if (a > 0u) {
+                    foliageRgba[idx + 0u] = 40u;
+                    foliageRgba[idx + 1u] = 210u;
+                    foliageRgba[idx + 2u] = 60u;
+                    foliageRgba[idx + 3u] = a;
+                } else {
+                    // Transparent black background to verify alpha-weighted filtering avoids dark fringes.
+                    foliageRgba[idx + 0u] = 0u;
+                    foliageRgba[idx + 1u] = 0u;
+                    foliageRgba[idx + 2u] = 0u;
+                    foliageRgba[idx + 3u] = 0u;
+                }
+            }
+        }
+
+        const std::vector<uint8_t> pngBytes = EncodeTestRgbaPng(kW, kH, foliageRgba);
+
+        TextureLoadOptions optsNoCov{};
+        optsNoCov.srgb = false;
+        optsNoCov.generateMips = true;
+        optsNoCov.preserveAlphaCoverage = false;
+        DecodedTexture2D decNoCov{};
+        EXPECT(DecodeImageFromMemory(pngBytes.data(), pngBytes.size(), optsNoCov, decNoCov));
+        EXPECT(decNoCov.width == kW && decNoCov.height == kH);
+        EXPECT(decNoCov.mipCount == 7u && decNoCov.mips.size() == 7u);
+        EXPECT(decNoCov.format == DXGI_FORMAT_R8G8B8A8_UNORM);
+
+        // Verify premultiplied-safe RGB preservation on mip 1 edge pixels (no dark halo bleed).
+        const auto& mip1 = decNoCov.mips[1];
+        uint32_t checkedEdgePixels = 0u;
+        for (size_t i = 0u; i < static_cast<size_t>(mip1.width) * mip1.height; ++i) {
+            const uint8_t a = mip1.data[i * 4u + 3u];
+            if (a > 0u && a < 200u) {
+                EXPECT(mip1.data[i * 4u + 0u] >= 38u && mip1.data[i * 4u + 0u] <= 42u);
+                EXPECT(mip1.data[i * 4u + 1u] >= 208u && mip1.data[i * 4u + 1u] <= 212u);
+                EXPECT(mip1.data[i * 4u + 2u] >= 58u && mip1.data[i * 4u + 2u] <= 62u);
+                ++checkedEdgePixels;
+            }
+        }
+        EXPECT(checkedEdgePixels > 0u);
+
+        TextureLoadOptions optsCov{};
+        optsCov.srgb = false;
+        optsCov.generateMips = true;
+        optsCov.preserveAlphaCoverage = true;
+        optsCov.alphaCoverageRef = 0.38f;
+        DecodedTexture2D decCov{};
+        EXPECT(DecodeImageFromMemory(pngBytes.data(), pngBytes.size(), optsCov, decCov));
+        EXPECT(decCov.mipCount == 7u);
+
+        auto measureCoverage = [](const DecodedTexture2D::MipSlice& m, float ref) -> float {
+            const size_t n = static_cast<size_t>(m.width) * m.height;
+            size_t hit = 0u;
+            for (size_t i = 0u; i < n; ++i) {
+                if (static_cast<float>(m.data[i * 4u + 3u]) / 255.0f >= ref) {
+                    ++hit;
+                }
+            }
+            return static_cast<float>(hit) / static_cast<float>(n);
+        };
+
+        const float covMip0 = measureCoverage(decCov.mips[0], optsCov.alphaCoverageRef);
+        const float covMip2Unpreserved = measureCoverage(decNoCov.mips[2], optsCov.alphaCoverageRef);
+        const float covMip2Preserved = measureCoverage(decCov.mips[2], optsCov.alphaCoverageRef);
+        EXPECT(covMip0 > 0.20f && covMip0 < 0.70f);
+        EXPECT(std::fabs(covMip2Preserved - covMip0) <= 0.06f);
+        EXPECT(std::fabs(covMip2Preserved - covMip0) <= std::fabs(covMip2Unpreserved - covMip0) + 0.02f);
+
+        // sRGB & no-mip options + invalid PNG rejection.
+        TextureLoadOptions optsSrgbNoMip{};
+        optsSrgbNoMip.srgb = true;
+        optsSrgbNoMip.generateMips = false;
+        DecodedTexture2D decSrgb{};
+        EXPECT(DecodeImageFromMemory(pngBytes.data(), pngBytes.size(), optsSrgbNoMip, decSrgb));
+        EXPECT(decSrgb.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && decSrgb.mipCount == 1u);
+
+        DecodedTexture2D badPng{};
+        EXPECT(!DecodeImageFromMemory(pngBytes.data(), 16u, optsNoCov, badPng));
+    }
+
+    // 3. DDS native decoder (DX10 BC7/BC5, legacy DXT1/DXT3/DXT5/ATI2/RGBA8/BGRA8) & corrupt rejection.
+    {
+        auto fourCc = [](char a, char b, char c, char d) -> uint32_t {
+            return static_cast<uint32_t>(static_cast<uint8_t>(a)) |
+                   (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8u) |
+                   (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16u) |
+                   (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24u);
+        };
+
+        // DX10 BC7_UNORM (8x8, 2 mips => 64 + 16 = 80 bytes).
+        std::vector<uint8_t> bc7Payload(80u, 0x5Au);
+        const auto ddsBc7 = BuildSyntheticDds(8u, 8u, 2u, true, 0u, false, false, DXGI_FORMAT_BC7_UNORM, bc7Payload);
+        DecodedTexture2D dec{};
+        TextureLoadOptions linearOpts{};
+        linearOpts.srgb = false;
+        EXPECT(DecodeImageFromMemory(ddsBc7.data(), ddsBc7.size(), linearOpts, dec));
+        EXPECT(dec.width == 8u && dec.height == 8u && dec.mipCount == 2u && dec.format == DXGI_FORMAT_BC7_UNORM);
+        EXPECT(dec.mips[0].slicePitch == 64u && dec.mips[1].slicePitch == 16u);
+
+        TextureLoadOptions srgbOpts{};
+        srgbOpts.srgb = true;
+        EXPECT(DecodeDdsFromMemory(ddsBc7.data(), ddsBc7.size(), srgbOpts, dec));
+        EXPECT(dec.format == DXGI_FORMAT_BC7_UNORM_SRGB);
+
+        // DX10 BC5_UNORM (must stay strictly linear even when opts.srgb == true).
+        const auto ddsBc5 = BuildSyntheticDds(8u, 8u, 2u, true, 0u, false, false, DXGI_FORMAT_BC5_UNORM, bc7Payload);
+        EXPECT(DecodeDdsFromMemory(ddsBc5.data(), ddsBc5.size(), srgbOpts, dec));
+        EXPECT(dec.format == DXGI_FORMAT_BC5_UNORM && dec.mipCount == 2u);
+
+        // Legacy ATI2 (BC5 linear).
+        std::vector<uint8_t> bc5SingleMip(64u, 0x80u);
+        const auto ddsAti2 = BuildSyntheticDds(8u, 8u, 1u, false, fourCc('A', 'T', 'I', '2'), false, false, DXGI_FORMAT_UNKNOWN, bc5SingleMip);
+        EXPECT(DecodeDdsFromMemory(ddsAti2.data(), ddsAti2.size(), srgbOpts, dec));
+        EXPECT(dec.format == DXGI_FORMAT_BC5_UNORM && dec.mipCount == 1u);
+
+        // Legacy DXT1 / BC1 (8x8, 2 mips => 32 + 8 = 40 bytes).
+        std::vector<uint8_t> bc1Payload(40u, 0x33u);
+        const auto ddsDxt1 = BuildSyntheticDds(8u, 8u, 2u, false, fourCc('D', 'X', 'T', '1'), false, false, DXGI_FORMAT_UNKNOWN, bc1Payload);
+        EXPECT(DecodeDdsFromMemory(ddsDxt1.data(), ddsDxt1.size(), linearOpts, dec));
+        EXPECT(dec.format == DXGI_FORMAT_BC1_UNORM && dec.mips[0].slicePitch == 32u && dec.mips[1].slicePitch == 8u);
+        EXPECT(DecodeDdsFromMemory(ddsDxt1.data(), ddsDxt1.size(), srgbOpts, dec));
+        EXPECT(dec.format == DXGI_FORMAT_BC1_UNORM_SRGB);
+
+        // Legacy DXT3 / BC2 and DXT5 / BC3 (8x8, 2 mips => 64 + 16 = 80 bytes).
+        const auto ddsDxt3 = BuildSyntheticDds(8u, 8u, 2u, false, fourCc('D', 'X', 'T', '3'), false, false, DXGI_FORMAT_UNKNOWN, bc7Payload);
+        EXPECT(DecodeDdsFromMemory(ddsDxt3.data(), ddsDxt3.size(), linearOpts, dec));
+        EXPECT(dec.format == DXGI_FORMAT_BC2_UNORM);
+        const auto ddsDxt5 = BuildSyntheticDds(8u, 8u, 2u, false, fourCc('D', 'X', 'T', '5'), false, false, DXGI_FORMAT_UNKNOWN, bc7Payload);
+        EXPECT(DecodeDdsFromMemory(ddsDxt5.data(), ddsDxt5.size(), linearOpts, dec));
+        EXPECT(dec.format == DXGI_FORMAT_BC3_UNORM);
+
+        // Legacy 1-mip RGBA8 (16x16) auto-builds full 5-mip chain when generateMips == true.
+        std::vector<uint8_t> rgba16(16u * 16u * 4u, 200u);
+        const auto ddsRgba = BuildSyntheticDds(16u, 16u, 1u, false, 0u, true, false, DXGI_FORMAT_UNKNOWN, rgba16);
+        EXPECT(DecodeDdsFromMemory(ddsRgba.data(), ddsRgba.size(), linearOpts, dec));
+        EXPECT(dec.format == DXGI_FORMAT_R8G8B8A8_UNORM && dec.mipCount == 5u && dec.mips.size() == 5u);
+
+        // Legacy BGRA8 (8x8, 1 mip, generateMips == false).
+        std::vector<uint8_t> bgra8(8u * 8u * 4u, 150u);
+        const auto ddsBgra = BuildSyntheticDds(8u, 8u, 1u, false, 0u, false, true, DXGI_FORMAT_UNKNOWN, bgra8);
+        TextureLoadOptions noMipOpts{};
+        noMipOpts.generateMips = false;
+        EXPECT(DecodeDdsFromMemory(ddsBgra.data(), ddsBgra.size(), noMipOpts, dec));
+        EXPECT(dec.format == DXGI_FORMAT_B8G8R8A8_UNORM && dec.mipCount == 1u);
+
+        // Corrupt / malformed DDS rejection checks.
+        // 1) Truncated payload (1 byte short).
+        EXPECT(!DecodeDdsFromMemory(ddsBc7.data(), ddsBc7.size() - 1u, linearOpts, dec));
+        EXPECT(!DecodeDdsFromMemory(ddsDxt1.data(), ddsDxt1.size() - 1u, linearOpts, dec));
+        // 2) Truncated header & truncated DX10 header.
+        EXPECT(!DecodeDdsFromMemory(ddsDxt1.data(), 100u, linearOpts, dec));
+        EXPECT(!DecodeDdsFromMemory(ddsBc7.data(), 140u, linearOpts, dec));
+        // 3) Bad magic.
+        auto badMagic = ddsDxt1;
+        badMagic[2] = 'X';
+        EXPECT(!DecodeDdsFromMemory(badMagic.data(), badMagic.size(), linearOpts, dec));
+        // 4) Bad dwSize.
+        auto badHdrSize = ddsDxt1;
+        badHdrSize[4] = 100u;
+        EXPECT(!DecodeDdsFromMemory(badHdrSize.data(), badHdrSize.size(), linearOpts, dec));
+        // 5) Oversized dimensions (> 8192) & zero dimensions.
+        const auto ddsOversized = BuildSyntheticDds(8193u, 8u, 1u, false, fourCc('D', 'X', 'T', '1'), false, false, DXGI_FORMAT_UNKNOWN, bc1Payload);
+        EXPECT(!DecodeDdsFromMemory(ddsOversized.data(), ddsOversized.size(), linearOpts, dec));
+        const auto ddsZero = BuildSyntheticDds(0u, 8u, 1u, false, fourCc('D', 'X', 'T', '1'), false, false, DXGI_FORMAT_UNKNOWN, bc1Payload);
+        EXPECT(!DecodeDdsFromMemory(ddsZero.data(), ddsZero.size(), linearOpts, dec));
+        // 6) Excessive mip count (10 mips for 8x8).
+        const auto ddsBadMips = BuildSyntheticDds(8u, 8u, 10u, false, fourCc('D', 'X', 'T', '1'), false, false, DXGI_FORMAT_UNKNOWN, bc1Payload);
+        EXPECT(!DecodeDdsFromMemory(ddsBadMips.data(), ddsBadMips.size(), linearOpts, dec));
+        // 7) DDSD_MIPMAPCOUNT flag set with dwMipMapCount == 0.
+        auto ddsZeroMipFlag = ddsDxt1;
+        uint32_t zeroU32 = 0u;
+        std::memcpy(ddsZeroMipFlag.data() + 4u + 24u, &zeroU32, sizeof(zeroU32));
+        EXPECT(!DecodeDdsFromMemory(ddsZeroMipFlag.data(), ddsZeroMipFlag.size(), linearOpts, dec));
+        // 8) Unsupported DX10 format (R32G32B32A32_FLOAT).
+        const auto ddsBadDx10Fmt = BuildSyntheticDds(8u, 8u, 1u, true, 0u, false, false, DXGI_FORMAT_R32G32B32A32_FLOAT, std::vector<uint8_t>(1024u, 0u));
+        EXPECT(!DecodeDdsFromMemory(ddsBadDx10Fmt.data(), ddsBadDx10Fmt.size(), linearOpts, dec));
+    }
+
+    // 4. WARP GPU SRV upload, throttled live hot-reload, BC5/BC7 upload, and ReleaseAll lifecycle.
+    {
+        D3D11BackendOptions warpOpts{};
+        warpOpts.forceWarp = true;
+        D3D11Backend backend;
+        EXPECT(backend.Initialize(warpOpts));
+
+        auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+            for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+                rgba[i * 4u + 0u] = r;
+                rgba[i * 4u + 1u] = g;
+                rgba[i * 4u + 2u] = b;
+                rgba[i * 4u + 3u] = a;
+            }
+            return EncodeTestRgbaPng(w, h, rgba);
+        };
+
+        auto readSrvMip0Pixel = [&](ID3D11ShaderResourceView* srv, uint8_t outRgba[4]) -> bool {
+            if (!srv) return false;
+            ID3D11Resource* res = nullptr;
+            srv->GetResource(&res);
+            if (!res) return false;
+            ID3D11Texture2D* tex = nullptr;
+            const HRESULT hr = res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex));
+            res->Release();
+            if (FAILED(hr) || !tex) return false;
+            std::vector<uint8_t> pixels;
+            uint32_t rw = 0u;
+            uint32_t rh = 0u;
+            const bool ok = backend.ReadbackTexture2D(tex, 0u, pixels, rw, rh);
+            tex->Release();
+            if (!ok || pixels.size() < 4u) return false;
+            std::memcpy(outRgba, pixels.data(), 4u);
+            return true;
+        };
+
+        Dx7AssetManager& mgr = backend.GetAssetManager();
+        TextureLoadOptions loadOpts{};
+        loadOpts.srgb = false;
+        loadOpts.generateMips = true;
+        loadOpts.preserveAlphaCoverage = false;
+
+        // Missing file is negative-cached and throttled for 500ms.
+        EXPECT(mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "test_tex", loadOpts, 1000u) == nullptr);
+
+        const auto testPngPath = tempDir / L"bw_assets" / L"test_tex.png";
+        EXPECT(WriteBinaryFile(testPngPath, makeSolidPng(16u, 16u, 220u, 30u, 20u, 255u)));
+
+        // Within 500ms window -> still throttled (negative cache).
+        EXPECT(mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "test_tex", loadOpts, 1250u) == nullptr);
+
+        // Past 500ms window -> appears and uploads to WARP GPU!
+        ID3D11ShaderResourceView* srv1 = mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "test_tex", loadOpts, 1600u);
+        EXPECT(srv1 != nullptr);
+        uint8_t px[4]{};
+        EXPECT(readSrvMip0Pixel(srv1, px));
+        EXPECT(px[0] == 220u && px[1] == 30u && px[2] == 20u && px[3] == 255u);
+
+        // Modify file on disk (green) + advance LastWriteTime by +3s.
+        EXPECT(WriteBinaryFile(testPngPath, makeSolidPng(16u, 16u, 25u, 210u, 45u, 255u)));
+        EXPECT(BumpFileLastWriteTimeSeconds(testPngPath, 3));
+
+        // Within 500ms window -> stays on cached srv1.
+        EXPECT(mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "test_tex", loadOpts, 1900u) == srv1);
+
+        // Past 500ms window -> hot-reloads green texture!
+        ID3D11ShaderResourceView* srv2 = mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "test_tex", loadOpts, 2200u);
+        EXPECT(srv2 != nullptr);
+        EXPECT(readSrvMip0Pixel(srv2, px));
+        EXPECT(px[0] == 25u && px[1] == 210u && px[2] == 45u && px[3] == 255u);
+
+        // Verify MaybeHotReloadTextureAt (blue) + bump LastWriteTime by +6s.
+        EXPECT(WriteBinaryFile(testPngPath, makeSolidPng(16u, 16u, 20u, 60u, 230u, 255u)));
+        EXPECT(BumpFileLastWriteTimeSeconds(testPngPath, 6));
+        EXPECT(!mgr.MaybeHotReloadTextureAt(backend.GetDevice(), "test_tex", 2400u));
+        EXPECT(mgr.MaybeHotReloadTextureAt(backend.GetDevice(), "test_tex", 2800u));
+        ID3D11ShaderResourceView* srv3 = mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "test_tex", loadOpts, 2850u);
+        EXPECT(srv3 != nullptr);
+        EXPECT(readSrvMip0Pixel(srv3, px));
+        EXPECT(px[0] == 20u && px[1] == 60u && px[2] == 230u && px[3] == 255u);
+
+        // Upload native BC7_UNORM and BC5_UNORM DDS files onto WARP GPU.
+        const std::vector<uint8_t> bcPayload(80u, 0x42u);
+        EXPECT(WriteBinaryFile(
+            tempDir / L"bw_assets" / L"pbr" / L"albedo_bc7.dds",
+            BuildSyntheticDds(8u, 8u, 2u, true, 0u, false, false, DXGI_FORMAT_BC7_UNORM, bcPayload)
+        ));
+        EXPECT(WriteBinaryFile(
+            tempDir / L"bw_assets" / L"pbr" / L"normal_bc5.dds",
+            BuildSyntheticDds(8u, 8u, 2u, true, 0u, false, false, DXGI_FORMAT_BC5_UNORM, bcPayload)
+        ));
+
+        ID3D11ShaderResourceView* srvBc7 = mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "pbr/albedo_bc7", loadOpts, 3000u);
+        EXPECT(srvBc7 != nullptr);
+        if (srvBc7) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+            srvBc7->GetDesc(&d);
+            EXPECT(d.Format == DXGI_FORMAT_BC7_UNORM && d.Texture2D.MipLevels == 2u);
+        }
+
+        TextureLoadOptions srgbRequested{};
+        srgbRequested.srgb = true;
+        ID3D11ShaderResourceView* srvBc5 = mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "pbr/normal_bc5", srgbRequested, 3000u);
+        EXPECT(srvBc5 != nullptr);
+        if (srvBc5) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+            srvBc5->GetDesc(&d);
+            EXPECT(d.Format == DXGI_FORMAT_BC5_UNORM && d.Texture2D.MipLevels == 2u);
+        }
+
+        EXPECT(mgr.GetCachedEntryCount() == 3u);
+
+        // Shutdown must release all cached asset textures/SRVs deterministically with zero leaks.
+        backend.Shutdown();
+        EXPECT(backend.GetAssetManager().GetCachedEntryCount() == 0u);
+        EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+    }
+
+    std::filesystem::remove_all(tempDir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -15050,6 +15639,7 @@ int main() {
 #endif
     TestPauseBannerAndTacticalOverlayWarp();
     TestStage5GpuGrassHelpersAndWarp();
+    TestStage55AssetLoaderAndWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
