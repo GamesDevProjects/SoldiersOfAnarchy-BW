@@ -850,6 +850,43 @@ inline constexpr SignatureSpec kTerrainTileBakeLimit{
     "8D BE 1C 0C 00 00 B9 0A 00 00 00 33 C0 C7 86 10 0C 00 00 00 00 00 80 C7 86 18 0C 00 00 04 00 00 00 F3 AB 88 86 45 0C 00 00"
 };
 
+// Stage 6 HD Content / PBR Texture & Model Tagging (verified 1:1 unique RU = EN v1.1.2.178):
+inline constexpr SignatureSpec kLoadTextureFromStream{
+    "LOAD_TEXTURE_FROM_STREAM",
+    ".text",
+    "6A FF 68 ?? C6 7A 00 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 5C 8A 44 24 7C 53 55 56 89"
+};
+
+inline constexpr SignatureSpec kObjectsMgrLoadObject{
+    "OBJECTS_MGR_LOAD_OBJECT",
+    ".text",
+    "6A FF 68 ?? CA 7A 00 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC FC 00 00 00 53 55 56 57 8B"
+};
+
+inline constexpr SignatureSpec kMesh3dCtor{
+    "MESH_3D_CTOR",
+    ".text",
+    "51 56 8B F1 E8 97 D8 FF FF 8A 44 24 07 88 46 40 33 C0 89 46 44 89 46 48"
+};
+
+inline constexpr SignatureSpec kMesh3dDtor{
+    "MESH_3D_DTOR",
+    ".text",
+    "6A FF 68 ?? ?? 7A 00 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 51 53 56 8B F1 89 74 24 08 C7 06 C8 0A 7D 00 8B 46 38 33 DB C7 44 24"
+};
+
+inline constexpr SignatureSpec kMesh3dRender{
+    "MESH_3D_RENDER",
+    ".text",
+    "83 EC 18 55 8B E9 56 8B 45 2C 8B 4D 28 3B C8 74 0F 8B 55 00 50 8B CD FF"
+};
+
+inline constexpr SignatureSpec kMesh3dClone{
+    "MESH_3D_CLONE",
+    ".text",
+    "6A FF 68 ?? ?? 7A 00 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 0C 55 56 8B F1 6A 54 C7 44 24 0C 00 00 00 00 E8 ?? B6 12 00 83"
+};
+
 // Decodes the 32-bit global CY2KKIObjectLibrary* slot VA from a kObjectLibrarySlot match.
 inline std::optional<uint32_t> DecodeObjectLibrarySlotVa(
     const uint8_t* matchBytes,
@@ -891,7 +928,7 @@ inline std::optional<uint32_t> DecodePlayerLibrarySlotVa(
 
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 118> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 124> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -1010,6 +1047,12 @@ inline constexpr std::array<SignatureSpec, 118> kAllSignatures{{
     kObjectGetRenderLod,
     kTerrainLodThreshold,
     kTerrainTileBakeLimit,
+    kLoadTextureFromStream,
+    kObjectsMgrLoadObject,
+    kMesh3dCtor,
+    kMesh3dDtor,
+    kMesh3dRender,
+    kMesh3dClone,
 }};
 
 } // namespace bw::sig

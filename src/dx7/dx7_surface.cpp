@@ -2289,6 +2289,64 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::GetLOD(LPDWORD lpdwMaxLOD) {
     return kDD_OK;
 }
 
+void Dx7Surface::SetTextureTag(const char* vfsPath) {
+    if (!vfsPath || vfsPath[0] == '\0') {
+        return;
+    }
+    std::string norm;
+    norm.reserve(64);
+    for (size_t i = 0u; vfsPath[i] != '\0' && i < 260u; ++i) {
+        unsigned char c = static_cast<unsigned char>(vfsPath[i]);
+        if (c == '\\') {
+            norm.push_back('/');
+        } else if (c >= 'A' && c <= 'Z') {
+            norm.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            norm.push_back(static_cast<char>(c));
+        }
+    }
+    if (norm.empty()) {
+        return;
+    }
+
+    const size_t slash = norm.find_last_of('/');
+    std::string filename = (slash != std::string::npos) ? norm.substr(slash + 1u) : norm;
+    if (filename.empty()) {
+        return;
+    }
+
+    std::string biome = "temperate";
+    if (norm.find("/winter/") != std::string::npos || norm.rfind("winter/", 0) == 0) {
+        biome = "winter";
+    } else if (norm.find("/wueste/") != std::string::npos || norm.rfind("wueste/", 0) == 0) {
+        biome = "wueste";
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        textureTagKey_ = std::move(filename);
+        textureTagBiome_ = std::move(biome);
+    }
+    hasTextureTag_.store(true, std::memory_order_release);
+}
+
+bool Dx7Surface::GetTextureTag(std::string& outTextureKey, std::string& outBiome) const {
+    if (!hasTextureTag_.load(std::memory_order_acquire)) {
+        outTextureKey.clear();
+        outBiome.clear();
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (textureTagKey_.empty()) {
+        outTextureKey.clear();
+        outBiome.clear();
+        return false;
+    }
+    outTextureKey = textureTagKey_;
+    outBiome = textureTagBiome_;
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // LegacySurface tear-off (IDirectDrawSurface / 2 / 3)
 // ---------------------------------------------------------------------------

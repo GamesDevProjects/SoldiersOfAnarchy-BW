@@ -493,6 +493,7 @@ void D3D11Backend::Shutdown() {
     ReleaseCaptureScratchTargets();
 #endif
     ReleaseSwapChain();
+    pbrRegistry_.Reset();
     assetManager_.ReleaseAll();
     grassPass_.Release();
     ReleasePostProcessPipeline();
@@ -632,6 +633,7 @@ void D3D11Backend::SetAssetBaseDirOverride(bool enabled, const std::wstring& bas
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     overrideAssetBaseDir_ = enabled;
     assetBaseDirOverride_ = enabled ? baseDir : std::wstring{};
+    pbrRegistry_.Reset();
 }
 
 std::wstring D3D11Backend::GetEffectiveAssetBaseDir() const {
@@ -1670,6 +1672,39 @@ bool D3D11Backend::CreateFfpPipeline() {
         return false;
     }
 
+    // Stage 6 Clean-Room PBR Pixel Shader (optional companion PS; reuses FfpVSMain).
+    {
+        static constexpr D3D_SHADER_MACRO kPbrDefinesFl101[] = {
+            {"BW_PBR_PIXEL_SHADER", "1"},
+            {nullptr, nullptr},
+        };
+        static constexpr D3D_SHADER_MACRO kPbrDefinesFl100[] = {
+            {"BW_PBR_PIXEL_SHADER", "1"},
+            {"BW_NO_TEX2DARRAY_CMP", "1"},
+            {nullptr, nullptr},
+        };
+        ID3DBlob* pbrPsBlob = nullptr;
+        if (CompileShaderBlob(
+                kFfpHlslSource,
+                "bw_dx7_ffp.hlsl",
+                "PbrPSMain",
+                supportsPs41 ? "ps_4_1" : "ps_4_0",
+                &pbrPsBlob,
+                supportsPs41 ? kPbrDefinesFl101 : kPbrDefinesFl100)) {
+            const HRESULT pbrHr = device_->CreatePixelShader(
+                pbrPsBlob->GetBufferPointer(),
+                pbrPsBlob->GetBufferSize(),
+                nullptr,
+                &pbrPs_
+            );
+            SafeRelease(pbrPsBlob);
+            if (FAILED(pbrHr) || !pbrPs_) {
+                BW_LOG_WARN("CreatePixelShader(PBR) failed (hr=0x%08X); falling back to FFP.", static_cast<unsigned>(pbrHr));
+                SafeRelease(pbrPs_);
+            }
+        }
+    }
+
     D3D11_BUFFER_DESC cbDesc{};
     cbDesc.ByteWidth = sizeof(FfpVsConstants);
     cbDesc.Usage = D3D11_USAGE_DYNAMIC;
@@ -1686,6 +1721,13 @@ bool D3D11Backend::CreateFfpPipeline() {
     if (FAILED(hr) || !ffpPsCb_) {
         BW_LOG_ERROR("CreateBuffer(FfpPsCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
         return false;
+    }
+
+    cbDesc.ByteWidth = sizeof(PbrMaterialConstants);
+    hr = device_->CreateBuffer(&cbDesc, nullptr, &pbrMatCb_);
+    if (FAILED(hr) || !pbrMatCb_) {
+        BW_LOG_WARN("CreateBuffer(PbrMaterialCB) failed (hr=0x%08X); PBR materials disabled.", static_cast<unsigned>(hr));
+        SafeRelease(pbrMatCb_);
     }
 
     cbDesc.ByteWidth = sizeof(DynamicLightsConstants);
@@ -1835,9 +1877,11 @@ void D3D11Backend::ReleaseFfpPipeline() {
     indexRing_.Release();
     vertexRing_.Release();
     SafeRelease(dynamicLightsCb_);
+    SafeRelease(pbrMatCb_);
     SafeRelease(ffpPsCb_);
     SafeRelease(ffpVsCb_);
     SafeRelease(ffpInputLayout_);
+    SafeRelease(pbrPs_);
     SafeRelease(ffpPs_);
     SafeRelease(ffpVs_);
 }
@@ -2524,6 +2568,38 @@ void D3D11Backend::EndCsmCascadePass() noexcept {
     UnbindPipelineViews();
 }
 
+bool D3D11Backend::ResolvePbrMaterialForSurface(
+    const Dx7Surface* tex0Surface,
+    uint32_t modelTagHash,
+    bool alphaTestActive,
+    ResolvedPbrMaterial& outMaterial
+) {
+    outMaterial = {};
+    if (!tex0Surface || !tex0Surface->HasTextureTag()) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !ArePbrShadersReady()) {
+        return false;
+    }
+    std::string texKey;
+    std::string biome;
+    if (!tex0Surface->GetTextureTag(texKey, biome)) {
+        return false;
+    }
+    const std::wstring baseDir = GetEffectiveAssetBaseDir();
+    return pbrRegistry_.ResolveForDraw(
+        device_,
+        assetManager_,
+        baseDir,
+        texKey,
+        biome,
+        modelTagHash,
+        alphaTestActive,
+        outMaterial
+    );
+}
+
 bool D3D11Backend::BindFfpPipeline(
     const FfpState& state,
     DWORD fvf,
@@ -2533,7 +2609,8 @@ bool D3D11Backend::BindFfpPipeline(
     ID3D11ShaderResourceView* tex1,
     uint32_t anisotropyOverride,
     const CsmTerrainConstants* csmCb,
-    float fogDensityOverride
+    float fogDensityOverride,
+    const ResolvedPbrMaterial* pbrMat
 ) {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !AreFfpShadersReady() || !targetRtv) {
@@ -2545,9 +2622,15 @@ bool D3D11Backend::BindFfpPipeline(
         return false;
     }
 
+    const bool usePbr =
+        (pbrMat != nullptr) &&
+        (pbrMat->albedoSrv != nullptr) &&
+        ArePbrShadersReady();
+    ID3D11ShaderResourceView* const effectiveTex0 = usePbr ? pbrMat->albedoSrv : tex0;
+
     FfpVsConstants vsCb{};
     FfpPsConstants psCb{};
-    PopulateFfpConstants(state, fvf, tex0 != nullptr, tex1 != nullptr, vsCb, psCb);
+    PopulateFfpConstants(state, fvf, effectiveTex0 != nullptr, tex1 != nullptr, vsCb, psCb);
     if (fogDensityOverride >= 0.0f && std::isfinite(fogDensityOverride)) {
         vsCb.fogParams[2] = fogDensityOverride;
         psCb.fogParams[2] = fogDensityOverride;
@@ -2562,6 +2645,70 @@ bool D3D11Backend::BindFfpPipeline(
     }
     if (!UpdateCsmTerrainConstants(effectiveCsm)) {
         return false;
+    }
+
+    if (usePbr) {
+        PbrMaterialConstants pbrCb{};
+        float globalAmb[4]{};
+        UnpackD3DColorRgba(state.renderStates[kD3DRENDERSTATE_AMBIENT], globalAmb);
+
+        bool hasDirSun = false;
+        for (uint32_t li = 0u; li < kMaxLights; ++li) {
+            const uint8_t bit = static_cast<uint8_t>(1u << li);
+            if ((state.lightEnabledMask & bit) != 0u &&
+                (state.lightSetMask & bit) != 0u &&
+                state.lights[li].dltType == kD3DLIGHT_DIRECTIONAL) {
+                const D3DLIGHT7& sun = state.lights[li];
+                pbrCb.sunDiffuse[0] = std::isfinite(sun.dcvDiffuse.r) ? std::max(0.0f, sun.dcvDiffuse.r) : 0.0f;
+                pbrCb.sunDiffuse[1] = std::isfinite(sun.dcvDiffuse.g) ? std::max(0.0f, sun.dcvDiffuse.g) : 0.0f;
+                pbrCb.sunDiffuse[2] = std::isfinite(sun.dcvDiffuse.b) ? std::max(0.0f, sun.dcvDiffuse.b) : 0.0f;
+                pbrCb.sunDiffuse[3] = 1.0f;
+                pbrCb.sunAmbient[0] = std::max(0.0f, globalAmb[0] + (std::isfinite(sun.dcvAmbient.r) ? sun.dcvAmbient.r : 0.0f));
+                pbrCb.sunAmbient[1] = std::max(0.0f, globalAmb[1] + (std::isfinite(sun.dcvAmbient.g) ? sun.dcvAmbient.g : 0.0f));
+                pbrCb.sunAmbient[2] = std::max(0.0f, globalAmb[2] + (std::isfinite(sun.dcvAmbient.b) ? sun.dcvAmbient.b : 0.0f));
+                pbrCb.sunAmbient[3] = 1.0f;
+                hasDirSun = true;
+                break;
+            }
+        }
+        if (!hasDirSun) {
+            pbrCb.sunDiffuse[0] = 0.72f;
+            pbrCb.sunDiffuse[1] = 0.70f;
+            pbrCb.sunDiffuse[2] = 0.66f;
+            pbrCb.sunDiffuse[3] = 0.0f;
+            pbrCb.sunAmbient[0] = std::max(0.25f, globalAmb[0]);
+            pbrCb.sunAmbient[1] = std::max(0.25f, globalAmb[1]);
+            pbrCb.sunAmbient[2] = std::max(0.25f, globalAmb[2]);
+            pbrCb.sunAmbient[3] = 1.0f;
+        }
+
+        pbrCb.matParams[0] = pbrMat->normalStrength;
+        pbrCb.matParams[1] = pbrMat->roughScale;
+        pbrCb.matParams[2] = pbrMat->metalScale;
+        pbrCb.matParams[3] = pbrMat->aoStrength;
+
+        pbrCb.matTint[0] = (state.renderStates[kD3DRENDERSTATE_LIGHTING] != 0u) ? std::clamp(state.material.diffuse.r, 0.0f, 2.0f) : 1.0f;
+        pbrCb.matTint[1] = (state.renderStates[kD3DRENDERSTATE_LIGHTING] != 0u) ? std::clamp(state.material.diffuse.g, 0.0f, 2.0f) : 1.0f;
+        pbrCb.matTint[2] = (state.renderStates[kD3DRENDERSTATE_LIGHTING] != 0u) ? std::clamp(state.material.diffuse.b, 0.0f, 2.0f) : 1.0f;
+        pbrCb.matTint[3] = pbrMat->emissiveIntensity;
+
+        uint32_t pf = 0u;
+        if (pbrMat->normalSrv)   pf |= kPbrFlagHasNormal;
+        if (pbrMat->ormSrv)      pf |= kPbrFlagHasOrm;
+        if (pbrMat->emissiveSrv) pf |= kPbrFlagHasEmissive;
+        if (pbrMat->flipNormalY) pf |= kPbrFlagFlipNormalY;
+        if (pbrMat->normalIsBc5) pf |= kPbrFlagBc5Normal;
+        if (layout.hasNormal)    pf |= kPbrFlagHasVertexNormal;
+        pbrCb.pbrFlags[0] = pf;
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT mapHr = context_->Map(pbrMatCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+        if (FAILED(mapHr) || !mapped.pData) {
+            CheckDeviceRemoved(mapHr);
+            return false;
+        }
+        std::memcpy(mapped.pData, &pbrCb, sizeof(pbrCb));
+        context_->Unmap(pbrMatCb_, 0u);
     }
 
     const uint32_t effectiveAniso = (anisotropyOverride > 0u)
@@ -2600,8 +2747,15 @@ bool D3D11Backend::BindFfpPipeline(
     const bool bindCsmSrv = ((effectiveCsm.csmFlags[0] & kCsmFlagActive) != 0u) && (csmSrv_ != nullptr);
     const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     ID3D11SamplerState* samplers[3] = {samp0, samp1, csmCmpSampler_};
-    ID3D11ShaderResourceView* srvs[3] = {tex0, tex1, bindCsmSrv ? csmSrv_ : nullptr};
-    ID3D11Buffer* psCbs[3] = {ffpPsCb_, csmTerrainCb_, dynamicLightsCb_};
+    ID3D11ShaderResourceView* srvs[6] = {
+        effectiveTex0,
+        tex1,
+        bindCsmSrv ? csmSrv_ : nullptr,
+        usePbr ? pbrMat->normalSrv : nullptr,
+        usePbr ? pbrMat->ormSrv : nullptr,
+        usePbr ? pbrMat->emissiveSrv : nullptr,
+    };
+    ID3D11Buffer* psCbs[4] = {ffpPsCb_, csmTerrainCb_, dynamicLightsCb_, usePbr ? pbrMatCb_ : nullptr};
 
     context_->OMSetRenderTargets(1u, &targetRtv, targetDsv);
     context_->RSSetViewports(1u, &vp);
@@ -2612,10 +2766,13 @@ bool D3D11Backend::BindFfpPipeline(
     context_->IASetInputLayout(ffpInputLayout_);
     context_->VSSetShader(ffpVs_, nullptr, 0u);
     context_->VSSetConstantBuffers(0u, 1u, &ffpVsCb_);
-    context_->PSSetShader(ffpPs_, nullptr, 0u);
-    context_->PSSetConstantBuffers(1u, 3u, psCbs);
+    context_->PSSetShader(usePbr ? pbrPs_ : ffpPs_, nullptr, 0u);
+    context_->PSSetConstantBuffers(1u, usePbr ? 4u : 3u, psCbs);
     context_->PSSetSamplers(0u, 3u, samplers);
-    context_->PSSetShaderResources(0u, 3u, srvs);
+    context_->PSSetShaderResources(0u, usePbr ? 6u : 3u, srvs);
+    if (usePbr) {
+        ++stats_.pbrDrawsRendered;
+    }
     return true;
 }
 
@@ -2633,7 +2790,8 @@ bool D3D11Backend::DrawFfpPrimitives(
     ID3D11ShaderResourceView* tex1,
     uint32_t anisotropyOverride,
     const CsmTerrainConstants* csmCb,
-    float fogDensityOverride
+    float fogDensityOverride,
+    const ResolvedPbrMaterial* pbrMat
 ) {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!vertices || vertexCount == 0u) {
@@ -2659,7 +2817,7 @@ bool D3D11Backend::DrawFfpPrimitives(
         }
     }
 
-    if (!BindFfpPipeline(state, fvf, targetRtv, targetDsv, tex0, tex1, anisotropyOverride, csmCb, fogDensityOverride)) {
+    if (!BindFfpPipeline(state, fvf, targetRtv, targetDsv, tex0, tex1, anisotropyOverride, csmCb, fogDensityOverride, pbrMat)) {
         return false;
     }
 
@@ -2685,8 +2843,8 @@ void D3D11Backend::UnbindPipelineViews() noexcept {
     if (!context_) {
         return;
     }
-    ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
-    context_->PSSetShaderResources(0u, 3u, nullSrvs);
+    ID3D11ShaderResourceView* nullSrvs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    context_->PSSetShaderResources(0u, 6u, nullSrvs);
     context_->OMSetRenderTargets(0u, nullptr, nullptr);
     context_->VSSetShader(nullptr, nullptr, 0u);
     context_->PSSetShader(nullptr, nullptr, 0u);

@@ -1,6 +1,7 @@
 #include "dx7/dx7_bridge.h"
 
 #include "dx7/dx7_config.h"
+#include "dx7/dx7_surface.h"
 
 #include <algorithm>
 #include <atomic>
@@ -33,6 +34,7 @@ std::vector<BwDx7GrassBender> g_submittedGrassBenders;
 std::atomic<uint32_t> g_pauseBannerActive{0u};
 std::atomic<uint32_t> g_pauseBannerLanguage{dx7_bridge::kPauseBannerLangEn};
 std::atomic<float> g_simTimeSec{0.0f};
+std::atomic<uint32_t> g_modelTagHash{0u};
 
 std::mutex g_boundaryCbMutex;
 BridgeBoundaryCallback g_boundaryCb = nullptr;
@@ -300,6 +302,29 @@ std::vector<BwDx7GrassBender> CopyBridgeSubmittedGrassBenders() {
     return g_submittedGrassBenders;
 }
 
+void SetBridgeModelTag(uint32_t modelTagHash) noexcept {
+    g_modelTagHash.store(modelTagHash, std::memory_order_release);
+}
+
+uint32_t GetBridgeModelTag() noexcept {
+    return g_modelTagHash.load(std::memory_order_acquire);
+}
+
+void TagBridgeTextureSurface(void* ddsSurface7, const char* vfsPath) noexcept {
+    if (!ddsSurface7 || !vfsPath || vfsPath[0] == '\0') {
+        return;
+    }
+    Dx7Surface* surf = Dx7Surface::FromInterface(static_cast<IDirectDrawSurface7*>(ddsSurface7));
+    if (!surf) {
+        return;
+    }
+    try {
+        surf->SetTextureTag(vfsPath);
+    } catch (...) {
+        // Best-effort tagging: never throw across C ABI boundary.
+    }
+}
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept {
     BridgeFrameMarkers out{};
     out.worldGeometryEndMarked = g_worldGeometryEndMarked.load(std::memory_order_acquire);
@@ -360,6 +385,7 @@ void ResetBridgeState() noexcept {
     g_pauseBannerActive.store(0u, std::memory_order_release);
     g_pauseBannerLanguage.store(dx7_bridge::kPauseBannerLangEn, std::memory_order_release);
     g_simTimeSec.store(0.0f, std::memory_order_release);
+    g_modelTagHash.store(0u, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_stage4DataMutex);
         g_submittedLights.clear();

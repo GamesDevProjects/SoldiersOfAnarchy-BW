@@ -133,6 +133,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_loot_highlight.cpp
     src/hook/patch_grass_bridge.h
     src/hook/patch_grass_bridge.cpp
+    src/hook/patch_pbr_bridge.h
+    src/hook/patch_pbr_bridge.cpp
     src/hook/patch_lod.h
     src/hook/patch_lod.cpp
     src/hook/bw_design_space.h
@@ -194,6 +196,8 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_shaders.h
     src/dx7/dx7_grass.h
     src/dx7/dx7_grass.cpp
+    src/dx7/dx7_pbr.h
+    src/dx7/dx7_pbr.cpp
     src/dx7/dx7_d3d11.h
     src/dx7/dx7_d3d11.cpp
     src/dx7/dx7_surface.h

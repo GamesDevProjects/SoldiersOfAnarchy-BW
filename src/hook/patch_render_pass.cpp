@@ -204,6 +204,12 @@ Dx7BridgeDispatch ResolveDx7BridgeExports(HMODULE ddrawModule) noexcept {
             dispatch.submitGrassBenders = reinterpret_cast<dx7_bridge::SubmitGrassBendersFn>(
                 GetProcAddress(ddrawModule, dx7_bridge::kExportSubmitGrassBenders));
         }
+        if (dx7_bridge::IsStage6BridgeAbiCompatible(abiVersion)) {
+            dispatch.setModelTag = reinterpret_cast<dx7_bridge::SetModelTagFn>(
+                GetProcAddress(ddrawModule, dx7_bridge::kExportSetModelTag));
+            dispatch.tagTextureSurface = reinterpret_cast<dx7_bridge::TagTextureSurfaceFn>(
+                GetProcAddress(ddrawModule, dx7_bridge::kExportTagTextureSurface));
+        }
     } else if (dispatch.HasAnyExport() || getAbiVersion != nullptr) {
         BW_LOG_WARN(
             "RenderPass: ddraw.dll bridge ABI version %u < %u; disabling Stage 4 bridge exports while keeping Stage 1-3 active.",
@@ -242,6 +248,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
                 fnSubmitPauseOverlay_.store(nullptr, std::memory_order_release);
                 fnSetSimTime_.store(nullptr, std::memory_order_release);
                 fnSubmitGrassBenders_.store(nullptr, std::memory_order_release);
+                fnSetModelTag_.store(nullptr, std::memory_order_release);
+                fnTagTextureSurface_.store(nullptr, std::memory_order_release);
                 cachedModule_.store(nullptr, std::memory_order_release);
             }
         }
@@ -263,6 +271,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
             fnSubmitPauseOverlay_.store(resolved.submitPauseOverlay, std::memory_order_release);
             fnSetSimTime_.store(resolved.setSimTime, std::memory_order_release);
             fnSubmitGrassBenders_.store(resolved.submitGrassBenders, std::memory_order_release);
+            fnSetModelTag_.store(resolved.setModelTag, std::memory_order_release);
+            fnTagTextureSurface_.store(resolved.tagTextureSurface, std::memory_order_release);
             resolveCount_.fetch_add(1u, std::memory_order_relaxed);
             cachedModule_.store(cur, std::memory_order_release);
         }
@@ -280,6 +290,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
         fnSubmitPauseOverlay_.load(std::memory_order_acquire),
         fnSetSimTime_.load(std::memory_order_acquire),
         fnSubmitGrassBenders_.load(std::memory_order_acquire),
+        fnSetModelTag_.load(std::memory_order_acquire),
+        fnTagTextureSurface_.load(std::memory_order_acquire),
     };
 }
 
@@ -296,10 +308,13 @@ void RenderPassBridgeClient::Reset() noexcept {
     fnSubmitPauseOverlay_.store(nullptr, std::memory_order_release);
     fnSetSimTime_.store(nullptr, std::memory_order_release);
     fnSubmitGrassBenders_.store(nullptr, std::memory_order_release);
+    fnSetModelTag_.store(nullptr, std::memory_order_release);
+    fnTagTextureSurface_.store(nullptr, std::memory_order_release);
     cachedModule_.store(nullptr, std::memory_order_release);
     resolveCount_.store(0u, std::memory_order_release);
     currentSceneMode_.store(static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown), std::memory_order_release);
     currentPassTag_.store(static_cast<uint32_t>(dx7_bridge::PassTag::Default), std::memory_order_release);
+    currentModelTag_.store(0u, std::memory_order_release);
     worldGeometryEndFired_.store(false, std::memory_order_release);
     worldEndFired_.store(false, std::memory_order_release);
 }
@@ -453,6 +468,33 @@ void RenderPassBridgeClient::SubmitGrassBenders(const BwDx7GrassBender* benders,
     const Dx7BridgeDispatch d = RefreshAndGet();
     if (d.submitGrassBenders) {
         d.submitGrassBenders(benders, count);
+    }
+}
+
+uint32_t RenderPassBridgeClient::PushModelTag(uint32_t modelTagHash) noexcept {
+    const uint32_t prev = currentModelTag_.exchange(modelTagHash, std::memory_order_acq_rel);
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.setModelTag) {
+        d.setModelTag(modelTagHash);
+    }
+    return prev;
+}
+
+void RenderPassBridgeClient::RestoreModelTag(uint32_t previousHash) noexcept {
+    currentModelTag_.store(previousHash, std::memory_order_release);
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.setModelTag) {
+        d.setModelTag(previousHash);
+    }
+}
+
+void RenderPassBridgeClient::TagTextureSurface(void* ddsSurface7, const char* vfsPath) noexcept {
+    if (!ddsSurface7 || !vfsPath || vfsPath[0] == '\0') {
+        return;
+    }
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.tagTextureSurface) {
+        d.tagTextureSurface(ddsSurface7, vfsPath);
     }
 }
 

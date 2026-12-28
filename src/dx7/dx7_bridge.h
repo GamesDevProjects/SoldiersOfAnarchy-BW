@@ -62,6 +62,11 @@ float GetBridgeSimTime() noexcept;
 void SubmitBridgeGrassBenders(const BwDx7GrassBender* benders, uint32_t count) noexcept;
 std::vector<BwDx7GrassBender> CopyBridgeSubmittedGrassBenders();
 
+// Stage 6 active 3D model stem hash and retail VFS texture surface tagging.
+void SetBridgeModelTag(uint32_t modelTagHash) noexcept;
+uint32_t GetBridgeModelTag() noexcept;
+void TagBridgeTextureSurface(void* ddsSurface7, const char* vfsPath) noexcept;
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept;
 BwDx7PauseBannerState GetBridgePauseBanner() noexcept;
 std::vector<BwDx7DynamicLight> CopyBridgeSubmittedLights();

@@ -48,6 +48,7 @@ struct GraphicsConfig {
     bool dynamicLights = true;
     float dynamicLightIntensity = 1.0f; // clamped 0.0..2.5
     bool adaptiveFog = true;
+    bool hdContent = true;              // HD PBR textures, future HD models & terrain
 };
 
 #ifdef BW_ENABLE_CAPTURE_AB

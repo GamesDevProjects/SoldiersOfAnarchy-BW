@@ -1217,6 +1217,7 @@ local function write_settings_to_ini(values)
     ini_set(ini, "Shadows", "Resolution", sh)
   end
 
+  ini_set(ini, "Graphics", "HdContent", values.hd_content and "1" or "0")
   ini_set(ini, "Graphics", "Ssao", values.ssao and "1" or "0")
   ini_set(ini, "Graphics", "DynamicLights", values.dynamic_lights and "1" or "0")
   ini_set(ini, "Graphics", "Fxaa", values.fxaa and "1" or "0")
@@ -1321,6 +1322,7 @@ local function load_settings_from_ini(defaults)
     end
   end
 
+  out.hd_content = parse_bool(ini_get(ini, "Graphics", "HdContent"), out.hd_content)
   out.ssao = parse_bool(ini_get(ini, "Graphics", "Ssao"), out.ssao)
   out.dynamic_lights = parse_bool(ini_get(ini, "Graphics", "DynamicLights"), out.dynamic_lights)
   out.fxaa = parse_bool(ini_get(ini, "Graphics", "Fxaa"), out.fxaa)
@@ -1394,6 +1396,23 @@ return {
   autostart_option = false,
   beta = true,
   beta_url = "https://github.com/GamesDevProjects/SoldiersOfAnarchy-BW/issues",
+
+  update = {
+    repo = "GamesDevProjects/SoldiersOfAnarchy-BW",
+    asset = {
+      windows = "SoldiersOfAnarchy-BW-*-windows-x86.zip",
+    },
+    install_root = ".",
+    preserve = {
+      "soa_bw.ini",
+      "bw_launcher/.bw_validated_v1.json",
+      "SaveGames/",
+      "Multiplayer/",
+      "dgVoodoo.conf",
+      "soa_bw.log",
+      "soa_bw_dx7.log",
+    },
+  },
 
   about = {
     edition = function()
@@ -1530,6 +1549,16 @@ return {
         id = "graphics",
         label = { en = "Graphics", ru = "Графика" },
         rows = {
+          {
+            id = "hd_content",
+            kind = "toggle",
+            label = { en = "HD Content", ru = "HD контент" },
+            desc = {
+              en = "Enables high-resolution PBR textures, models, and terrain upgrades from bw_assets.",
+              ru = "Включает HD-текстуры с PBR-материалами, обновлённые модели и улучшения ландшафта.",
+            },
+            default = true,
+          },
           {
             id = "shadows",
             kind = "selector",

@@ -1908,11 +1908,15 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
     const CsmTerrainConstants* csmCb,
     float fogDensityOverride,
     uint32_t anisotropyOverride,
-    bool markGpuAuthoritative
+    bool markGpuAuthoritative,
+    bool allowPbr,
+    uint32_t modelTagHash,
+    bool isTerrainDraw
 ) {
     // Resolve Stage 0 / Stage 1 SRVs strictly from snapshotted drawTextures (f6),
     // while guarding against SRV/RTV feedback hazards.
     ID3D11ShaderResourceView* srvs[kMaxTextureStages] = {nullptr, nullptr};
+    Dx7Surface* texSurf0 = nullptr;
     for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
         IDirectDrawSurface7* bound = drawTextures[s];
         if (!bound) {
@@ -1922,7 +1926,28 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
         if (!texSurf || texSurf == renderTarget_ || IsDepthFormat(texSurf->GetPixelFormatEnum())) {
             continue;
         }
+        if (s == 0u) {
+            texSurf0 = texSurf;
+        }
         srvs[s] = backend->SyncSurfaceTexture(texSurf, false);
+    }
+
+    ResolvedPbrMaterial pbrMat{};
+    const ResolvedPbrMaterial* pbrMatPtr = nullptr;
+    if (allowPbr &&
+        !isTerrainDraw &&
+        texSurf0 != nullptr &&
+        !DescribeFvf(fvf).isTransformed &&
+        drawState.stages[0].colorOp != kD3DTOP_DISABLE) {
+        const bool isAdditive =
+            (drawState.renderStates[kD3DRENDERSTATE_ALPHABLENDENABLE] != 0u) &&
+            (drawState.renderStates[kD3DRENDERSTATE_DESTBLEND] == kD3DBLEND_ONE);
+        if (!isAdditive) {
+            const bool alphaTestActive = (drawState.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u);
+            if (backend->ResolvePbrMaterialForSurface(texSurf0, modelTagHash, alphaTestActive, pbrMat)) {
+                pbrMatPtr = &pbrMat;
+            }
+        }
     }
 
     const bool ok = backend->DrawFfpPrimitives(
@@ -1939,7 +1964,8 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
         srvs[1],
         anisotropyOverride,
         csmCb,
-        fogDensityOverride
+        fogDensityOverride,
+        pbrMatPtr
     );
     if (!ok) {
         return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
@@ -2312,7 +2338,7 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
                 float fallbackSunDir[3]{};
                 bool hasFallbackCam = false;
                 bool hasFallbackSun = false;
-                if (!bwReplayCtx->csmActiveForReplay && draw.isTerrainDraw) {
+                if (!bwReplayCtx->csmActiveForReplay && !draw.isTransformed2D) {
                     ExtractCameraAndSunFromState(
                         draw.state,
                         hasCapturedSun_,
@@ -2349,6 +2375,13 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
                 );
             }
 
+            const bool allowPbrForDraw =
+                !vanillaOverride &&
+                bwReplayCtx != nullptr &&
+                bwReplayCtx->graphicsCfg.hdContent &&
+                !draw.isTransformed2D &&
+                !draw.isTerrainDraw;
+
             replayHr = SubmitNormalizedDrawToBackend(
                 backend,
                 targetRtv,
@@ -2364,7 +2397,10 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
                 csmCbPtr,
                 fogDensityOverride,
                 anisotropyOverride,
-                /*markGpuAuthoritative=*/mutateSceneState
+                /*markGpuAuthoritative=*/mutateSceneState,
+                allowPbrForDraw,
+                draw.modelTagHash,
+                draw.isTerrainDraw
             );
             if (FAILED(replayHr)) {
                 break;
@@ -2487,7 +2523,15 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                         draw.snapTextures[0] != nullptr) {
                         Dx7Surface* texSurf = Dx7Surface::FromInterface(draw.snapTextures[0]);
                         if (texSurf && texSurf != renderTarget_ && !IsDepthFormat(texSurf->GetPixelFormatEnum())) {
-                            casterTex0 = backend->SyncSurfaceTexture(texSurf, false);
+                            ResolvedPbrMaterial casterPbr{};
+                            if (!vanillaOverride &&
+                                backend->GetEffectiveGraphicsConfig().hdContent &&
+                                backend->ResolvePbrMaterialForSurface(
+                                    texSurf, draw.modelTagHash, /*alphaTestActive=*/true, casterPbr)) {
+                                casterTex0 = casterPbr.albedoSrv;
+                            } else {
+                                casterTex0 = backend->SyncSurfaceTexture(texSurf, false);
+                            }
                         }
                     }
 
@@ -2797,6 +2841,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         rec.vertexCount = submitVertCount;
         rec.indexOffset = idxOffset;
         rec.indexCount = (submitIndices != nullptr) ? submitIndexCount : 0u;
+        rec.modelTagHash = GetBridgeModelTag();
         rec.isTerrainDraw = isTerrainDraw;
         rec.isCasterCandidate = isCasterCandidate;
         rec.isTransformed2D = layout.isTransformed;
@@ -2855,7 +2900,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         float sunDir[3]{};
         bool hasCamPos = false;
         bool hasSunDir = false;
-        if (immediateTerrainDraw) {
+        if (immediateTerrainDraw || !layout.isTransformed) {
             ExtractCameraAndSunFromState(
                 drawState,
                 hasCapturedSun_,
@@ -2908,6 +2953,21 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     const uint32_t immediateAnisoOverride = 0u;
 #endif
 
+#ifdef BW_ENABLE_CAPTURE_AB
+    const bool allowPbrImmediate =
+        (renderTarget_ == mainBackbuffer_) &&
+        !liveVanillaImmediate &&
+        backend->GetEffectiveGraphicsConfig().hdContent &&
+        !layout.isTransformed &&
+        !immediateTerrainDraw;
+#else
+    const bool allowPbrImmediate =
+        (renderTarget_ == mainBackbuffer_) &&
+        backend->GetEffectiveGraphicsConfig().hdContent &&
+        !layout.isTransformed &&
+        !immediateTerrainDraw;
+#endif
+
     const HRESULT drawHr = SubmitNormalizedDrawToBackend(
         backend,
         rtv,
@@ -2923,7 +2983,10 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         immediateCsmCb,
         fogDensityOverride,
         immediateAnisoOverride,
-        /*markGpuAuthoritative=*/true
+        /*markGpuAuthoritative=*/true,
+        allowPbrImmediate,
+        GetBridgeModelTag(),
+        immediateTerrainDraw
     );
     if (SUCCEEDED(drawHr) &&
         inScene_ &&

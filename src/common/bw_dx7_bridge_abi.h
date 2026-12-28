@@ -86,7 +86,8 @@ enum class PassTag : uint32_t {
 
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage4 = 2u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage5 = 3u;
-inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage5;
+inline constexpr uint32_t kBwDx7BridgeAbiVersionStage6 = 4u;
+inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage6;
 
 inline constexpr uint32_t kDynamicLightTypePoint = 0u;
 inline constexpr uint32_t kDynamicLightTypeSpot = 1u;
@@ -125,6 +126,8 @@ inline constexpr const char* kExportSetPauseBanner = "bw_dx7_set_pause_banner";
 inline constexpr const char* kExportSubmitPauseOverlay = "bw_dx7_submit_pause_overlay";
 inline constexpr const char* kExportSetSimTime = "bw_dx7_set_sim_time";
 inline constexpr const char* kExportSubmitGrassBenders = "bw_dx7_submit_grass_benders";
+inline constexpr const char* kExportSetModelTag = "bw_dx7_set_model_tag";
+inline constexpr const char* kExportTagTextureSurface = "bw_dx7_tag_texture_surface";
 
 // Win32 x86 __stdcall (WINAPI) function pointer typedefs for dynamic GetProcAddress resolution.
 using GetAbiVersionFn = uint32_t(WINAPI*)(void);
@@ -145,6 +148,8 @@ using SubmitPauseOverlayFn = void(WINAPI*)(
 );
 using SetSimTimeFn = void(WINAPI*)(float simTimeSec);
 using SubmitGrassBendersFn = void(WINAPI*)(const BwDx7GrassBender* benders, uint32_t count);
+using SetModelTagFn = void(WINAPI*)(uint32_t modelTagHash);
+using TagTextureSurfaceFn = void(WINAPI*)(void* ddsSurface7, const char* vfsPath);
 
 constexpr bool IsStage4BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage4;
@@ -152,6 +157,27 @@ constexpr bool IsStage4BridgeAbiCompatible(uint32_t abiVersion) noexcept {
 
 constexpr bool IsStage5BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage5;
+}
+
+constexpr bool IsStage6BridgeAbiCompatible(uint32_t abiVersion) noexcept {
+    return abiVersion >= kBwDx7BridgeAbiVersionStage6;
+}
+
+// Deterministic 32-bit FNV-1a lowercase ASCII hash for model tags (0 = untagged / wildcard).
+constexpr uint32_t HashModelTagAscii(const char* str, size_t len) noexcept {
+    if (!str || len == 0u) {
+        return 0u;
+    }
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(str[i]);
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<unsigned char>(c - 'A' + 'a');
+        }
+        h ^= static_cast<uint32_t>(c);
+        h *= 16777619u;
+    }
+    return (h == 0u) ? 1u : h;
 }
 
 // Sanitizes raw uint32_t ABI values against valid enum ranges (unknown values map to default).

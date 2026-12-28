@@ -24,6 +24,8 @@ struct Dx7BridgeDispatch {
     dx7_bridge::SubmitPauseOverlayFn submitPauseOverlay = nullptr;
     dx7_bridge::SetSimTimeFn setSimTime = nullptr;
     dx7_bridge::SubmitGrassBendersFn submitGrassBenders = nullptr;
+    dx7_bridge::SetModelTagFn setModelTag = nullptr;
+    dx7_bridge::TagTextureSurfaceFn tagTextureSurface = nullptr;
 
     bool HasAnyExport() const noexcept {
         return setSceneMode != nullptr ||
@@ -36,7 +38,9 @@ struct Dx7BridgeDispatch {
                setPauseBanner != nullptr ||
                submitPauseOverlay != nullptr ||
                setSimTime != nullptr ||
-               submitGrassBenders != nullptr;
+               submitGrassBenders != nullptr ||
+               setModelTag != nullptr ||
+               tagTextureSurface != nullptr;
     }
 };
 
@@ -95,6 +99,11 @@ public:
     void SetSimTime(float simTimeSec) noexcept;
     void SubmitGrassBenders(const BwDx7GrassBender* benders, uint32_t count) noexcept;
 
+    // Stage 6 3D model stem tagging and retail VFS texture surface tagging.
+    uint32_t PushModelTag(uint32_t modelTagHash) noexcept;
+    void RestoreModelTag(uint32_t previousHash) noexcept;
+    void TagTextureSurface(void* ddsSurface7, const char* vfsPath) noexcept;
+
     dx7_bridge::SceneMode CurrentSceneMode() const noexcept;
     dx7_bridge::PassTag CurrentPassTag() const noexcept;
     bool HasWorldGeometryEndFired() const noexcept;
@@ -118,10 +127,13 @@ private:
     std::atomic<dx7_bridge::SubmitPauseOverlayFn> fnSubmitPauseOverlay_{nullptr};
     std::atomic<dx7_bridge::SetSimTimeFn> fnSetSimTime_{nullptr};
     std::atomic<dx7_bridge::SubmitGrassBendersFn> fnSubmitGrassBenders_{nullptr};
+    std::atomic<dx7_bridge::SetModelTagFn> fnSetModelTag_{nullptr};
+    std::atomic<dx7_bridge::TagTextureSurfaceFn> fnTagTextureSurface_{nullptr};
     std::atomic<uint32_t> resolveCount_{0u};
 
     std::atomic<uint32_t> currentSceneMode_{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};
     std::atomic<uint32_t> currentPassTag_{static_cast<uint32_t>(dx7_bridge::PassTag::Default)};
+    std::atomic<uint32_t> currentModelTag_{0u};
     std::atomic<bool> worldGeometryEndFired_{false};
     std::atomic<bool> worldEndFired_{false};
 };

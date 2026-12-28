@@ -16,3 +16,5 @@ EXPORTS
     bw_dx7_submit_pause_overlay
     bw_dx7_set_sim_time
     bw_dx7_submit_grass_benders
+    bw_dx7_set_model_tag
+    bw_dx7_tag_texture_surface

@@ -17,6 +17,7 @@
 #include "hook/patch_modern_controls.h"
 #include "hook/patch_pathfinding_movescript.h"
 #include "hook/patch_pathfinding_router.h"
+#include "hook/patch_pbr_bridge.h"
 #include "hook/patch_render_pass.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_widescreen_core.h"
@@ -316,6 +317,7 @@ void Runtime::Initialize() {
     InstallDynamicLightsPatch(g_config);
     InstallLootHighlightPatch(g_config);
     InstallGrassBridgePatch(g_config);
+    InstallPbrBridgePatch(g_config);
     InstallLodPatch(g_config);
     InstallPathfindingRouterPatch(g_config);
     InstallPathfindingMoveScriptPatch(g_config);
@@ -348,6 +350,7 @@ void Runtime::Shutdown() {
     UninstallPathfindingMoveScriptPatch();
     UninstallPathfindingRouterPatch();
     UninstallLodPatch();
+    UninstallPbrBridgePatch();
     UninstallGrassBridgePatch();
     UninstallLootHighlightPatch();
     UninstallDynamicLightsPatch();

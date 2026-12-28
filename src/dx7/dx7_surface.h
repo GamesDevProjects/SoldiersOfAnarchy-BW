@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -238,6 +239,11 @@ public:
     bool ApplyGpuReadbackToCpuLocked(const std::vector<uint8_t>& rgba8, uint32_t w, uint32_t h);
     void SetLost(bool lost) noexcept { surfaceLost_.store(lost, std::memory_order_release); }
 
+    // Stage 6 retail VFS texture identity tag (set from LoadThread or main thread via Bridge ABI v4).
+    void SetTextureTag(const char* vfsPath);
+    bool HasTextureTag() const noexcept { return hasTextureTag_.load(std::memory_order_acquire); }
+    bool GetTextureTag(std::string& outTextureKey, std::string& outBiome) const;
+
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
     ULONG STDMETHODCALLTYPE AddRef() override;
@@ -387,6 +393,11 @@ private:
     mutable std::mutex gpuMutex_;
     GpuCache gpuCache_;
     std::atomic<bool> surfaceLost_{false};
+
+    // Stage 6 retail texture identity (normalized lowercase filename + biome, protected by mutex_).
+    std::atomic<bool> hasTextureTag_{false};
+    std::string textureTagKey_;
+    std::string textureTagBiome_;
 
     LegacySurface legacy_;
 };

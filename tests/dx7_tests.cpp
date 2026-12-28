@@ -14,6 +14,7 @@
 #include "dx7/dx7_formats.h"
 #include "dx7/dx7_grass.h"
 #include "dx7/dx7_guids.h"
+#include "dx7/dx7_pbr.h"
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
 #include "dx7/dx7_surface.h"
@@ -15731,6 +15732,260 @@ void TestStage55AssetLoaderAndWarp() {
     std::filesystem::remove_all(tempDir, ec);
 }
 
+void TestStage6PbrMaterialsAndWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    // 1. DX7 config [Graphics] HdContent parsing.
+    {
+        const Dx7Config defCfg = ParseDx7ConfigText("");
+        EXPECT(defCfg.graphics.hdContent);
+        const Dx7Config offCfg = ParseDx7ConfigText("[Graphics]\nHdContent=0\n");
+        EXPECT(!offCfg.graphics.hdContent);
+        const std::string summary = FormatDx7ConfigSummary(offCfg);
+        EXPECT(summary.find("HdContent=0") != std::string::npos);
+    }
+
+    // 2. PBR manifest parsing and specificity priority (shared units_*.tga model scoping + wolf alphaTest + biome fallback).
+    {
+        const std::string manifest =
+            "[material.hummer_body]\n"
+            "Texture=hummer.png\n"
+            "Albedo=pbr/vehicles/hummer/albedo\n"
+            "Normal=pbr/vehicles/hummer/normal\n"
+            "Orm=pbr/vehicles/hummer/orm\n"
+            "NormalStrength=0.85\n"
+            "FlipNormalY=1\n"
+            "AoStrength=0.60\n"
+            "\n"
+            "[material.hummer_winter]\n"
+            "Texture=hummer.png\n"
+            "Biome=winter\n"
+            "Albedo=pbr/vehicles/hummer_winter/albedo\n"
+            "\n"
+            "[material.ural_details]\n"
+            "Texture=units_1.tga\n"
+            "Model=ural\n"
+            "Albedo=pbr/vehicles/ural_details/albedo\n"
+            "\n"
+            "[material.wolf_opaque]\n"
+            "Texture=wolf.png\n"
+            "AlphaTest=0\n"
+            "Albedo=pbr/vehicles/wolf_body/albedo\n"
+            "\n"
+            "[material.wolf_cutout]\n"
+            "Texture=wolf.png\n"
+            "AlphaTest=1\n"
+            "Albedo=pbr/vehicles/wolf_details/albedo\n";
+
+        const std::vector<PbrMaterialSpec> specs = ParsePbrManifestText(manifest);
+        EXPECT(specs.size() == 5u);
+
+        std::vector<PbrMaterialSpec> hummerCands = {specs[0], specs[1]};
+        const PbrMaterialSpec* hTemp = MatchPbrMaterialSpec(hummerCands, "temperate", 0u, false);
+        const PbrMaterialSpec* hWint = MatchPbrMaterialSpec(hummerCands, "winter", 0u, false);
+        const PbrMaterialSpec* hDes  = MatchPbrMaterialSpec(hummerCands, "wueste", 0u, false);
+        EXPECT(hTemp && hTemp->id == "hummer_body");
+        EXPECT(hWint && hWint->id == "hummer_winter");
+        EXPECT(hDes  && hDes->id == "hummer_body"); // fallback to wildcard biome
+
+        std::vector<PbrMaterialSpec> units1Cands = {specs[2]};
+        const uint32_t uralHash = HashModelTagAscii("ural", 4u);
+        const uint32_t hindHash = HashModelTagAscii("hind", 4u);
+        EXPECT(MatchPbrMaterialSpec(units1Cands, "temperate", uralHash, true) != nullptr);
+        EXPECT(MatchPbrMaterialSpec(units1Cands, "temperate", hindHash, true) == nullptr);
+        EXPECT(MatchPbrMaterialSpec(units1Cands, "temperate", 0u, true) == nullptr);
+
+        std::vector<PbrMaterialSpec> wolfCands = {specs[3], specs[4]};
+        const PbrMaterialSpec* w0 = MatchPbrMaterialSpec(wolfCands, "temperate", 0u, false);
+        const PbrMaterialSpec* w1 = MatchPbrMaterialSpec(wolfCands, "temperate", 0u, true);
+        EXPECT(w0 && w0->id == "wolf_opaque");
+        EXPECT(w1 && w1->id == "wolf_cutout");
+    }
+
+    // 3. Headless WARP end-to-end test: retail surface vs PBR override (BC5 normal + RGBA albedo + ORM)
+    //    and clean HdContent=0 / F9 vanillaOverride bypass.
+    {
+        std::error_code ec;
+        const auto tempDir = MakeUniqueTempDir(L"s6_pbr_warp");
+        const auto pbrDir = tempDir / L"bw_assets" / L"pbr" / L"test_veh";
+        std::filesystem::create_directories(pbrDir, ec);
+
+        // Write bright blue 4x4 PNG albedo (distinct from red retail surface), flat normal, and ORM.
+        auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+            for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+                rgba[i * 4u + 0u] = r;
+                rgba[i * 4u + 1u] = g;
+                rgba[i * 4u + 2u] = b;
+                rgba[i * 4u + 3u] = a;
+            }
+            return EncodeTestRgbaPng(w, h, rgba);
+        };
+        const std::vector<uint8_t> blueAlbedoPng = makeSolidPng(4u, 4u, 30u, 110u, 235u, 255u);
+        const std::vector<uint8_t> flatNormalPng = makeSolidPng(4u, 4u, 128u, 128u, 255u, 255u);
+        const std::vector<uint8_t> ormPng = makeSolidPng(4u, 4u, 255u, 180u, 20u, 255u);
+        auto writeFile = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+            std::ofstream ofs(p, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        };
+        writeFile(pbrDir / L"albedo.png", blueAlbedoPng);
+        writeFile(pbrDir / L"normal.png", flatNormalPng);
+        writeFile(pbrDir / L"orm.png", ormPng);
+        {
+            std::ofstream ofs(tempDir / L"bw_assets" / L"pbr" / L"materials.ini", std::ios::binary);
+            ofs << "[material.test_hummer]\n"
+                << "Texture=hummer.png\n"
+                << "Albedo=pbr/test_veh/albedo\n"
+                << "Normal=pbr/test_veh/normal\n"
+                << "Orm=pbr/test_veh/orm\n"
+                << "NormalStrength=1.0\n"
+                << "FlipNormalY=1\n"
+                << "RoughScale=1.0\n"
+                << "MetalScale=1.0\n"
+                << "AoStrength=0.8\n";
+        }
+
+        bw::dx7::IDirectDraw7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (dd7) {
+            auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+            D3D11BackendOptions opts{};
+            opts.forceWarp = true;
+            opts.debugLayer = false;
+            opts.overrideVSync = true;
+            opts.vsyncValue = false;
+            ddImpl->ConfigureD3D11Backend(opts);
+
+            D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+            EXPECT(backend != nullptr && backend->IsInitialized() && backend->ArePbrShadersReady());
+            if (backend) {
+                backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+                // Create a 32x32 render target and a 4x4 red retail texture tagged "textures\units\hummer.png".
+                bw::dx7::DDSURFACEDESC2 rtDesc{};
+                rtDesc.dwSize = sizeof(rtDesc);
+                rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                rtDesc.dwWidth = 32u;
+                rtDesc.dwHeight = 32u;
+                rtDesc.ddsCaps.dwCaps = kDDSCAPS_3DDEVICE | kDDSCAPS_OFFSCREENPLAIN;
+                rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+                bw::dx7::IDirectDrawSurface7* rtSurf = nullptr;
+                EXPECT(dd7->CreateSurface(&rtDesc, &rtSurf, nullptr) == kDD_OK && rtSurf != nullptr);
+
+                bw::dx7::DDSURFACEDESC2 texDesc{};
+                texDesc.dwSize = sizeof(texDesc);
+                texDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                texDesc.dwWidth = 4u;
+                texDesc.dwHeight = 4u;
+                texDesc.ddsCaps.dwCaps = kDDSCAPS_TEXTURE;
+                texDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+                bw::dx7::IDirectDrawSurface7* retailTex = nullptr;
+                EXPECT(dd7->CreateSurface(&texDesc, &retailTex, nullptr) == kDD_OK && retailTex != nullptr);
+
+                if (rtSurf && retailTex) {
+                    bw::dx7::DDBLTFX redFill{};
+                    redFill.dwSize = sizeof(redFill);
+                    redFill.dwFillColor = 0xFFFF2020u; // bright red retail texture
+                    EXPECT(retailTex->Blt(nullptr, nullptr, nullptr, kDDBLT_COLORFILL | kDDBLT_WAIT, &redFill) == kDD_OK);
+
+                    // Tag surface via Bridge ABI v4 helper and verify parsed (key, biome).
+                    TagBridgeTextureSurface(retailTex, "Textures\\Winter\\Units\\Hummer.PNG");
+                    Dx7Surface* retailImpl = Dx7Surface::FromInterface(retailTex);
+                    std::string tagKey, tagBiome;
+                    EXPECT(retailImpl->GetTextureTag(tagKey, tagBiome));
+                    EXPECT(tagKey == "hummer.png" && tagBiome == "winter");
+
+                    ResolvedPbrMaterial resolved{};
+                    EXPECT(backend->ResolvePbrMaterialForSurface(retailImpl, 0u, false, resolved));
+                    EXPECT(resolved.albedoSrv != nullptr && resolved.normalSrv != nullptr && resolved.ormSrv != nullptr);
+
+                    ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(Dx7Surface::FromInterface(rtSurf));
+                    ID3D11ShaderResourceView* retailSrv = backend->SyncSurfaceTexture(retailImpl, false);
+                    EXPECT(rtv != nullptr && retailSrv != nullptr);
+
+                    // Build a lit 3D quad facing +Z with directional light from +Z.
+                    FfpState st{};
+                    ResetLiveFfpState(st, 32u, 32u);
+                    st.viewport = {0u, 0u, 32u, 32u, 0.0f, 1.0f};
+                    st.renderStates[kD3DRENDERSTATE_ZENABLE] = kD3DZB_FALSE;
+                    st.renderStates[kD3DRENDERSTATE_CULLMODE] = kD3DCULL_NONE;
+                    st.renderStates[kD3DRENDERSTATE_LIGHTING] = 1u;
+                    st.renderStates[kD3DRENDERSTATE_AMBIENT] = 0xFF555555u;
+                    st.material.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                    st.material.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+                    st.lights[0].dltType = kD3DLIGHT_DIRECTIONAL;
+                    st.lights[0].dcvDiffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                    st.lights[0].dcvAmbient = {0.2f, 0.2f, 0.2f, 1.0f};
+                    st.lights[0].dvDirection = {0.0f, 0.0f, -1.0f};
+                    st.lightSetMask = 1u;
+                    st.lightEnabledMask = 1u;
+
+                    NormalizedFfpVertex quad[4]{};
+                    const float coords[4][2] = {{-1.0f, -1.0f}, {-1.0f, 1.0f}, {1.0f, -1.0f}, {1.0f, 1.0f}};
+                    const float uvs[4][2] = {{0.0f, 1.0f}, {0.0f, 0.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}};
+                    for (int k = 0; k < 4; ++k) {
+                        quad[k].pos[0] = coords[k][0];
+                        quad[k].pos[1] = coords[k][1];
+                        quad[k].pos[2] = 0.5f;
+                        quad[k].pos[3] = 1.0f;
+                        quad[k].worldPos[0] = coords[k][0];
+                        quad[k].worldPos[1] = coords[k][1];
+                        quad[k].worldPos[2] = 0.0f;
+                        quad[k].worldNormal[2] = 1.0f;
+                        quad[k].diffuse[0] = quad[k].diffuse[1] = quad[k].diffuse[2] = quad[k].diffuse[3] = 1.0f;
+                        quad[k].uv0[0] = uvs[k][0];
+                        quad[k].uv0[1] = uvs[k][1];
+                    }
+                    const uint16_t idxs[6] = {0, 1, 2, 2, 1, 3};
+                    const DWORD fvf = kD3DFVF_XYZ | kD3DFVF_NORMAL | kD3DFVF_TEX1;
+
+                    CsmTerrainConstants csmCb{};
+                    csmCb.sunDirWorld[2] = -1.0f;
+                    csmCb.cameraWorldPos[2] = 5.0f;
+
+                    // Draw with PBR -> center pixel must be blue-dominant (from PBR albedo.png) and pbrDrawsRendered == 1.
+                    const uint64_t pbrBefore = backend->GetStats().pbrDrawsRendered;
+                    EXPECT(backend->DrawFfpPrimitives(
+                        st, fvf, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                        quad, 4u, idxs, 6u, rtv, nullptr, retailSrv, nullptr, 0u, &csmCb, -1.0f, &resolved));
+                    EXPECT(backend->GetStats().pbrDrawsRendered == pbrBefore + 1u);
+
+                    std::vector<uint8_t> rbPbr;
+                    uint32_t rw = 0u, rh = 0u;
+                    EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtSurf)->GetGpuTexture(), 0u, rbPbr, rw, rh));
+                    const uint8_t* pbrCenter = &rbPbr[(16u * rw + 16u) * 4u];
+                    EXPECT(pbrCenter[2] > pbrCenter[0] + 40u); // blue > red
+
+                    // Draw without PBR (Vanilla / HdContent=0) -> center pixel must be red-dominant (retail texture).
+                    EXPECT(backend->DrawFfpPrimitives(
+                        st, fvf, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                        quad, 4u, idxs, 6u, rtv, nullptr, retailSrv, nullptr, 1u, nullptr, -1.0f, nullptr));
+                    EXPECT(backend->GetStats().pbrDrawsRendered == pbrBefore + 1u);
+
+                    std::vector<uint8_t> rbVan;
+                    EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtSurf)->GetGpuTexture(), 0u, rbVan, rw, rh));
+                    const uint8_t* vanCenter = &rbVan[(16u * rw + 16u) * 4u];
+                    EXPECT(vanCenter[0] > vanCenter[2] + 40u); // red > blue
+                }
+
+                if (retailTex) retailTex->Release();
+                if (rtSurf) rtSurf->Release();
+            }
+
+            dd7->Release();
+        }
+        std::filesystem::remove_all(tempDir, ec);
+    }
+
+    ResetBridgeState();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -15789,6 +16044,7 @@ int main() {
     TestPauseBannerAndTacticalOverlayWarp();
     TestStage5GpuGrassHelpersAndWarp();
     TestStage55AssetLoaderAndWarp();
+    TestStage6PbrMaterialsAndWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

@@ -437,6 +437,8 @@ Dx7Config ParseDx7ConfigText(const std::string& text) {
                 cfg.graphics.dynamicLightIntensity = ParseFloat(val, cfg.graphics.dynamicLightIntensity);
             } else if (key == "adaptivefog") {
                 cfg.graphics.adaptiveFog = ParseBool(val, cfg.graphics.adaptiveFog);
+            } else if (key == "hdcontent") {
+                cfg.graphics.hdContent = ParseBool(val, cfg.graphics.hdContent);
             }
 #ifdef BW_ENABLE_CAPTURE_AB
         } else if (section == "capture") {
@@ -484,10 +486,10 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         "Terrain(MicroDetail=%d, Str=%.2f, Norm=%.2f, Scale=%.2f, Fade=%.1f..%.1f, "
         "GrassQ=%u, GrassH=%.2f, GrassDens=%.2f, GrassDist=%.1f, GrassWind=%.2f, GrassCrack=%.2f, GrassInt=%d) "
 #ifdef BW_ENABLE_CAPTURE_AB
-        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d) "
+        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d) "
         "Capture(Enabled=%d, ToggleKey=%d, ShotKey=%d, VideoKey=%d, Video=%dp@%dfps)",
 #else
-        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d)",
+        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d)",
 #endif
         cfg.renderer.anisotropy,
         cfg.renderer.vsync ? 1 : 0,
@@ -519,7 +521,8 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         cfg.graphics.ssaoStrength,
         cfg.graphics.dynamicLights ? 1 : 0,
         cfg.graphics.dynamicLightIntensity,
-        cfg.graphics.adaptiveFog ? 1 : 0
+        cfg.graphics.adaptiveFog ? 1 : 0,
+        cfg.graphics.hdContent ? 1 : 0
 #ifdef BW_ENABLE_CAPTURE_AB
         ,
         cfg.capture.enabled ? 1 : 0,

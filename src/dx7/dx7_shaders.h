@@ -153,6 +153,24 @@ struct alignas(16) ShadowPassConstants {
 static_assert(sizeof(ShadowPassConstants) == 112, "ShadowPassConstants exact size check");
 static_assert(sizeof(ShadowPassConstants) % 16 == 0, "ShadowPassConstants must be 16-byte aligned");
 
+// Stage 6 Clean-Room PBR Material Constant Buffer (register b4, used strictly by PbrPSMain)
+inline constexpr uint32_t kPbrFlagHasNormal       = 1u << 0;
+inline constexpr uint32_t kPbrFlagHasOrm          = 1u << 1;
+inline constexpr uint32_t kPbrFlagHasEmissive     = 1u << 2;
+inline constexpr uint32_t kPbrFlagFlipNormalY     = 1u << 3;
+inline constexpr uint32_t kPbrFlagBc5Normal       = 1u << 4;
+inline constexpr uint32_t kPbrFlagHasVertexNormal = 1u << 5;
+
+struct alignas(16) PbrMaterialConstants {
+    float sunDiffuse[4];   // rgb = live directional sun diffuse (sRGB), w = 1 if active else 0
+    float sunAmbient[4];   // rgb = live global + directional ambient (sRGB), w = iblStrength
+    float matParams[4];    // x = normalStrength, y = roughScale, z = metalScale, w = aoStrength
+    float matTint[4];      // rgb = material diffuse tint, w = emissiveIntensity
+    uint32_t pbrFlags[4];  // x = kPbrFlag* mask, y/z/w = reserved
+};
+static_assert(sizeof(PbrMaterialConstants) == 80, "PbrMaterialConstants exact size check");
+static_assert(sizeof(PbrMaterialConstants) % 16 == 0, "PbrMaterialConstants must be 16-byte aligned");
+
 // ---------------------------------------------------------------------------
 // D3DCOLOR Unpacking, Normal-Matrix & FVF Normalization Helpers
 // ---------------------------------------------------------------------------
@@ -899,6 +917,17 @@ cbuffer DynamicLightsCB : register(b3)
 };
 #endif
 
+#ifdef BW_PBR_PIXEL_SHADER
+cbuffer PbrMaterialCB : register(b4)
+{
+    float4 gPbrSunDiffuse; // rgb = sRGB directional sun diffuse, w = 1 if active
+    float4 gPbrSunAmbient; // rgb = sRGB global + sun ambient, w = iblStrength
+    float4 gPbrMatParams;  // x = normalStrength, y = roughScale, z = metalScale, w = aoStrength
+    float4 gPbrMatTint;    // rgb = matDiffuse tint, w = emissiveIntensity
+    uint4  gPbrFlags;      // x = PBR_FLAG_* mask
+};
+#endif
+
 struct VSIn
 {
     float4 pos         : POSITION;
@@ -1133,6 +1162,11 @@ Texture2D              gGrassAtlas    : register(t1);
 Buffer<float4>         gGrassTris     : register(t1);
 #endif
 Texture2DArray         gShadowMap     : register(t2);
+#ifdef BW_PBR_PIXEL_SHADER
+Texture2D              gPbrNormal     : register(t3);
+Texture2D              gPbrOrm        : register(t4);
+Texture2D              gPbrEmissive   : register(t5);
+#endif
 SamplerState           gSamp0         : register(s0);
 #ifndef BW_GRASS_SHADER
 SamplerState           gSamp1         : register(s1);
@@ -1667,6 +1701,277 @@ float4 FfpPSMain(VSOut i) : SV_Target
 
     return current;
 }
+
+#ifdef BW_PBR_PIXEL_SHADER
+static const uint PBR_FLAG_HAS_NORMAL        = 1u << 0;
+static const uint PBR_FLAG_HAS_ORM           = 1u << 1;
+static const uint PBR_FLAG_HAS_EMISSIVE      = 1u << 2;
+static const uint PBR_FLAG_FLIP_NORMAL_Y     = 1u << 3;
+static const uint PBR_FLAG_BC5_NORMAL        = 1u << 4;
+static const uint PBR_FLAG_HAS_VERTEX_NORMAL = 1u << 5;
+static const float PBR_PI                    = 3.14159265359f;
+
+float3 PbrSrgbToLinear(float3 c)
+{
+    return pow(max(c, 0.0f), 2.2f);
+}
+
+float3 PbrLinearToSrgb(float3 c)
+{
+    return pow(saturate(c), 1.0f / 2.2f);
+}
+
+float PbrDistributionGGX(float NdotH, float rough)
+{
+    float a = rough * rough;
+    float a2 = a * a;
+    float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+    return a2 / max(PBR_PI * denom * denom, 1.0e-6f);
+}
+
+float PbrGeometrySchlickGGX(float NdotX, float rough)
+{
+    float r = rough + 1.0f;
+    float k = (r * r) * 0.125f;
+    return NdotX / max(NdotX * (1.0f - k) + k, 1.0e-6f);
+}
+
+float PbrGeometrySmith(float NdotV, float NdotL, float rough)
+{
+    return PbrGeometrySchlickGGX(NdotV, rough) * PbrGeometrySchlickGGX(NdotL, rough);
+}
+
+float3 PbrFresnelSchlick(float cosTheta, float3 F0)
+{
+    return F0 + (1.0f - F0) * pow(saturate(1.0f - cosTheta), 5.0f);
+}
+
+float3 PbrEvalCookTorrance(float3 N, float3 V, float3 L, float3 albedoLin, float rough, float metal, float3 F0)
+{
+    float NdotL = saturate(dot(N, L));
+    if (NdotL <= 1.0e-5f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    float NdotV = max(dot(N, V), 1.0e-4f);
+    float3 H = normalize(V + L);
+    float NdotH = saturate(dot(N, H));
+    float HdotV = saturate(dot(H, V));
+
+    float D = PbrDistributionGGX(NdotH, rough);
+    float G = PbrGeometrySmith(NdotV, NdotL, rough);
+    float3 F = PbrFresnelSchlick(HdotV, F0);
+
+    float3 spec = (D * G * F) / max(4.0f * NdotV * NdotL, 1.0e-4f);
+    float3 kD = (1.0f - F) * (1.0f - metal);
+    return (kD * albedoLin / PBR_PI + spec) * NdotL;
+}
+
+float3x3 PbrCotangentFrameD3D11(float3 N, float3 p, float2 uv)
+{
+    // D3D11 screen-space ddy points downward (+V image axis), so swap cross order vs OpenGL
+    // to yield T = +dP/du and B = +dP/dv matching our WebGL2 authoring viewer convention.
+    float3 dp1 = ddx(p);
+    float3 dp2 = ddy(p);
+    float2 duv1 = ddx(uv);
+    float2 duv2 = ddy(uv);
+
+    float3 dp2perp = cross(N, dp2);
+    float3 dp1perp = cross(dp1, N);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float maxSq = max(dot(T, T), dot(B, B));
+    if (maxSq <= 1.0e-12f)
+    {
+        float3 up = (abs(N.z) < 0.99f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+        T = normalize(cross(up, N));
+        B = cross(N, T);
+        return float3x3(T, B, N);
+    }
+    float invmax = rsqrt(maxSq);
+    return float3x3(T * invmax, B * invmax, N);
+}
+
+float4 PbrPSMain(VSOut i) : SV_Target
+{
+    const uint pbrFlags = gPbrFlags.x;
+    const bool csmActive = (gCsmFlags.x & CSM_FLAG_ACTIVE) != 0u;
+    const bool dynamicLightsEligible = (gCsmFlags.x & CSM_FLAG_DYNAMIC_LIGHTS_ELIGIBLE) != 0u;
+
+    float2 uv = ((gStage0.w & 1u) != 0u) ? i.uv1 : i.uv0;
+
+    // gTex0 is bound as *_SRGB so hardware decodes Albedo RGB directly to linear space.
+    float4 albedoSample = gTex0.Sample(gSamp0, uv);
+    float outAlpha = albedoSample.a * i.diffuse.a;
+
+    // Alpha test discard before PBR + CSM sampling so cutout silhouettes stay razor crisp.
+    if (gPsFlags.x != 0u)
+    {
+        if (!EvaluateAlphaTest(outAlpha, gPsFogParams.w, gPsFlags.y))
+        {
+            discard;
+        }
+    }
+
+    float3 albedoLin = albedoSample.rgb * PbrSrgbToLinear(gPbrMatTint.rgb);
+
+    // Base geometric normal (fallback to screen-space face normal if vertex normals absent).
+    float nLenSq = dot(i.worldNormal, i.worldNormal);
+    float3 geomN = ((pbrFlags & PBR_FLAG_HAS_VERTEX_NORMAL) != 0u && nLenSq > 1.0e-6f)
+        ? (i.worldNormal * rsqrt(nLenSq))
+        : normalize(cross(ddx(i.worldPos), ddy(i.worldPos)) + float3(0.0f, 0.0f, 1.0e-6f));
+    float3 N = geomN;
+
+    // Perturb normal via tangent-space Normal map (BC5 XY or RGBA8 XYZ) using screen-space TBN.
+    if ((pbrFlags & PBR_FLAG_HAS_NORMAL) != 0u && gPbrMatParams.x > 1.0e-4f)
+    {
+        float3 mapN;
+        if ((pbrFlags & PBR_FLAG_BC5_NORMAL) != 0u)
+        {
+            float2 nxy = gPbrNormal.Sample(gSamp0, uv).rg * 2.0f - 1.0f;
+            float nz = sqrt(saturate(1.0f - dot(nxy, nxy)));
+            mapN = float3(nxy, nz);
+        }
+        else
+        {
+            mapN = gPbrNormal.Sample(gSamp0, uv).rgb * 2.0f - 1.0f;
+        }
+        if ((pbrFlags & PBR_FLAG_FLIP_NORMAL_Y) != 0u)
+        {
+            mapN.y = -mapN.y;
+        }
+        mapN.xy *= gPbrMatParams.x;
+        mapN = normalize(mapN);
+        float3x3 tbn = PbrCotangentFrameD3D11(geomN, i.worldPos, uv);
+        N = normalize(mul(mapN, tbn));
+    }
+
+    // Channel-packed ORM: R = AO, G = Roughness, B = Metallic.
+    float ao = 1.0f;
+    float rough = clamp(0.75f * gPbrMatParams.y, 0.04f, 1.0f);
+    float metal = 0.0f;
+    if ((pbrFlags & PBR_FLAG_HAS_ORM) != 0u)
+    {
+        float3 orm = gPbrOrm.Sample(gSamp0, uv).rgb;
+        ao = lerp(1.0f, orm.r, gPbrMatParams.w);
+        rough = clamp(orm.g * gPbrMatParams.y, 0.04f, 1.0f);
+        metal = saturate(orm.b * gPbrMatParams.z);
+    }
+
+    float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), albedoLin, metal);
+    float3 toCam = gCameraWorldPos.xyz - i.worldPos;
+    float camLenSq = dot(toCam, toCam);
+    float3 V = (camLenSq > 1.0e-8f) ? (toCam * rsqrt(camLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    float NdotV = max(dot(N, V), 1.0e-4f);
+
+    // 3-cascade PCF shadow visibility (uses geometric normal for clean bias).
+    float csmVis = 1.0f;
+    if (csmActive)
+    {
+        csmVis = ComputeCsmVisibility(i.worldPos, geomN, i.fogData.z);
+    }
+    float shadowStrength = csmActive ? saturate(gShadowParams.x) : 0.0f;
+    float sunVis = lerp(1.0f - shadowStrength, 1.0f, csmVis);
+    float skyOcc = lerp(1.0f - shadowStrength * 0.35f, 1.0f, csmVis);
+
+    // Direct directional sun (calibrated to sit naturally beside gamma-space 2002 terrain/grass).
+    float3 sunDiffuseLin = (gPbrSunDiffuse.w > 0.5f)
+        ? PbrSrgbToLinear(gPbrSunDiffuse.rgb)
+        : PbrSrgbToLinear(max(i.directLight, float3(0.65f, 0.63f, 0.58f)));
+    float3 sunAmbientLin = (gPbrSunDiffuse.w > 0.5f)
+        ? PbrSrgbToLinear(gPbrSunAmbient.rgb)
+        : PbrSrgbToLinear(max(i.ambientLight.rgb, float3(0.32f, 0.32f, 0.34f)));
+
+    float3 Lsun = float3(0.45f, -0.55f, 0.70f);
+    float sunLenSq = dot(gSunDirWorld.xyz, gSunDirWorld.xyz);
+    if (sunLenSq > 1.0e-6f)
+    {
+        Lsun = -gSunDirWorld.xyz * rsqrt(sunLenSq);
+    }
+
+    float3 directLit = PbrEvalCookTorrance(N, V, Lsun, albedoLin, rough, metal, F0) *
+                       (sunDiffuseLin * 2.55f) * sunVis;
+
+    // Stage 4 dynamic point & spot lights with full GGX diffuse + specular.
+    float3 dynLit = float3(0.0f, 0.0f, 0.0f);
+    if (dynamicLightsEligible && gDynLightInfo.x > 0u && (gDynLightInfo.y & DYN_LIGHT_FLAG_ENABLED) != 0u)
+    {
+        uint count = min(gDynLightInfo.x, 32u);
+        [loop]
+        for (uint li = 0u; li < count; ++li)
+        {
+            float4 pr = gDynLightPosRadius[li];
+            float3 toLight = pr.xyz - i.worldPos;
+            float distSq = dot(toLight, toLight);
+            float radius = max(pr.w, 1.0e-4f);
+            if (distSq >= radius * radius)
+            {
+                continue;
+            }
+            float dist = sqrt(max(distSq, 1.0e-8f));
+            float falloff = 1.0f - saturate(dist / radius);
+            float atten = falloff * falloff;
+            float3 L = toLight / dist;
+
+            float4 dc = gDynLightDirConeCos[li];
+            if (dc.w > -1.5f)
+            {
+                float cosAngle = dot(-L, dc.xyz);
+                float innerCos = lerp(dc.w, 1.0f, 0.35f);
+                atten *= smoothstep(dc.w, max(dc.w + 0.02f, innerCos), cosAngle);
+            }
+
+            float4 ci = gDynLightColorIntensity[li];
+            float3 lightRad = PbrSrgbToLinear(ci.rgb) * (ci.w * atten * gDynLightParams.x * 2.2f);
+            dynLit += PbrEvalCookTorrance(N, V, L, albedoLin, rough, metal, F0) * lightRad;
+        }
+    }
+
+    // Mission-calibrated hemisphere IBL (SoA is Z-up: N.z / R.z = vertical).
+    float3 fogLin = PbrSrgbToLinear(gFogColor.rgb);
+    float3 skyCol = sunAmbientLin * 1.05f + fogLin * 0.14f;
+    float3 groundCol = sunAmbientLin * 0.45f;
+    float3 hemiDiff = lerp(groundCol, skyCol, N.z * 0.5f + 0.5f);
+
+    float3 R = reflect(-V, N);
+    float3 hemiSpec = lerp(groundCol, skyCol * 1.25f + sunDiffuseLin * 0.28f, saturate(R.z * 0.5f + 0.5f));
+    float3 F90 = max(float3(1.0f - rough, 1.0f - rough, 1.0f - rough), F0);
+    float3 F_env = lerp(F0, F90, pow(saturate(1.0f - NdotV), 5.0f));
+    float3 kD_env = (1.0f - F_env) * (1.0f - metal);
+    float specAtten = lerp(0.88f, 0.12f, rough * rough);
+    float3 ambientLit = (kD_env * albedoLin * hemiDiff + hemiSpec * F_env * specAtten) *
+                        (ao * skyOcc * gPbrSunAmbient.w);
+
+    float3 emissiveLin = float3(0.0f, 0.0f, 0.0f);
+    if ((pbrFlags & PBR_FLAG_HAS_EMISSIVE) != 0u)
+    {
+        emissiveLin = gPbrEmissive.Sample(gSamp0, uv).rgb * gPbrMatTint.w;
+    }
+
+    // Soft highlight roll-off (preserves midtone parity with FFP terrain while preventing harsh clipping).
+    float3 linearCol = directLit + dynLit + ambientLit + emissiveLin;
+    linearCol = linearCol / (1.0f + max(linearCol - 0.85f, 0.0f) * 0.50f);
+
+    float3 outRgb = PbrLinearToSrgb(linearCol);
+
+    // Apply Adaptive EXP2 / table / vertex fog identically to FfpPSMain.
+    if (gPsFlags.z != 0u)
+    {
+        float fogFactor = 1.0f;
+        if (gPsFlags.w != 0u)
+        {
+            fogFactor = ComputeFogEquation(gPsFlags.w, i.fogData.y, gPsFogParams.x, gPsFogParams.y, gPsFogParams.z);
+        }
+        else if (gPsExtra.y != 0u)
+        {
+            fogFactor = saturate(i.fogData.x);
+        }
+        outRgb = lerp(gFogColor.rgb, outRgb, fogFactor);
+    }
+
+    return float4(outRgb, saturate(outAlpha));
+}
+#endif
 #else
 // ---------------------------------------------------------------------------
 // Stage 5.5 Textured Curved 3D Post-Apocalyptic GPU Grass Shaders (SM 4.0/4.1)

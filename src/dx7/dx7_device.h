@@ -152,6 +152,7 @@ private:
         uint32_t vertexCount = 0u;
         uint32_t indexOffset = 0u;
         uint32_t indexCount = 0u;
+        uint32_t modelTagHash = 0u;
         bool isTerrainDraw = false;
         bool isCasterCandidate = false;
         bool isTransformed2D = false;
@@ -234,7 +235,10 @@ private:
         const CsmTerrainConstants* csmCb,
         float fogDensityOverride = -1.0f,
         uint32_t anisotropyOverride = 0u,
-        bool markGpuAuthoritative = true
+        bool markGpuAuthoritative = true,
+        bool allowPbr = false,
+        uint32_t modelTagHash = 0u,
+        bool isTerrainDraw = false
     );
 
     HRESULT SubmitRawDraw(

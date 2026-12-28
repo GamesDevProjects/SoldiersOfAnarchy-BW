@@ -107,6 +107,14 @@ extern "C" void WINAPI bw_dx7_submit_grass_benders(const BwDx7GrassBender* bende
     bw::dx7::SubmitBridgeGrassBenders(benders, count);
 }
 
+extern "C" void WINAPI bw_dx7_set_model_tag(uint32_t modelTagHash) {
+    bw::dx7::SetBridgeModelTag(modelTagHash);
+}
+
+extern "C" void WINAPI bw_dx7_tag_texture_surface(void* ddsSurface7, const char* vfsPath) {
+    bw::dx7::TagBridgeTextureSurface(ddsSurface7, vfsPath);
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);

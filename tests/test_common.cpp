@@ -23,6 +23,7 @@
 #include "hook/patch_modern_controls.h"
 #include "hook/patch_pathfinding_movescript.h"
 #include "hook/patch_pathfinding_router.h"
+#include "hook/patch_pbr_bridge.h"
 #include "hook/patch_render_pass.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_widescreen_core.h"
@@ -5203,7 +5204,7 @@ void TestRenderPassPatchLogic() {
     using namespace bw::dx7_bridge;
 
     // 1. ABI enum sanitization & version compatibility helper.
-    EXPECT(kBwDx7BridgeAbiVersion == 3u);
+    EXPECT(kBwDx7BridgeAbiVersion == 4u);
     EXPECT(!IsStage4BridgeAbiCompatible(0u));
     EXPECT(!IsStage4BridgeAbiCompatible(1u));
     EXPECT(IsStage4BridgeAbiCompatible(2u));
@@ -11260,6 +11261,42 @@ void TestGrassBridgeLogic() {
     EXPECT(!bw::InstallGrassBridgePatch(disabledCfg));
 }
 
+void TestStage6PbrBridgeAndConfig() {
+    // 1. [Graphics] HdContent default=true and explicit toggle parsing.
+    {
+        const bw::Config defCfg = bw::ParseConfigText("");
+        EXPECT(defCfg.graphics.hdContent);
+
+        const bw::Config offCfg = bw::ParseConfigText("[Graphics]\nHdContent=0\n");
+        EXPECT(!offCfg.graphics.hdContent);
+
+        const bw::Config onCfg = bw::ParseConfigText("[Graphics]\nHdContent=true\n");
+        EXPECT(onCfg.graphics.hdContent);
+    }
+
+    // 2. .diff3D model stem normalization (strips _h/_m/_l, keeps _ex wrecks).
+    {
+        EXPECT(bw::NormalizeDiff3dModelStem("Objects\\Units\\Ural\\ural_h.diff3d") == "ural");
+        EXPECT(bw::NormalizeDiff3dModelStem("objects/units/btr80/btr80_m.diff3D") == "btr80");
+        EXPECT(bw::NormalizeDiff3dModelStem("hummer_l.diff3d") == "hummer");
+        EXPECT(bw::NormalizeDiff3dModelStem("Objects\\Units\\Ural\\ural_ex.diff3d") == "ural_ex");
+        EXPECT(bw::NormalizeDiff3dModelStem("") == "");
+        EXPECT(bw::ComputeDiff3dModelTagHash("Objects\\Units\\Ural\\ural_h.diff3d") ==
+               bw::dx7_bridge::HashModelTagAscii("ural", 4u));
+        EXPECT(bw::ComputeDiff3dModelTagHash("Objects\\Units\\Ural\\ural_ex.diff3d") !=
+               bw::ComputeDiff3dModelTagHash("Objects\\Units\\Ural\\ural_h.diff3d"));
+    }
+
+    // 3. Bridge ABI v4 compatibility predicates.
+    {
+        EXPECT(bw::dx7_bridge::kBwDx7BridgeAbiVersion == 4u);
+        EXPECT(!bw::dx7_bridge::IsStage6BridgeAbiCompatible(3u));
+        EXPECT(bw::dx7_bridge::IsStage6BridgeAbiCompatible(4u));
+        EXPECT(bw::dx7_bridge::IsStage5BridgeAbiCompatible(4u));
+        EXPECT(bw::dx7_bridge::IsStage4BridgeAbiCompatible(4u));
+    }
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -11312,6 +11349,7 @@ int main() {
     TestDynamicLightsHarvestersLogic();
     TestLootHighlightLogic();
     TestGrassBridgeLogic();
+    TestStage6PbrBridgeAndConfig();
     TestLodPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();

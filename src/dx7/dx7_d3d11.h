@@ -7,6 +7,7 @@
 #include "dx7/dx7_capture.h"
 #endif
 #include "dx7/dx7_grass.h"
+#include "dx7/dx7_pbr.h"
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
 
@@ -52,6 +53,7 @@ struct D3D11SurfaceSyncStats {
     uint64_t grassPassesRendered = 0;
     uint64_t grassDrawCalls = 0;
     uint64_t grassTuftsSubmitted = 0;
+    uint64_t pbrDrawsRendered = 0;
 };
 
 struct DynamicRingStats {
@@ -182,6 +184,9 @@ public:
         return ffpVs_ != nullptr && ffpPs_ != nullptr && ffpInputLayout_ != nullptr &&
                ffpVsCb_ != nullptr && ffpPsCb_ != nullptr && dynamicLightsCb_ != nullptr;
     }
+    bool ArePbrShadersReady() const noexcept {
+        return AreFfpShadersReady() && pbrPs_ != nullptr && pbrMatCb_ != nullptr;
+    }
     bool AreShadowShadersReady() const noexcept {
         return featureLevel_ >= D3D_FEATURE_LEVEL_10_1 &&
                shadowVs_ != nullptr && shadowPs_ != nullptr && shadowPassCb_ != nullptr &&
@@ -240,6 +245,8 @@ public:
     const D3D11StateCache& GetStateCache() const noexcept { return stateCache_; }
     Dx7AssetManager& GetAssetManager() noexcept { return assetManager_; }
     const Dx7AssetManager& GetAssetManager() const noexcept { return assetManager_; }
+    Dx7PbrRegistry& GetPbrRegistry() noexcept { return pbrRegistry_; }
+    const Dx7PbrRegistry& GetPbrRegistry() const noexcept { return pbrRegistry_; }
     DynamicRingStats GetVertexRingStats() const noexcept {
         std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return vertexRing_.GetStats();
@@ -292,8 +299,15 @@ public:
     );
     void EndCsmCascadePass() noexcept;
 
-    // Binds the full FFP pipeline state (shaders, input layout, constant buffers b0..b2, viewport,
-    // hashed Blend/DepthStencil/Rasterizer/Sampler states, SRVs t0..t2, and RTV/DSV).
+    // Resolves a Stage 6 PBR material for a tagged Stage-0 surface if HdContent is enabled.
+    bool ResolvePbrMaterialForSurface(
+        const Dx7Surface* tex0Surface,
+        uint32_t modelTagHash,
+        bool alphaTestActive,
+        ResolvedPbrMaterial& outMaterial
+    );
+
+    // Binds the full FFP (or Stage 6 PBR when pbrMat != nullptr) pipeline state.
     bool BindFfpPipeline(
         const FfpState& state,
         DWORD fvf,
@@ -303,11 +317,12 @@ public:
         ID3D11ShaderResourceView* tex1,
         uint32_t anisotropyOverride = 0u,
         const CsmTerrainConstants* csmCb = nullptr,
-        float fogDensityOverride = -1.0f
+        float fogDensityOverride = -1.0f,
+        const ResolvedPbrMaterial* pbrMat = nullptr
     );
 
     // Uploads normalized FFP vertices (and optional 16-bit indices) through the dynamic ring
-    // buffers, binds FfpState via hashed state caches + FFP shaders, and submits one draw call.
+    // buffers, binds FfpState via hashed state caches + FFP/PBR shaders, and submits one draw call.
     bool DrawFfpPrimitives(
         const FfpState& state,
         DWORD fvf,
@@ -322,7 +337,8 @@ public:
         ID3D11ShaderResourceView* tex1 = nullptr,
         uint32_t anisotropyOverride = 0u,
         const CsmTerrainConstants* csmCb = nullptr,
-        float fogDensityOverride = -1.0f
+        float fogDensityOverride = -1.0f,
+        const ResolvedPbrMaterial* pbrMat = nullptr
     );
 
     HWND GetSwapChainHwnd() const noexcept { return swapChainHwnd_; }
@@ -640,9 +656,11 @@ private:
     // FFP 3D/2D pipeline objects (internal; never touch g_liveGpuResourceCount).
     ID3D11VertexShader* ffpVs_ = nullptr;
     ID3D11PixelShader* ffpPs_ = nullptr;
+    ID3D11PixelShader* pbrPs_ = nullptr;
     ID3D11InputLayout* ffpInputLayout_ = nullptr;
     ID3D11Buffer* ffpVsCb_ = nullptr;
     ID3D11Buffer* ffpPsCb_ = nullptr;
+    ID3D11Buffer* pbrMatCb_ = nullptr;
     ID3D11Buffer* dynamicLightsCb_ = nullptr;
     DynamicUploadRing vertexRing_;
     DynamicUploadRing indexRing_;
@@ -677,6 +695,7 @@ private:
 
     // Stage 5.5 reusable external texture/asset manager (internal; never touches g_liveGpuResourceCount).
     Dx7AssetManager assetManager_;
+    Dx7PbrRegistry pbrRegistry_;
 
     // Stage 4 batched screen-space loot highlight overlay (internal; never touches g_liveGpuResourceCount).
     ID3D11VertexShader* lootOverlayVs_ = nullptr;
