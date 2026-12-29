@@ -206,6 +206,8 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_glb.cpp
     src/dx7/dx7_mesh_override.h
     src/dx7/dx7_mesh_override.cpp
+    src/dx7/dx7_instanced_mesh.h
+    src/dx7/dx7_instanced_mesh.cpp
     src/dx7/dx7_d3d11.h
     src/dx7/dx7_d3d11.cpp
     src/dx7/dx7_surface.h

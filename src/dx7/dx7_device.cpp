@@ -265,6 +265,107 @@ float ComputeDrawAdaptiveFogDensityOverride(
     return ComputeAdaptiveFogDensity(rawDensity, camPos[2], true);
 }
 
+void PopulateInstancedMeshLightingAndFog(
+    const FfpState* sunState,
+    const FfpState* fogState,
+    bool hasCapturedSun,
+    const D3DVECTOR& capturedSunDir,
+    bool isMissionScene,
+    bool isMainBackbuffer,
+    bool adaptiveFogEnabled,
+    InstancedMeshMainFrameParams& outParams
+) noexcept {
+    float globalAmb[4]{0.0f, 0.0f, 0.0f, 1.0f};
+    if (sunState != nullptr) {
+        UnpackD3DColorRgba(sunState->renderStates[kD3DRENDERSTATE_AMBIENT], globalAmb);
+    }
+
+    bool hasDirSun = false;
+    if (sunState != nullptr) {
+        for (uint32_t li = 0u; li < kMaxLights; ++li) {
+            const uint8_t bit = static_cast<uint8_t>(1u << li);
+            if ((sunState->lightSetMask & bit) != 0u &&
+                (sunState->lightEnabledMask & bit) != 0u &&
+                sunState->lights[li].dltType == kD3DLIGHT_DIRECTIONAL) {
+                const D3DLIGHT7& sun = sunState->lights[li];
+                const float lenSq =
+                    sun.dvDirection.x * sun.dvDirection.x +
+                    sun.dvDirection.y * sun.dvDirection.y +
+                    sun.dvDirection.z * sun.dvDirection.z;
+                if (std::isfinite(lenSq) && lenSq > 1.0e-8f) {
+                    const float invLen = 1.0f / std::sqrt(lenSq);
+                    outParams.sunDir[0] = sun.dvDirection.x * invLen;
+                    outParams.sunDir[1] = sun.dvDirection.y * invLen;
+                    outParams.sunDir[2] = sun.dvDirection.z * invLen;
+                }
+                outParams.sunDiffuse[0] = std::isfinite(sun.dcvDiffuse.r) ? std::max(0.0f, sun.dcvDiffuse.r) : 0.0f;
+                outParams.sunDiffuse[1] = std::isfinite(sun.dcvDiffuse.g) ? std::max(0.0f, sun.dcvDiffuse.g) : 0.0f;
+                outParams.sunDiffuse[2] = std::isfinite(sun.dcvDiffuse.b) ? std::max(0.0f, sun.dcvDiffuse.b) : 0.0f;
+                outParams.sunAmbient[0] = std::max(0.0f, globalAmb[0] + (std::isfinite(sun.dcvAmbient.r) ? sun.dcvAmbient.r : 0.0f));
+                outParams.sunAmbient[1] = std::max(0.0f, globalAmb[1] + (std::isfinite(sun.dcvAmbient.g) ? sun.dcvAmbient.g : 0.0f));
+                outParams.sunAmbient[2] = std::max(0.0f, globalAmb[2] + (std::isfinite(sun.dcvAmbient.b) ? sun.dcvAmbient.b : 0.0f));
+                outParams.hasDirSun = true;
+                hasDirSun = true;
+                break;
+            }
+        }
+    }
+
+    if (!hasDirSun) {
+        if (hasCapturedSun) {
+            const float lenSq =
+                capturedSunDir.x * capturedSunDir.x +
+                capturedSunDir.y * capturedSunDir.y +
+                capturedSunDir.z * capturedSunDir.z;
+            if (std::isfinite(lenSq) && lenSq > 1.0e-8f) {
+                const float invLen = 1.0f / std::sqrt(lenSq);
+                outParams.sunDir[0] = capturedSunDir.x * invLen;
+                outParams.sunDir[1] = capturedSunDir.y * invLen;
+                outParams.sunDir[2] = capturedSunDir.z * invLen;
+            }
+        }
+        outParams.sunDiffuse[0] = 0.72f;
+        outParams.sunDiffuse[1] = 0.70f;
+        outParams.sunDiffuse[2] = 0.66f;
+        outParams.sunAmbient[0] = std::max(0.25f, globalAmb[0]);
+        outParams.sunAmbient[1] = std::max(0.25f, globalAmb[1]);
+        outParams.sunAmbient[2] = std::max(0.25f, globalAmb[2]);
+        outParams.hasDirSun = false;
+    }
+
+    if (fogState != nullptr && fogState->renderStates[kD3DRENDERSTATE_FOGENABLE] != 0u) {
+        const uint32_t tableMode = fogState->renderStates[kD3DRENDERSTATE_FOGTABLEMODE];
+        const uint32_t vtxMode = fogState->renderStates[kD3DRENDERSTATE_FOGVERTEXMODE];
+        const uint32_t fogMode = (tableMode != 0u) ? tableMode : vtxMode;
+        if (fogMode != 0u) {
+            float fogRgba[4]{};
+            UnpackD3DColorRgba(fogState->renderStates[kD3DRENDERSTATE_FOGCOLOR], fogRgba);
+            outParams.fogEnable = true;
+            outParams.rangeFog = (fogState->renderStates[kD3DRENDERSTATE_RANGEFOGENABLE] != 0u);
+            outParams.fogMode = fogMode;
+            outParams.fogColor[0] = fogRgba[0];
+            outParams.fogColor[1] = fogRgba[1];
+            outParams.fogColor[2] = fogRgba[2];
+            outParams.fogStart = DwordBitsToFloat(fogState->renderStates[kD3DRENDERSTATE_FOGSTART]);
+            outParams.fogEnd = DwordBitsToFloat(fogState->renderStates[kD3DRENDERSTATE_FOGEND]);
+            float density = DwordBitsToFloat(fogState->renderStates[kD3DRENDERSTATE_FOGDENSITY]);
+            const float adaptiveOverride = ComputeDrawAdaptiveFogDensityOverride(
+                *fogState,
+                hasCapturedSun,
+                capturedSunDir,
+                isMissionScene,
+                isMainBackbuffer,
+                /*isTransformed2D=*/false,
+                adaptiveFogEnabled
+            );
+            if (adaptiveOverride >= 0.0f && std::isfinite(adaptiveOverride)) {
+                density = adaptiveOverride;
+            }
+            outParams.fogDensity = density;
+        }
+    }
+}
+
 } // namespace
 
 float ComputeAdaptiveFogDensity(float rawDensity, float cameraZ, bool enabled) noexcept {
@@ -2211,9 +2312,124 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     }
 
     HRESULT replayHr = kD3D_OK;
+    bool instancedFlushed = false;
+
+    auto flushInstancedMeshes = [&]() noexcept {
+        if (instancedFlushed ||
+            vanillaOverride ||
+            !mutateSceneState ||
+            bwReplayCtx == nullptr ||
+            !bwReplayCtx->isMissionFlush ||
+            !bwReplayCtx->graphicsCfg.hdContent ||
+            colorTargetSurface == nullptr ||
+            colorTargetSurface != mainBackbuffer_ ||
+            !backend->AreInstancedMeshShadersReady() ||
+            !backend->GetInstancedMeshPass().HasQueuedInstances()) {
+            return;
+        }
+        instancedFlushed = true;
+
+        try {
+            InstancedMeshMainFrameParams params{};
+            params.targetRtv = targetRtv;
+            params.targetDsv = targetDsv;
+
+            if (capturedCameraPriority_ > 0u) {
+                params.view = capturedCameraView_;
+                params.proj = capturedCameraProj_;
+                params.viewport = capturedCameraViewport_;
+            } else if (sceneCameraPriority_ > 0u) {
+                params.view = sceneCameraView_;
+                params.proj = sceneCameraProj_;
+                params.viewport = sceneCameraViewport_;
+            } else {
+                params.view = liveState_.view;
+                params.proj = liveState_.projection;
+                params.viewport = liveState_.viewport;
+            }
+
+            D3DMATRIX invView{};
+            if (InvertD3DMatrix(params.view, invView) &&
+                std::isfinite(invView.m[3][0]) &&
+                std::isfinite(invView.m[3][1]) &&
+                std::isfinite(invView.m[3][2])) {
+                params.cameraWorldPos[0] = invView.m[3][0];
+                params.cameraWorldPos[1] = invView.m[3][1];
+                params.cameraWorldPos[2] = invView.m[3][2];
+            } else if (bwReplayCtx->csmFrame != nullptr && bwReplayCtx->csmFrame->valid) {
+                params.cameraWorldPos[0] = bwReplayCtx->csmFrame->cameraWorldPos[0];
+                params.cameraWorldPos[1] = bwReplayCtx->csmFrame->cameraWorldPos[1];
+                params.cameraWorldPos[2] = bwReplayCtx->csmFrame->cameraWorldPos[2];
+            }
+
+            const FfpState* firstSunState = nullptr;
+            const FfpState* firstFogState = nullptr;
+            for (const RecordedDrawData& rd : recordedDraws_) {
+                if (rd.isTransformed2D) {
+                    continue;
+                }
+                if (!firstSunState &&
+                    (rd.state.lightSetMask & 1u) != 0u &&
+                    (rd.state.lightEnabledMask & 1u) != 0u &&
+                    rd.state.lights[0].dltType == kD3DLIGHT_DIRECTIONAL) {
+                    firstSunState = &rd.state;
+                }
+                if (!firstFogState && rd.state.renderStates[kD3DRENDERSTATE_FOGENABLE] != 0u) {
+                    firstFogState = &rd.state;
+                }
+                if (firstSunState && firstFogState) {
+                    break;
+                }
+            }
+            if (!firstSunState) {
+                firstSunState = &liveState_;
+            }
+
+            PopulateInstancedMeshLightingAndFog(
+                firstSunState,
+                firstFogState,
+                hasCapturedSun_,
+                capturedSunDir_,
+                bwReplayCtx->isMissionFlush,
+                renderTarget_ == mainBackbuffer_,
+                bwReplayCtx->graphicsCfg.adaptiveFog,
+                params
+            );
+
+            params.simTimeSec = GetBridgeSimTime();
+            params.windScale = bwReplayCtx->terrainCfg.grassWind;
+            params.csmActive = bwReplayCtx->csmActiveForReplay;
+            params.dynamicLightsActive = (bwReplayCtx->activeDynamicLightCount > 0u);
+            grassBendersScratch_ = CopyBridgeSubmittedGrassBenders();
+            params.submittedBenders = &grassBendersScratch_;
+            params.interactiveBenders = bwReplayCtx->terrainCfg.grassInteractive;
+
+            if (backend->ExecuteInstancedMeshMainPass(
+                    params,
+                    bwReplayCtx->csmFrame,
+                    &bwReplayCtx->terrainCfg)) {
+                colorTargetSurface->MarkGpuAuthoritative();
+                worldPassHas3DDrawsInScene_ = true;
+                if (!hasSceneGeometryProj_) {
+                    hasSceneGeometryProj_ = true;
+                    sceneGeometryProjPriority_ = 2u;
+                    sceneGeometryProj_ = params.proj;
+                    sceneGeometryViewport_ = params.viewport;
+                }
+            }
+        } catch (...) {
+            // Best-effort visual pass: never break frame rendering on allocation failure.
+        }
+    };
+
     for (size_t cmdIdx = 0u; cmdIdx < recordedCommands_.size(); ++cmdIdx) {
         const RecordedCommand& cmd = recordedCommands_[cmdIdx];
         if (cmd.kind == RecordedCmdKind::WorldGeometryEnd) {
+            // Stage 7 GPU-instanced 3D foliage/mesh flush: runs strictly BEFORE SSAO so
+            // 3D trees write to main color/depth buffers and receive SSAO contact darkening
+            // before Dx7GrassPass, particles, FXAA, overlays, and 2D HUD compose cleanly.
+            flushInstancedMeshes();
+
             // Explicit world-geometry boundary marker: run depth-based contact-shadow SSAO
             // once per scene right after opaque terrain/buildings/units and BEFORE particles/HUD.
             // Skipped when vanillaOverride is true or when replaying non-destructively into scratch.
@@ -2293,6 +2509,12 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
                 colorTargetSurface->MarkGpuAuthoritative();
             }
         } else {
+            if (!vanillaOverride &&
+                bwReplayCtx != nullptr &&
+                bwReplayCtx->graphicsCfg.hdContent &&
+                backend->GetInstancedMeshPass().IsDrawSkipped(cmd.payloadIndex)) {
+                continue;
+            }
             const RecordedDrawData& draw = recordedDraws_[cmd.payloadIndex];
             const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
                 recordedArena_.data() + draw.vertexOffset
@@ -2424,6 +2646,10 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
         }
     }
 
+    if (SUCCEEDED(replayHr)) {
+        flushInstancedMeshes();
+    }
+
     return replayHr;
 }
 
@@ -2491,6 +2717,73 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         SetBridgeCsmReady(false);
     }
 
+    if (isMissionFlush && renderTarget_ == mainBackbuffer_) {
+        backend->MaybeReloadGrassConfig();
+    }
+    const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
+    const GraphicsConfig graphicsCfg = backend->GetEffectiveGraphicsConfig();
+
+    // Stage 7 single pre-scan of recordedDraws_ before CSM Pass 1: match .glb mesh overrides
+    // and Action=hide rules once per flush. Strictly bypassed on vanillaOverride (Pass A / F9),
+    // HdContent=0, non-Mission scenes, and off-screen RTT targets.
+    const bool allowInstancedMeshes =
+        !vanillaOverride &&
+        graphicsCfg.hdContent &&
+        isMissionFlush &&
+        (renderTarget_ == mainBackbuffer_) &&
+        backend->AreInstancedMeshShadersReady();
+    bool instancedPreScanned = false;
+    if (allowInstancedMeshes &&
+        !recordedDraws_.empty() &&
+        backend->GetInstancedMeshPass().HasOverrides(backend->GetEffectiveAssetBaseDir())) {
+        backend->GetInstancedMeshPass().BeginFrameBatches(recordedDraws_.size());
+        instancedPreScanned = true;
+        for (size_t di = 0u; di < recordedDraws_.size(); ++di) {
+            const RecordedDrawData& draw = recordedDraws_[di];
+            if (draw.isTransformed2D || draw.isTerrainDraw || draw.modelTagHash == 0u) {
+                continue;
+            }
+            std::string texKey;
+            std::string biome;
+            if (draw.snapTextures[0] != nullptr) {
+                Dx7Surface* texSurf = Dx7Surface::FromInterface(draw.snapTextures[0]);
+                if (texSurf && texSurf->HasTextureTag()) {
+                    (void)texSurf->GetTextureTag(texKey, biome);
+                }
+            }
+            const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
+                recordedArena_.data() + draw.vertexOffset
+            );
+            const float fowRgb[3] = {
+                draw.state.material.diffuse.r,
+                draw.state.material.diffuse.g,
+                draw.state.material.diffuse.b,
+            };
+            bool shouldSkip = false;
+            (void)backend->TryInterceptInstancedMeshDraw(
+                di,
+                draw.modelTagHash,
+                texKey,
+                biome,
+                draw.state.world,
+                fowRgb,
+                draw.state.material.diffuse.a,
+                verts,
+                draw.vertexCount,
+                shouldSkip
+            );
+        }
+    } else {
+        backend->GetInstancedMeshPass().ClearFrameBatches();
+    }
+
+    const bool hasQueuedInstancedMeshes =
+        instancedPreScanned && backend->GetInstancedMeshPass().HasQueuedInstances();
+    const float instCsmSimTimeSec = hasQueuedInstancedMeshes ? GetBridgeSimTime() : 0.0f;
+    if (hasQueuedInstancedMeshes) {
+        grassBendersScratch_ = CopyBridgeSubmittedGrassBenders();
+    }
+
     if (canRunCsm) {
         csmFrame = ComputeCsmCascades(
             capturedCameraView_,
@@ -2510,7 +2803,11 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                     break;
                 }
 
-                for (const RecordedDrawData& draw : recordedDraws_) {
+                for (size_t di = 0u; di < recordedDraws_.size(); ++di) {
+                    if (instancedPreScanned && backend->GetInstancedMeshPass().IsDrawSkipped(di)) {
+                        continue;
+                    }
+                    const RecordedDrawData& draw = recordedDraws_[di];
                     if (!draw.isCasterCandidate) {
                         continue;
                     }
@@ -2528,7 +2825,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                         if (texSurf && texSurf != renderTarget_ && !IsDepthFormat(texSurf->GetPixelFormatEnum())) {
                             ResolvedPbrMaterial casterPbr{};
                             if (!vanillaOverride &&
-                                backend->GetEffectiveGraphicsConfig().hdContent &&
+                                graphicsCfg.hdContent &&
                                 backend->ResolvePbrMaterialForSurface(
                                     texSurf, draw.modelTagHash, /*alphaTestActive=*/true, casterPbr)) {
                                 casterTex0 = casterPbr.albedoSrv;
@@ -2552,6 +2849,18 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                     }
                 }
 
+                if (shadowPassOk && hasQueuedInstancedMeshes) {
+                    if (!backend->ExecuteInstancedMeshCsmPass(
+                            csmFrame.cascades[c].lightViewProj,
+                            csmFrame.cameraWorldPos,
+                            instCsmSimTimeSec,
+                            terrainCfg.grassWind,
+                            &grassBendersScratch_,
+                            terrainCfg.grassInteractive)) {
+                        shadowPassOk = false;
+                    }
+                }
+
                 backend->EndCsmCascadePass();
             }
 
@@ -2568,11 +2877,6 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
 
     // Pass 2: Upload active Stage 4 dynamic lights (up to 32) once for this world flush,
     // then replay every recorded Clear, WorldGeometryEnd, and Draw command in exact order.
-    if (isMissionFlush && renderTarget_ == mainBackbuffer_) {
-        backend->MaybeReloadGrassConfig();
-    }
-    const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
-    const GraphicsConfig graphicsCfg = backend->GetEffectiveGraphicsConfig();
 
     DynamicLightsConstants dynLightsCb{};
     uint32_t activeDynamicLightCount = 0u;
@@ -2664,8 +2968,10 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         vanillaOverride ? nullptr : &bwReplayCtx
     );
 
-    // Defense-in-depth: clear DynamicLightsCB and BlastMaskCB after world flush so post-WorldEnd
-    // GUI/HUD and subsequent RTT/Bunker/Start draws can never observe stale constants.
+    // Defense-in-depth: clear DynamicLightsCB, BlastMaskCB, and instanced-mesh frame batches
+    // after world flush so Pass A (vanillaOverride), post-WorldEnd GUI/HUD, and subsequent
+    // RTT/Bunker/Start draws can never observe stale constants or skip masks.
+    backend->GetInstancedMeshPass().ClearFrameBatches();
     if (activeDynamicLightCount > 0u) {
         DynamicLightsConstants zeroDyn{};
         (void)backend->UpdateDynamicLightsConstants(zeroDyn);
@@ -3037,6 +3343,93 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         backend->ClearBlastMaskConstantsIfActive();
     }
 
+    const uint32_t immModelTagHash = GetBridgeModelTag();
+    if (allowPbrImmediate &&
+        immModelTagHash != 0u &&
+        backend->AreInstancedMeshShadersReady()) {
+        std::string immTexKey;
+        std::string immBiome;
+        if (drawTextures[0] != nullptr) {
+            Dx7Surface* texSurf0 = Dx7Surface::FromInterface(drawTextures[0]);
+            if (texSurf0 && texSurf0->HasTextureTag()) {
+                (void)texSurf0->GetTextureTag(immTexKey, immBiome);
+            }
+        }
+
+        const TerrainConfig immTerrainCfg = backend->GetEffectiveTerrainConfig();
+        const GraphicsConfig immGfxCfg = backend->GetEffectiveGraphicsConfig();
+        InstancedMeshMainFrameParams immParams{};
+        immParams.targetRtv = rtv;
+        immParams.targetDsv = dsv;
+        immParams.viewport = drawState.viewport;
+        immParams.view = drawState.view;
+        immParams.proj = drawState.projection;
+        D3DMATRIX invView{};
+        if (InvertD3DMatrix(drawState.view, invView) &&
+            std::isfinite(invView.m[3][0]) &&
+            std::isfinite(invView.m[3][1]) &&
+            std::isfinite(invView.m[3][2])) {
+            immParams.cameraWorldPos[0] = invView.m[3][0];
+            immParams.cameraWorldPos[1] = invView.m[3][1];
+            immParams.cameraWorldPos[2] = invView.m[3][2];
+        }
+        PopulateInstancedMeshLightingAndFog(
+            &drawState,
+            (drawState.renderStates[kD3DRENDERSTATE_FOGENABLE] != 0u) ? &drawState : nullptr,
+            hasCapturedSun_,
+            capturedSunDir_,
+            isMissionImmediate,
+            renderTarget_ == mainBackbuffer_,
+            immGfxCfg.adaptiveFog,
+            immParams
+        );
+        immParams.simTimeSec = GetBridgeSimTime();
+        immParams.windScale = immTerrainCfg.grassWind;
+        immParams.csmActive = false;
+        immParams.dynamicLightsActive = false;
+        grassBendersScratch_ = CopyBridgeSubmittedGrassBenders();
+        immParams.submittedBenders = &grassBendersScratch_;
+        immParams.interactiveBenders = immTerrainCfg.grassInteractive;
+
+        const float immFowRgb[3] = {
+            drawState.material.diffuse.r,
+            drawState.material.diffuse.g,
+            drawState.material.diffuse.b,
+        };
+        bool immShouldSkip = false;
+        if (backend->TryExecuteInstancedMeshImmediate(
+                immParams,
+                immModelTagHash,
+                immTexKey,
+                immBiome,
+                drawState.world,
+                immFowRgb,
+                drawState.material.diffuse.a,
+                submitVerts,
+                submitVertCount,
+                immShouldSkip) && immShouldSkip) {
+            renderTarget_->MarkGpuAuthoritative();
+            if (inScene_ && renderTarget_ == mainBackbuffer_ && !worldEndFlushedInScene_) {
+                const dx7_bridge::SceneMode immMode = GetBridgeSceneMode();
+                if (immMode == dx7_bridge::SceneMode::Mission) {
+                    missionPassLatched_ = true;
+                    worldPassLatched_ = true;
+                } else if (immMode == dx7_bridge::SceneMode::Bunker) {
+                    worldPassLatched_ = true;
+                }
+                CaptureMainSceneCamera(drawState, false, true);
+                worldPassHas3DDrawsInScene_ = true;
+                if (!hasSceneGeometryProj_) {
+                    hasSceneGeometryProj_ = true;
+                    sceneGeometryProjPriority_ = 2u;
+                    sceneGeometryProj_ = drawState.projection;
+                    sceneGeometryViewport_ = drawState.viewport;
+                }
+            }
+            return kD3D_OK;
+        }
+    }
+
     const HRESULT drawHr = SubmitNormalizedDrawToBackend(
         backend,
         rtv,
@@ -3054,7 +3447,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         immediateAnisoOverride,
         /*markGpuAuthoritative=*/true,
         allowPbrImmediate,
-        GetBridgeModelTag(),
+        immModelTagHash,
         immediateTerrainDraw
     );
     if (allowBlastImmediate) {

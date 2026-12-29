@@ -8,6 +8,7 @@
 #include "dx7/dx7_capture.h"
 #endif
 #include "dx7/dx7_grass.h"
+#include "dx7/dx7_instanced_mesh.h"
 #include "dx7/dx7_pbr.h"
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
@@ -55,6 +56,10 @@ struct D3D11SurfaceSyncStats {
     uint64_t grassDrawCalls = 0;
     uint64_t grassTuftsSubmitted = 0;
     uint64_t pbrDrawsRendered = 0;
+    uint64_t instancedMeshCsmBatches = 0;
+    uint64_t instancedMeshMainBatches = 0;
+    uint64_t instancedMeshInstances = 0;
+    uint64_t instancedMeshHidden = 0;
 };
 
 struct DynamicRingStats {
@@ -202,6 +207,9 @@ public:
     bool AreGrassShadersReady() const noexcept {
         return grassPass_.IsReady();
     }
+    bool AreInstancedMeshShadersReady() const noexcept {
+        return instancedMeshPass_.IsReady();
+    }
     bool AreLootOverlayShadersReady() const noexcept {
         return lootOverlayVs_ != nullptr && lootOverlayPs_ != nullptr &&
                lootOverlayInputLayout_ != nullptr && lootOverlayBs_ != nullptr &&
@@ -248,6 +256,8 @@ public:
     const Dx7AssetManager& GetAssetManager() const noexcept { return assetManager_; }
     Dx7PbrRegistry& GetPbrRegistry() noexcept { return pbrRegistry_; }
     const Dx7PbrRegistry& GetPbrRegistry() const noexcept { return pbrRegistry_; }
+    Dx7InstancedMeshPass& GetInstancedMeshPass() noexcept { return instancedMeshPass_; }
+    const Dx7InstancedMeshPass& GetInstancedMeshPass() const noexcept { return instancedMeshPass_; }
     Dx7BlastMask& GetBlastMask() noexcept { return blastMask_; }
     const Dx7BlastMask& GetBlastMask() const noexcept { return blastMask_; }
     DynamicRingStats GetVertexRingStats() const noexcept {
@@ -469,6 +479,45 @@ public:
     // Executes Stage 5 procedural 3D GPU grass pass onto the main scene target/depth at
     // WorldGeometryEnd immediately after SSAO and strictly before particles/weather/FXAA/HUD.
     bool ExecuteGrassPass(const GrassFrameInput& input);
+
+    // Stage 7 GPU-instanced static .glb mesh & 3D foliage pass helpers.
+    bool TryInterceptInstancedMeshDraw(
+        size_t drawIndex,
+        uint32_t modelTagHash,
+        std::string_view textureKey,
+        std::string_view biome,
+        const D3DMATRIX& stateWorld,
+        const float fowRgb[3],
+        float fadeAlpha,
+        const NormalizedFfpVertex* recordedVerts,
+        uint32_t recordedVertCount,
+        bool& outShouldSkip
+    );
+    bool ExecuteInstancedMeshCsmPass(
+        const D3DMATRIX& cascadeLightViewProj,
+        const float csmCameraPos[3],
+        float simTimeSec,
+        float windScale,
+        const std::vector<BwDx7GrassBender>* submittedBenders,
+        bool interactiveBenders
+    );
+    bool ExecuteInstancedMeshMainPass(
+        const InstancedMeshMainFrameParams& params,
+        const CsmFrameData* csmFrame,
+        const TerrainConfig* terrainCfg
+    );
+    bool TryExecuteInstancedMeshImmediate(
+        const InstancedMeshMainFrameParams& params,
+        uint32_t modelTagHash,
+        std::string_view textureKey,
+        std::string_view biome,
+        const D3DMATRIX& stateWorld,
+        const float fowRgb[3],
+        float fadeAlpha,
+        const NormalizedFfpVertex* recordedVerts,
+        uint32_t recordedVertCount,
+        bool& outShouldSkip
+    );
 
     // Copies targetSurface mip 0 to a lazy scratch texture and runs single-pass FXAA back
     // into targetSurface strictly over the 3D world viewport at WorldEnd (before 2D GUI/HUD).
@@ -702,6 +751,9 @@ private:
 
     // Stage 5 procedural 3D GPU grass renderer (internal; never touches g_liveGpuResourceCount).
     Dx7GrassPass grassPass_;
+
+    // Stage 7 GPU-instanced static .glb mesh & 3D foliage renderer (internal; never touches g_liveGpuResourceCount).
+    Dx7InstancedMeshPass instancedMeshPass_;
 
     // Stage 5.6 world-space 1024x1024 blast/fire burn mask (internal; never touches g_liveGpuResourceCount).
     Dx7BlastMask blastMask_;

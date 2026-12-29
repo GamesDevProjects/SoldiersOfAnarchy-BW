@@ -14823,7 +14823,7 @@ void TestStage5GpuGrassHelpersAndWarp() {
         const auto fl100LogPath = fl100LogDir / L"grass_fl100_init.log";
         bw::Logger::Init(fl100LogPath.wstring());
 
-        IDirectDraw7* dd100 = nullptr;
+        bw::dx7::IDirectDraw7* dd100 = nullptr;
         EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd100), kIID_IDirectDraw7, nullptr) == kDD_OK);
         auto* dd100Impl = static_cast<Dx7DirectDraw*>(dd100);
         EXPECT(dd100Impl != nullptr);
@@ -18804,6 +18804,964 @@ void TestStage7GlbLoaderAndMeshOverrides() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// S7-03: D3D11 GPU-Instanced Foliage/Mesh Renderer & FlushRecordedFrame WARP
+// ---------------------------------------------------------------------------
+
+void TestStage7InstancedMeshRendererWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    // Build temp asset root with synthetic .glb (embedded PNG + 2 submeshes) and overrides.ini.
+    const auto tempDir = MakeUniqueTempDir(L"s7_inst_mesh_warp");
+    const auto modelsDir = tempDir / L"bw_assets" / L"models";
+    std::error_code ec;
+    std::filesystem::create_directories(modelsDir, ec);
+
+    auto writeFileBytes = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    };
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    // Synthetic 2-submesh tree .glb in glTF Y-up coordinates (converted via GltfY to SoA Z-up):
+    // Submesh 0 (mat 0): 1.6x1.6x2.6 m trunk box (embedded green-brown bark PNG, sway r=0 at base -> 0.7 at top).
+    // Submesh 1 (mat 1): 3.2x3.2 m flat canopy top card at y=2.6 m (SoA z=2.6 m, normal +Y -> SoA +Z,
+    //                    sway r=1.0, flutter b=1.0, foliage + alpha cutout).
+    const std::vector<uint8_t> embeddedBarkPng = makeSolidPng(8u, 8u, 36u, 155u, 48u, 255u);
+    const std::vector<uint8_t> canopyLeafPng = makeSolidPng(8u, 8u, 42u, 148u, 52u, 255u);
+    writeFileBytes(modelsDir / L"test_leaf.png", canopyLeafPng);
+
+    {
+        // Submesh 0: box X[-0.8,0.8], Y[0.0,2.6], Z[-0.8,0.8] in glTF Y-up (6 faces, 24 verts, 36 indices).
+        struct VPos { float x, y, z; };
+        struct VCol { float r, g, b, a; };
+        const VPos boxPos[24] = {
+            // +Z face (SoA -Y, facing camera)
+            {-0.8f, 0.0f,  0.8f}, { 0.8f, 0.0f,  0.8f}, { 0.8f, 2.6f,  0.8f}, {-0.8f, 2.6f,  0.8f},
+            // -Z face (SoA +Y)
+            { 0.8f, 0.0f, -0.8f}, {-0.8f, 0.0f, -0.8f}, {-0.8f, 2.6f, -0.8f}, { 0.8f, 2.6f, -0.8f},
+            // -X face
+            {-0.8f, 0.0f, -0.8f}, {-0.8f, 0.0f,  0.8f}, {-0.8f, 2.6f,  0.8f}, {-0.8f, 2.6f, -0.8f},
+            // +X face
+            { 0.8f, 0.0f,  0.8f}, { 0.8f, 0.0f, -0.8f}, { 0.8f, 2.6f, -0.8f}, { 0.8f, 2.6f,  0.8f},
+            // +Y face (SoA +Z top)
+            {-0.8f, 2.6f,  0.8f}, { 0.8f, 2.6f,  0.8f}, { 0.8f, 2.6f, -0.8f}, {-0.8f, 2.6f, -0.8f},
+            // -Y face (SoA -Z bottom)
+            {-0.8f, 0.0f, -0.8f}, { 0.8f, 0.0f, -0.8f}, { 0.8f, 0.0f,  0.8f}, {-0.8f, 0.0f,  0.8f},
+        };
+        const VPos boxNorm[24] = {
+            {0,0,1},{0,0,1},{0,0,1},{0,0,1},
+            {0,0,-1},{0,0,-1},{0,0,-1},{0,0,-1},
+            {-1,0,0},{-1,0,0},{-1,0,0},{-1,0,0},
+            {1,0,0},{1,0,0},{1,0,0},{1,0,0},
+            {0,1,0},{0,1,0},{0,1,0},{0,1,0},
+            {0,-1,0},{0,-1,0},{0,-1,0},{0,-1,0},
+        };
+        float boxUv[24][2]{};
+        VCol boxCol[24]{};
+        for (int i = 0; i < 24; ++i) {
+            const int c = i & 3;
+            boxUv[i][0] = (c == 1 || c == 2) ? 1.0f : 0.0f;
+            boxUv[i][1] = (c == 2 || c == 3) ? 1.0f : 0.0f;
+            const float hFrac = (boxPos[i].y > 1.0f) ? 1.0f : 0.0f;
+            boxCol[i] = {hFrac, 0.25f, hFrac * 0.5f, 1.0f};
+        }
+        uint16_t boxIdx[36]{};
+        for (uint16_t f = 0u; f < 6u; ++f) {
+            const uint16_t b = static_cast<uint16_t>(f * 4u);
+            boxIdx[f * 6u + 0u] = b + 0u;
+            boxIdx[f * 6u + 1u] = b + 1u;
+            boxIdx[f * 6u + 2u] = b + 2u;
+            boxIdx[f * 6u + 3u] = b + 0u;
+            boxIdx[f * 6u + 4u] = b + 2u;
+            boxIdx[f * 6u + 5u] = b + 3u;
+        }
+
+        // Submesh 1: wide canopy top card at Y=2.6 (SoA Z=2.6) spanning X[-1.8,1.8], Z[-1.8,1.8].
+        const VPos leafPos[4] = {
+            {-1.8f, 2.65f,  1.8f}, { 1.8f, 2.65f,  1.8f},
+            { 1.8f, 2.65f, -1.8f}, {-1.8f, 2.65f, -1.8f},
+        };
+        const VPos leafNorm[4] = {
+            {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+        };
+        const float leafUv[4][2] = {{0,0}, {1,0}, {1,1}, {0,1}};
+        const VCol leafCol[4] = {
+            {1.0f, 0.35f, 1.0f, 1.0f}, {1.0f, 0.35f, 1.0f, 1.0f},
+            {1.0f, 0.35f, 1.0f, 1.0f}, {1.0f, 0.35f, 1.0f, 1.0f},
+        };
+        const uint16_t leafIdx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+
+        std::vector<uint8_t> bin;
+        const uint32_t bpOff = AppendBytesAligned4(bin, &boxPos[0].x, 72u);
+        const uint32_t bnOff = AppendBytesAligned4(bin, &boxNorm[0].x, 72u);
+        const uint32_t buOff = AppendBytesAligned4(bin, &boxUv[0][0], 48u);
+        const uint32_t bcOff = AppendBytesAligned4(bin, &boxCol[0].r, 96u);
+        const uint32_t biOff = AppendBytesAligned4(bin, boxIdx, 36u);
+        const uint32_t lpOff = AppendBytesAligned4(bin, &leafPos[0].x, 12u);
+        const uint32_t lnOff = AppendBytesAligned4(bin, &leafNorm[0].x, 12u);
+        const uint32_t luOff = AppendBytesAligned4(bin, &leafUv[0][0], 8u);
+        const uint32_t lcOff = AppendBytesAligned4(bin, &leafCol[0].r, 16u);
+        const uint32_t liOff = AppendBytesAligned4(bin, leafIdx, 6u);
+        const uint32_t imgOff = AppendBytesAligned4(bin, embeddedBarkPng.data(), embeddedBarkPng.size());
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],"
+           << "\"materials\":["
+           << "{\"name\":\"bark\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}},"
+           << "{\"name\":\"leaf\"}"
+           << "],"
+           << "\"textures\":[{\"source\":0}],"
+           << "\"images\":[{\"bufferView\":10,\"mimeType\":\"image/png\"}],"
+           << "\"meshes\":[{\"primitives\":["
+           << "{\"material\":0,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"COLOR_0\":3},\"indices\":4},"
+           << "{\"material\":1,\"attributes\":{\"POSITION\":5,\"NORMAL\":6,\"TEXCOORD_0\":7,\"COLOR_0\":8},\"indices\":9}"
+           << "]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << bpOff << ",\"byteLength\":288},"
+           << "{\"buffer\":0,\"byteOffset\":" << bnOff << ",\"byteLength\":288},"
+           << "{\"buffer\":0,\"byteOffset\":" << buOff << ",\"byteLength\":192},"
+           << "{\"buffer\":0,\"byteOffset\":" << bcOff << ",\"byteLength\":384},"
+           << "{\"buffer\":0,\"byteOffset\":" << biOff << ",\"byteLength\":72},"
+           << "{\"buffer\":0,\"byteOffset\":" << lpOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << lnOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << luOff << ",\"byteLength\":32},"
+           << "{\"buffer\":0,\"byteOffset\":" << lcOff << ",\"byteLength\":64},"
+           << "{\"buffer\":0,\"byteOffset\":" << liOff << ",\"byteLength\":12},"
+           << "{\"buffer\":0,\"byteOffset\":" << imgOff << ",\"byteLength\":" << embeddedBarkPng.size() << "}"
+           << "],"
+           << "\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":24,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":24,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":24,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5126,\"count\":24,\"type\":\"VEC4\"},"
+           << "{\"bufferView\":4,\"componentType\":5123,\"count\":36,\"type\":\"SCALAR\"},"
+           << "{\"bufferView\":5,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":6,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":7,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":8,\"componentType\":5126,\"count\":4,\"type\":\"VEC4\"},"
+           << "{\"bufferView\":9,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}"
+           << "]}";
+
+        writeFileBytes(modelsDir / L"test_tree.glb", BuildSyntheticGlbForTest(js.str(), bin));
+    }
+
+    // Write overrides.ini:
+    // - birke1 + treeground.tga -> Action=hide
+    // - birke1 + birken.tga + temperate -> Action=replace (SnowAmount=0, SwayAmplitude=0.45, LeafFlutter=0.05)
+    // - birke1 + birken.tga + winter -> Action=replace (SnowAmount=0.85)
+    // - busch1 + * -> Action=replace (BushBend=1)
+    {
+        std::ofstream ofs(modelsDir / L"overrides.ini", std::ios::binary);
+        ofs << "[override.birke1_hide_lsgo]\n"
+            << "Model = birke1\n"
+            << "Texture = treeground.tga\n"
+            << "Biome = *\n"
+            << "Action = hide\n"
+            << "\n"
+            << "[override.birke1_temp]\n"
+            << "Model = birke1\n"
+            << "Texture = birken.tga\n"
+            << "Biome = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/test_tree.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = auto_min_z\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.45\n"
+            << "LeafFlutter = 0.05\n"
+            << "SnowAmount = 0.0\n"
+            << "Material1.Albedo = models/test_leaf.png\n"
+            << "Material1.Foliage = 1\n"
+            << "Material1.AlphaCutout = 1\n"
+            << "Material1.SssStrength = 0.40\n"
+            << "\n"
+            << "[override.birke1_winter]\n"
+            << "Model = birke1\n"
+            << "Texture = birken.tga\n"
+            << "Biome = winter\n"
+            << "Action = replace\n"
+            << "Mesh = models/test_tree.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = auto_min_z\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "SnowAmount = 0.85\n"
+            << "Material1.Albedo = models/test_leaf.png\n"
+            << "Material1.Foliage = 1\n"
+            << "Material1.AlphaCutout = 1\n"
+            << "\n"
+            << "[override.busch1_bend]\n"
+            << "Model = busch1\n"
+            << "Texture = *\n"
+            << "Biome = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/test_tree.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "BushBend = 1\n"
+            << "Material1.Albedo = models/test_leaf.png\n"
+            << "Material1.Foliage = 1\n";
+    }
+
+    // 1. Verify FL 10_0 shader compilation parity & zero errors in logs.
+    {
+        const auto logDir = MakeUniqueTempDir(L"s7_inst_fl100_log");
+        const auto logPath = logDir / L"inst_fl100.log";
+        bw::Logger::Init(logPath.wstring());
+
+        bw::dx7::IDirectDraw7* dd100 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd100), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (dd100) {
+            auto* ddImpl = static_cast<Dx7DirectDraw*>(dd100);
+            D3D11BackendOptions opts{};
+            opts.forceWarp = true;
+            opts.overrideVSync = true;
+            opts.vsyncValue = false;
+            opts.forceFeatureLevel100 = true;
+            ddImpl->ConfigureD3D11Backend(opts);
+
+            D3D11Backend* be = ddImpl->EnsureD3D11Backend();
+            EXPECT(be != nullptr && be->IsInitialized());
+            EXPECT(be != nullptr && be->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0);
+            EXPECT(be != nullptr && be->AreInstancedMeshShadersReady());
+
+            // Device-reset GPU resource teardown & clean reload check.
+            if (be) {
+                be->GetInstancedMeshPass().ReleaseGpuResources();
+                EXPECT(!be->AreInstancedMeshShadersReady());
+                EXPECT(be->GetInstancedMeshPass().Initialize(be->GetDevice(), be->GetFeatureLevel()));
+                EXPECT(be->AreInstancedMeshShadersReady());
+                be->Shutdown();
+                EXPECT(be->GetLastShutdownDeviceRefCount() == 0u);
+            }
+            dd100->Release();
+        }
+        bw::Logger::Shutdown();
+        const std::string logText = ReadTextFile(logPath);
+        EXPECT(logText.find("[ERROR]") == std::string::npos);
+        EXPECT(logText.find("D3DCompile(bw_dx7_inst_mesh.hlsl") == std::string::npos);
+        EXPECT(!ContainsEmDash(logText));
+        std::filesystem::remove_all(logDir, ec);
+    }
+
+    // 2. Full End-to-End Headless WARP Integration Tests (a)-(g) on FL 10_1+ (with 3-cascade CSM).
+    using BwDD7 = bw::dx7::IDirectDraw7;
+    using BwD3D7 = bw::dx7::IDirect3D7;
+    using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+    using BwDev7 = bw::dx7::IDirect3DDevice7;
+    using BwSDesc2 = bw::dx7::DDSURFACEDESC2;
+    using BwMat4 = bw::dx7::D3DMATRIX;
+    using BwVp7 = bw::dx7::D3DVIEWPORT7;
+    using BwLight7 = bw::dx7::D3DLIGHT7;
+    using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+    BwDD7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    if (!ddImpl) {
+        if (dd) dd->Release();
+        std::filesystem::remove_all(tempDir, ec);
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    EXPECT(backend != nullptr && backend->GetFeatureLevel() >= D3D_FEATURE_LEVEL_10_1);
+    EXPECT(backend != nullptr && backend->AreInstancedMeshShadersReady());
+
+    constexpr uint32_t kW = 128u;
+    constexpr uint32_t kH = 128u;
+
+    BwD3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    auto createTargetWithZ = [&](BwSurf7*& outRt, BwSurf7*& outZ) {
+        BwSDesc2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+        rtDesc.dwWidth = kW;
+        rtDesc.dwHeight = kH;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        EXPECT(dd->CreateSurface(&rtDesc, &outRt, nullptr) == kDD_OK && outRt != nullptr);
+
+        BwSDesc2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        zDesc.dwWidth = kW;
+        zDesc.dwHeight = kH;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+        EXPECT(dd->CreateSurface(&zDesc, &outZ, nullptr) == kDD_OK && outZ != nullptr);
+        if (outRt && outZ) {
+            EXPECT(outRt->AddAttachedSurface(outZ) == kDD_OK);
+        }
+    };
+
+    auto makeSolidSurface = [&](uint8_t r, uint8_t g, uint8_t b, const char* vfsTag) -> BwSurf7* {
+        BwSDesc2 td{};
+        td.dwSize = sizeof(td);
+        td.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        td.ddsCaps.dwCaps = kDDSCAPS_TEXTURE;
+        td.dwWidth = 8u;
+        td.dwHeight = 8u;
+        td.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        BwSurf7* surf = nullptr;
+        if (dd->CreateSurface(&td, &surf, nullptr) != kDD_OK || !surf) {
+            return nullptr;
+        }
+        BwSDesc2 lockDesc{};
+        lockDesc.dwSize = sizeof(lockDesc);
+        if (surf->Lock(nullptr, &lockDesc, kDDLOCK_WAIT, nullptr) == kDD_OK && lockDesc.lpSurface) {
+            const DWORD argb = 0xFF000000u | (static_cast<DWORD>(r) << 16u) |
+                               (static_cast<DWORD>(g) << 8u) | static_cast<DWORD>(b);
+            auto* dst = static_cast<uint8_t*>(lockDesc.lpSurface);
+            for (uint32_t y = 0u; y < 8u; ++y) {
+                auto* row = reinterpret_cast<DWORD*>(dst + static_cast<size_t>(y) * lockDesc.lPitch);
+                for (uint32_t x = 0u; x < 8u; ++x) {
+                    row[x] = argb;
+                }
+            }
+            surf->Unlock(nullptr);
+        }
+        if (vfsTag) {
+            TagBridgeTextureSurface(surf, vfsTag);
+        }
+        return surf;
+    };
+
+    BwSurf7* mainRtIface = nullptr;
+    BwSurf7* mainZIface = nullptr;
+    BwSurf7* rttRtIface = nullptr;
+    BwSurf7* rttZIface = nullptr;
+    createTargetWithZ(mainRtIface, mainZIface);
+    createTargetWithZ(rttRtIface, rttZIface);
+
+    // Distinct vanilla colors:
+    // - terrain: neutral light gray (185, 185, 185) so CSM shadow contrast is huge & clear
+    // - vanilla tree billboard: bright magenta (235, 35, 220) -> unmistakably distinct from green .glb
+    // - vanilla lsgo decal (treeground.tga): bright orange-red (240, 60, 20) -> unmistakable when visible vs hidden
+    BwSurf7* terrainTex = makeSolidSurface(185u, 185u, 185u, nullptr);
+    BwSurf7* vanillaTreeTexTemp = makeSolidSurface(235u, 35u, 220u, "Textures\\Trees\\birken.tga");
+    BwSurf7* vanillaTreeTexWinter = makeSolidSurface(235u, 35u, 220u, "Textures\\Winter\\birken.tga");
+    BwSurf7* vanillaLsgoTex = makeSolidSurface(240u, 60u, 20u, "Textures\\Trees\\treeground.tga");
+
+    BwDev7* devIface = nullptr;
+    EXPECT(d3d && mainRtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRtIface, &devIface) == kD3D_OK);
+
+    if (backend && devIface && mainRtIface && rttRtIface &&
+        terrainTex && vanillaTreeTexTemp && vanillaTreeTexWinter && vanillaLsgoTex) {
+        backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+        struct TerrainV252 {
+            float x, y, z;
+            float nx, ny, nz;
+            DWORD diffuse;
+            float u0, v0;
+            float u1, v1;
+        };
+        const TerrainV252 terrainQuad[6] = {
+            {-12.0f, -12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f, 0.0f, 0.0f},
+            { 12.0f, -12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f, 1.0f, 0.0f},
+            { 12.0f,  12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f, 1.0f, 1.0f},
+            {-12.0f, -12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f, 0.0f, 0.0f},
+            { 12.0f,  12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f, 1.0f, 1.0f},
+            {-12.0f,  12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f, 0.0f, 1.0f},
+        };
+
+        struct ObjV112 {
+            float x, y, z;
+            float nx, ny, nz;
+            float u, v;
+        };
+        // Retail .diff3D billboard in centimeter space (local Z in [-100..+100] -> auto_min_z = -100 cm).
+        // World matrix scales by 0.01 and shifts Z by +1.0 m so base sits at world Z = 0.0 m!
+        const ObjV112 vanillaTreeQuad[6] = {
+            {-80.0f, 0.0f, -100.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 80.0f, 0.0f, -100.0f, 0.0f, -1.0f, 0.0f, 1.0f, 1.0f},
+            { 80.0f, 0.0f,  100.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-80.0f, 0.0f, -100.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 80.0f, 0.0f,  100.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-80.0f, 0.0f,  100.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f},
+        };
+        // Large ground decal (lsgo) offset to X=[+2.5..+5.5], Y=[-1.5..+1.5], Z=0.06 so it sits cleanly
+        // beside the tree in full view of the camera.
+        const ObjV112 vanillaLsgoQuad[6] = {
+            {250.0f, -150.0f, -94.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+            {550.0f, -150.0f, -94.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+            {550.0f,  150.0f, -94.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+            {250.0f, -150.0f, -94.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+            {550.0f,  150.0f, -94.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+            {250.0f,  150.0f, -94.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+        };
+
+        auto makeLookAtZUp = [](float ex, float ey, float ez, float tx, float ty, float tz) -> BwMat4 {
+            float zx = tx - ex, zy = ty - ey, zz = tz - ez;
+            const float zInv = 1.0f / std::sqrt(zx * zx + zy * zy + zz * zz);
+            zx *= zInv; zy *= zInv; zz *= zInv;
+            float xx = -zy, xy = zx, xz = 0.0f;
+            const float xInv = 1.0f / std::sqrt(xx * xx + xy * xy + xz * xz);
+            xx *= xInv; xy *= xInv; xz *= xInv;
+            const float yx = zy * xz - zz * xy;
+            const float yy = zz * xx - zx * xz;
+            const float yz = zx * xy - zy * xx;
+            BwMat4 m = MakeIdentityD3DMatrix();
+            m.m[0][0] = xx; m.m[0][1] = yx; m.m[0][2] = zx;
+            m.m[1][0] = xy; m.m[1][1] = yy; m.m[1][2] = zy;
+            m.m[2][0] = xz; m.m[2][1] = yz; m.m[2][2] = zz;
+            m.m[3][0] = -(ex * xx + ey * xy + ez * xz);
+            m.m[3][1] = -(ex * yx + ey * yy + ez * yz);
+            m.m[3][2] = -(ex * zx + ey * zy + ez * zz);
+            return m;
+        };
+
+        BwMat4 idMat = MakeIdentityD3DMatrix();
+        BwMat4 view = makeLookAtZUp(0.0f, -9.5f, 8.5f, 0.0f, 0.0f, 1.0f);
+        BwMat4 proj{};
+        const float yScale = 1.0f / std::tan(3.14159265f / 6.0f);
+        const float zNear = 0.5f;
+        const float zFar = 100.0f;
+        proj.m[0][0] = yScale;
+        proj.m[1][1] = yScale;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+        const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        auto makeCmTreeWorld = [](float wx, float wy, float wzBase) -> BwMat4 {
+            BwMat4 m = MakeIdentityD3DMatrix();
+            m.m[0][0] = 0.01f;
+            m.m[1][1] = 0.01f;
+            m.m[2][2] = 0.01f;
+            m.m[3][0] = wx;
+            m.m[3][1] = wy;
+            m.m[3][2] = wzBase + 1.0f; // offsets auto_min_z (-100 cm * 0.01 = -1.0 m) back to wzBase
+            return m;
+        };
+
+        auto countDiffPixels = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, int threshold) -> uint32_t {
+            if (a.size() != b.size()) return 0u;
+            uint32_t diff = 0u;
+            for (size_t i = 0u; i + 3u < a.size(); i += 4u) {
+                if (std::abs(static_cast<int>(a[i + 0u]) - static_cast<int>(b[i + 0u])) >= threshold ||
+                    std::abs(static_cast<int>(a[i + 1u]) - static_cast<int>(b[i + 1u])) >= threshold ||
+                    std::abs(static_cast<int>(a[i + 2u]) - static_cast<int>(b[i + 2u])) >= threshold) {
+                    ++diff;
+                }
+            }
+            return diff;
+        };
+
+        auto countColorPixels = [](const std::vector<uint8_t>& rgba, auto pred) -> uint32_t {
+            uint32_t count = 0u;
+            for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+                if (pred(rgba[i + 0u], rgba[i + 1u], rgba[i + 2u])) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        struct RenderOpts {
+            bool shadows = true;
+            bool hdContent = true;
+            bool drawLsgo = true;
+            bool drawTerrain = true;
+            bool twoInstances = false;
+            bool useWinterTex = false;
+            bool useBushModel = false;
+            bool useRttTarget = false;
+            float fow = 1.0f;
+            float simTimeSec = 0.0f;
+            float grassWind = 1.0f;
+            std::vector<BwDx7GrassBender> benders;
+        };
+
+        auto renderTestFrame = [&](const RenderOpts& ro, std::vector<uint8_t>& outRgba) {
+            ShadowsConfig sc{};
+            sc.enabled = ro.shadows;
+            sc.resolution = 1024u;
+            sc.strength = 0.85f;
+            GraphicsConfig gc{};
+            gc.hdContent = ro.hdContent;
+            gc.ssao = false;
+            gc.fxaa = false;
+            gc.dynamicLights = false;
+            gc.adaptiveFog = false;
+            TerrainConfig tc{};
+            tc.microDetail = false;
+            tc.grassQuality = 0u;
+            tc.grassWind = ro.grassWind;
+            tc.grassInteractive = true;
+
+            backend->SetShadowsConfigOverride(true, sc);
+            backend->SetGraphicsConfigOverride(true, gc);
+            backend->SetTerrainConfigOverride(true, tc);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            SetBridgeSimTime(ro.simTimeSec);
+
+            BwSurf7* targetIface = ro.useRttTarget ? rttRtIface : mainRtIface;
+            EXPECT(devIface->SetRenderTarget(targetIface, 0u) == kD3D_OK);
+
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+            devIface->SetViewport(const_cast<BwVp7*>(&vp));
+            devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF555555u);
+
+            BwLight7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.90f, 0.88f, 0.84f, 1.0f};
+            sun.dcvAmbient = {0.18f, 0.18f, 0.18f, 1.0f};
+            // Sun angled strongly sideways (+X/+Y, downward -Z) so tree casts a crisp shadow onto terrain!
+            sun.dvDirection = {0.58f, 0.32f, -0.75f};
+            devIface->SetLight(0u, &sun);
+            devIface->LightEnable(0u, TRUE);
+
+            BwMaterial7 mat{};
+            mat.diffuse = {ro.fow, ro.fow, ro.fow, 1.0f};
+            mat.ambient = {ro.fow, ro.fow, ro.fow, 1.0f};
+            devIface->SetMaterial(&mat);
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF10141Au, 1.0f, 0u) == kD3D_OK);
+
+            // 1. Terrain receiver quad (untagged LandscapeTerrain 0x252).
+            if (ro.drawTerrain) {
+                SetBridgeModelTag(0u);
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+                devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+                devIface->SetTexture(0u, terrainTex);
+                devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE);
+                devIface->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE);
+                devIface->SetTextureStageState(0u, kD3DTSS_COLORARG2, kD3DTA_DIFFUSE);
+                devIface->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x252u, const_cast<TerrainV252*>(terrainQuad), 6u, 0u
+                ) == kD3D_OK);
+            }
+
+            // 2. Tagged tree / bush draw(s) + optional lsgo decal under Default pass tag.
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLORARG2, kD3DTA_DIFFUSE);
+
+            const uint32_t activeModelHash = ro.useBushModel
+                ? HashModelTagAscii("busch1", 6u)
+                : HashModelTagAscii("birke1", 6u);
+            SetBridgeModelTag(activeModelHash);
+            devIface->SetTexture(0u, ro.useWinterTex ? vanillaTreeTexWinter : vanillaTreeTexTemp);
+
+            BwMat4 treeW0 = ro.useBushModel
+                ? makeCmTreeWorld(0.0f, 0.0f, -1.0f) // BaseZMode=origin -> wzBase=-1 gives world z=0
+                : makeCmTreeWorld(-1.2f, 0.0f, 0.0f);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &treeW0);
+            EXPECT(devIface->DrawPrimitive(
+                kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(vanillaTreeQuad), 6u, 0u
+            ) == kD3D_OK);
+
+            if (ro.twoInstances) {
+                BwMat4 treeW1 = makeCmTreeWorld(2.8f, 1.5f, 0.0f);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &treeW1);
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(vanillaTreeQuad), 6u, 0u
+                ) == kD3D_OK);
+            }
+
+            if (ro.drawLsgo && !ro.useBushModel) {
+                devIface->SetTexture(0u, vanillaLsgoTex);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &treeW0);
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(vanillaLsgoQuad), 6u, 0u
+                ) == kD3D_OK);
+            }
+
+            SetBridgeModelTag(0u);
+            if (!ro.benders.empty()) {
+                SubmitBridgeGrassBenders(ro.benders.data(), static_cast<uint32_t>(ro.benders.size()));
+            }
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(targetIface)->GetGpuTexture(), 0u, outRgba, rw, rh));
+            EXPECT(rw == kW && rh == kH);
+
+            if (ro.useRttTarget) {
+                EXPECT(devIface->SetRenderTarget(mainRtIface, 0u) == kD3D_OK);
+            }
+        };
+
+        auto isVanillaMagenta = [](uint8_t r, uint8_t g, uint8_t b) { return r > 140 && b > 120 && g < 80; };
+        auto isVanillaLsgoOrange = [](uint8_t r, uint8_t g, uint8_t b) { return r > 150 && g < 85 && b < 45; };
+        auto isGlbGreen = [](uint8_t r, uint8_t g, uint8_t b) { return g > 70 && g > static_cast<int>(r) + 25 && g > static_cast<int>(b) + 20; };
+
+        // --- (a) Instanced .glb replaces vanilla draw & batches multiple instances ---
+        std::vector<uint8_t> imgHdOff, imgHdOn, imgHdOnTwo;
+        {
+            RenderOpts roOff{};
+            roOff.hdContent = false;
+            renderTestFrame(roOff, imgHdOff);
+
+            RenderOpts roOn{};
+            roOn.hdContent = true;
+            const uint64_t batchesBefore = backend->GetStats().instancedMeshMainBatches;
+            const uint64_t instBefore = backend->GetStats().instancedMeshInstances;
+            const uint64_t hiddenBefore = backend->GetStats().instancedMeshHidden;
+            renderTestFrame(roOn, imgHdOn);
+
+            EXPECT(backend->GetStats().instancedMeshMainBatches == batchesBefore + 1u);
+            EXPECT(backend->GetStats().instancedMeshInstances == instBefore + 1u);
+            EXPECT(backend->GetStats().instancedMeshHidden == hiddenBefore + 1u);
+
+            // Vanilla magenta billboard & orange lsgo exist when HdContent=0, gone when HdContent=1;
+            // green 3D .glb exists ONLY when HdContent=1.
+            EXPECT(countColorPixels(imgHdOff, isVanillaMagenta) > 40u);
+            EXPECT(countColorPixels(imgHdOff, isVanillaLsgoOrange) > 40u);
+            EXPECT(countColorPixels(imgHdOff, isGlbGreen) == 0u);
+
+            EXPECT(countColorPixels(imgHdOn, isVanillaMagenta) == 0u);
+            EXPECT(countColorPixels(imgHdOn, isVanillaLsgoOrange) == 0u);
+            EXPECT(countColorPixels(imgHdOn, isGlbGreen) > 200u);
+
+            // Two instances of birke1 batch into a SINGLE main batch with 2 instances!
+            RenderOpts roTwo{};
+            roTwo.hdContent = true;
+            roTwo.twoInstances = true;
+            const uint64_t twoBatchBefore = backend->GetStats().instancedMeshMainBatches;
+            const uint64_t twoInstBefore = backend->GetStats().instancedMeshInstances;
+            renderTestFrame(roTwo, imgHdOnTwo);
+            EXPECT(backend->GetStats().instancedMeshMainBatches == twoBatchBefore + 1u);
+            EXPECT(backend->GetStats().instancedMeshInstances == twoInstBefore + 2u);
+            EXPECT(countColorPixels(imgHdOnTwo, isGlbGreen) > countColorPixels(imgHdOn, isGlbGreen) + 100u);
+        }
+
+        // --- (b) Action=hide suppressed lsgo & strict isolation (vanillaOverride / F9, HdContent=0, RTT) ---
+        {
+#ifdef BW_ENABLE_CAPTURE_AB
+            // F9 live vanilla preview restores BOTH vanilla tree & lsgo pixel-for-pixel vs HdContent=0!
+            ShadowsConfig scNoCsm{};
+            scNoCsm.enabled = false;
+            Dx7CaptureConfig capCfg{};
+            capCfg.enabled = true;
+            backend->SetCaptureConfigOverride(true, capCfg);
+            Dx7CaptureController& capCtrl = backend->GetCaptureController();
+
+            RenderOpts roBase{};
+            roBase.shadows = false;
+            roBase.hdContent = false;
+            capCtrl.SetLiveVanillaPreview(true);
+            std::vector<uint8_t> imgVanOff, imgVanOn;
+            renderTestFrame(roBase, imgVanOff);
+
+            RenderOpts roVanWithHd = roBase;
+            roVanWithHd.hdContent = true;
+            renderTestFrame(roVanWithHd, imgVanOn);
+
+            EXPECT(countColorPixels(imgVanOn, isVanillaMagenta) > 40u);
+            EXPECT(countColorPixels(imgVanOn, isVanillaLsgoOrange) > 40u);
+            EXPECT(countColorPixels(imgVanOn, isGlbGreen) == 0u);
+            EXPECT(countDiffPixels(imgVanOff, imgVanOn, 1) == 0u);
+
+            capCtrl.SetLiveVanillaPreview(false);
+            backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+#endif
+
+            // Off-screen RTT target completely bypasses .glb replacements and Action=hide.
+            RenderOpts roRttOff{};
+            roRttOff.shadows = false;
+            roRttOff.hdContent = false;
+            roRttOff.useRttTarget = true;
+            RenderOpts roRttOn = roRttOff;
+            roRttOn.hdContent = true;
+
+            std::vector<uint8_t> imgRttOff, imgRttOn;
+            renderTestFrame(roRttOff, imgRttOff);
+            renderTestFrame(roRttOn, imgRttOn);
+            EXPECT(countColorPixels(imgRttOn, isVanillaMagenta) > 40u);
+            EXPECT(countColorPixels(imgRttOn, isVanillaLsgoOrange) > 40u);
+            EXPECT(countColorPixels(imgRttOn, isGlbGreen) == 0u);
+            EXPECT(countDiffPixels(imgRttOff, imgRttOn, 1) == 0u);
+        }
+
+        // --- (c) 3-cascade CSM shadow cast from instanced .glb onto terrain receiver ---
+        {
+            RenderOpts roNoCsm{};
+            roNoCsm.shadows = false;
+            roNoCsm.hdContent = true;
+            roNoCsm.drawLsgo = false;
+
+            RenderOpts roCsm = roNoCsm;
+            roCsm.shadows = true;
+
+            std::vector<uint8_t> imgNoCsm, imgCsm;
+            const uint64_t csmBatchesBefore = backend->GetStats().instancedMeshCsmBatches;
+            renderTestFrame(roNoCsm, imgNoCsm);
+            renderTestFrame(roCsm, imgCsm);
+
+            // 3 cascades x 1 batch = 3 CSM batches rendered!
+            EXPECT(backend->GetStats().instancedMeshCsmBatches == csmBatchesBefore + kCsmCascadeCount);
+
+            // Count neutral gray terrain pixels that were visibly darkened by the .glb tree's CSM shadow.
+            uint32_t shadowedTerrainPixels = 0u;
+            for (size_t i = 0u; i + 3u < imgNoCsm.size(); i += 4u) {
+                const uint8_t r0 = imgNoCsm[i + 0u];
+                const uint8_t g0 = imgNoCsm[i + 1u];
+                const uint8_t b0 = imgNoCsm[i + 2u];
+                // Unshadowed terrain pixel is near neutral gray (185, 185, 185).
+                if (r0 > 150 && g0 > 150 && b0 > 150 &&
+                    std::abs(static_cast<int>(r0) - static_cast<int>(g0)) < 12 &&
+                    std::abs(static_cast<int>(g0) - static_cast<int>(b0)) < 12) {
+                    const int drop = static_cast<int>(g0) - static_cast<int>(imgCsm[i + 1u]);
+                    if (drop >= 25) {
+                        ++shadowedTerrainPixels;
+                    }
+                }
+            }
+            EXPECT(shadowedTerrainPixels > 80u);
+        }
+
+        // --- (d) Fog-of-War tint (0.3, 0.3, 0.3) proportionally darkens .glb pixels ---
+        {
+            RenderOpts roFull{};
+            roFull.shadows = true;
+            roFull.hdContent = true;
+            roFull.drawLsgo = false;
+            roFull.drawTerrain = false;
+            roFull.fow = 1.0f;
+
+            RenderOpts roFow = roFull;
+            roFow.fow = 0.3f;
+
+            std::vector<uint8_t> imgFull, imgFow;
+            renderTestFrame(roFull, imgFull);
+            renderTestFrame(roFow, imgFow);
+
+            double sumFull = 0.0;
+            double sumFow = 0.0;
+            uint32_t treePx = 0u;
+            for (size_t i = 0u; i + 3u < imgFull.size(); i += 4u) {
+                if (isGlbGreen(imgFull[i + 0u], imgFull[i + 1u], imgFull[i + 2u])) {
+                    sumFull += static_cast<double>(imgFull[i + 1u]);
+                    sumFow += static_cast<double>(imgFow[i + 1u]);
+                    ++treePx;
+                }
+            }
+            EXPECT(treePx > 200u);
+            if (treePx > 0u && sumFull > 1.0) {
+                const double ratio = sumFow / sumFull;
+                EXPECT(ratio > 0.18 && ratio < 0.42);
+            }
+        }
+
+        // --- (e) Pause-aware sway (simTimeSec + GrassWind) & BushBend (GrassBendersCB) ---
+        {
+            RenderOpts roT0{};
+            roT0.shadows = true;
+            roT0.hdContent = true;
+            roT0.drawLsgo = false;
+            roT0.simTimeSec = 0.0f;
+            roT0.grassWind = 1.0f;
+
+            RenderOpts roT2 = roT0;
+            roT2.simTimeSec = 2.0f;
+            roT2.grassWind = 1.0f;
+
+            RenderOpts roFrozen0 = roT0;
+            roFrozen0.simTimeSec = 0.0f;
+            roFrozen0.grassWind = 0.0f;
+
+            RenderOpts roFrozen2 = roT0;
+            roFrozen2.simTimeSec = 2.0f;
+            roFrozen2.grassWind = 0.0f;
+
+            std::vector<uint8_t> imgT0, imgT2, imgFrozen0, imgFrozen2;
+            renderTestFrame(roT0, imgT0);
+            renderTestFrame(roT2, imgT2);
+            renderTestFrame(roFrozen0, imgFrozen0);
+            renderTestFrame(roFrozen2, imgFrozen2);
+
+            // Advancing simTimeSec with GrassWind=1.0 visibly shifts upper tree pixels & cast shadow!
+            EXPECT(countDiffPixels(imgT0, imgT2, 10) > 60u);
+            // Verify the cast CSM shadow on the neutral-gray terrain itself shifted with simTimeSec!
+            uint32_t shiftedShadowTerrainPx = 0u;
+            for (size_t i = 0u; i + 3u < imgT0.size(); i += 4u) {
+                const bool t0Gray = !isGlbGreen(imgT0[i + 0u], imgT0[i + 1u], imgT0[i + 2u]) &&
+                                    std::abs(static_cast<int>(imgT0[i + 0u]) - static_cast<int>(imgT0[i + 1u])) < 14 &&
+                                    std::abs(static_cast<int>(imgT0[i + 1u]) - static_cast<int>(imgT0[i + 2u])) < 14;
+                const bool t2Gray = !isGlbGreen(imgT2[i + 0u], imgT2[i + 1u], imgT2[i + 2u]) &&
+                                    std::abs(static_cast<int>(imgT2[i + 0u]) - static_cast<int>(imgT2[i + 1u])) < 14 &&
+                                    std::abs(static_cast<int>(imgT2[i + 1u]) - static_cast<int>(imgT2[i + 2u])) < 14;
+                if (t0Gray && t2Gray &&
+                    std::abs(static_cast<int>(imgT0[i + 1u]) - static_cast<int>(imgT2[i + 1u])) >= 25) {
+                    ++shiftedShadowTerrainPx;
+                }
+            }
+            EXPECT(shiftedShadowTerrainPx > 15u);
+            // With GrassWind=0.0, simTimeSec=0 and simTimeSec=2.0 produce identical pixels!
+            EXPECT(countDiffPixels(imgFrozen0, imgFrozen2, 1) == 0u);
+
+            // BushBend=1 with nearby GrassBender visibly shifts bush pixels.
+            RenderOpts roBushStill{};
+            roBushStill.shadows = true;
+            roBushStill.hdContent = true;
+            roBushStill.drawLsgo = false;
+            roBushStill.useBushModel = true;
+
+            RenderOpts roBushBent = roBushStill;
+            BwDx7GrassBender bender{};
+            bender.pos[0] = -0.6f;
+            bender.pos[1] = 0.0f;
+            bender.pos[2] = 0.0f;
+            bender.radius = 4.0f;
+            bender.strength = 1.5f;
+            bender.flags = kGrassBenderFlagVehicle;
+            roBushBent.benders.push_back(bender);
+
+            std::vector<uint8_t> imgBushStill, imgBushBent;
+            renderTestFrame(roBushStill, imgBushStill);
+            renderTestFrame(roBushBent, imgBushBent);
+            EXPECT(countDiffPixels(imgBushStill, imgBushBent, 10) > 40u);
+        }
+
+        // --- (f) Winter SnowAmount=0.85 measurably brightens upward-facing normals (N.z ~ 1) ---
+        {
+            RenderOpts roTemp{};
+            roTemp.shadows = true;
+            roTemp.hdContent = true;
+            roTemp.drawLsgo = false;
+            roTemp.drawTerrain = false;
+            roTemp.useWinterTex = false;
+            roTemp.grassWind = 0.0f;
+
+            RenderOpts roWinter = roTemp;
+            roWinter.useWinterTex = true;
+
+            std::vector<uint8_t> imgTemp, imgWinter;
+            renderTestFrame(roTemp, imgTemp);
+            renderTestFrame(roWinter, imgWinter);
+
+            double lumTemp = 0.0;
+            double lumWinter = 0.0;
+            uint32_t canopyPx = 0u;
+            for (size_t i = 0u; i + 3u < imgTemp.size(); i += 4u) {
+                if (isGlbGreen(imgTemp[i + 0u], imgTemp[i + 1u], imgTemp[i + 2u])) {
+                    lumTemp += 0.299 * imgTemp[i + 0u] + 0.587 * imgTemp[i + 1u] + 0.114 * imgTemp[i + 2u];
+                    lumWinter += 0.299 * imgWinter[i + 0u] + 0.587 * imgWinter[i + 1u] + 0.114 * imgWinter[i + 2u];
+                    ++canopyPx;
+                }
+            }
+            EXPECT(canopyPx > 200u);
+            if (canopyPx > 0u) {
+                const double meanTemp = lumTemp / static_cast<double>(canopyPx);
+                const double meanWinter = lumWinter / static_cast<double>(canopyPx);
+                EXPECT(meanWinter > meanTemp + 35.0);
+            }
+        }
+
+        // --- (g) Immediate-mode fallback (Shadows=0, !ShouldRecordCurrentPass) ---
+        {
+#ifdef BW_ENABLE_CAPTURE_AB
+            Dx7CaptureConfig capOff{};
+            capOff.enabled = false;
+            backend->SetCaptureConfigOverride(true, capOff);
+#endif
+            auto* devImpl = Dx7Direct3DDevice::FromInterface(devIface);
+            const uint64_t recFramesBefore = devImpl ? devImpl->GetRecordedFrameCount() : 0u;
+            const uint64_t immInstBefore = backend->GetStats().instancedMeshInstances;
+            const uint64_t immHideBefore = backend->GetStats().instancedMeshHidden;
+
+            RenderOpts roImm{};
+            roImm.shadows = false;
+            roImm.hdContent = true;
+            roImm.drawLsgo = true;
+
+            std::vector<uint8_t> imgImm;
+            renderTestFrame(roImm, imgImm);
+
+            // Confirmed zero recorded frames ran (pure immediate-mode fallback!).
+            if (devImpl) {
+                EXPECT(devImpl->GetRecordedFrameCount() == recFramesBefore);
+            }
+            EXPECT(backend->GetStats().instancedMeshInstances == immInstBefore + 1u);
+            EXPECT(backend->GetStats().instancedMeshHidden == immHideBefore + 1u);
+            EXPECT(countColorPixels(imgImm, isVanillaMagenta) == 0u);
+            EXPECT(countColorPixels(imgImm, isVanillaLsgoOrange) == 0u);
+            EXPECT(countColorPixels(imgImm, isGlbGreen) > 200u);
+#ifdef BW_ENABLE_CAPTURE_AB
+            backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+#endif
+        }
+
+        backend->SetAssetBaseDirOverride(false, L"");
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+        backend->SetTerrainConfigOverride(false, TerrainConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (vanillaLsgoTex) vanillaLsgoTex->Release();
+    if (vanillaTreeTexWinter) vanillaTreeTexWinter->Release();
+    if (vanillaTreeTexTemp) vanillaTreeTexTemp->Release();
+    if (terrainTex) terrainTex->Release();
+    if (rttZIface) rttZIface->Release();
+    if (rttRtIface) rttRtIface->Release();
+    if (mainZIface) mainZIface->Release();
+    if (mainRtIface) mainRtIface->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -18869,6 +19827,7 @@ int main() {
     TestStage56BlastCutoutAndScorchWarp();
     TestStage7WindowParallaxManifestAndWarp();
     TestStage7GlbLoaderAndMeshOverrides();
+    TestStage7InstancedMeshRendererWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

@@ -467,6 +467,10 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
         BW_LOG_WARN("D3D11Backend::Initialize: procedural GPU grass pass failed to initialize; continuing without GPU grass");
     }
 
+    if (!instancedMeshPass_.Initialize(device_, featureLevel_)) {
+        BW_LOG_WARN("D3D11Backend::Initialize: instanced mesh pass failed to initialize; continuing without instanced mesh overrides");
+    }
+
     if (!blastMask_.EnsureGpuResources(device_)) {
         BW_LOG_WARN("D3D11Backend::Initialize: blast burn mask GPU init failed; continuing without burn mask");
     }
@@ -503,6 +507,7 @@ void D3D11Backend::Shutdown() {
 #endif
     ReleaseSwapChain();
     pbrRegistry_.Reset();
+    instancedMeshPass_.ReleaseGpuResources();
     assetManager_.ReleaseAll();
     grassPass_.Release();
     ReleasePostProcessPipeline();
@@ -643,6 +648,7 @@ void D3D11Backend::SetAssetBaseDirOverride(bool enabled, const std::wstring& bas
     overrideAssetBaseDir_ = enabled;
     assetBaseDirOverride_ = enabled ? baseDir : std::wstring{};
     pbrRegistry_.Reset();
+    instancedMeshPass_.ResetRegistry();
 }
 
 std::wstring D3D11Backend::GetEffectiveAssetBaseDir() const {
@@ -3957,6 +3963,200 @@ bool D3D11Backend::ExecuteGrassPass(const GrassFrameInput& input) {
         stats_.grassTuftsSubmitted += passStats.tuftsSubmitted;
     }
     return drew;
+}
+
+bool D3D11Backend::TryInterceptInstancedMeshDraw(
+    size_t drawIndex,
+    uint32_t modelTagHash,
+    std::string_view textureKey,
+    std::string_view biome,
+    const D3DMATRIX& stateWorld,
+    const float fowRgb[3],
+    float fadeAlpha,
+    const NormalizedFfpVertex* recordedVerts,
+    uint32_t recordedVertCount,
+    bool& outShouldSkip
+) {
+    outShouldSkip = false;
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !instancedMeshPass_.IsReady()) {
+        return false;
+    }
+    const std::wstring baseDir = GetEffectiveAssetBaseDir();
+    InstancedMeshStats passStats{};
+    const bool intercepted = instancedMeshPass_.TryInterceptDraw(
+        device_,
+        assetManager_,
+        baseDir,
+        drawIndex,
+        modelTagHash,
+        textureKey,
+        biome,
+        stateWorld,
+        fowRgb,
+        fadeAlpha,
+        recordedVerts,
+        recordedVertCount,
+        outShouldSkip,
+        &passStats
+    );
+    if (passStats.drawsHidden > 0u) {
+        stats_.instancedMeshHidden += passStats.drawsHidden;
+    }
+    return intercepted;
+}
+
+bool D3D11Backend::ExecuteInstancedMeshCsmPass(
+    const D3DMATRIX& cascadeLightViewProj,
+    const float csmCameraPos[3],
+    float simTimeSec,
+    float windScale,
+    const std::vector<BwDx7GrassBender>* submittedBenders,
+    bool interactiveBenders
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !instancedMeshPass_.IsReady()) {
+        return false;
+    }
+    const std::wstring baseDir = GetEffectiveAssetBaseDir();
+    InstancedMeshStats passStats{};
+    const bool ok = instancedMeshPass_.RenderCsmPass(
+        device_,
+        context_,
+        assetManager_,
+        baseDir,
+        cascadeLightViewProj,
+        csmCameraPos,
+        simTimeSec,
+        windScale,
+        submittedBenders,
+        interactiveBenders,
+        &passStats
+    );
+    if (ok) {
+        stats_.instancedMeshCsmBatches += passStats.csmBatchesRendered;
+    }
+    return ok;
+}
+
+bool D3D11Backend::ExecuteInstancedMeshMainPass(
+    const InstancedMeshMainFrameParams& params,
+    const CsmFrameData* csmFrame,
+    const TerrainConfig* terrainCfg
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !instancedMeshPass_.IsReady()) {
+        return false;
+    }
+    if (!params.targetRtv || !instancedMeshPass_.HasQueuedInstances()) {
+        return false;
+    }
+
+    const bool csmReady =
+        params.csmActive &&
+        csmFrame != nullptr &&
+        csmFrame->valid &&
+        csmSrv_ != nullptr &&
+        csmCmpSampler_ != nullptr &&
+        csmTerrainCb_ != nullptr;
+
+    CsmTerrainConstants csmCbData{};
+    PopulateCsmTerrainConstants(
+        csmReady ? csmFrame : nullptr,
+        csmReady,
+        /*isTerrainDraw=*/false,
+        /*isTransformed2D=*/false,
+        /*hasNormal=*/true,
+        csmCbData,
+        terrainCfg,
+        params.cameraWorldPos,
+        params.sunDir,
+        params.dynamicLightsActive
+    );
+    if (csmTerrainCb_ != nullptr && !UpdateCsmTerrainConstants(csmCbData)) {
+        return false;
+    }
+
+    InstancedMeshMainFrameParams localParams = params;
+    localParams.csmActive = csmReady;
+    localParams.assetManager = &assetManager_;
+    localParams.baseDir = GetEffectiveAssetBaseDir();
+
+    UnbindPipelineViews();
+    InstancedMeshStats passStats{};
+    const bool drew = instancedMeshPass_.RenderMainPass(
+        device_,
+        context_,
+        localParams,
+        csmTerrainCb_,
+        csmReady ? csmSrv_ : nullptr,
+        csmReady ? csmCmpSampler_ : nullptr,
+        dynamicLightsCb_,
+        &passStats
+    );
+    UnbindPipelineViews();
+
+    if (drew) {
+        stats_.instancedMeshMainBatches += passStats.mainBatchesRendered;
+        stats_.instancedMeshInstances += passStats.instancesRendered;
+    }
+    return drew;
+}
+
+bool D3D11Backend::TryExecuteInstancedMeshImmediate(
+    const InstancedMeshMainFrameParams& params,
+    uint32_t modelTagHash,
+    std::string_view textureKey,
+    std::string_view biome,
+    const D3DMATRIX& stateWorld,
+    const float fowRgb[3],
+    float fadeAlpha,
+    const NormalizedFfpVertex* recordedVerts,
+    uint32_t recordedVertCount,
+    bool& outShouldSkip
+) {
+    outShouldSkip = false;
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !instancedMeshPass_.IsReady() || modelTagHash == 0u) {
+        return false;
+    }
+
+    InstancedMeshMainFrameParams localParams = params;
+    localParams.csmActive = false;
+    localParams.dynamicLightsActive = false;
+    localParams.assetManager = &assetManager_;
+    localParams.baseDir = GetEffectiveAssetBaseDir();
+
+    if (!instancedMeshPass_.HasOverrides(localParams.baseDir)) {
+        return false;
+    }
+
+    InstancedMeshStats passStats{};
+    const bool handled = instancedMeshPass_.RenderSingleImmediate(
+        device_,
+        context_,
+        localParams,
+        modelTagHash,
+        textureKey,
+        biome,
+        stateWorld,
+        fowRgb,
+        fadeAlpha,
+        recordedVerts,
+        recordedVertCount,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        outShouldSkip,
+        &passStats
+    );
+    if (handled) {
+        stats_.instancedMeshHidden += passStats.drawsHidden;
+        stats_.instancedMeshMainBatches += passStats.mainBatchesRendered;
+        stats_.instancedMeshInstances += passStats.instancesRendered;
+    }
+    return handled;
 }
 
 bool D3D11Backend::ExecuteFxaaPass(

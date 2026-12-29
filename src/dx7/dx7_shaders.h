@@ -175,6 +175,79 @@ static_assert(sizeof(PbrMaterialConstants) % 16 == 0, "PbrMaterialConstants must
 static_assert(offsetof(PbrMaterialConstants, windowParams) == 80, "PbrMaterialConstants::windowParams offset");
 
 // ---------------------------------------------------------------------------
+// Stage 7 GPU-Instanced Mesh & 3D Foliage Layouts (Slots 0/1, b0/b1/b2/b3/b4)
+// ---------------------------------------------------------------------------
+
+struct InstancedMeshInstance {
+    D3DMATRIX worldMatrix;  // 64 bytes: row-vector local (.glb m) -> world
+    float fowFadeParams[4]; // 16 bytes: rgb = FoW RGB tint, a = far-distance fade alpha
+};
+static_assert(sizeof(InstancedMeshInstance) == 80, "InstancedMeshInstance must be 80 bytes");
+static_assert(std::is_trivially_copyable_v<InstancedMeshInstance>, "InstancedMeshInstance must be POD");
+static_assert(std::is_standard_layout_v<InstancedMeshInstance>, "InstancedMeshInstance must have standard layout");
+
+inline constexpr D3D11_INPUT_ELEMENT_DESC kInstancedMeshInputElements[] = {
+    // Vertex Slot 0: InstancedMeshVertex (48 bytes)
+    {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0u, D3D11_INPUT_PER_VERTEX_DATA,   0u},
+    {"NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 12u, D3D11_INPUT_PER_VERTEX_DATA,   0u},
+    {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 24u, D3D11_INPUT_PER_VERTEX_DATA,   0u},
+    {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32u, D3D11_INPUT_PER_VERTEX_DATA,   0u},
+    // Vertex Slot 1: InstancedMeshInstance (80 bytes, step rate 1)
+    {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1,  0u, D3D11_INPUT_PER_INSTANCE_DATA, 1u},
+    {"TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16u, D3D11_INPUT_PER_INSTANCE_DATA, 1u},
+    {"TEXCOORD", 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 32u, D3D11_INPUT_PER_INSTANCE_DATA, 1u},
+    {"TEXCOORD", 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 48u, D3D11_INPUT_PER_INSTANCE_DATA, 1u},
+    {"TEXCOORD", 5, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 64u, D3D11_INPUT_PER_INSTANCE_DATA, 1u},
+};
+inline constexpr UINT kInstancedMeshInputElementCount =
+    static_cast<UINT>(sizeof(kInstancedMeshInputElements) / sizeof(kInstancedMeshInputElements[0]));
+
+inline constexpr uint32_t kInstFrameFlagCsmActive     = 1u << 0;
+inline constexpr uint32_t kInstFrameFlagDynamicLights = 1u << 1;
+inline constexpr uint32_t kInstFrameFlagFogEnable     = 1u << 2;
+inline constexpr uint32_t kInstFrameFlagRangeFog      = 1u << 3;
+inline constexpr uint32_t kInstFrameFlagBushBend      = 1u << 4;
+
+struct alignas(16) InstMeshFrameConstants {
+    D3DMATRIX viewProj;      //  64 bytes: row-vector world -> clip
+    D3DMATRIX view;          //  64 bytes: row-vector world -> view
+    float cameraPosTime[4];  //  16 bytes: xyz = camera world pos, w = simTimeSec
+    float sunDir[4];         //  16 bytes: xyz = normalized sun travel dir, w = 0
+    float sunDiffuse[4];     //  16 bytes: rgb = sun diffuse (sRGB), w = 1 if active else 0
+    float sunAmbient[4];     //  16 bytes: rgb = global + sun ambient (sRGB), w = iblStrength
+    float fogColorParams[4]; //  16 bytes: rgb = fog color (sRGB), w = fogDensity
+    float fogRange[4];       //  16 bytes: x = fogStart, y = fogEnd, z/w = reserved
+    float swayParams[4];     //  16 bytes: x = swayAmplitude, y = leafFlutter, z = windScale, w = bushBend (0/1)
+    uint32_t flags[4];       //  16 bytes: x = kInstFrameFlag* mask, y = fogMode, z/w = reserved
+};
+static_assert(sizeof(InstMeshFrameConstants) == 256, "InstMeshFrameConstants exact size check");
+static_assert(sizeof(InstMeshFrameConstants) % 16 == 0, "InstMeshFrameConstants must be 16-byte aligned");
+
+inline constexpr uint32_t kInstMatFlagHasAlbedo   = 1u << 0;
+inline constexpr uint32_t kInstMatFlagHasNormal   = 1u << 1;
+inline constexpr uint32_t kInstMatFlagHasOrm      = 1u << 2;
+inline constexpr uint32_t kInstMatFlagBc5Normal   = 1u << 3;
+inline constexpr uint32_t kInstMatFlagFoliage     = 1u << 4;
+inline constexpr uint32_t kInstMatFlagAlphaCutout = 1u << 5;
+
+struct alignas(16) InstMeshMatConstants {
+    float matParams[4];     // 16 bytes: x = normalStrength, y = roughScale, z = metalScale, w = aoStrength
+    float foliageParams[4]; // 16 bytes: x = sssStrength, y = snowAmount, z = alphaCutoutRef, w = reserved
+    uint32_t matFlags[4];   // 16 bytes: x = kInstMatFlag* mask, y/z/w = reserved
+};
+static_assert(sizeof(InstMeshMatConstants) == 48, "InstMeshMatConstants exact size check");
+static_assert(sizeof(InstMeshMatConstants) % 16 == 0, "InstMeshMatConstants must be 16-byte aligned");
+
+struct alignas(16) InstMeshCsmConstants {
+    D3DMATRIX lightViewProj; // 64 bytes: cascade world -> light clip
+    float cameraPosTime[4];  // 16 bytes: xyz = camera world pos, w = simTimeSec
+    float swayParams[4];     // 16 bytes: x = swayAmplitude, y = leafFlutter, z = windScale, w = bushBend (0/1)
+    uint32_t csmFlags[4];    // 16 bytes: x = kInstFrameFlagBushBend mask, y/z/w = reserved
+};
+static_assert(sizeof(InstMeshCsmConstants) == 112, "InstMeshCsmConstants exact size check");
+static_assert(sizeof(InstMeshCsmConstants) % 16 == 0, "InstMeshCsmConstants must be 16-byte aligned");
+
+// ---------------------------------------------------------------------------
 // D3DCOLOR Unpacking, Normal-Matrix & FVF Normalization Helpers
 // ---------------------------------------------------------------------------
 
@@ -827,7 +900,7 @@ inline uint32_t SelectAndPopulateDynamicLights(
 inline constexpr const char kFfpHlslSource[] = R"HLSL(
 // Soldiers of Anarchy: Basov Works - Clean-Room Direct3D 7 FFP HLSL Shaders
 
-#ifndef BW_GRASS_SHADER
+#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER)
 struct FfpLight
 {
     float4 diffuse;   // rgb = diffuse, a = type (1=point, 2=spot, 3=directional)
@@ -865,7 +938,7 @@ cbuffer FfpPsCB : register(b1)
     uint4  gPsFlags;     // x = alphaTestEnable, y = alphaFunc, z = fogEnable, w = fogTableMode
     uint4  gPsExtra;     // x = specularEnable, y = fogVertexActive
 };
-#else
+#elif defined(BW_GRASS_SHADER)
 cbuffer GrassFrameCB : register(b0)
 {
     row_major float4x4 gGrassViewProj;
@@ -879,6 +952,37 @@ cbuffer GrassFrameCB : register(b0)
     float4 gGrassParams1;         // x = grassWind, y = grassCrackTufts, z = fogStart, w = fogEnd
     uint4  gGrassCounts;          // x = tuftsPerTri, y = triCount, z = flags, w = fogMode
 };
+
+cbuffer GrassBendersCB : register(b1)
+{
+    uint4  gGrassBenderInfo;              // x = benderCount (0..64)
+    float4 gGrassBenderPosRadius[64];     // xyz = world pos, w = radius
+    float4 gGrassBenderStrengthFlags[64]; // x = strength, y = flags
+};
+#else // BW_INST_MESH_SHADER
+#ifdef BW_INST_MESH_CSM
+cbuffer InstMeshCsmCB : register(b0)
+{
+    row_major float4x4 gInstLightViewProj;
+    float4 gInstCsmCameraPosTime; // xyz = camera world pos, w = simTimeSec
+    float4 gInstCsmSwayParams;    // x = swayAmp, y = leafFlutter, z = windScale, w = bushBend
+    uint4  gInstCsmFlags;         // x = flags
+};
+#else
+cbuffer InstMeshFrameCB : register(b0)
+{
+    row_major float4x4 gInstViewProj;
+    row_major float4x4 gInstView;
+    float4 gInstCameraPosTime;  // xyz = camera world pos, w = simTimeSec
+    float4 gInstSunDir;         // xyz = normalized sun travel dir
+    float4 gInstSunDiffuse;     // rgb = sun diffuse (sRGB), w = 1 if active
+    float4 gInstSunAmbient;     // rgb = global + sun ambient (sRGB), w = iblStrength
+    float4 gInstFogColorParams; // rgb = fog color (sRGB), w = fogDensity
+    float4 gInstFogRange;       // x = fogStart, y = fogEnd
+    float4 gInstSwayParams;     // x = swayAmp, y = leafFlutter, z = windScale, w = bushBend
+    uint4  gInstFlags;          // x = INST_FRAME_FLAG_* mask, y = fogMode
+};
+#endif
 
 cbuffer GrassBendersCB : register(b1)
 {
@@ -929,6 +1033,13 @@ cbuffer PbrMaterialCB : register(b4)
     float4 gPbrMatTint;      // rgb = matDiffuse tint, w = emissiveIntensity
     uint4  gPbrFlags;        // x = PBR_FLAG_* mask
     float4 gPbrWindowParams; // x = windowDepth, y = windowRoomSize, z = windowGlassRough, w = windowNightGlow
+};
+#elif defined(BW_INST_MESH_SHADER)
+cbuffer InstMeshMatCB : register(b4)
+{
+    float4 gInstMatParams;     // x = normalStrength, y = roughScale, z = metalScale, w = aoStrength
+    float4 gInstFoliageParams; // x = sssStrength, y = snowAmount, z = alphaCutoutRef, w = reserved
+    uint4  gInstMatFlags;      // x = INST_MAT_FLAG_* mask
 };
 #endif
 
@@ -1013,7 +1124,7 @@ float ComputeFogEquation(uint mode, float dist, float fogStart, float fogEnd, fl
     return 1.0f;
 }
 
-#ifndef BW_GRASS_SHADER
+#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER)
 float4 SelectMaterialColor(uint srcCode, float4 matColor, float4 vtxDiffuse, float4 vtxSpecular, bool allowVtxDiff, bool allowVtxSpec)
 {
     if (srcCode == 1u && allowVtxDiff) return vtxDiffuse;
@@ -1165,26 +1276,30 @@ ShadowVSOut ShadowVSMain(VSIn input)
     return o;
 }
 #endif
-#endif // !BW_GRASS_SHADER
+#endif // !BW_GRASS_SHADER && !BW_INST_MESH_SHADER
 
 Texture2D              gTex0          : register(t0);
-#ifndef BW_GRASS_SHADER
+#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER)
 Texture2D              gTex1          : register(t1);
-#elif defined(BW_GRASS_PS)
+#elif defined(BW_GRASS_SHADER)
+#ifdef BW_GRASS_PS
 Texture2D              gGrassAtlas    : register(t1);
 #else
 Buffer<float4>         gGrassTris     : register(t1);
 #endif
+#endif
 Texture2DArray         gShadowMap     : register(t2);
-#ifdef BW_PBR_PIXEL_SHADER
+#if defined(BW_PBR_PIXEL_SHADER) || defined(BW_INST_MESH_SHADER)
 Texture2D              gPbrNormal     : register(t3);
 Texture2D              gPbrOrm        : register(t4);
+#endif
+#ifdef BW_PBR_PIXEL_SHADER
 Texture2D              gPbrEmissive   : register(t5);
 #endif
 SamplerState           gSamp0         : register(s0);
-#ifndef BW_GRASS_SHADER
+#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER)
 SamplerState           gSamp1         : register(s1);
-#elif defined(BW_GRASS_PS)
+#elif defined(BW_GRASS_SHADER) && defined(BW_GRASS_PS)
 SamplerState           gGrassAtlasSamp : register(s1);
 #endif
 SamplerComparisonState gShadowSampler : register(s2);
@@ -1556,7 +1671,92 @@ float3 ComputeDynamicLightsContribution(float3 worldPos, float3 worldNormal, boo
 }
 #endif
 
-#ifndef BW_GRASS_SHADER
+#if defined(BW_PBR_PIXEL_SHADER) || (defined(BW_INST_MESH_SHADER) && defined(BW_INST_MESH_PS))
+static const float PBR_PI = 3.14159265359f;
+
+float3 PbrSrgbToLinear(float3 c)
+{
+    return pow(max(c, 0.0f), 2.2f);
+}
+
+float3 PbrLinearToSrgb(float3 c)
+{
+    return pow(saturate(c), 1.0f / 2.2f);
+}
+
+float PbrDistributionGGX(float NdotH, float rough)
+{
+    float a = rough * rough;
+    float a2 = a * a;
+    float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+    return a2 / max(PBR_PI * denom * denom, 1.0e-6f);
+}
+
+float PbrGeometrySchlickGGX(float NdotX, float rough)
+{
+    float r = rough + 1.0f;
+    float k = (r * r) * 0.125f;
+    return NdotX / max(NdotX * (1.0f - k) + k, 1.0e-6f);
+}
+
+float PbrGeometrySmith(float NdotV, float NdotL, float rough)
+{
+    return PbrGeometrySchlickGGX(NdotV, rough) * PbrGeometrySchlickGGX(NdotL, rough);
+}
+
+float3 PbrFresnelSchlick(float cosTheta, float3 F0)
+{
+    return F0 + (1.0f - F0) * pow(saturate(1.0f - cosTheta), 5.0f);
+}
+
+float3 PbrEvalCookTorrance(float3 N, float3 V, float3 L, float3 albedoLin, float rough, float metal, float3 F0)
+{
+    float NdotL = saturate(dot(N, L));
+    if (NdotL <= 1.0e-5f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    float NdotV = max(dot(N, V), 1.0e-4f);
+    float3 H = normalize(V + L);
+    float NdotH = saturate(dot(N, H));
+    float HdotV = saturate(dot(H, V));
+
+    float D = PbrDistributionGGX(NdotH, rough);
+    float G = PbrGeometrySmith(NdotV, NdotL, rough);
+    float3 F = PbrFresnelSchlick(HdotV, F0);
+
+    float3 spec = (D * G * F) / max(4.0f * NdotV * NdotL, 1.0e-4f);
+    float3 kD = (1.0f - F) * (1.0f - metal);
+    return (kD * albedoLin / PBR_PI + spec) * NdotL;
+}
+
+float3x3 PbrCotangentFrameD3D11(float3 N, float3 p, float2 uv)
+{
+    // D3D11 screen-space ddy points downward (+V image axis), so swap cross order vs OpenGL
+    // to yield T = +dP/du and B = +dP/dv matching our WebGL2 authoring viewer convention.
+    float3 dp1 = ddx(p);
+    float3 dp2 = ddy(p);
+    float2 duv1 = ddx(uv);
+    float2 duv2 = ddy(uv);
+
+    float3 dp2perp = cross(N, dp2);
+    float3 dp1perp = cross(dp1, N);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float maxSq = max(dot(T, T), dot(B, B));
+    if (maxSq <= 1.0e-12f)
+    {
+        float3 up = (abs(N.z) < 0.99f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+        T = normalize(cross(up, N));
+        B = cross(N, T);
+        return float3x3(T, B, N);
+    }
+    float invmax = rsqrt(maxSq);
+    return float3x3(T * invmax, B * invmax, N);
+}
+#endif
+
+#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER)
 float4 FfpPSMain(VSOut i) : SV_Target
 {
     float4 current = i.diffuse;
@@ -1748,63 +1948,6 @@ static const uint PBR_FLAG_FLIP_NORMAL_Y     = 1u << 3;
 static const uint PBR_FLAG_BC5_NORMAL        = 1u << 4;
 static const uint PBR_FLAG_HAS_VERTEX_NORMAL = 1u << 5;
 static const uint PBR_FLAG_WINDOW_PARALLAX   = 1u << 6;
-static const float PBR_PI                    = 3.14159265359f;
-
-float3 PbrSrgbToLinear(float3 c)
-{
-    return pow(max(c, 0.0f), 2.2f);
-}
-
-float3 PbrLinearToSrgb(float3 c)
-{
-    return pow(saturate(c), 1.0f / 2.2f);
-}
-
-float PbrDistributionGGX(float NdotH, float rough)
-{
-    float a = rough * rough;
-    float a2 = a * a;
-    float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
-    return a2 / max(PBR_PI * denom * denom, 1.0e-6f);
-}
-
-float PbrGeometrySchlickGGX(float NdotX, float rough)
-{
-    float r = rough + 1.0f;
-    float k = (r * r) * 0.125f;
-    return NdotX / max(NdotX * (1.0f - k) + k, 1.0e-6f);
-}
-
-float PbrGeometrySmith(float NdotV, float NdotL, float rough)
-{
-    return PbrGeometrySchlickGGX(NdotV, rough) * PbrGeometrySchlickGGX(NdotL, rough);
-}
-
-float3 PbrFresnelSchlick(float cosTheta, float3 F0)
-{
-    return F0 + (1.0f - F0) * pow(saturate(1.0f - cosTheta), 5.0f);
-}
-
-float3 PbrEvalCookTorrance(float3 N, float3 V, float3 L, float3 albedoLin, float rough, float metal, float3 F0)
-{
-    float NdotL = saturate(dot(N, L));
-    if (NdotL <= 1.0e-5f)
-    {
-        return float3(0.0f, 0.0f, 0.0f);
-    }
-    float NdotV = max(dot(N, V), 1.0e-4f);
-    float3 H = normalize(V + L);
-    float NdotH = saturate(dot(N, H));
-    float HdotV = saturate(dot(H, V));
-
-    float D = PbrDistributionGGX(NdotH, rough);
-    float G = PbrGeometrySmith(NdotV, NdotL, rough);
-    float3 F = PbrFresnelSchlick(HdotV, F0);
-
-    float3 spec = (D * G * F) / max(4.0f * NdotV * NdotL, 1.0e-4f);
-    float3 kD = (1.0f - F) * (1.0f - metal);
-    return (kD * albedoLin / PBR_PI + spec) * NdotL;
-}
 
 float3 PbrEvalGlassSpecular(float3 N, float3 V, float3 L, float rough, float3 F0)
 {
@@ -1836,31 +1979,6 @@ float3 PbrWindowHash3(int3 cell)
         (float)(hy & 0x00FFFFFFu) * (1.0f / 16777215.0f),
         (float)(hz & 0x00FFFFFFu) * (1.0f / 16777215.0f)
     );
-}
-
-float3x3 PbrCotangentFrameD3D11(float3 N, float3 p, float2 uv)
-{
-    // D3D11 screen-space ddy points downward (+V image axis), so swap cross order vs OpenGL
-    // to yield T = +dP/du and B = +dP/dv matching our WebGL2 authoring viewer convention.
-    float3 dp1 = ddx(p);
-    float3 dp2 = ddy(p);
-    float2 duv1 = ddx(uv);
-    float2 duv2 = ddy(uv);
-
-    float3 dp2perp = cross(N, dp2);
-    float3 dp1perp = cross(dp1, N);
-    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
-    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
-    float maxSq = max(dot(T, T), dot(B, B));
-    if (maxSq <= 1.0e-12f)
-    {
-        float3 up = (abs(N.z) < 0.99f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
-        T = normalize(cross(up, N));
-        B = cross(N, T);
-        return float3x3(T, B, N);
-    }
-    float invmax = rsqrt(maxSq);
-    return float3x3(T * invmax, B * invmax, N);
 }
 
 float4 PbrPSMain(VSOut i) : SV_Target
@@ -2266,7 +2384,7 @@ float4 PbrPSMain(VSOut i) : SV_Target
     return float4(outRgb, saturate(outAlpha));
 }
 #endif
-#else
+#elif defined(BW_GRASS_SHADER)
 // ---------------------------------------------------------------------------
 // Stage 5.5 Textured Curved 3D Post-Apocalyptic GPU Grass Shaders (SM 4.0/4.1)
 // Reuses ComputeCsmVisibility (3-cascade PCF), ComputeDynamicLightsContribution
@@ -2785,7 +2903,375 @@ float4 GrassPSMain(GrassVSOut i) : SV_Target
     return float4(saturate(litColor), 1.0f);
 }
 #endif // !BW_GRASS_PS
-#endif // !BW_GRASS_SHADER
+#else // BW_INST_MESH_SHADER
+// ---------------------------------------------------------------------------
+// Stage 7 GPU-Instanced Static Mesh & 3D Foliage Shaders (SM 4.0 / 4.1)
+// Reuses ComputeCsmVisibility, ComputeDynamicLightsContribution, ComputeFogEquation,
+// PbrEvalCookTorrance, PbrCotangentFrameD3D11, PbrSrgbToLinear, and PbrLinearToSrgb.
+// ---------------------------------------------------------------------------
+
+static const uint INST_FRAME_FLAG_CSM_ACTIVE     = 1u << 0;
+static const uint INST_FRAME_FLAG_DYNAMIC_LIGHTS = 1u << 1;
+static const uint INST_FRAME_FLAG_FOG_ENABLE     = 1u << 2;
+static const uint INST_FRAME_FLAG_RANGE_FOG      = 1u << 3;
+static const uint INST_FRAME_FLAG_BUSH_BEND      = 1u << 4;
+
+static const uint INST_MAT_FLAG_HAS_ALBEDO       = 1u << 0;
+static const uint INST_MAT_FLAG_HAS_NORMAL       = 1u << 1;
+static const uint INST_MAT_FLAG_HAS_ORM          = 1u << 2;
+static const uint INST_MAT_FLAG_BC5_NORMAL       = 1u << 3;
+static const uint INST_MAT_FLAG_FOLIAGE          = 1u << 4;
+static const uint INST_MAT_FLAG_ALPHA_CUTOUT     = 1u << 5;
+
+struct InstMeshVSIn
+{
+    float3 pos       : POSITION;
+    float3 normal    : NORMAL;
+    float2 uv        : TEXCOORD0;
+    float4 color     : COLOR0;
+    float4 worldRow0 : TEXCOORD1;
+    float4 worldRow1 : TEXCOORD2;
+    float4 worldRow2 : TEXCOORD3;
+    float4 worldRow3 : TEXCOORD4;
+    float4 fowFade   : TEXCOORD5;
+};
+
+struct InstMeshVSOut
+{
+    float4 pos         : SV_Position;
+    float3 worldPos    : TEXCOORD0;
+    float3 worldNormal : TEXCOORD1;
+    float2 uv          : TEXCOORD2;
+    float4 vColor      : COLOR0;
+    float4 fowFade     : TEXCOORD3;
+    float2 depthFog    : TEXCOORD4; // x = abs(viewZ), y = fogDist
+};
+
+struct InstMeshCsmVSOut
+{
+    float4 pos       : SV_Position;
+    float2 uv        : TEXCOORD0;
+    float  fadeAlpha : TEXCOORD1;
+};
+
+#ifndef BW_INST_MESH_PS
+// Shared pause-aware gentle wind sway + optional GrassBendersCB bush bending.
+// Invoked identically in both InstMeshVSMain and InstMeshCsmVSMain so cast shadows track crowns.
+float3 ApplyInstMeshSway(
+    float3 worldPos,
+    float3 baseWorldPos,
+    float4 vColor,
+    float simTime,
+    float swayAmp,
+    float leafFlutter,
+    float windScale,
+    float bushBend
+)
+{
+    float3 outPos = worldPos;
+    float effWind = max(windScale, 0.0f);
+    float phase = dot(baseWorldPos.xy, float2(0.37f, 0.53f));
+
+    if (effWind > 1.0e-5f)
+    {
+        float swayWave = sin(simTime * 0.75f + phase) + 0.45f * sin(simTime * 1.35f + phase * 1.7f);
+        float swayDist = vColor.r * swayAmp * effWind * swayWave;
+        outPos.xy += float2(0.82f, 0.57f) * swayDist;
+
+        float flutterWave = sin(simTime * 2.8f + phase + vColor.g * 6.2831853f);
+        float flutterDist = vColor.b * leafFlutter * effWind * flutterWave;
+        outPos += float3(-0.57f, 0.82f, 0.25f) * flutterDist;
+    }
+
+    if (bushBend > 0.5f && gGrassBenderInfo.x > 0u)
+    {
+        uint benderCount = min(gGrassBenderInfo.x, 64u);
+        float2 bendXY = float2(0.0f, 0.0f);
+        float bendZ = 0.0f;
+        float flexWeight = saturate(max(vColor.r, vColor.b));
+        float bushHeight = max(abs(worldPos.z - baseWorldPos.z), 0.25f);
+        [loop]
+        for (uint bi = 0u; bi < benderCount; ++bi)
+        {
+            float4 pr = gGrassBenderPosRadius[bi];
+            float3 delta = baseWorldPos - pr.xyz;
+            float distSq = dot(delta, delta);
+            float rad = max(pr.w, 1.0e-4f);
+            if (distSq < rad * rad)
+            {
+                float bDist = sqrt(max(distSq, 1.0e-8f));
+                float falloff = smoothstep(rad, 0.0f, bDist);
+                float strength = gGrassBenderStrengthFlags[bi].x;
+                float w = saturate(falloff * strength) * flexWeight;
+                float xyLenSq = dot(delta.xy, delta.xy);
+                float2 pushDir = (xyLenSq > 1.0e-6f) ? (delta.xy * rsqrt(xyLenSq)) : float2(1.0f, 0.0f);
+                bendXY += pushDir * (w * bushHeight * 0.65f);
+                bendZ -= w * bushHeight * 0.30f;
+            }
+        }
+        float bendLenSq = dot(bendXY, bendXY);
+        float maxBend = bushHeight * 0.90f;
+        if (bendLenSq > maxBend * maxBend)
+        {
+            bendXY *= maxBend * rsqrt(bendLenSq);
+        }
+        outPos.xy += bendXY;
+        outPos.z = max(baseWorldPos.z, outPos.z + bendZ);
+    }
+
+    return outPos;
+}
+
+#ifdef BW_INST_MESH_CSM
+InstMeshCsmVSOut InstMeshCsmVSMain(InstMeshVSIn input)
+{
+    InstMeshCsmVSOut o;
+    float4x4 instWorld = float4x4(input.worldRow0, input.worldRow1, input.worldRow2, input.worldRow3);
+    float3 baseWorldPos = input.worldRow3.xyz;
+    float3 worldPos = mul(float4(input.pos, 1.0f), instWorld).xyz;
+    worldPos = ApplyInstMeshSway(
+        worldPos,
+        baseWorldPos,
+        input.color,
+        gInstCsmCameraPosTime.w,
+        gInstCsmSwayParams.x,
+        gInstCsmSwayParams.y,
+        gInstCsmSwayParams.z,
+        gInstCsmSwayParams.w
+    );
+    o.pos = mul(float4(worldPos, 1.0f), gInstLightViewProj);
+    o.uv = input.uv;
+    o.fadeAlpha = saturate(input.fowFade.a);
+    return o;
+}
+#else
+InstMeshVSOut InstMeshVSMain(InstMeshVSIn input)
+{
+    InstMeshVSOut o;
+    float4x4 instWorld = float4x4(input.worldRow0, input.worldRow1, input.worldRow2, input.worldRow3);
+    float3 baseWorldPos = input.worldRow3.xyz;
+    float3 worldPos = mul(float4(input.pos, 1.0f), instWorld).xyz;
+    worldPos = ApplyInstMeshSway(
+        worldPos,
+        baseWorldPos,
+        input.color,
+        gInstCameraPosTime.w,
+        gInstSwayParams.x,
+        gInstSwayParams.y,
+        gInstSwayParams.z,
+        gInstSwayParams.w
+    );
+
+    // Cofactor transpose (inverse-transpose * det) preserves normal accuracy under non-uniform scale.
+    float3 r0 = input.worldRow0.xyz;
+    float3 r1 = input.worldRow1.xyz;
+    float3 r2 = input.worldRow2.xyz;
+    float3 c0 = cross(r1, r2);
+    float3 c1 = cross(r2, r0);
+    float3 c2 = cross(r0, r1);
+    float det = dot(r0, c0);
+    float3 worldN;
+    if (abs(det) > 1.0e-12f)
+    {
+        float signDet = (det < 0.0f) ? -1.0f : 1.0f;
+        worldN = (input.normal.x * c0 + input.normal.y * c1 + input.normal.z * c2) * signDet;
+    }
+    else
+    {
+        worldN = input.normal.x * r0 + input.normal.y * r1 + input.normal.z * r2;
+    }
+    float wnLenSq = dot(worldN, worldN);
+    o.worldNormal = (wnLenSq > 1.0e-12f) ? (worldN * rsqrt(wnLenSq)) : float3(0.0f, 0.0f, 1.0f);
+
+    float4 viewPos = mul(float4(worldPos, 1.0f), gInstView);
+    o.pos = mul(float4(worldPos, 1.0f), gInstViewProj);
+    o.worldPos = worldPos;
+    o.uv = input.uv;
+    o.vColor = input.color;
+    o.fowFade = input.fowFade;
+    float fogDist = ((gInstFlags.x & INST_FRAME_FLAG_RANGE_FOG) != 0u) ? length(viewPos.xyz) : abs(viewPos.z);
+    o.depthFog = float2(abs(viewPos.z), fogDist);
+    return o;
+}
+#endif
+#else // BW_INST_MESH_PS
+#ifdef BW_INST_MESH_CSM
+void InstMeshCsmPSMain(InstMeshCsmVSOut i)
+{
+    if ((gInstMatFlags.x & INST_MAT_FLAG_ALPHA_CUTOUT) == 0u)
+    {
+        return;
+    }
+    float4 albedoSample = ((gInstMatFlags.x & INST_MAT_FLAG_HAS_ALBEDO) != 0u)
+        ? gTex0.Sample(gSamp0, i.uv)
+        : float4(1.0f, 1.0f, 1.0f, 1.0f);
+    float alpha = saturate(albedoSample.a * saturate(i.fadeAlpha));
+    float cutoff = (gInstFoliageParams.z > 0.0f) ? gInstFoliageParams.z : 0.45f;
+    if (alpha < cutoff)
+    {
+        discard;
+    }
+}
+#else
+float4 InstMeshPSMain(InstMeshVSOut i, bool isFrontFace : SV_IsFrontFace) : SV_Target
+{
+    const uint matFlags = gInstMatFlags.x;
+    const bool isFoliage = (matFlags & INST_MAT_FLAG_FOLIAGE) != 0u;
+    const bool csmActive = (gInstFlags.x & INST_FRAME_FLAG_CSM_ACTIVE) != 0u;
+    const bool dynLightsActive = (gInstFlags.x & INST_FRAME_FLAG_DYNAMIC_LIGHTS) != 0u;
+
+    float4 albedoSample = ((matFlags & INST_MAT_FLAG_HAS_ALBEDO) != 0u)
+        ? gTex0.Sample(gSamp0, i.uv)
+        : float4(1.0f, 1.0f, 1.0f, 1.0f);
+    float outAlpha = saturate(albedoSample.a * saturate(i.fowFade.a));
+
+    if ((matFlags & INST_MAT_FLAG_ALPHA_CUTOUT) != 0u)
+    {
+        float cutoff = (gInstFoliageParams.z > 0.0f) ? gInstFoliageParams.z : 0.45f;
+        if (outAlpha < cutoff)
+        {
+            discard;
+        }
+    }
+
+    float nLenSq = dot(i.worldNormal, i.worldNormal);
+    float3 geomN = (nLenSq > 1.0e-6f)
+        ? (i.worldNormal * rsqrt(nLenSq))
+        : normalize(cross(ddx(i.worldPos), ddy(i.worldPos)) + float3(0.0f, 0.0f, 1.0e-6f));
+    if (isFoliage && !isFrontFace)
+    {
+        geomN = -geomN;
+    }
+    float3 N = geomN;
+
+    if ((matFlags & INST_MAT_FLAG_HAS_NORMAL) != 0u && gInstMatParams.x > 1.0e-4f)
+    {
+        float3 mapN;
+        if ((matFlags & INST_MAT_FLAG_BC5_NORMAL) != 0u)
+        {
+            float2 nxy = gPbrNormal.Sample(gSamp0, i.uv).rg * 2.0f - 1.0f;
+            float nz = sqrt(saturate(1.0f - dot(nxy, nxy)));
+            mapN = float3(nxy, nz);
+        }
+        else
+        {
+            mapN = gPbrNormal.Sample(gSamp0, i.uv).rgb * 2.0f - 1.0f;
+        }
+        mapN.xy *= gInstMatParams.x;
+        mapN = normalize(mapN);
+        float3x3 tbn = PbrCotangentFrameD3D11(geomN, i.worldPos, i.uv);
+        N = normalize(mul(mapN, tbn));
+    }
+
+    float ao = 1.0f;
+    float rough = clamp((isFoliage ? 0.68f : 0.78f) * gInstMatParams.y, 0.04f, 1.0f);
+    float metal = 0.0f;
+    if ((matFlags & INST_MAT_FLAG_HAS_ORM) != 0u)
+    {
+        float4 ormSample = gPbrOrm.Sample(gSamp0, i.uv);
+        ao = lerp(1.0f, ormSample.r, gInstMatParams.w);
+        rough = clamp(ormSample.g * gInstMatParams.y, 0.04f, 1.0f);
+        metal = saturate(ormSample.b * gInstMatParams.z);
+    }
+
+    float3 albedoLin = albedoSample.rgb;
+    float snowAmount = saturate(gInstFoliageParams.y);
+    if (snowAmount > 0.001f)
+    {
+        float snowBlend = smoothstep(0.45f, 0.82f, N.z) * snowAmount;
+        float3 snowAlbedoLin = PbrSrgbToLinear(float3(0.86f, 0.89f, 0.93f));
+        albedoLin = lerp(albedoLin, snowAlbedoLin, snowBlend);
+        rough = lerp(rough, 0.88f, snowBlend);
+        metal = lerp(metal, 0.0f, snowBlend);
+    }
+
+    float dielectricF0 = lerp(0.04f, 0.015f, rough * rough);
+    float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), albedoLin, metal);
+    float3 toCam = gInstCameraPosTime.xyz - i.worldPos;
+    float camLenSq = dot(toCam, toCam);
+    float3 V = (camLenSq > 1.0e-8f) ? (toCam * rsqrt(camLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    float NdotV = max(dot(N, V), 1.0e-4f);
+
+    float csmVis = 1.0f;
+    if (csmActive)
+    {
+        csmVis = ComputeCsmVisibility(i.worldPos, geomN, i.depthFog.x);
+    }
+    float shadowStrength = csmActive ? saturate(gShadowParams.x) : 0.0f;
+    float sunVis = lerp(1.0f - shadowStrength, 1.0f, csmVis);
+    float skyOcc = lerp(1.0f - shadowStrength * 0.35f, 1.0f, csmVis);
+
+    float3 ambientSrgb = max(gInstSunAmbient.rgb, 0.0f);
+    float3 sunDiffSrgb = max(gInstSunDiffuse.rgb, 0.0f);
+    float3 sunAmbientLin = PbrSrgbToLinear(min(ambientSrgb, 1.08f));
+    float3 peakLitLin = PbrSrgbToLinear(min(ambientSrgb + sunDiffSrgb, 1.12f));
+    float3 sunDiffOnlyLin = PbrSrgbToLinear(min(sunDiffSrgb, 1.12f));
+    float3 sunRadiance = PBR_PI * max(peakLitLin - sunAmbientLin, sunDiffOnlyLin);
+
+    float3 Lsun = float3(0.45f, -0.55f, 0.70f);
+    float sunLenSq = dot(gInstSunDir.xyz, gInstSunDir.xyz);
+    if (sunLenSq > 1.0e-6f)
+    {
+        Lsun = -gInstSunDir.xyz * rsqrt(sunLenSq);
+    }
+
+    float3 directLit = PbrEvalCookTorrance(N, V, Lsun, albedoLin, rough, metal, F0) * sunRadiance * sunVis;
+    if (isFoliage)
+    {
+        float rawNdotL = dot(N, Lsun);
+        float wrapExtra = max(0.0f, saturate((rawNdotL + 0.35f) / 1.35f) - saturate(rawNdotL));
+        float sssStrength = max(gInstFoliageParams.x, 0.0f);
+        float backScatter = pow(saturate(dot(V, -Lsun)), 3.0f) * sssStrength;
+        float3 sssTint = albedoLin * float3(1.10f, 1.18f, 0.80f);
+        directLit += (albedoLin * (wrapExtra * 0.45f) + sssTint * backScatter) * (sunRadiance / PBR_PI) * sunVis;
+    }
+
+    float3 dynLit = float3(0.0f, 0.0f, 0.0f);
+    if (dynLightsActive && gDynLightInfo.x > 0u && (gDynLightInfo.y & DYN_LIGHT_FLAG_ENABLED) != 0u)
+    {
+        float3 dynRgb = ComputeDynamicLightsContribution(i.worldPos, N, true);
+        dynLit = albedoLin * dynRgb * gDynLightParams.x;
+    }
+
+    float3 fogLin = PbrSrgbToLinear(gInstFogColorParams.rgb);
+    float3 skyCol = sunAmbientLin * 1.25f + fogLin * 0.08f;
+    float3 groundCol = sunAmbientLin * 0.75f;
+    float3 hemiDiff = lerp(groundCol, skyCol, N.z * 0.5f + 0.5f);
+
+    float3 R = reflect(-V, N);
+    float3 hemiSpec = lerp(groundCol, skyCol * 1.15f, saturate(R.z * 0.5f + 0.5f));
+    float3 F90 = max(float3(1.0f - rough, 1.0f - rough, 1.0f - rough), F0);
+    float3 F_env = lerp(F0, F90, pow(saturate(1.0f - NdotV), 5.0f));
+    float3 kD_env = (1.0f - F_env) * (1.0f - metal);
+    float specAtten = lerp(0.85f, 0.04f, rough * rough);
+    float vertexAo = saturate(i.vColor.a);
+    float3 ambientLit = (kD_env * albedoLin * hemiDiff + hemiSpec * F_env * specAtten) *
+                        (ao * vertexAo * skyOcc * gInstSunAmbient.w);
+
+    // Exact Fog-of-War parity in linear space (matches PbrPSMain & retail CY2K3DObject::Render).
+    float3 fowLin = PbrSrgbToLinear(saturate(i.fowFade.rgb));
+    float3 linearCol = (directLit + dynLit + ambientLit) * fowLin;
+    linearCol = linearCol / (1.0f + max(linearCol - 0.85f, 0.0f) * 0.50f);
+
+    float3 outRgb = PbrLinearToSrgb(linearCol);
+
+    if ((gInstFlags.x & INST_FRAME_FLAG_FOG_ENABLE) != 0u && gInstFlags.y != 0u)
+    {
+        float fogFactor = ComputeFogEquation(
+            gInstFlags.y,
+            i.depthFog.y,
+            gInstFogRange.x,
+            gInstFogRange.y,
+            gInstFogColorParams.w
+        );
+        outRgb = lerp(gInstFogColorParams.rgb, outRgb, fogFactor);
+    }
+
+    return float4(outRgb, outAlpha);
+}
+#endif
+#endif // !BW_INST_MESH_PS
+#endif // !BW_GRASS_SHADER && !BW_INST_MESH_SHADER
 )HLSL";
 
 // ---------------------------------------------------------------------------
