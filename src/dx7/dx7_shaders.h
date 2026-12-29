@@ -3113,6 +3113,45 @@ void InstMeshCsmPSMain(InstMeshCsmVSOut i)
     }
 }
 #else
+float3 InstMeshEvalOpaqueDirect(
+    float3 N,
+    float3 V,
+    float3 L,
+    float3 albedoLin,
+    float rough,
+    float metal,
+    float3 F0
+)
+{
+    float NdotL = saturate(dot(N, L));
+    if (NdotL <= 1.0e-5f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    float rawNdotV = dot(N, V);
+    float NdotV = max(rawNdotV, 1.0e-4f);
+    float3 Hsum = V + L;
+    float hLenSq = dot(Hsum, Hsum);
+    if (hLenSq <= 1.0e-8f)
+    {
+        float3 kD0 = (1.0f - F0) * (1.0f - metal);
+        return (kD0 * albedoLin / PBR_PI) * NdotL;
+    }
+    float3 H = Hsum * rsqrt(hLenSq);
+    float NdotH = saturate(dot(N, H));
+    float HdotV = saturate(dot(H, V));
+
+    float D = PbrDistributionGGX(NdotH, rough);
+    float G = PbrGeometrySmith(NdotV, NdotL, rough);
+    float3 F90 = max(float3(1.0f - rough, 1.0f - rough, 1.0f - rough), F0);
+    float3 F = F0 + (F90 - F0) * pow(saturate(1.0f - HdotV), 5.0f);
+    float frontGate = saturate(rawNdotV * 4.0f);
+
+    float3 spec = ((D * G * F) / max(4.0f * NdotV * NdotL, 1.0e-4f)) * frontGate;
+    float3 kD = (1.0f - F * frontGate) * (1.0f - metal);
+    return (kD * albedoLin / PBR_PI + spec) * NdotL;
+}
+
 float4 InstMeshPSMain(InstMeshVSOut i) : SV_Target
 {
     const uint matFlags = gInstMatFlags.x;
@@ -3220,22 +3259,64 @@ float4 InstMeshPSMain(InstMeshVSOut i) : SV_Target
         Lsun = -gInstSunDir.xyz * rsqrt(sunLenSq);
     }
 
-    float3 directLit = PbrEvalCookTorrance(N, V, Lsun, albedoLin, effRough, metal, F0) * sunRadiance * sunVis;
+    float3 directLit;
     if (isFoliage)
     {
+        // Pure matte wrapped foliage diffuse (zero direct Cook-Torrance specular, zero Fresnel kD loss)
+        // plus restrained albedo-tinted backlit translucency, preventing sunset grazing mirror glare
+        // on outward canopy-bent cards where dot(N, V) <= 0.
         float rawNdotL = dot(N, Lsun);
-        float wrapExtra = max(0.0f, saturate((rawNdotL + 0.45f) / 1.45f) - saturate(rawNdotL));
+        float wrapDiff = saturate((rawNdotL + 0.55f) / 1.55f);
         float sssStrength = max(gInstFoliageParams.x, 0.0f);
         float backScatter = pow(saturate(dot(V, -Lsun)), 3.0f) * sssStrength;
-        float3 sssTint = albedoLin * float3(1.10f, 1.18f, 0.80f);
-        directLit += (albedoLin * (wrapExtra * 0.55f) + sssTint * (backScatter * 0.30f)) * (sunRadiance / PBR_PI) * sunVis;
+        float3 sssTint = albedoLin * float3(1.18f, 1.32f, 0.72f);
+        directLit = (albedoLin * wrapDiff + sssTint * (backScatter * 0.28f)) * (sunRadiance / PBR_PI) * sunVis;
+    }
+    else
+    {
+        directLit = InstMeshEvalOpaqueDirect(N, V, Lsun, albedoLin, effRough, metal, F0) * sunRadiance * sunVis;
     }
 
     float3 dynLit = float3(0.0f, 0.0f, 0.0f);
     if (dynLightsActive && gDynLightInfo.x > 0u && (gDynLightInfo.y & DYN_LIGHT_FLAG_ENABLED) != 0u)
     {
-        float3 dynRgb = ComputeDynamicLightsContribution(i.worldPos, N, true);
-        dynLit = albedoLin * dynRgb * gDynLightParams.x;
+        uint count = min(gDynLightInfo.x, 32u);
+        [loop]
+        for (uint li = 0u; li < count; ++li)
+        {
+            float4 pr = gDynLightPosRadius[li];
+            float3 toLight = pr.xyz - i.worldPos;
+            float distSq = dot(toLight, toLight);
+            float radius = max(pr.w, 1.0e-4f);
+            if (distSq >= radius * radius)
+            {
+                continue;
+            }
+            float dist = sqrt(max(distSq, 1.0e-8f));
+            float falloff = 1.0f - saturate(dist / radius);
+            float atten = falloff * falloff;
+            float3 L = toLight / dist;
+
+            float4 dc = gDynLightDirConeCos[li];
+            if (dc.w > -1.5f)
+            {
+                float cosAngle = dot(-L, dc.xyz);
+                float innerCos = lerp(dc.w, 1.0f, 0.35f);
+                atten *= smoothstep(dc.w, max(dc.w + 0.02f, innerCos), cosAngle);
+            }
+
+            float4 ci = gDynLightColorIntensity[li];
+            float3 lightRad = PbrSrgbToLinear(ci.rgb) * (ci.w * atten * gDynLightParams.x * PBR_PI);
+            if (isFoliage)
+            {
+                float dynWrap = saturate((dot(N, L) + 0.45f) / 1.45f);
+                dynLit += albedoLin * dynWrap * (lightRad / PBR_PI);
+            }
+            else
+            {
+                dynLit += InstMeshEvalOpaqueDirect(N, V, L, albedoLin, effRough, metal, F0) * lightRad;
+            }
+        }
     }
 
     float3 fogLin = PbrSrgbToLinear(gInstFogColorParams.rgb);
@@ -3254,7 +3335,7 @@ float4 InstMeshPSMain(InstMeshVSOut i) : SV_Target
         specAtten *= 0.10f;
     }
     float vertexAo = saturate(i.vColor.a);
-    float combinedAo = isFoliage ? max(0.35f, ao * vertexAo) : (ao * vertexAo);
+    float combinedAo = isFoliage ? max(0.40f, ao * vertexAo) : (ao * vertexAo);
     float3 ambientLit = (kD_env * albedoLin * hemiDiff + hemiSpec * F_env * specAtten) *
                         (combinedAo * skyOcc * gInstSunAmbient.w);
 

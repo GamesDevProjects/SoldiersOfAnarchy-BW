@@ -23718,6 +23718,535 @@ void TestStage7FoliagePostSsaoSplitAndCsmFloorWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// S7-05F: Backlit Sunset Foliage & Grazing Bark Direct-Specular Regression WARP
+// ---------------------------------------------------------------------------
+
+void TestStage7BacklitSunsetFoliageAndBarkWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    const auto tempDir = MakeUniqueTempDir(L"s7_backlit_sunset");
+    const auto modelsDir = tempDir / L"bw_assets" / L"models";
+    const auto pbrDir = tempDir / L"bw_assets" / L"pbr";
+    std::error_code ec;
+    std::filesystem::create_directories(modelsDir, ec);
+    std::filesystem::create_directories(pbrDir, ec);
+
+    auto writeFileBytes = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    };
+
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    // Dark pine needles RGB(58, 69, 37) and matte pine bark RGB(60, 43, 31) with ORM rough=0.88 (G=224).
+    const std::vector<uint8_t> pinePng = makeSolidPng(8u, 8u, 58u, 69u, 37u, 255u);
+    const std::vector<uint8_t> barkPng = makeSolidPng(8u, 8u, 60u, 43u, 31u, 255u);
+    writeFileBytes(pbrDir / L"bark_matte_orm.png", makeSolidPng(8u, 8u, 255u, 224u, 0u, 255u));
+
+    // Mission 1 backlit sunset geometry:
+    // Camera at (0, -12.0, 3.0) looking at card center (0, 0, 1.0) -> V = normalize(0, -12.0, 2.0).
+    // Sun behind tree: Lsun = normalize(0.40, 0.88, 0.26), sun.dvDirection = -Lsun.
+    const float vLen = std::sqrt(144.0f + 4.0f);
+    const float V[3] = {0.0f, -12.0f / vLen, 2.0f / vLen};
+    const float lLen = std::sqrt(0.40f * 0.40f + 0.88f * 0.88f + 0.26f * 0.26f);
+    const float Lsun[3] = {0.40f / lLen, 0.88f / lLen, 0.26f / lLen};
+    const float dotVNegL = V[0] * (-Lsun[0]) + V[1] * (-Lsun[1]) + V[2] * (-Lsun[2]);
+    EXPECT(dotVNegL >= 0.80f && dotVNegL <= 0.85f);
+
+    // Outward canopy-bent pine normal facing sun and away from camera (dot(N,V) < -0.2, dot(N,L) > 0.5).
+    const float pineNLen = std::sqrt(0.55f * 0.55f + 0.35f * 0.35f + 0.758f * 0.758f);
+    const float pineNSoa[3] = {0.55f / pineNLen, 0.35f / pineNLen, 0.758f / pineNLen};
+    const float pineNdotV = pineNSoa[0] * V[0] + pineNSoa[1] * V[1] + pineNSoa[2] * V[2];
+    const float pineNdotL = pineNSoa[0] * Lsun[0] + pineNSoa[1] * Lsun[1] + pineNSoa[2] * Lsun[2];
+    EXPECT(pineNdotV < -0.20f);
+    EXPECT(pineNdotL > 0.50f);
+
+    // Grazing backlit matte bark normal (dot(N,V) in [0.05..0.15], dot(N,L) >= 0.50, near GGX half-vector peak).
+    const float barkNLen = std::sqrt(0.65f * 0.65f + 0.05f * 0.05f + 0.758f * 0.758f);
+    const float barkNSoa[3] = {0.65f / barkNLen, 0.05f / barkNLen, 0.758f / barkNLen};
+    const float barkNdotV = barkNSoa[0] * V[0] + barkNSoa[1] * V[1] + barkNSoa[2] * V[2];
+    const float barkNdotL = barkNSoa[0] * Lsun[0] + barkNSoa[1] * Lsun[1] + barkNSoa[2] * Lsun[2];
+    EXPECT(barkNdotV >= 0.05f && barkNdotV <= 0.15f);
+    EXPECT(barkNdotL >= 0.49f);
+
+    // Silhouette backlit matte bark normal (front-facing quad with smooth cylinder normal dot(N,V) < 0):
+    // proves frontGate = saturate(dot(N,V) * 4.0) shuts off direct specular completely (zero NdotV cancellation).
+    const float barkSilNLen = std::sqrt(0.65f * 0.65f + 0.20f * 0.20f + 0.733f * 0.733f);
+    const float barkSilNSoa[3] = {0.65f / barkSilNLen, 0.20f / barkSilNLen, 0.733f / barkSilNLen};
+    const float barkSilNdotV = barkSilNSoa[0] * V[0] + barkSilNSoa[1] * V[1] + barkSilNSoa[2] * V[2];
+    const float barkSilNdotL = barkSilNSoa[0] * Lsun[0] + barkSilNSoa[1] * Lsun[1] + barkSilNSoa[2] * Lsun[2];
+    EXPECT(barkSilNdotV < -0.05f);
+    EXPECT(barkSilNdotL > 0.55f);
+
+    auto buildVerticalCardGlb = [&](const float nSoa[3], const std::vector<uint8_t>& texPng) -> std::vector<uint8_t> {
+        // Vertical card in glTF Y-up: x in [-1.2, 1.2], y in [0.0, 2.0], z = 0
+        // Maps to SoA Z-up: X in [-1.2, 1.2], Y = 0, Z in [0.0, 2.0], front-facing toward -Y camera.
+        const float pos[4][3] = {
+            {-1.2f, 0.0f, 0.0f},
+            { 1.2f, 0.0f, 0.0f},
+            { 1.2f, 2.0f, 0.0f},
+            {-1.2f, 2.0f, 0.0f},
+        };
+        // Inverse of glTF-Y -> SoA-Z (x, -z, y): glTF normal = (nSoa.x, nSoa.z, -nSoa.y).
+        const float nGltf[3] = {nSoa[0], nSoa[2], -nSoa[1]};
+        const float norm[4][3] = {
+            {nGltf[0], nGltf[1], nGltf[2]},
+            {nGltf[0], nGltf[1], nGltf[2]},
+            {nGltf[0], nGltf[1], nGltf[2]},
+            {nGltf[0], nGltf[1], nGltf[2]},
+        };
+        const float uv[4][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+        const uint16_t idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+
+        std::vector<uint8_t> bin;
+        const uint32_t pOff = AppendBytesAligned4(bin, &pos[0][0], 12u);
+        const uint32_t nOff = AppendBytesAligned4(bin, &norm[0][0], 12u);
+        const uint32_t uOff = AppendBytesAligned4(bin, &uv[0][0], 8u);
+        const uint32_t iOff = AppendBytesAligned4(bin, idx, 6u);
+        const uint32_t imgOff = AppendBytesAligned4(bin, texPng.data(), texPng.size());
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],"
+           << "\"materials\":[{\"name\":\"card\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],"
+           << "\"textures\":[{\"source\":0}],"
+           << "\"images\":[{\"bufferView\":4,\"mimeType\":\"image/png\"}],"
+           << "\"meshes\":[{\"primitives\":[{\"material\":0,"
+           << "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << pOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << nOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << uOff << ",\"byteLength\":32},"
+           << "{\"buffer\":0,\"byteOffset\":" << iOff << ",\"byteLength\":12},"
+           << "{\"buffer\":0,\"byteOffset\":" << imgOff << ",\"byteLength\":" << texPng.size() << "}"
+           << "],\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}"
+           << "]}";
+        return BuildSyntheticGlbForTest(js.str(), bin);
+    };
+
+    writeFileBytes(modelsDir / L"backlit_pine.glb", buildVerticalCardGlb(pineNSoa, pinePng));
+    writeFileBytes(modelsDir / L"backlit_bark.glb", buildVerticalCardGlb(barkNSoa, barkPng));
+    writeFileBytes(modelsDir / L"backlit_bark_sil.glb", buildVerticalCardGlb(barkSilNSoa, barkPng));
+
+    {
+        std::ofstream ofs(modelsDir / L"overrides.ini", std::ios::binary);
+        ofs << "[override.backlit_pine]\n"
+            << "Model = backlit_pine\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/backlit_pine.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 1\n"
+            << "Material0.SssStrength = 0.35\n"
+            << "\n"
+            << "[override.backlit_bark]\n"
+            << "Model = backlit_bark\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/backlit_bark.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Orm = pbr/bark_matte_orm.png\n"
+            << "Material0.Foliage = 0\n"
+            << "\n"
+            << "[override.backlit_bark_sil]\n"
+            << "Model = backlit_bark_sil\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/backlit_bark_sil.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Orm = pbr/bark_matte_orm.png\n"
+            << "Material0.Foliage = 0\n";
+    }
+
+    struct MeanRgb {
+        double r = 0.0;
+        double g = 0.0;
+        double b = 0.0;
+        double luma = 0.0;
+        uint32_t pixels = 0u;
+    };
+
+    struct BacklitCase {
+        const char* modelName = "backlit_pine";
+        bool useDynamicLightOnly = false;
+    };
+
+    auto runSuite = [&](bool forceFl100, const std::vector<BacklitCase>& cases, std::vector<MeanRgb>& outMeans) {
+        using BwDD7 = bw::dx7::IDirectDraw7;
+        using BwD3D7 = bw::dx7::IDirect3D7;
+        using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+        using BwDev7 = bw::dx7::IDirect3DDevice7;
+        using BwSDesc2 = bw::dx7::DDSURFACEDESC2;
+        using BwMat4 = bw::dx7::D3DMATRIX;
+        using BwVp7 = bw::dx7::D3DVIEWPORT7;
+        using BwLight7 = bw::dx7::D3DLIGHT7;
+        using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+        outMeans.assign(cases.size(), MeanRgb{});
+
+        BwDD7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        if (!ddImpl) {
+            if (dd) dd->Release();
+            return;
+        }
+
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.overrideVSync = true;
+        opts.vsyncValue = false;
+        opts.forceFeatureLevel100 = forceFl100;
+        ddImpl->ConfigureD3D11Backend(opts);
+        D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+        EXPECT(backend != nullptr && backend->IsInitialized());
+        if (forceFl100) {
+            EXPECT(backend != nullptr && backend->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0);
+        } else {
+            EXPECT(backend != nullptr && backend->GetFeatureLevel() >= D3D_FEATURE_LEVEL_10_1);
+        }
+        EXPECT(backend != nullptr && backend->AreInstancedMeshShadersReady());
+
+        constexpr uint32_t kW = 128u;
+        constexpr uint32_t kH = 128u;
+
+        BwD3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+        BwSurf7* rtIface = nullptr;
+        BwSurf7* zIface = nullptr;
+        {
+            BwSDesc2 rtDesc{};
+            rtDesc.dwSize = sizeof(rtDesc);
+            rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+            rtDesc.dwWidth = kW;
+            rtDesc.dwHeight = kH;
+            rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+            EXPECT(dd->CreateSurface(&rtDesc, &rtIface, nullptr) == kDD_OK && rtIface != nullptr);
+
+            BwSDesc2 zDesc{};
+            zDesc.dwSize = sizeof(zDesc);
+            zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+            zDesc.dwWidth = kW;
+            zDesc.dwHeight = kH;
+            zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+            EXPECT(dd->CreateSurface(&zDesc, &zIface, nullptr) == kDD_OK && zIface != nullptr);
+            if (rtIface && zIface) {
+                EXPECT(rtIface->AddAttachedSurface(zIface) == kDD_OK);
+            }
+        }
+
+        BwDev7* devIface = nullptr;
+        EXPECT(d3d && rtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, rtIface, &devIface) == kD3D_OK);
+
+        if (backend && devIface && rtIface) {
+            backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+            auto makeLookAtZUp = [](float ex, float ey, float ez, float tx, float ty, float tz) -> BwMat4 {
+                float zx = tx - ex, zy = ty - ey, zz = tz - ez;
+                const float zInv = 1.0f / std::sqrt(zx * zx + zy * zy + zz * zz);
+                zx *= zInv; zy *= zInv; zz *= zInv;
+                float xx = -zy, xy = zx, xz = 0.0f;
+                const float xInv = 1.0f / std::sqrt(xx * xx + xy * xy + xz * xz);
+                xx *= xInv; xy *= xInv; xz *= xInv;
+                const float yx = zy * xz - zz * xy;
+                const float yy = zz * xx - zx * xz;
+                const float yz = zx * xy - zy * xx;
+                BwMat4 m = MakeIdentityD3DMatrix();
+                m.m[0][0] = xx; m.m[0][1] = yx; m.m[0][2] = zx;
+                m.m[1][0] = xy; m.m[1][1] = yy; m.m[1][2] = zy;
+                m.m[2][0] = xz; m.m[2][1] = yz; m.m[2][2] = zz;
+                m.m[3][0] = -(ex * xx + ey * xy + ez * xz);
+                m.m[3][1] = -(ex * yx + ey * yy + ez * yz);
+                m.m[3][2] = -(ex * zx + ey * zy + ez * zz);
+                return m;
+            };
+
+            BwMat4 view = makeLookAtZUp(0.0f, -12.0f, 3.0f, 0.0f, 0.0f, 1.0f);
+            BwMat4 proj{};
+            const float cotHalfFov = 4.8f;
+            const float zNear = 0.5f;
+            const float zFar = 50.0f;
+            proj.m[0][0] = cotHalfFov;
+            proj.m[1][1] = cotHalfFov;
+            proj.m[2][2] = zFar / (zFar - zNear);
+            proj.m[2][3] = 1.0f;
+            proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+            const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+            struct ObjV112 {
+                float x, y, z;
+                float nx, ny, nz;
+                float u, v;
+            };
+            const ObjV112 dummyQuad[6] = {
+                {-50.0f, 0.0f,  0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+                { 50.0f, 0.0f,  0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 1.0f},
+                { 50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+                {-50.0f, 0.0f,  0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+                { 50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+                {-50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f},
+            };
+
+            for (size_t ci = 0u; ci < cases.size(); ++ci) {
+                const BacklitCase& tcCase = cases[ci];
+                ShadowsConfig sc{};
+                sc.enabled = !forceFl100;
+                sc.resolution = 512u;
+                sc.strength = 0.0f;
+                GraphicsConfig gc{};
+                gc.hdContent = true;
+                gc.ssao = false;
+                gc.fxaa = false;
+                gc.dynamicLights = tcCase.useDynamicLightOnly;
+                gc.dynamicLightIntensity = 1.0f;
+                gc.adaptiveFog = false;
+                TerrainConfig tc{};
+                tc.microDetail = false;
+                tc.grassQuality = 0u;
+                tc.grassWind = 0.0f;
+                tc.grassInteractive = false;
+
+                backend->SetShadowsConfigOverride(true, sc);
+                backend->SetGraphicsConfigOverride(true, gc);
+                backend->SetTerrainConfigOverride(true, tc);
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                SetBridgeSimTime(0.0f);
+
+                EXPECT(devIface->SetRenderTarget(rtIface, 0u) == kD3D_OK);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+                devIface->SetViewport(const_cast<BwVp7*>(&vp));
+                devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF000000u);
+                devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
+
+                for (uint32_t s = 0u; s < kMaxLights; ++s) {
+                    devIface->LightEnable(s, FALSE);
+                }
+
+                BwLight7 sun{};
+                sun.dltType = kD3DLIGHT_DIRECTIONAL;
+                if (tcCase.useDynamicLightOnly) {
+                    sun.dcvDiffuse = {0.0f, 0.0f, 0.0f, 1.0f};
+                    sun.dcvAmbient = {0.0f, 0.0f, 0.0f, 1.0f};
+                } else {
+                    sun.dcvDiffuse = {0.49f, 0.30f, 0.18f, 1.0f};
+                    sun.dcvAmbient = {0.40f, 0.40f, 0.40f, 1.0f};
+                }
+                sun.dvDirection = {-Lsun[0], -Lsun[1], -Lsun[2]};
+                devIface->SetLight(0u, &sun);
+                devIface->LightEnable(0u, TRUE);
+
+                BwMaterial7 mat{};
+                mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+                devIface->SetMaterial(&mat);
+                devIface->SetTexture(0u, nullptr);
+
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+
+                BwMat4 world = MakeIdentityD3DMatrix();
+                world.m[0][0] = 0.01f;
+                world.m[1][1] = 0.01f;
+                world.m[2][2] = 0.01f;
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &world);
+
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+                SetBridgeModelTag(HashModelTagAscii(tcCase.modelName, std::strlen(tcCase.modelName)));
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(dummyQuad), 6u, 0u
+                ) == kD3D_OK);
+                SetBridgeModelTag(0u);
+
+                if (tcCase.useDynamicLightOnly) {
+                    // Strong white point light placed along +Lsun behind the card (exact backlit direction).
+                    BwDx7DynamicLight ptLight{};
+                    ptLight.type = kDynamicLightTypePoint;
+                    ptLight.sourceId = 7501u;
+                    ptLight.pos[0] = Lsun[0] * 4.0f;
+                    ptLight.pos[1] = Lsun[1] * 4.0f;
+                    ptLight.pos[2] = 1.0f + Lsun[2] * 4.0f;
+                    ptLight.radius = 24.0f;
+                    ptLight.color[0] = 1.0f;
+                    ptLight.color[1] = 1.0f;
+                    ptLight.color[2] = 1.0f;
+                    ptLight.intensity = 1.5f;
+                    SubmitBridgeLight(&ptLight);
+                }
+
+                MarkBridgeWorldGeometryEnd();
+                MarkBridgeWorldEnd();
+                EXPECT(devIface->EndScene() == kD3D_OK);
+
+                std::vector<uint8_t> rgba;
+                uint32_t rw = 0u, rh = 0u;
+                EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtIface)->GetGpuTexture(), 0u, rgba, rw, rh));
+                EXPECT(rw == kW && rh == kH);
+
+                double sumR = 0.0, sumG = 0.0, sumB = 0.0;
+                uint32_t count = 0u;
+                // Measure tight center ROI [44..84) x [44..84) so view vector V stays tightly locked to center geometry.
+                for (uint32_t y = 44u; y < 84u; ++y) {
+                    for (uint32_t x = 44u; x < 84u; ++x) {
+                        const size_t i = (static_cast<size_t>(y) * kW + x) * 4u;
+                        if (rgba[i + 0u] > 2u || rgba[i + 1u] > 2u || rgba[i + 2u] > 2u) {
+                            sumR += static_cast<double>(rgba[i + 0u]);
+                            sumG += static_cast<double>(rgba[i + 1u]);
+                            sumB += static_cast<double>(rgba[i + 2u]);
+                            ++count;
+                        }
+                    }
+                }
+                MeanRgb& m = outMeans[ci];
+                m.pixels = count;
+                if (count > 0u) {
+                    m.r = sumR / static_cast<double>(count);
+                    m.g = sumG / static_cast<double>(count);
+                    m.b = sumB / static_cast<double>(count);
+                    m.luma = 0.299 * m.r + 0.587 * m.g + 0.114 * m.b;
+                }
+            }
+
+            backend->SetAssetBaseDirOverride(false, L"");
+            backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+            backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+            backend->SetTerrainConfigOverride(false, TerrainConfig{});
+        }
+
+        if (devIface) devIface->Release();
+        if (zIface) zIface->Release();
+        if (rtIface) rtIface->Release();
+        if (d3d) d3d->Release();
+        if (backend) {
+            backend->Shutdown();
+            EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+        }
+        dd->Release();
+    };
+
+    // 1. FL 10_1+ (ps_4_1): Backlit sunset pine Foliage=1, grazing bark Foliage=0, silhouette bark, and dynamic lights.
+    std::vector<BacklitCase> fl101Cases = {
+        {"backlit_pine", false},
+        {"backlit_bark", false},
+        {"backlit_pine", true},
+        {"backlit_bark", true},
+        {"backlit_bark_sil", true},
+    };
+    std::vector<MeanRgb> fl101Means;
+    runSuite(false, fl101Cases, fl101Means);
+
+    // [0] Dark pine Foliage=1 under Mission 1 backlit sunset: rich olive-green, zero pale dusty specular washout.
+    const MeanRgb& pineSun = fl101Means[0];
+    EXPECT(pineSun.pixels > 800u);
+    EXPECT(pineSun.r < 58.0);
+    EXPECT(pineSun.g < 56.0);
+    EXPECT(pineSun.b < 26.0);
+    EXPECT(pineSun.b < pineSun.g * 0.60);
+    EXPECT(pineSun.b < pineSun.r * 0.60);
+    EXPECT(pineSun.luma > 30.0 && pineSun.luma < 55.0);
+
+    // [1] Grazing backlit matte bark Foliage=0 (rough=0.88): grounded warm brown, zero white/blue mirror explosion.
+    const MeanRgb& barkSun = fl101Means[1];
+    EXPECT(barkSun.pixels > 800u);
+    EXPECT(barkSun.r > barkSun.g + 8.0);
+    EXPECT(barkSun.g > barkSun.b + 4.0);
+    EXPECT(barkSun.r < 56.0);
+    EXPECT(barkSun.b < 30.0);
+    EXPECT(barkSun.b < barkSun.r * 0.58);
+    EXPECT(barkSun.luma > 20.0 && barkSun.luma < 44.0);
+
+    // [2] Backlit white dynamic point light on pine Foliage=1: pure matte green-dominant diffuse, zero white glare.
+    const MeanRgb& pineDyn = fl101Means[2];
+    EXPECT(pineDyn.pixels > 800u);
+    EXPECT(pineDyn.g > pineDyn.r + 3.0);
+    EXPECT(pineDyn.b < pineDyn.g * 0.65);
+    EXPECT(pineDyn.luma > 18.0);
+
+    // [3] Backlit white dynamic point light on grazing matte bark Foliage=0: grounded warm brown, no mirror spike.
+    const MeanRgb& barkDyn = fl101Means[3];
+    EXPECT(barkDyn.pixels > 800u);
+    EXPECT(barkDyn.r > barkDyn.g + 5.0);
+    EXPECT(barkDyn.g > barkDyn.b + 3.0);
+    EXPECT(barkDyn.r < 62.0);
+    EXPECT(barkDyn.b < barkDyn.r * 0.72);
+    EXPECT(barkDyn.luma > 12.0 && barkDyn.luma < 50.0);
+
+    // [4] Backlit white dynamic point light on silhouette matte bark (dot(N,V) < 0): frontGate=0 -> pure diffuse ratio
+    // (exact IEC sRGB decode -> gamma 2.2 encode diffuse ratio for (60,43,31) is B/R = 0.581, strictly below grazing).
+    const MeanRgb& barkSilDyn = fl101Means[4];
+    EXPECT(barkSilDyn.pixels > 800u);
+    EXPECT(barkSilDyn.r > barkSilDyn.g + 8.0);
+    EXPECT(barkSilDyn.g > barkSilDyn.b + 5.0);
+    EXPECT(barkSilDyn.b < barkSilDyn.r * 0.61);
+    EXPECT((barkSilDyn.b / barkSilDyn.r) < (barkDyn.b / barkDyn.r) - 0.02);
+    EXPECT(barkSilDyn.luma > 12.0 && barkSilDyn.luma < 44.0);
+
+    // 2. FL 10_0 (ps_4_0) parity: exact backlit sunset shading parity for both Foliage=1 and Foliage=0.
+    std::vector<BacklitCase> fl100Cases = {
+        {"backlit_pine", false},
+        {"backlit_bark", false},
+    };
+    std::vector<MeanRgb> fl100Means;
+    runSuite(true, fl100Cases, fl100Means);
+    EXPECT(fl100Means[0].pixels == pineSun.pixels);
+    EXPECT(std::fabs(fl100Means[0].r - pineSun.r) <= 1.5);
+    EXPECT(std::fabs(fl100Means[0].g - pineSun.g) <= 1.5);
+    EXPECT(std::fabs(fl100Means[0].b - pineSun.b) <= 1.5);
+    EXPECT(fl100Means[1].pixels == barkSun.pixels);
+    EXPECT(std::fabs(fl100Means[1].r - barkSun.r) <= 1.5);
+    EXPECT(std::fabs(fl100Means[1].g - barkSun.g) <= 1.5);
+    EXPECT(std::fabs(fl100Means[1].b - barkSun.b) <= 1.5);
+
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -23790,6 +24319,7 @@ int main() {
     TestStage7FoliageBentNormalShadingWarp();
     TestStage7InstanceVariationAndVariantsWarp();
     TestStage7FoliagePostSsaoSplitAndCsmFloorWarp();
+    TestStage7BacklitSunsetFoliageAndBarkWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
