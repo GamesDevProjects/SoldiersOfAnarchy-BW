@@ -1847,7 +1847,10 @@ float4 PbrPSMain(VSOut i) : SV_Target
         }
     }
 
-    float3 albedoLin = albedoSample.rgb * PbrSrgbToLinear(gPbrMatTint.rgb);
+    // gTex0 is bound as *_SRGB so hardware decodes Albedo RGB directly to linear space.
+    // For unlit draws (ambientLight.w <= 0.5), respect vertex diffuse tint as in FfpPSMain.
+    const bool hwLit = (i.ambientLight.w > 0.5f);
+    float3 albedoLin = hwLit ? albedoSample.rgb : (albedoSample.rgb * PbrSrgbToLinear(i.diffuse.rgb));
 
     // Base geometric normal (fallback to screen-space face normal if vertex normals absent).
     float nLenSq = dot(i.worldNormal, i.worldNormal);
@@ -1892,7 +1895,10 @@ float4 PbrPSMain(VSOut i) : SV_Target
         metal = saturate(orm.b * gPbrMatParams.z);
     }
 
-    float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), albedoLin, metal);
+    // Dust-coated high-roughness dielectrics scatter incoherently rather than acting like smooth plastic
+    // (F0 tapers from 0.04 on smooth surfaces to 0.015 on dusty matte paint; metallic F0 is unaffected).
+    float dielectricF0 = lerp(0.04f, 0.015f, rough * rough);
+    float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), albedoLin, metal);
     float3 toCam = gCameraWorldPos.xyz - i.worldPos;
     float camLenSq = dot(toCam, toCam);
     float3 V = (camLenSq > 1.0e-8f) ? (toCam * rsqrt(camLenSq)) : float3(0.0f, 0.0f, 1.0f);
@@ -1908,13 +1914,26 @@ float4 PbrPSMain(VSOut i) : SV_Target
     float sunVis = lerp(1.0f - shadowStrength, 1.0f, csmVis);
     float skyOcc = lerp(1.0f - shadowStrength * 0.35f, 1.0f, csmVis);
 
-    // Direct directional sun (calibrated to sit naturally beside gamma-space 2002 terrain/grass).
-    float3 sunDiffuseLin = (gPbrSunDiffuse.w > 0.5f)
-        ? PbrSrgbToLinear(gPbrSunDiffuse.rgb)
-        : PbrSrgbToLinear(max(i.directLight, float3(0.65f, 0.63f, 0.58f)));
-    float3 sunAmbientLin = (gPbrSunDiffuse.w > 0.5f)
-        ? PbrSrgbToLinear(gPbrSunAmbient.rgb)
-        : PbrSrgbToLinear(max(i.ambientLight.rgb, float3(0.32f, 0.32f, 0.34f)));
+    // Energy-matched FFP-parity lighting:
+    // Vanilla FFP shades in gamma space as albedo_srgb * saturate(A + D * NdotL) (* 2 on MODULATE2X).
+    // Linearizing A and D separately loses >50% energy because A^2.2 + D^2.2 << (A + D)^2.2,
+    // and Cook-Torrance divides diffuse by PI. Computing sunRadiance = PI * ((A + D)^2.2 - A^2.2)
+    // preserves exact 1:1 midtone parity with vanilla terrain/vehicles across day, night, bunker,
+    // and editor lighting while keeping matte dusty surfaces free of plastic sheen.
+    float stageMult = (gStage0.x == 5u) ? 2.0f : 1.0f; // D3DTOP_MODULATE2X
+    float3 ambientSrgb = hwLit
+        ? (max(i.ambientLight.rgb, 0.0f) * stageMult)
+        : (gPbrSunAmbient.rgb * stageMult);
+    float3 sunDiffSrgb = hwLit
+        ? ((gPbrSunDiffuse.w > 0.5f)
+            ? (gPbrSunDiffuse.rgb * gPbrMatTint.rgb * stageMult)
+            : (max(i.directLight, 0.0f) * stageMult))
+        : (gPbrSunDiffuse.rgb * stageMult);
+
+    float3 sunAmbientLin = PbrSrgbToLinear(min(ambientSrgb, 1.08f));
+    float3 peakLitLin = PbrSrgbToLinear(min(ambientSrgb + sunDiffSrgb, 1.12f));
+    float3 sunDiffOnlyLin = PbrSrgbToLinear(min(sunDiffSrgb, 1.12f));
+    float3 sunRadiance = PBR_PI * max(peakLitLin - sunAmbientLin, sunDiffOnlyLin);
 
     float3 Lsun = float3(0.45f, -0.55f, 0.70f);
     float sunLenSq = dot(gSunDirWorld.xyz, gSunDirWorld.xyz);
@@ -1924,7 +1943,7 @@ float4 PbrPSMain(VSOut i) : SV_Target
     }
 
     float3 directLit = PbrEvalCookTorrance(N, V, Lsun, albedoLin, rough, metal, F0) *
-                       (sunDiffuseLin * 2.55f) * sunVis;
+                       sunRadiance * sunVis;
 
     // Stage 4 dynamic point & spot lights with full GGX diffuse + specular.
     float3 dynLit = float3(0.0f, 0.0f, 0.0f);
@@ -1956,23 +1975,25 @@ float4 PbrPSMain(VSOut i) : SV_Target
             }
 
             float4 ci = gDynLightColorIntensity[li];
-            float3 lightRad = PbrSrgbToLinear(ci.rgb) * (ci.w * atten * gDynLightParams.x * 2.2f);
+            float3 lightRad = PbrSrgbToLinear(ci.rgb) * (ci.w * atten * gDynLightParams.x * PBR_PI);
             dynLit += PbrEvalCookTorrance(N, V, L, albedoLin, rough, metal, F0) * lightRad;
         }
     }
 
     // Mission-calibrated hemisphere IBL (SoA is Z-up: N.z / R.z = vertical).
+    // Mean of (skyCol, groundCol) equals sunAmbientLin for 1:1 FFP shadow-side parity;
+    // restrained environment specular keeps high-roughness dusty paint strictly matte.
     float3 fogLin = PbrSrgbToLinear(gFogColor.rgb);
-    float3 skyCol = sunAmbientLin * 1.05f + fogLin * 0.14f;
-    float3 groundCol = sunAmbientLin * 0.45f;
+    float3 skyCol = sunAmbientLin * 1.25f + fogLin * 0.08f;
+    float3 groundCol = sunAmbientLin * 0.75f;
     float3 hemiDiff = lerp(groundCol, skyCol, N.z * 0.5f + 0.5f);
 
     float3 R = reflect(-V, N);
-    float3 hemiSpec = lerp(groundCol, skyCol * 1.25f + sunDiffuseLin * 0.28f, saturate(R.z * 0.5f + 0.5f));
+    float3 hemiSpec = lerp(groundCol, skyCol * 1.15f, saturate(R.z * 0.5f + 0.5f));
     float3 F90 = max(float3(1.0f - rough, 1.0f - rough, 1.0f - rough), F0);
     float3 F_env = lerp(F0, F90, pow(saturate(1.0f - NdotV), 5.0f));
     float3 kD_env = (1.0f - F_env) * (1.0f - metal);
-    float specAtten = lerp(0.88f, 0.12f, rough * rough);
+    float specAtten = lerp(0.85f, 0.04f, rough * rough);
     float3 ambientLit = (kD_env * albedoLin * hemiDiff + hemiSpec * F_env * specAtten) *
                         (ao * skyOcc * gPbrSunAmbient.w);
 

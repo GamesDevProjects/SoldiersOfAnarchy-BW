@@ -16224,6 +16224,83 @@ void TestStage6PbrMaterialsAndWarp() {
                     EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtSurf)->GetGpuTexture(), 0u, rbVan, rw, rh));
                     const uint8_t* vanCenter = &rbVan[(16u * rw + 16u) * 4u];
                     EXPECT(vanCenter[0] > vanCenter[2] + 40u); // red > blue
+
+                    // Brightness parity regression test: identical dusty matte gray surface (rough=235/255, metal=0)
+                    // under typical SoA daylight (sunDiff=0.65, ambient=0.45, NdotL=0.70) must match FFP midtones
+                    // rather than collapsing -25%..-35% darker due to separate gamma linearization + /PI.
+                    const std::vector<uint8_t> grayAlbedoPng = makeSolidPng(4u, 4u, 80u, 80u, 80u, 255u);
+                    const std::vector<uint8_t> dustyOrmPng   = makeSolidPng(4u, 4u, 255u, 235u, 0u, 255u);
+                    writeFile(pbrDir / L"albedo_gray.png", grayAlbedoPng);
+                    writeFile(pbrDir / L"orm_dusty.png", dustyOrmPng);
+                    {
+                        std::ofstream ofs(tempDir / L"bw_assets" / L"pbr" / L"materials.ini", std::ios::binary | std::ios::app);
+                        ofs << "\n[material.test_parity]\n"
+                            << "Texture=parity_gray.png\n"
+                            << "Albedo=pbr/test_veh/albedo_gray\n"
+                            << "Normal=pbr/test_veh/normal\n"
+                            << "Orm=pbr/test_veh/orm_dusty\n"
+                            << "NormalStrength=1.0\n"
+                            << "FlipNormalY=1\n"
+                            << "RoughScale=1.0\n"
+                            << "MetalScale=1.0\n"
+                            << "AoStrength=0.6\n";
+                    }
+
+                    bw::dx7::IDirectDrawSurface7* grayRetailTex = nullptr;
+                    EXPECT(dd7->CreateSurface(&texDesc, &grayRetailTex, nullptr) == kDD_OK && grayRetailTex != nullptr);
+                    if (grayRetailTex) {
+                        bw::dx7::DDBLTFX grayFill{};
+                        grayFill.dwSize = sizeof(grayFill);
+                        grayFill.dwFillColor = 0xFF505050u; // exact (80, 80, 80) sRGB
+                        EXPECT(grayRetailTex->Blt(nullptr, nullptr, nullptr, kDDBLT_COLORFILL | kDDBLT_WAIT, &grayFill) == kDD_OK);
+                        TagBridgeTextureSurface(grayRetailTex, "Textures\\Units\\parity_gray.png");
+                        Dx7Surface* grayImpl = Dx7Surface::FromInterface(grayRetailTex);
+                        ID3D11ShaderResourceView* grayRetailSrv = backend->SyncSurfaceTexture(grayImpl, false);
+                        EXPECT(grayRetailSrv != nullptr);
+
+                        // Reset PBR registry cache via base-dir flip so appended materials.ini loads immediately.
+                        backend->SetAssetBaseDirOverride(false, L"");
+                        backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+                        ResolvedPbrMaterial parityMat{};
+                        EXPECT(backend->ResolvePbrMaterialForSurface(grayImpl, 0u, false, parityMat));
+
+                        FfpState stDay = st;
+                        stDay.renderStates[kD3DRENDERSTATE_AMBIENT] = 0xFF737373u; // ~0.45
+                        stDay.lights[0].dcvDiffuse = {0.65f, 0.65f, 0.65f, 1.0f};
+                        stDay.lights[0].dcvAmbient = {0.0f, 0.0f, 0.0f, 1.0f};
+                        // Tilted sun so NdotL = 0.70 on +Z roof normal.
+                        stDay.lights[0].dvDirection = {0.7141428f, 0.0f, -0.70f};
+
+                        CsmTerrainConstants dayCsm{};
+                        dayCsm.sunDirWorld[0] = 0.7141428f;
+                        dayCsm.sunDirWorld[1] = 0.0f;
+                        dayCsm.sunDirWorld[2] = -0.70f;
+                        dayCsm.cameraWorldPos[2] = 5.0f;
+
+                        EXPECT(backend->DrawFfpPrimitives(
+                            stDay, fvf, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                            quad, 4u, idxs, 6u, rtv, nullptr, grayRetailSrv, nullptr, 1u, nullptr, -1.0f, nullptr));
+                        std::vector<uint8_t> rbFfpGray;
+                        EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtSurf)->GetGpuTexture(), 0u, rbFfpGray, rw, rh));
+                        const int ffpLum = static_cast<int>(rbFfpGray[(16u * rw + 16u) * 4u + 1u]);
+
+                        EXPECT(backend->DrawFfpPrimitives(
+                            stDay, fvf, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                            quad, 4u, idxs, 6u, rtv, nullptr, grayRetailSrv, nullptr, 0u, &dayCsm, -1.0f, &parityMat));
+                        std::vector<uint8_t> rbPbrGray;
+                        EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtSurf)->GetGpuTexture(), 0u, rbPbrGray, rw, rh));
+                        const int pbrLum = static_cast<int>(rbPbrGray[(16u * rw + 16u) * 4u + 1u]);
+
+                        // Dusty matte PBR roof must sit close to FFP (no -30% energy collapse, no blowout).
+                        if (!(ffpLum >= 65 && ffpLum <= 80 && pbrLum >= ffpLum - 5 && pbrLum <= ffpLum + 10)) {
+                            std::fprintf(stderr, "  [parity debug] ffpLum=%d pbrLum=%d\n", ffpLum, pbrLum);
+                        }
+                        EXPECT(ffpLum >= 65 && ffpLum <= 80);
+                        EXPECT(pbrLum >= ffpLum - 5 && pbrLum <= ffpLum + 10);
+
+                        grayRetailTex->Release();
+                    }
                 }
 
                 if (retailTex) retailTex->Release();

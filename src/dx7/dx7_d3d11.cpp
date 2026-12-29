@@ -2710,9 +2710,6 @@ bool D3D11Backend::BindFfpPipeline(
     if (csmCb != nullptr) {
         effectiveCsm = *csmCb;
     }
-    if (!UpdateCsmTerrainConstants(effectiveCsm)) {
-        return false;
-    }
 
     if (usePbr) {
         PbrMaterialConstants pbrCb{};
@@ -2720,6 +2717,7 @@ bool D3D11Backend::BindFfpPipeline(
         UnpackD3DColorRgba(state.renderStates[kD3DRENDERSTATE_AMBIENT], globalAmb);
 
         bool hasDirSun = false;
+        float liveSunDir[3]{0.0f, 0.0f, 0.0f};
         for (uint32_t li = 0u; li < kMaxLights; ++li) {
             const uint8_t bit = static_cast<uint8_t>(1u << li);
             if ((state.lightEnabledMask & bit) != 0u &&
@@ -2734,6 +2732,26 @@ bool D3D11Backend::BindFfpPipeline(
                 pbrCb.sunAmbient[1] = std::max(0.0f, globalAmb[1] + (std::isfinite(sun.dcvAmbient.g) ? sun.dcvAmbient.g : 0.0f));
                 pbrCb.sunAmbient[2] = std::max(0.0f, globalAmb[2] + (std::isfinite(sun.dcvAmbient.b) ? sun.dcvAmbient.b : 0.0f));
                 pbrCb.sunAmbient[3] = 1.0f;
+                const float dx = sun.dvDirection.x;
+                const float dy = sun.dvDirection.y;
+                const float dz = sun.dvDirection.z;
+                const float lenSq = dx * dx + dy * dy + dz * dz;
+                if (std::isfinite(lenSq) && lenSq > 1.0e-12f) {
+                    const float invLen = 1.0f / std::sqrt(lenSq);
+                    liveSunDir[0] = dx * invLen;
+                    liveSunDir[1] = dy * invLen;
+                    liveSunDir[2] = dz * invLen;
+                    // Fill sunDirWorld if CSM/caller didn't supply one (e.g. Editor or non-0 directional slot).
+                    const float curLenSq =
+                        effectiveCsm.sunDirWorld[0] * effectiveCsm.sunDirWorld[0] +
+                        effectiveCsm.sunDirWorld[1] * effectiveCsm.sunDirWorld[1] +
+                        effectiveCsm.sunDirWorld[2] * effectiveCsm.sunDirWorld[2];
+                    if (curLenSq <= 1.0e-6f) {
+                        effectiveCsm.sunDirWorld[0] = liveSunDir[0];
+                        effectiveCsm.sunDirWorld[1] = liveSunDir[1];
+                        effectiveCsm.sunDirWorld[2] = liveSunDir[2];
+                    }
+                }
                 hasDirSun = true;
                 break;
             }
@@ -2768,6 +2786,26 @@ bool D3D11Backend::BindFfpPipeline(
         if (layout.hasNormal)    pf |= kPbrFlagHasVertexNormal;
         pbrCb.pbrFlags[0] = pf;
 
+        if (stats_.pbrDrawsRendered == 0u) {
+            BW_LOG_INFO(
+                "PBR first-draw lighting: hasDirSun=%d lighting=%u stage0Op=%u csm=%u "
+                "sunDiff=(%.2f,%.2f,%.2f) sunAmb=(%.2f,%.2f,%.2f) globalAmb=(%.2f,%.2f,%.2f) "
+                "matDiff=(%.2f,%.2f,%.2f) matAmb=(%.2f,%.2f,%.2f) matEmis=(%.2f,%.2f,%.2f) "
+                "sunDir=(%.2f,%.2f,%.2f)",
+                hasDirSun ? 1 : 0,
+                static_cast<unsigned>(state.renderStates[kD3DRENDERSTATE_LIGHTING]),
+                static_cast<unsigned>(state.stages[0].colorOp),
+                static_cast<unsigned>((effectiveCsm.csmFlags[0] & kCsmFlagActive) != 0u ? 1u : 0u),
+                pbrCb.sunDiffuse[0], pbrCb.sunDiffuse[1], pbrCb.sunDiffuse[2],
+                pbrCb.sunAmbient[0], pbrCb.sunAmbient[1], pbrCb.sunAmbient[2],
+                globalAmb[0], globalAmb[1], globalAmb[2],
+                state.material.diffuse.r, state.material.diffuse.g, state.material.diffuse.b,
+                state.material.ambient.r, state.material.ambient.g, state.material.ambient.b,
+                state.material.emissive.r, state.material.emissive.g, state.material.emissive.b,
+                effectiveCsm.sunDirWorld[0], effectiveCsm.sunDirWorld[1], effectiveCsm.sunDirWorld[2]
+            );
+        }
+
         D3D11_MAPPED_SUBRESOURCE mapped{};
         const HRESULT mapHr = context_->Map(pbrMatCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
         if (FAILED(mapHr) || !mapped.pData) {
@@ -2776,6 +2814,10 @@ bool D3D11Backend::BindFfpPipeline(
         }
         std::memcpy(mapped.pData, &pbrCb, sizeof(pbrCb));
         context_->Unmap(pbrMatCb_, 0u);
+    }
+
+    if (!UpdateCsmTerrainConstants(effectiveCsm)) {
+        return false;
     }
 
     const uint32_t effectiveAniso = (anisotropyOverride > 0u)
