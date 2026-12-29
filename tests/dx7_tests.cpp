@@ -11354,6 +11354,193 @@ void TestStage4SsaoFxaaAndDepthSrvWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestStage4SsaoFlatSlopeNoHorizontalStripes() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // Regression test for half-res SSAO depth point-sampling texel-boundary aliasing:
+    // At 1440p (H=1440 = 32*45, half-res H=720), sampling full-res depth with point UVs
+    // at (y_half + 0.5) / 720 lands on exact integer texel boundaries (2*y_half + 1.0),
+    // causing 1-ULP rounding flips where dU==centerDepth or dD==centerDepth, snapping the
+    // reconstructed normal to face the camera and producing horizontal dark stripes every
+    // 45px across sloping terrain. Test both WARP and hardware (when available) at H=1440.
+    const bool modes[2] = {true, false};
+    for (bool forceWarp : modes) {
+        const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+        const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+        ResetBridgeState();
+
+        IDirectDraw7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (!dd) continue;
+        Dx7DirectDraw* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = forceWarp;
+        opts.overrideVSync = true;
+        opts.vsyncValue = false;
+        ddImpl->ConfigureD3D11Backend(opts);
+        D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+        if (!backend || !backend->IsInitialized() || !backend->ArePostProcessShadersReady()) {
+            dd->Release();
+            EXPECT(!forceWarp); // WARP must always initialize
+            continue;
+        }
+
+        constexpr uint32_t kW = 64u;
+        constexpr uint32_t kH = 1440u;
+
+        auto createSurf = [&](uint32_t w, uint32_t h, DWORD caps, PixelFormat fmt) -> IDirectDrawSurface7* {
+            DDSURFACEDESC2 d{};
+            d.dwSize = sizeof(d);
+            d.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            d.dwWidth = w;
+            d.dwHeight = h;
+            d.ddsCaps.dwCaps = caps;
+            d.ddpfPixelFormat = MakePixelFormat(fmt);
+            IDirectDrawSurface7* s = nullptr;
+            EXPECT(dd->CreateSurface(&d, &s, nullptr) == kDD_OK);
+            return s;
+        };
+
+        IDirectDrawSurface7* mainRt = createSurf(kW, kH, kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE, PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* mainZ = createSurf(kW, kH, kDDSCAPS_ZBUFFER, PixelFormat::Z24X8);
+        EXPECT(mainRt && mainZ);
+        if (mainRt && mainZ) {
+            EXPECT(mainRt->AddAttachedSurface(mainZ) == kDD_OK);
+        }
+
+        IDirect3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+        IDirect3DDevice7* devIface = nullptr;
+        if (d3d && mainRt) {
+            EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &devIface) == kD3D_OK);
+        }
+
+        if (devIface && mainRt) {
+            ShadowsConfig sc{};
+            sc.enabled = false;
+            backend->SetShadowsConfigOverride(true, sc);
+
+            TerrainConfig tc{};
+            tc.microDetail = false;
+            tc.grassQuality = 0u;
+            backend->SetTerrainConfigOverride(true, tc);
+
+            GraphicsConfig gc{};
+            gc.ssao = true;
+            gc.ssaoStrength = 0.55f;
+            gc.fxaa = false;
+            gc.dynamicLights = false;
+            gc.adaptiveFog = false;
+            backend->SetGraphicsConfigOverride(true, gc);
+
+            // RTS-style camera pitching down ~30 deg over a large flat z=0 ground plane.
+            D3DMATRIX idMat = MakeIdentityD3DMatrix();
+            D3DMATRIX viewMat = MakeIdentityD3DMatrix();
+            // Camera at (0, 0, 25) looking along F=(0, 0.866, -0.5), U=(0, 0.5, 0.866), R=(1, 0, 0)
+            viewMat.m[0][0] = 1.0f; viewMat.m[0][1] = 0.0f;       viewMat.m[0][2] =  0.0f;       viewMat.m[0][3] = 0.0f;
+            viewMat.m[1][0] = 0.0f; viewMat.m[1][1] = 0.5f;       viewMat.m[1][2] =  0.8660254f; viewMat.m[1][3] = 0.0f;
+            viewMat.m[2][0] = 0.0f; viewMat.m[2][1] = 0.8660254f; viewMat.m[2][2] = -0.5f;       viewMat.m[2][3] = 0.0f;
+            viewMat.m[3][0] = 0.0f; viewMat.m[3][1] = -21.650635f; viewMat.m[3][2] = 12.5f;      viewMat.m[3][3] = 1.0f;
+
+            D3DMATRIX projMat{};
+            const float cotHalfFov = 1.7320508f; // 60 deg vertical FOV
+            const float aspect = static_cast<float>(kW) / static_cast<float>(kH);
+            const float zNear = 1.0f;
+            const float zFar = 500.0f;
+            projMat.m[0][0] = cotHalfFov / aspect;
+            projMat.m[1][1] = cotHalfFov;
+            projMat.m[2][2] = zFar / (zFar - zNear);
+            projMat.m[2][3] = 1.0f;
+            projMat.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+
+            struct GroundVert {
+                float x, y, z;
+                DWORD diffuse;
+            };
+            constexpr DWORD kGroundFvf = kD3DFVF_XYZ | kD3DFVF_DIFFUSE;
+            const DWORD kGroundCol = 0xFFC8C8C8u; // (200, 200, 200)
+            const GroundVert ground[6] = {
+                {-200.0f,   1.0f, 0.0f, kGroundCol},
+                {-200.0f, 400.0f, 0.0f, kGroundCol},
+                { 200.0f, 400.0f, 0.0f, kGroundCol},
+                {-200.0f,   1.0f, 0.0f, kGroundCol},
+                { 200.0f, 400.0f, 0.0f, kGroundCol},
+                { 200.0f,   1.0f, 0.0f, kGroundCol},
+            };
+
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &viewMat);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &projMat);
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+            devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF6496DCu, 1.0f, 0u) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGroundFvf, const_cast<GroundVert*>(ground), 6u, 0u) == kD3D_OK);
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            std::vector<uint8_t> rgba;
+            uint32_t rw = 0u, rh = 0u;
+            Dx7Surface* rtImpl = Dx7Surface::FromInterface(mainRt);
+            EXPECT(rtImpl && rtImpl->GetGpuTexture() && backend->ReadbackTexture2D(rtImpl->GetGpuTexture(), 0u, rgba, rw, rh));
+            EXPECT(rw == kW && rh == kH);
+
+            if (rw == kW && rh == kH) {
+                // Interior ground rows (well below horizon and above near clip) must stay completely
+                // uniform at ~200 with zero dark horizontal stripe dropouts across all 1440 rows.
+                uint32_t minRowLuma = 255u;
+                uint32_t worstRow = 0u;
+                uint32_t checkedRows = 0u;
+                for (uint32_t y = 300u; y <= 1300u; ++y) {
+                    uint32_t sum = 0u;
+                    for (uint32_t x = 8u; x < kW - 8u; ++x) {
+                        const uint8_t* p = &rgba[(static_cast<size_t>(y) * kW + x) * 4u];
+                        sum += p[0];
+                    }
+                    const uint32_t avg = sum / (kW - 16u);
+                    if (avg < minRowLuma) {
+                        minRowLuma = avg;
+                        worstRow = y;
+                    }
+                    ++checkedRows;
+                }
+                if (minRowLuma < 197u) {
+                    std::fprintf(stderr, "SSAO 1440p flat-slope stripe detected (%s): worstRow=%u avgLuma=%u (expected >=197)\n",
+                                 forceWarp ? "WARP" : "HW",
+                                 static_cast<unsigned>(worstRow),
+                                 static_cast<unsigned>(minRowLuma));
+                }
+                EXPECT(checkedRows == 1001u);
+                EXPECT(minRowLuma >= 197u);
+            }
+
+            backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+            backend->SetTerrainConfigOverride(false, TerrainConfig{});
+            backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+            devIface->Release();
+        }
+
+        if (d3d) d3d->Release();
+        if (mainZ) mainZ->Release();
+        if (mainRt) mainRt->Release();
+        backend->Shutdown();
+        dd->Release();
+
+        EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+        EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+        ResetBridgeState();
+    }
+}
+
 void TestStage4LootOverlayProjectionAndWarp() {
     using namespace bw::dx7;
     using namespace bw::dx7_bridge;
@@ -17270,6 +17457,7 @@ int main() {
     TestStage4AdaptiveFogMaxFpsAndBridge();
     TestStage4WorldRecorderAndDynamicLightsWarp();
     TestStage4SsaoFxaaAndDepthSrvWarp();
+    TestStage4SsaoFlatSlopeNoHorizontalStripes();
     TestStage4LootOverlayProjectionAndWarp();
     TestStage4ForcedDepthSrvFailureWarp();
     TestStage4FullIntegrationWarp();

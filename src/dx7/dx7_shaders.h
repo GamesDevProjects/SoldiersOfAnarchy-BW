@@ -2601,12 +2601,26 @@ float3 ReconstructViewPos(float2 vpUv, float depth)
     return viewH.xyz * invW;
 }
 
-float2 ClampDepthUvToViewport(float2 uv)
+void GetDepthViewportBounds(out float2 depthSize, out int2 vpMinPx, out int2 vpMaxPx)
 {
-    float2 halfTex = gSsaoTexelSize.xy * 0.5f;
-    float2 lo = gSsaoVpUvRect.xy + halfTex;
-    float2 hi = gSsaoVpUvRect.xy + gSsaoVpUvRect.zw - halfTex;
-    return clamp(uv, lo, max(lo, hi));
+    uint dw = 1u;
+    uint dh = 1u;
+    gPostTex0.GetDimensions(dw, dh);
+    depthSize = float2((float)dw, (float)dh);
+    int2 maxTex = int2((int)dw - 1, (int)dh - 1);
+    vpMinPx = clamp((int2)floor(gSsaoVpUvRect.xy * depthSize + 0.5f), int2(0, 0), maxTex);
+    int2 vpEndPx = (int2)floor((gSsaoVpUvRect.xy + gSsaoVpUvRect.zw) * depthSize + 0.5f);
+    vpMaxPx = clamp(vpEndPx - int2(1, 1), vpMinPx, maxTex);
+}
+
+// Maps viewport-local UV [0..1] to an exact integer full-res depth texel without landing on
+// integer texel boundaries when SSAO runs at half resolution (where (y_half+0.5)/(H/2)*H == 2*y_half+1.0).
+// Subtracting 0.25 texels keeps both 2:1 half-res (2*y+0.75) and 1:1 full-res (y+0.25) safely
+// away from integer boundaries so point-sampling rounding flips can never duplicate a neighbor texel.
+int2 DepthTexelFromVpUv(float2 vpUv, float2 depthSize, int2 vpMinPx, int2 vpMaxPx)
+{
+    float2 depthPx = (gSsaoVpUvRect.xy + vpUv * gSsaoVpUvRect.zw) * depthSize;
+    return clamp((int2)floor(depthPx - 0.25f), vpMinPx, vpMaxPx);
 }
 
 // 16-tap stratified Poisson hemisphere kernel (z strictly above tangent plane to prevent flat-plane self-occlusion).
@@ -2632,9 +2646,13 @@ static const float3 kSsaoKernel[16] =
 
 float4 SsaoPSMain(PostVSOut i) : SV_Target
 {
-    float2 vpUv = i.uv;
-    float2 depthUv = ClampDepthUvToViewport(gSsaoVpUvRect.xy + vpUv * gSsaoVpUvRect.zw);
-    float centerDepth = gPostTex0.SampleLevel(gPostPointSamp, depthUv, 0.0f).r;
+    float2 depthSize;
+    int2 vpMinPx;
+    int2 vpMaxPx;
+    GetDepthViewportBounds(depthSize, vpMinPx, vpMaxPx);
+
+    int2 tc = DepthTexelFromVpUv(i.uv, depthSize, vpMinPx, vpMaxPx);
+    float centerDepth = gPostTex0.Load(int3(tc, 0)).r;
 
     // Skip sky / far plane and invalid depth.
     if (centerDepth >= 0.9999f || centerDepth <= 0.0f)
@@ -2642,39 +2660,45 @@ float4 SsaoPSMain(PostVSOut i) : SV_Target
         return float4(1.0f, 1.0f, 1.0f, 1.0f);
     }
 
-    float3 P = ReconstructViewPos(vpUv, centerDepth);
-
-    // 4-tap depth-neighbor face normal reconstruction (avoids 2x2 quad derivative artifacts).
     float2 safeVpScale = max(gSsaoVpUvRect.zw, float2(1.0e-5f, 1.0e-5f));
     float2 vpStep = gSsaoTexelSize.xy / safeVpScale;
+    float2 vpUvC = (((float2)tc + 0.5f) * gSsaoTexelSize.xy - gSsaoVpUvRect.xy) / safeVpScale;
+    float3 P = ReconstructViewPos(vpUvC, centerDepth);
 
-    float2 vpUvR = float2(min(vpUv.x + vpStep.x, 1.0f), vpUv.y);
-    float2 vpUvL = float2(max(vpUv.x - vpStep.x, 0.0f), vpUv.y);
-    float2 vpUvD = float2(vpUv.x, min(vpUv.y + vpStep.y, 1.0f));
-    float2 vpUvU = float2(vpUv.x, max(vpUv.y - vpStep.y, 0.0f));
+    // 4-tap integer-texel depth-neighbor face normal reconstruction (guarantees strictly distinct
+    // +/-1 full-res depth texels and exact texel-center UV alignment, preventing half-res banding).
+    int2 tcR = int2(min(tc.x + 1, vpMaxPx.x), tc.y);
+    int2 tcL = int2(max(tc.x - 1, vpMinPx.x), tc.y);
+    int2 tcD = int2(tc.x, min(tc.y + 1, vpMaxPx.y));
+    int2 tcU = int2(tc.x, max(tc.y - 1, vpMinPx.y));
 
-    float dR = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + vpUvR * gSsaoVpUvRect.zw), 0.0f).r;
-    float dL = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + vpUvL * gSsaoVpUvRect.zw), 0.0f).r;
-    float dD = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + vpUvD * gSsaoVpUvRect.zw), 0.0f).r;
-    float dU = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + vpUvU * gSsaoVpUvRect.zw), 0.0f).r;
+    float dR = gPostTex0.Load(int3(tcR, 0)).r;
+    float dL = gPostTex0.Load(int3(tcL, 0)).r;
+    float dD = gPostTex0.Load(int3(tcD, 0)).r;
+    float dU = gPostTex0.Load(int3(tcU, 0)).r;
 
-    if ((dR >= 0.9999f && dL >= 0.9999f) || (dD >= 0.9999f && dU >= 0.9999f))
+    bool validR = (tc.x < vpMaxPx.x) && (dR < 0.9999f) && (dR > 0.0f);
+    bool validL = (tc.x > vpMinPx.x) && (dL < 0.9999f) && (dL > 0.0f);
+    bool validD = (tc.y < vpMaxPx.y) && (dD < 0.9999f) && (dD > 0.0f);
+    bool validU = (tc.y > vpMinPx.y) && (dU < 0.9999f) && (dU > 0.0f);
+
+    if ((!validR && !validL) || (!validD && !validU))
     {
         return float4(1.0f, 1.0f, 1.0f, 1.0f);
     }
 
-    float3 pR = ReconstructViewPos(vpUvR, dR);
-    float3 pL = ReconstructViewPos(vpUvL, dL);
-    float3 pD = ReconstructViewPos(vpUvD, dD);
-    float3 pU = ReconstructViewPos(vpUvU, dU);
+    float3 pR = ReconstructViewPos(vpUvC + float2(vpStep.x, 0.0f), dR);
+    float3 pL = ReconstructViewPos(vpUvC - float2(vpStep.x, 0.0f), dL);
+    float3 pD = ReconstructViewPos(vpUvC + float2(0.0f, vpStep.y), dD);
+    float3 pU = ReconstructViewPos(vpUvC - float2(0.0f, vpStep.y), dU);
 
     float3 dxR = pR - P;
     float3 dxL = P - pL;
-    float3 dPdx = (dR < 0.9999f && (dL >= 0.9999f || abs(dxR.z) < abs(dxL.z))) ? dxR : dxL;
+    float3 dPdx = (validR && (!validL || abs(dxR.z) < abs(dxL.z))) ? dxR : dxL;
 
     float3 dyD = pD - P;
     float3 dyU = P - pU;
-    float3 dPdy = (dD < 0.9999f && (dU >= 0.9999f || abs(dyD.z) < abs(dyU.z))) ? dyD : dyU;
+    float3 dPdy = (validD && (!validU || abs(dyD.z) < abs(dyU.z))) ? dyD : dyU;
 
     float3 rawN = cross(dPdx, dPdy);
     float nLenSq = dot(rawN, rawN);
@@ -2725,14 +2749,16 @@ float4 SsaoPSMain(PostVSOut i) : SV_Target
             continue;
         }
 
-        float2 sampleDepthUv = ClampDepthUvToViewport(gSsaoVpUvRect.xy + sampleVpUv * gSsaoVpUvRect.zw);
-        float occDepth = gPostTex0.SampleLevel(gPostPointSamp, sampleDepthUv, 0.0f).r;
+        float2 sampleDepthPx = (gSsaoVpUvRect.xy + sampleVpUv * gSsaoVpUvRect.zw) * depthSize;
+        int2 occTc = clamp((int2)floor(sampleDepthPx), vpMinPx, vpMaxPx);
+        float occDepth = gPostTex0.Load(int3(occTc, 0)).r;
         if (occDepth >= 0.9999f || occDepth <= 0.0f)
         {
             continue;
         }
 
-        float3 occView = ReconstructViewPos(sampleVpUv, occDepth);
+        float2 occVpUv = (((float2)occTc + 0.5f) * gSsaoTexelSize.xy - gSsaoVpUvRect.xy) / safeVpScale;
+        float3 occView = ReconstructViewPos(occVpUv, occDepth);
         float dz = (sampleView.z - occView.z) * forwardZSign;
         if (dz > bias)
         {
@@ -2750,8 +2776,13 @@ static const float kBilateralWeights[4] = { 0.24f, 0.20f, 0.12f, 0.06f };
 
 float4 SsaoBlurPSMain(PostVSOut i) : SV_Target
 {
-    float2 depthUv = ClampDepthUvToViewport(gSsaoVpUvRect.xy + i.uv * gSsaoVpUvRect.zw);
-    float centerDepth = gPostTex0.SampleLevel(gPostPointSamp, depthUv, 0.0f).r;
+    float2 depthSize;
+    int2 vpMinPx;
+    int2 vpMaxPx;
+    GetDepthViewportBounds(depthSize, vpMinPx, vpMaxPx);
+
+    int2 tc = DepthTexelFromVpUv(i.uv, depthSize, vpMinPx, vpMaxPx);
+    float centerDepth = gPostTex0.Load(int3(tc, 0)).r;
     if (centerDepth >= 0.9999f || centerDepth <= 0.0f)
     {
         return float4(1.0f, 1.0f, 1.0f, 1.0f);
@@ -2775,7 +2806,8 @@ float4 SsaoBlurPSMain(PostVSOut i) : SV_Target
         float2 delta = stepUv * (float)k;
 
         float2 uvPos = saturate(i.uv + delta);
-        float dPos = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + uvPos * gSsaoVpUvRect.zw), 0.0f).r;
+        int2 tcPos = DepthTexelFromVpUv(uvPos, depthSize, vpMinPx, vpMaxPx);
+        float dPos = gPostTex0.Load(int3(tcPos, 0)).r;
         if (dPos < 0.9999f && dPos > 0.0f)
         {
             float zPos = ReconstructViewPos(uvPos, dPos).z;
@@ -2786,7 +2818,8 @@ float4 SsaoBlurPSMain(PostVSOut i) : SV_Target
         }
 
         float2 uvNeg = saturate(i.uv - delta);
-        float dNeg = gPostTex0.SampleLevel(gPostPointSamp, ClampDepthUvToViewport(gSsaoVpUvRect.xy + uvNeg * gSsaoVpUvRect.zw), 0.0f).r;
+        int2 tcNeg = DepthTexelFromVpUv(uvNeg, depthSize, vpMinPx, vpMaxPx);
+        float dNeg = gPostTex0.Load(int3(tcNeg, 0)).r;
         if (dNeg < 0.9999f && dNeg > 0.0f)
         {
             float zNeg = ReconstructViewPos(uvNeg, dNeg).z;
@@ -2803,8 +2836,13 @@ float4 SsaoBlurPSMain(PostVSOut i) : SV_Target
 
 float4 SsaoCompositePSMain(PostVSOut i) : SV_Target
 {
-    float2 depthUv = ClampDepthUvToViewport(gSsaoVpUvRect.xy + i.uv * gSsaoVpUvRect.zw);
-    float centerDepth = gPostTex0.SampleLevel(gPostPointSamp, depthUv, 0.0f).r;
+    float2 depthSize;
+    int2 vpMinPx;
+    int2 vpMaxPx;
+    GetDepthViewportBounds(depthSize, vpMinPx, vpMaxPx);
+
+    int2 tc = DepthTexelFromVpUv(i.uv, depthSize, vpMinPx, vpMaxPx);
+    float centerDepth = gPostTex0.Load(int3(tc, 0)).r;
     if (centerDepth >= 0.9999f || centerDepth <= 0.0f)
     {
         return float4(1.0f, 1.0f, 1.0f, 1.0f);
