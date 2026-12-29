@@ -3113,7 +3113,7 @@ void InstMeshCsmPSMain(InstMeshCsmVSOut i)
     }
 }
 #else
-float4 InstMeshPSMain(InstMeshVSOut i, bool isFrontFace : SV_IsFrontFace) : SV_Target
+float4 InstMeshPSMain(InstMeshVSOut i) : SV_Target
 {
     const uint matFlags = gInstMatFlags.x;
     const bool isFoliage = (matFlags & INST_MAT_FLAG_FOLIAGE) != 0u;
@@ -3138,13 +3138,13 @@ float4 InstMeshPSMain(InstMeshVSOut i, bool isFrontFace : SV_IsFrontFace) : SV_T
     float3 geomN = (nLenSq > 1.0e-6f)
         ? (i.worldNormal * rsqrt(nLenSq))
         : normalize(cross(ddx(i.worldPos), ddy(i.worldPos)) + float3(0.0f, 0.0f, 1.0e-6f));
-    if (isFoliage && !isFrontFace)
-    {
-        geomN = -geomN;
-    }
+    // Preserve authored outward canopy-bent spherical normals on double-sided foliage cards
+    // (matching GrassPSMain) so front- and back-viewed cards in the same crown cluster shade
+    // cohesively and bias CSM outward without 180-degree dark-facet inversions.
     float3 N = geomN;
 
-    if ((matFlags & INST_MAT_FLAG_HAS_NORMAL) != 0u && gInstMatParams.x > 1.0e-4f)
+    float effNormalStrength = isFoliage ? min(gInstMatParams.x, 0.40f) : gInstMatParams.x;
+    if ((matFlags & INST_MAT_FLAG_HAS_NORMAL) != 0u && effNormalStrength > 1.0e-4f)
     {
         float3 mapN;
         if ((matFlags & INST_MAT_FLAG_BC5_NORMAL) != 0u)
@@ -3157,7 +3157,7 @@ float4 InstMeshPSMain(InstMeshVSOut i, bool isFrontFace : SV_IsFrontFace) : SV_T
         {
             mapN = gPbrNormal.Sample(gSamp0, i.uv).rgb * 2.0f - 1.0f;
         }
-        mapN.xy *= gInstMatParams.x;
+        mapN.xy *= effNormalStrength;
         mapN = normalize(mapN);
         float3x3 tbn = PbrCotangentFrameD3D11(geomN, i.worldPos, i.uv);
         N = normalize(mul(mapN, tbn));
@@ -3200,7 +3200,11 @@ float4 InstMeshPSMain(InstMeshVSOut i, bool isFrontFace : SV_IsFrontFace) : SV_T
     }
     float shadowStrength = csmActive ? saturate(gShadowParams.x) : 0.0f;
     float sunVis = lerp(1.0f - shadowStrength, 1.0f, csmVis);
-    float skyOcc = lerp(1.0f - shadowStrength * 0.35f, 1.0f, csmVis);
+    if (isFoliage)
+    {
+        sunVis = lerp(0.45f, 1.0f, sunVis);
+    }
+    float skyOcc = lerp(1.0f - shadowStrength * (isFoliage ? 0.18f : 0.35f), 1.0f, csmVis);
 
     float3 ambientSrgb = max(gInstSunAmbient.rgb, 0.0f);
     float3 sunDiffSrgb = max(gInstSunDiffuse.rgb, 0.0f);
@@ -3220,11 +3224,11 @@ float4 InstMeshPSMain(InstMeshVSOut i, bool isFrontFace : SV_IsFrontFace) : SV_T
     if (isFoliage)
     {
         float rawNdotL = dot(N, Lsun);
-        float wrapExtra = max(0.0f, saturate((rawNdotL + 0.35f) / 1.35f) - saturate(rawNdotL));
+        float wrapExtra = max(0.0f, saturate((rawNdotL + 0.45f) / 1.45f) - saturate(rawNdotL));
         float sssStrength = max(gInstFoliageParams.x, 0.0f);
         float backScatter = pow(saturate(dot(V, -Lsun)), 3.0f) * sssStrength;
         float3 sssTint = albedoLin * float3(1.10f, 1.18f, 0.80f);
-        directLit += (albedoLin * (wrapExtra * 0.28f) + sssTint * (backScatter * 0.30f)) * (sunRadiance / PBR_PI) * sunVis;
+        directLit += (albedoLin * (wrapExtra * 0.55f) + sssTint * (backScatter * 0.30f)) * (sunRadiance / PBR_PI) * sunVis;
     }
 
     float3 dynLit = float3(0.0f, 0.0f, 0.0f);
@@ -3250,8 +3254,9 @@ float4 InstMeshPSMain(InstMeshVSOut i, bool isFrontFace : SV_IsFrontFace) : SV_T
         specAtten *= 0.10f;
     }
     float vertexAo = saturate(i.vColor.a);
+    float combinedAo = isFoliage ? max(0.35f, ao * vertexAo) : (ao * vertexAo);
     float3 ambientLit = (kD_env * albedoLin * hemiDiff + hemiSpec * F_env * specAtten) *
-                        (ao * vertexAo * skyOcc * gInstSunAmbient.w);
+                        (combinedAo * skyOcc * gInstSunAmbient.w);
 
     // Exact Fog-of-War parity in linear space (matches PbrPSMain & retail CY2K3DObject::Render).
     float3 fowLin = PbrSrgbToLinear(saturate(i.fowFade.rgb));

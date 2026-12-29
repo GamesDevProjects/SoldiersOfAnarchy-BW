@@ -21402,6 +21402,537 @@ void TestStage7FoliageCalibrationWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// S7-05C: Canopy-Bent Normal Preservation, Soft CSM Receiving & AO Floor WARP
+// ---------------------------------------------------------------------------
+
+void TestStage7FoliageBentNormalShadingWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    const auto tempDir = MakeUniqueTempDir(L"s7_foliage_bent_normal");
+    const auto modelsDir = tempDir / L"bw_assets" / L"models";
+    const auto pbrDir = tempDir / L"bw_assets" / L"pbr";
+    std::error_code ec;
+    std::filesystem::create_directories(modelsDir, ec);
+    std::filesystem::create_directories(pbrDir, ec);
+
+    auto writeFileBytes = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    };
+
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    const std::vector<uint8_t> leafPng = makeSolidPng(8u, 8u, 78u, 132u, 56u, 255u);
+    // Low-AO ORM texture: R=51 (~0.20 AO), G=230 (~0.90 rough), B=0 (non-metal), A=255.
+    writeFileBytes(pbrDir / L"low_ao_orm.png", makeSolidPng(8u, 8u, 51u, 230u, 0u, 255u));
+
+    // Shared outward canopy-bent spherical vertex normal in glTF Y-up:
+    // Maps to SoA Z-up (x, -z, y) = normalize(0.35, -0.67, 0.65) (outward toward camera & sun).
+    const float nLen = std::sqrt(0.35f * 0.35f + 0.65f * 0.65f + 0.67f * 0.67f);
+    const float bentN[3] = {0.35f / nLen, 0.65f / nLen, 0.67f / nLen};
+
+    auto buildBentCardGlb = [&](bool reverseWinding, float vertexAo) -> std::vector<uint8_t> {
+        const float pos[4][3] = {
+            {-1.2f, 0.0f, 0.0f},
+            { 1.2f, 0.0f, 0.0f},
+            { 1.2f, 2.2f, 0.0f},
+            {-1.2f, 2.2f, 0.0f},
+        };
+        const float norm[4][3] = {
+            {bentN[0], bentN[1], bentN[2]},
+            {bentN[0], bentN[1], bentN[2]},
+            {bentN[0], bentN[1], bentN[2]},
+            {bentN[0], bentN[1], bentN[2]},
+        };
+        const float uv[4][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+        const float col[4][4] = {
+            {0.0f, 0.0f, 0.0f, vertexAo},
+            {0.0f, 0.0f, 0.0f, vertexAo},
+            {0.0f, 0.0f, 0.0f, vertexAo},
+            {0.0f, 0.0f, 0.0f, vertexAo},
+        };
+        const uint16_t idxFront[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+        const uint16_t idxBack[6] = {0u, 2u, 1u, 0u, 3u, 2u};
+        const uint16_t* idx = reverseWinding ? idxBack : idxFront;
+
+        std::vector<uint8_t> bin;
+        const uint32_t pOff = AppendBytesAligned4(bin, &pos[0][0], 12u);
+        const uint32_t nOff = AppendBytesAligned4(bin, &norm[0][0], 12u);
+        const uint32_t uOff = AppendBytesAligned4(bin, &uv[0][0], 8u);
+        const uint32_t cOff = AppendBytesAligned4(bin, &col[0][0], 16u);
+        const uint32_t iOff = AppendBytesAligned4(bin, idx, 6u);
+        const uint32_t imgOff = AppendBytesAligned4(bin, leafPng.data(), leafPng.size());
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],"
+           << "\"materials\":[{\"name\":\"leaf\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],"
+           << "\"textures\":[{\"source\":0}],"
+           << "\"images\":[{\"bufferView\":5,\"mimeType\":\"image/png\"}],"
+           << "\"meshes\":[{\"primitives\":[{\"material\":0,"
+           << "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"COLOR_0\":3},\"indices\":4}]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << pOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << nOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << uOff << ",\"byteLength\":32},"
+           << "{\"buffer\":0,\"byteOffset\":" << cOff << ",\"byteLength\":64},"
+           << "{\"buffer\":0,\"byteOffset\":" << iOff << ",\"byteLength\":12},"
+           << "{\"buffer\":0,\"byteOffset\":" << imgOff << ",\"byteLength\":" << leafPng.size() << "}"
+           << "],\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5126,\"count\":4,\"type\":\"VEC4\"},"
+           << "{\"bufferView\":4,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}"
+           << "]}";
+        return BuildSyntheticGlbForTest(js.str(), bin);
+    };
+
+    writeFileBytes(modelsDir / L"bent_front.glb", buildBentCardGlb(false, 1.0f));
+    writeFileBytes(modelsDir / L"bent_back.glb", buildBentCardGlb(true, 1.0f));
+    writeFileBytes(modelsDir / L"bent_low_ao.glb", buildBentCardGlb(false, 0.20f));
+
+    {
+        std::ofstream ofs(modelsDir / L"overrides.ini", std::ios::binary);
+        ofs << "[override.bent_opaque_front]\n"
+            << "Model = bent_opaque_front\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/bent_front.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 0\n"
+            << "\n"
+            << "[override.bent_opaque_back]\n"
+            << "Model = bent_opaque_back\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/bent_back.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 0\n"
+            << "\n"
+            << "[override.bent_foliage_front]\n"
+            << "Model = bent_foliage_front\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/bent_front.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 1\n"
+            << "Material0.SssStrength = 0.35\n"
+            << "\n"
+            << "[override.bent_foliage_back]\n"
+            << "Model = bent_foliage_back\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/bent_back.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 1\n"
+            << "Material0.SssStrength = 0.35\n"
+            << "\n"
+            << "[override.bent_low_ao_opaque]\n"
+            << "Model = bent_low_ao_opaque\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/bent_low_ao.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Orm = pbr/low_ao_orm.png\n"
+            << "Material0.AoStrength = 1.0\n"
+            << "Material0.Foliage = 0\n"
+            << "\n"
+            << "[override.bent_low_ao_foliage]\n"
+            << "Model = bent_low_ao_foliage\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/bent_low_ao.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Orm = pbr/low_ao_orm.png\n"
+            << "Material0.AoStrength = 1.0\n"
+            << "Material0.Foliage = 1\n";
+    }
+
+    struct MeanRgb {
+        double r = 0.0;
+        double g = 0.0;
+        double b = 0.0;
+        double luma = 0.0;
+        uint32_t pixels = 0u;
+    };
+
+    struct CardDrawSpec {
+        const char* modelName = "bent_foliage_front";
+        bool csmEnabled = true;
+        float shadowStrength = 0.0f;
+        bool drawOccluder = false;
+        float sunDir[3]{-0.35f, 0.67f, -0.65f};
+    };
+
+    auto runDeviceSuite = [&](bool forceFl100, const std::vector<CardDrawSpec>& specs, std::vector<MeanRgb>& outMeans) {
+        using BwDD7 = bw::dx7::IDirectDraw7;
+        using BwD3D7 = bw::dx7::IDirect3D7;
+        using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+        using BwDev7 = bw::dx7::IDirect3DDevice7;
+        using BwSDesc2 = bw::dx7::DDSURFACEDESC2;
+        using BwMat4 = bw::dx7::D3DMATRIX;
+        using BwVp7 = bw::dx7::D3DVIEWPORT7;
+        using BwLight7 = bw::dx7::D3DLIGHT7;
+        using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+        outMeans.assign(specs.size(), MeanRgb{});
+
+        BwDD7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        if (!ddImpl) {
+            if (dd) dd->Release();
+            return;
+        }
+
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.overrideVSync = true;
+        opts.vsyncValue = false;
+        opts.forceFeatureLevel100 = forceFl100;
+        ddImpl->ConfigureD3D11Backend(opts);
+        D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+        EXPECT(backend != nullptr && backend->IsInitialized());
+        if (forceFl100) {
+            EXPECT(backend != nullptr && backend->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0);
+        } else {
+            EXPECT(backend != nullptr && backend->GetFeatureLevel() >= D3D_FEATURE_LEVEL_10_1);
+        }
+        EXPECT(backend != nullptr && backend->AreInstancedMeshShadersReady());
+
+        constexpr uint32_t kW = 128u;
+        constexpr uint32_t kH = 128u;
+
+        BwD3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+        BwSurf7* rtIface = nullptr;
+        BwSurf7* zIface = nullptr;
+        {
+            BwSDesc2 rtDesc{};
+            rtDesc.dwSize = sizeof(rtDesc);
+            rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+            rtDesc.dwWidth = kW;
+            rtDesc.dwHeight = kH;
+            rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+            EXPECT(dd->CreateSurface(&rtDesc, &rtIface, nullptr) == kDD_OK && rtIface != nullptr);
+
+            BwSDesc2 zDesc{};
+            zDesc.dwSize = sizeof(zDesc);
+            zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+            zDesc.dwWidth = kW;
+            zDesc.dwHeight = kH;
+            zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+            EXPECT(dd->CreateSurface(&zDesc, &zIface, nullptr) == kDD_OK && zIface != nullptr);
+            if (rtIface && zIface) {
+                EXPECT(rtIface->AddAttachedSurface(zIface) == kDD_OK);
+            }
+        }
+
+        BwDev7* devIface = nullptr;
+        EXPECT(d3d && rtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, rtIface, &devIface) == kD3D_OK);
+
+        if (backend && devIface && rtIface) {
+            backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+            // Live SoA RH-Z-up camera looking straight at the vertical card at Y=0, Z in [0..2.2].
+            BwMat4 lCornerView = MakeIdentityD3DMatrix();
+            lCornerView.m[0][0] = 1.0f; lCornerView.m[0][1] = 0.0f; lCornerView.m[0][2] =  0.0f;
+            lCornerView.m[1][0] = 0.0f; lCornerView.m[1][1] = 0.6f; lCornerView.m[1][2] =  0.8f;
+            lCornerView.m[2][0] = 0.0f; lCornerView.m[2][1] = 0.8f; lCornerView.m[2][2] = -0.6f;
+            lCornerView.m[3][0] = 0.0f; lCornerView.m[3][1] = 0.0f; lCornerView.m[3][2] =  5.0f;
+
+            BwMat4 perspProj{};
+            const float cotHalfFov = 1.7320508f;
+            const float zNear = 0.5f;
+            const float zFar = 50.0f;
+            perspProj.m[0][0] = cotHalfFov;
+            perspProj.m[1][1] = cotHalfFov;
+            perspProj.m[2][2] = zFar / (zFar - zNear);
+            perspProj.m[2][3] = 1.0f;
+            perspProj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+            const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+            struct ObjV112 {
+                float x, y, z;
+                float nx, ny, nz;
+                float u, v;
+            };
+            const ObjV112 dummyQuad[6] = {
+                {-50.0f, 0.0f,  0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+                { 50.0f, 0.0f,  0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 1.0f},
+                { 50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+                {-50.0f, 0.0f,  0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+                { 50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+                {-50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f},
+            };
+
+            // Large off-camera occluder positioned along +Lsun from the target card to cast a full CSM shadow
+            // over the card at origin without covering the card in the camera viewport.
+            const ObjV112 occluderQuad[6] = {
+                {2.4f, -3.5f, 1.5f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+                {2.4f,  3.5f, 1.5f, -1.0f, 0.0f, 0.0f, 1.0f, 1.0f},
+                {2.4f,  3.5f, 7.5f, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f},
+                {2.4f, -3.5f, 1.5f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+                {2.4f,  3.5f, 7.5f, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f},
+                {2.4f, -3.5f, 7.5f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+            };
+
+            for (size_t si = 0u; si < specs.size(); ++si) {
+                const CardDrawSpec& sp = specs[si];
+                ShadowsConfig sc{};
+                sc.enabled = sp.csmEnabled && !forceFl100;
+                sc.resolution = 1024u;
+                sc.strength = sp.shadowStrength;
+                GraphicsConfig gc{};
+                gc.hdContent = true;
+                gc.ssao = false;
+                gc.fxaa = false;
+                gc.dynamicLights = false;
+                gc.adaptiveFog = false;
+                TerrainConfig tc{};
+                tc.microDetail = false;
+                tc.grassQuality = 0u;
+                tc.grassWind = 0.0f;
+                tc.grassInteractive = false;
+
+                backend->SetShadowsConfigOverride(true, sc);
+                backend->SetGraphicsConfigOverride(true, gc);
+                backend->SetTerrainConfigOverride(true, tc);
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                SetBridgeSimTime(0.0f);
+
+                EXPECT(devIface->SetRenderTarget(rtIface, 0u) == kD3D_OK);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &lCornerView);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &perspProj);
+                devIface->SetViewport(const_cast<BwVp7*>(&vp));
+                devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF000000u);
+                devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
+
+                for (uint32_t s = 0u; s < kMaxLights; ++s) {
+                    devIface->LightEnable(s, FALSE);
+                }
+                BwLight7 sun{};
+                sun.dltType = kD3DLIGHT_DIRECTIONAL;
+                sun.dcvDiffuse = {0.85f, 0.72f, 0.55f, 1.0f};
+                sun.dcvAmbient = {0.32f, 0.32f, 0.32f, 1.0f};
+                sun.dvDirection = {sp.sunDir[0], sp.sunDir[1], sp.sunDir[2]};
+                devIface->SetLight(0u, &sun);
+                devIface->LightEnable(0u, TRUE);
+
+                BwMaterial7 mat{};
+                mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+                devIface->SetMaterial(&mat);
+                devIface->SetTexture(0u, nullptr);
+
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+                if (sp.drawOccluder) {
+                    BwMat4 idWorld = MakeIdentityD3DMatrix();
+                    devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idWorld);
+                    SetBridgeModelTag(0u);
+                    EXPECT(devIface->DrawPrimitive(
+                        kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(occluderQuad), 6u, 0u
+                    ) == kD3D_OK);
+                }
+
+                BwMat4 world = MakeIdentityD3DMatrix();
+                world.m[0][0] = 0.01f;
+                world.m[1][1] = 0.01f;
+                world.m[2][2] = 0.01f;
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &world);
+
+                SetBridgeModelTag(HashModelTagAscii(sp.modelName, std::strlen(sp.modelName)));
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(dummyQuad), 6u, 0u
+                ) == kD3D_OK);
+                SetBridgeModelTag(0u);
+
+                MarkBridgeWorldGeometryEnd();
+                MarkBridgeWorldEnd();
+                EXPECT(devIface->EndScene() == kD3D_OK);
+
+                std::vector<uint8_t> rgba;
+                uint32_t rw = 0u, rh = 0u;
+                EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtIface)->GetGpuTexture(), 0u, rgba, rw, rh));
+                EXPECT(rw == kW && rh == kH);
+
+                // Measure card pixels inside the center ROI (excludes any off-side occluder pixels).
+                double sumR = 0.0, sumG = 0.0, sumB = 0.0;
+                uint32_t count = 0u;
+                for (uint32_t y = 0u; y < kH; ++y) {
+                    for (uint32_t x = 24u; x < 92u; ++x) {
+                        const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                        if (rgba[idx + 0u] > 2u || rgba[idx + 1u] > 2u || rgba[idx + 2u] > 2u) {
+                            sumR += static_cast<double>(rgba[idx + 0u]);
+                            sumG += static_cast<double>(rgba[idx + 1u]);
+                            sumB += static_cast<double>(rgba[idx + 2u]);
+                            ++count;
+                        }
+                    }
+                }
+                MeanRgb& m = outMeans[si];
+                m.pixels = count;
+                if (count > 0u) {
+                    m.r = sumR / static_cast<double>(count);
+                    m.g = sumG / static_cast<double>(count);
+                    m.b = sumB / static_cast<double>(count);
+                    m.luma = 0.299 * m.r + 0.587 * m.g + 0.114 * m.b;
+                }
+            }
+
+            backend->SetAssetBaseDirOverride(false, L"");
+            backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+            backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+            backend->SetTerrainConfigOverride(false, TerrainConfig{});
+        }
+
+        if (devIface) devIface->Release();
+        if (zIface) zIface->Release();
+        if (rtIface) rtIface->Release();
+        if (d3d) d3d->Release();
+        if (backend) {
+            backend->Shutdown();
+            EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+        }
+        dd->Release();
+    };
+
+    // --- 1. FL 10_1+ (ps_4_1): Opaque culling proof, bent-normal front/back parity, AO floor, & soft CSM ---
+    {
+        std::vector<CardDrawSpec> suite;
+        // [0] Opaque front-wound -> must render (proves CCW is front-facing).
+        suite.push_back(CardDrawSpec{"bent_opaque_front", true, 0.0f, false, {-0.35f, 0.67f, -0.65f}});
+        // [1] Opaque reverse-wound -> must be back-face culled (proves CW is back-facing!).
+        suite.push_back(CardDrawSpec{"bent_opaque_back", true, 0.0f, false, {-0.35f, 0.67f, -0.65f}});
+        // [2] Foliage=1 front-wound with outward canopy-bent normal.
+        suite.push_back(CardDrawSpec{"bent_foliage_front", true, 0.0f, false, {-0.35f, 0.67f, -0.65f}});
+        // [3] Foliage=1 reverse-wound sharing the exact same outward canopy-bent normal.
+        suite.push_back(CardDrawSpec{"bent_foliage_back", true, 0.0f, false, {-0.35f, 0.67f, -0.65f}});
+        // [4] Low AO (orm.r=0.20 * vColor.a=0.20 = 0.04) opaque card on pure shadow side (sun opposite normal).
+        suite.push_back(CardDrawSpec{"bent_low_ao_opaque", true, 0.0f, false, {0.35f, -0.67f, 0.65f}});
+        // [5] Low AO (0.04 -> floored to 0.35) foliage card on pure shadow side.
+        suite.push_back(CardDrawSpec{"bent_low_ao_foliage", true, 0.0f, false, {0.35f, -0.67f, 0.65f}});
+        // [6] Opaque card unshadowed vs [7] Opaque card under CSM shadow from side occluder (sun from +X/+Z).
+        suite.push_back(CardDrawSpec{"bent_opaque_front", true, 0.0f, false, {-0.60f, 0.25f, -0.76f}});
+        suite.push_back(CardDrawSpec{"bent_opaque_front", true, 0.85f, true, {-0.60f, 0.25f, -0.76f}});
+        // [8] Foliage card unshadowed vs [9] Foliage card under identical CSM shadow.
+        suite.push_back(CardDrawSpec{"bent_foliage_front", true, 0.0f, false, {-0.60f, 0.25f, -0.76f}});
+        suite.push_back(CardDrawSpec{"bent_foliage_front", true, 0.85f, true, {-0.60f, 0.25f, -0.76f}});
+
+        std::vector<MeanRgb> res;
+        runDeviceSuite(false, suite, res);
+
+        // Opaque winding proof: front renders, back is strictly culled.
+        EXPECT(res[0].pixels > 600u);
+        EXPECT(res[1].pixels == 0u);
+
+        // Bent-normal Foliage=1 parity: front- and back-viewed cards render identically smoothly!
+        EXPECT(res[2].pixels == res[0].pixels);
+        EXPECT(res[3].pixels == res[2].pixels);
+        EXPECT(res[2].luma > 55.0);
+        EXPECT(res[3].luma > 55.0);
+        EXPECT(std::fabs(res[2].r - res[3].r) <= 1.5);
+        EXPECT(std::fabs(res[2].g - res[3].g) <= 1.5);
+        EXPECT(std::fabs(res[2].b - res[3].b) <= 1.5);
+        EXPECT(std::fabs(res[2].luma - res[3].luma) <= 1.5);
+
+        // Combined foliage AO floor (>= 0.35f) prevents recessed interior cards from crushing to black.
+        EXPECT(res[4].pixels > 600u);
+        EXPECT(res[5].pixels > 600u);
+        EXPECT(res[5].luma > 18.0);
+        EXPECT(res[5].luma > res[4].luma + 10.0);
+
+        // Softened foliage CSM self-shadow receiving vs full-contrast opaque CSM receiving.
+        EXPECT(res[6].pixels > 600u && res[7].pixels > 600u);
+        EXPECT(res[8].pixels > 600u && res[9].pixels > 600u);
+        EXPECT(res[7].luma < res[6].luma - 15.0); // opaque receives full CSM shadow
+        EXPECT(res[9].luma < res[8].luma - 5.0);  // foliage still receives softened CSM shadow
+        if (res[6].luma > 1.0 && res[8].luma > 1.0) {
+            const double opaqueRetain = res[7].luma / res[6].luma;
+            const double foliageRetain = res[9].luma / res[8].luma;
+            EXPECT(foliageRetain > opaqueRetain + 0.10);
+        }
+    }
+
+    // --- 2. FL 10_0 (ps_4_0) parity: front- and back-viewed bent-normal foliage cards match ---
+    {
+        std::vector<CardDrawSpec> suiteFl100;
+        suiteFl100.push_back(CardDrawSpec{"bent_foliage_front", false, 0.0f, false, {-0.35f, 0.67f, -0.65f}});
+        suiteFl100.push_back(CardDrawSpec{"bent_foliage_back", false, 0.0f, false, {-0.35f, 0.67f, -0.65f}});
+
+        std::vector<MeanRgb> resFl100;
+        runDeviceSuite(true, suiteFl100, resFl100);
+        EXPECT(resFl100[0].pixels > 600u);
+        EXPECT(resFl100[1].pixels == resFl100[0].pixels);
+        EXPECT(resFl100[0].luma > 55.0);
+        EXPECT(std::fabs(resFl100[0].r - resFl100[1].r) <= 1.5);
+        EXPECT(std::fabs(resFl100[0].g - resFl100[1].g) <= 1.5);
+        EXPECT(std::fabs(resFl100[0].b - resFl100[1].b) <= 1.5);
+        EXPECT(std::fabs(resFl100[0].luma - resFl100[1].luma) <= 1.5);
+    }
+
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -21471,6 +22002,7 @@ int main() {
     TestStage7WindingAndHardeningWarp();
     TestStage7PerAxisScaleAndDedupWarp();
     TestStage7FoliageCalibrationWarp();
+    TestStage7FoliageBentNormalShadingWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
