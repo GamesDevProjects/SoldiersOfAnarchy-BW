@@ -3185,7 +3185,8 @@ float4 InstMeshPSMain(InstMeshVSOut i, bool isFrontFace : SV_IsFrontFace) : SV_T
         metal = lerp(metal, 0.0f, snowBlend);
     }
 
-    float dielectricF0 = lerp(0.04f, 0.015f, rough * rough);
+    float effRough = isFoliage ? max(rough, 0.78f) : rough;
+    float dielectricF0 = isFoliage ? 0.015f : lerp(0.04f, 0.015f, effRough * effRough);
     float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), albedoLin, metal);
     float3 toCam = gInstCameraPosTime.xyz - i.worldPos;
     float camLenSq = dot(toCam, toCam);
@@ -3215,7 +3216,7 @@ float4 InstMeshPSMain(InstMeshVSOut i, bool isFrontFace : SV_IsFrontFace) : SV_T
         Lsun = -gInstSunDir.xyz * rsqrt(sunLenSq);
     }
 
-    float3 directLit = PbrEvalCookTorrance(N, V, Lsun, albedoLin, rough, metal, F0) * sunRadiance * sunVis;
+    float3 directLit = PbrEvalCookTorrance(N, V, Lsun, albedoLin, effRough, metal, F0) * sunRadiance * sunVis;
     if (isFoliage)
     {
         float rawNdotL = dot(N, Lsun);
@@ -3223,7 +3224,7 @@ float4 InstMeshPSMain(InstMeshVSOut i, bool isFrontFace : SV_IsFrontFace) : SV_T
         float sssStrength = max(gInstFoliageParams.x, 0.0f);
         float backScatter = pow(saturate(dot(V, -Lsun)), 3.0f) * sssStrength;
         float3 sssTint = albedoLin * float3(1.10f, 1.18f, 0.80f);
-        directLit += (albedoLin * (wrapExtra * 0.45f) + sssTint * backScatter) * (sunRadiance / PBR_PI) * sunVis;
+        directLit += (albedoLin * (wrapExtra * 0.28f) + sssTint * (backScatter * 0.30f)) * (sunRadiance / PBR_PI) * sunVis;
     }
 
     float3 dynLit = float3(0.0f, 0.0f, 0.0f);
@@ -3234,16 +3235,20 @@ float4 InstMeshPSMain(InstMeshVSOut i, bool isFrontFace : SV_IsFrontFace) : SV_T
     }
 
     float3 fogLin = PbrSrgbToLinear(gInstFogColorParams.rgb);
-    float3 skyCol = sunAmbientLin * 1.25f + fogLin * 0.08f;
-    float3 groundCol = sunAmbientLin * 0.75f;
+    float3 skyCol = sunAmbientLin * 1.06f + fogLin * 0.04f;
+    float3 groundCol = sunAmbientLin * 0.72f;
     float3 hemiDiff = lerp(groundCol, skyCol, N.z * 0.5f + 0.5f);
 
     float3 R = reflect(-V, N);
     float3 hemiSpec = lerp(groundCol, skyCol * 1.15f, saturate(R.z * 0.5f + 0.5f));
-    float3 F90 = max(float3(1.0f - rough, 1.0f - rough, 1.0f - rough), F0);
+    float3 F90 = max(float3(1.0f - effRough, 1.0f - effRough, 1.0f - effRough), F0);
     float3 F_env = lerp(F0, F90, pow(saturate(1.0f - NdotV), 5.0f));
     float3 kD_env = (1.0f - F_env) * (1.0f - metal);
-    float specAtten = lerp(0.85f, 0.04f, rough * rough);
+    float specAtten = lerp(0.85f, 0.04f, effRough * effRough);
+    if (isFoliage)
+    {
+        specAtten *= 0.10f;
+    }
     float vertexAo = saturate(i.vColor.a);
     float3 ambientLit = (kD_env * albedoLin * hemiDiff + hemiSpec * F_env * specAtten) *
                         (ao * vertexAo * skyOcc * gInstSunAmbient.w);

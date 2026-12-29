@@ -21019,6 +21019,389 @@ void TestStage7PerAxisScaleAndDedupWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// S7-05B: InstMeshPSMain Grazing Foliage Calibration & Dusk IBL Parity (FL 10_0 & FL 10_1+)
+// ---------------------------------------------------------------------------
+
+void TestStage7FoliageCalibrationWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    const auto tempDir = MakeUniqueTempDir(L"s7_foliage_calib");
+    const auto modelsDir = tempDir / L"bw_assets" / L"models";
+    std::error_code ec;
+    std::filesystem::create_directories(modelsDir, ec);
+
+    auto writeFileBytes = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    };
+
+    // Dark forest-pine albedo RGB(58, 68, 38) on a horizontal glTF Y-up card (N_gltf=(0,1,0) -> N_soa=(0,0,1)).
+    {
+        std::vector<uint8_t> rgba(8u * 8u * 4u);
+        for (size_t i = 0u; i < 64u; ++i) {
+            rgba[i * 4u + 0u] = 58u;
+            rgba[i * 4u + 1u] = 68u;
+            rgba[i * 4u + 2u] = 38u;
+            rgba[i * 4u + 3u] = 255u;
+        }
+        const std::vector<uint8_t> pinePng = EncodeTestRgbaPng(8u, 8u, rgba);
+
+        // Horizontal card in glTF Y-up: x in [-2.5, 2.5], y = 0, z in [-1.5, 1.5]
+        // Maps to SoA Z-up: X in [-2.5, 2.5], Y in [-1.5, 1.5], Z = 0, normal +Z.
+        const float pos[4][3] = {
+            {-2.5f, 0.0f,  1.5f},
+            { 2.5f, 0.0f,  1.5f},
+            { 2.5f, 0.0f, -1.5f},
+            {-2.5f, 0.0f, -1.5f},
+        };
+        const float norm[4][3] = {
+            {0.0f, 1.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+        };
+        const float uv[4][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+        const uint16_t idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+
+        std::vector<uint8_t> bin;
+        const uint32_t pOff = AppendBytesAligned4(bin, &pos[0][0], 12u);
+        const uint32_t nOff = AppendBytesAligned4(bin, &norm[0][0], 12u);
+        const uint32_t uOff = AppendBytesAligned4(bin, &uv[0][0], 8u);
+        const uint32_t iOff = AppendBytesAligned4(bin, idx, 6u);
+        const uint32_t imgOff = AppendBytesAligned4(bin, pinePng.data(), pinePng.size());
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],"
+           << "\"materials\":[{\"name\":\"pine\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],"
+           << "\"textures\":[{\"source\":0}],"
+           << "\"images\":[{\"bufferView\":4,\"mimeType\":\"image/png\"}],"
+           << "\"meshes\":[{\"primitives\":[{\"material\":0,"
+           << "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << pOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << nOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << uOff << ",\"byteLength\":32},"
+           << "{\"buffer\":0,\"byteOffset\":" << iOff << ",\"byteLength\":12},"
+           << "{\"buffer\":0,\"byteOffset\":" << imgOff << ",\"byteLength\":" << pinePng.size() << "}"
+           << "],\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}"
+           << "]}";
+        writeFileBytes(modelsDir / L"pine_grazing_card.glb", BuildSyntheticGlbForTest(js.str(), bin));
+    }
+
+    {
+        std::ofstream ofs(modelsDir / L"overrides.ini", std::ios::binary);
+        ofs << "[override.pine_grazing_foliage]\n"
+            << "Model = tanne_grazing\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/pine_grazing_card.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 1\n"
+            << "Material0.SssStrength = 0.35\n";
+    }
+
+    struct MeanRgb {
+        double r = 0.0;
+        double g = 0.0;
+        double b = 0.0;
+        double luma = 0.0;
+        uint32_t pixels = 0u;
+    };
+
+    auto runGrazingCheck = [&](bool forceFl100, bool sunlit, MeanRgb& outMean) {
+        using BwDD7 = bw::dx7::IDirectDraw7;
+        using BwD3D7 = bw::dx7::IDirect3D7;
+        using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+        using BwDev7 = bw::dx7::IDirect3DDevice7;
+        using BwSDesc2 = bw::dx7::DDSURFACEDESC2;
+        using BwMat4 = bw::dx7::D3DMATRIX;
+        using BwVp7 = bw::dx7::D3DVIEWPORT7;
+        using BwLight7 = bw::dx7::D3DLIGHT7;
+        using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+        BwDD7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        if (!ddImpl) {
+            if (dd) dd->Release();
+            return;
+        }
+
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.overrideVSync = true;
+        opts.vsyncValue = false;
+        opts.forceFeatureLevel100 = forceFl100;
+        ddImpl->ConfigureD3D11Backend(opts);
+        D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+        EXPECT(backend != nullptr && backend->IsInitialized());
+        if (forceFl100) {
+            EXPECT(backend != nullptr && backend->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0);
+        } else {
+            EXPECT(backend != nullptr && backend->GetFeatureLevel() >= D3D_FEATURE_LEVEL_10_1);
+        }
+        EXPECT(backend != nullptr && backend->AreInstancedMeshShadersReady());
+
+        constexpr uint32_t kW = 128u;
+        constexpr uint32_t kH = 128u;
+
+        BwD3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+        BwSurf7* rtIface = nullptr;
+        BwSurf7* zIface = nullptr;
+        {
+            BwSDesc2 rtDesc{};
+            rtDesc.dwSize = sizeof(rtDesc);
+            rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+            rtDesc.dwWidth = kW;
+            rtDesc.dwHeight = kH;
+            rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+            EXPECT(dd->CreateSurface(&rtDesc, &rtIface, nullptr) == kDD_OK && rtIface != nullptr);
+
+            BwSDesc2 zDesc{};
+            zDesc.dwSize = sizeof(zDesc);
+            zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+            zDesc.dwWidth = kW;
+            zDesc.dwHeight = kH;
+            zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+            EXPECT(dd->CreateSurface(&zDesc, &zIface, nullptr) == kDD_OK && zIface != nullptr);
+            if (rtIface && zIface) {
+                EXPECT(rtIface->AddAttachedSurface(zIface) == kDD_OK);
+            }
+        }
+
+        BwDev7* devIface = nullptr;
+        EXPECT(d3d && rtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, rtIface, &devIface) == kD3D_OK);
+
+        if (backend && devIface && rtIface) {
+            backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+            ShadowsConfig sc{};
+            sc.enabled = !forceFl100; // FL 10_1+ uses recorded path; FL 10_0 uses immediate path (both hit InstMeshPSMain)
+            sc.resolution = 512u;
+            sc.strength = 0.0f;
+            GraphicsConfig gc{};
+            gc.hdContent = true;
+            gc.ssao = false;
+            gc.fxaa = false;
+            gc.dynamicLights = false;
+            gc.adaptiveFog = false;
+            TerrainConfig tc{};
+            tc.microDetail = false;
+            tc.grassQuality = 0u;
+            tc.grassWind = 0.0f;
+            tc.grassInteractive = false;
+
+            backend->SetShadowsConfigOverride(true, sc);
+            backend->SetGraphicsConfigOverride(true, gc);
+            backend->SetTerrainConfigOverride(true, tc);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            SetBridgeSimTime(0.0f);
+
+            // Grazing RTS view: eye at (0, -5.5, 1.01) looking at (0, 0, 0) -> NdotV = 0.1806 at card center.
+            auto makeLookAtZUp = [](float ex, float ey, float ez, float tx, float ty, float tz) -> BwMat4 {
+                float zx = tx - ex, zy = ty - ey, zz = tz - ez;
+                const float zInv = 1.0f / std::sqrt(zx * zx + zy * zy + zz * zz);
+                zx *= zInv; zy *= zInv; zz *= zInv;
+                float xx = -zy, xy = zx, xz = 0.0f;
+                const float xInv = 1.0f / std::sqrt(xx * xx + xy * xy + xz * xz);
+                xx *= xInv; xy *= xInv; xz *= xInv;
+                const float yx = zy * xz - zz * xy;
+                const float yy = zz * xx - zx * xz;
+                const float yz = zx * xy - zy * xx;
+                BwMat4 m = MakeIdentityD3DMatrix();
+                m.m[0][0] = xx; m.m[0][1] = yx; m.m[0][2] = zx;
+                m.m[1][0] = xy; m.m[1][1] = yy; m.m[1][2] = zy;
+                m.m[2][0] = xz; m.m[2][1] = yz; m.m[2][2] = zz;
+                m.m[3][0] = -(ex * xx + ey * xy + ez * xz);
+                m.m[3][1] = -(ex * yx + ey * yy + ez * yz);
+                m.m[3][2] = -(ex * zx + ey * zy + ez * zz);
+                return m;
+            };
+
+            BwMat4 view = makeLookAtZUp(0.0f, -5.5f, 1.01f, 0.0f, 0.0f, 0.0f);
+            BwMat4 proj{};
+            const float cotHalfFov = 3.0f;
+            const float zNear = 0.5f;
+            const float zFar = 50.0f;
+            proj.m[0][0] = cotHalfFov;
+            proj.m[1][1] = cotHalfFov;
+            proj.m[2][2] = zFar / (zFar - zNear);
+            proj.m[2][3] = 1.0f;
+            proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+            const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+            EXPECT(devIface->SetRenderTarget(rtIface, 0u) == kD3D_OK);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+            devIface->SetViewport(const_cast<BwVp7*>(&vp));
+            devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF000000u);
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
+
+            for (uint32_t s = 0u; s < kMaxLights; ++s) {
+                devIface->LightEnable(s, FALSE);
+            }
+            // Exact Mission 1 dusk lighting: sunDiff=(0.49, 0.30, 0.18), sunAmb=(0.40, 0.40, 0.40).
+            BwLight7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.49f, 0.30f, 0.18f, 1.0f};
+            sun.dcvAmbient = {0.40f, 0.40f, 0.40f, 1.0f};
+            if (sunlit) {
+                // Low warm dusk sun above horizon (Lsun.z ~ +0.30).
+                sun.dvDirection = {0.65f, 0.70f, -0.30f};
+            } else {
+                // Shadow-side grazing card (Lsun.z ~ -0.30, NdotL <= 0 -> pure dusk ambient IBL).
+                sun.dvDirection = {0.65f, 0.70f, 0.30f};
+            }
+            devIface->SetLight(0u, &sun);
+            devIface->LightEnable(0u, TRUE);
+
+            BwMaterial7 mat{};
+            mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+            devIface->SetMaterial(&mat);
+            devIface->SetTexture(0u, nullptr);
+
+            struct ObjV112 {
+                float x, y, z;
+                float nx, ny, nz;
+                float u, v;
+            };
+            const ObjV112 dummyQuad[6] = {
+                {-50.0f, -50.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+                { 50.0f, -50.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+                { 50.0f,  50.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+                {-50.0f, -50.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+                { 50.0f,  50.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+                {-50.0f,  50.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+            };
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+
+            BwMat4 world = MakeIdentityD3DMatrix();
+            world.m[0][0] = 0.01f;
+            world.m[1][1] = 0.01f;
+            world.m[2][2] = 0.01f;
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &world);
+
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            SetBridgeModelTag(HashModelTagAscii("tanne_grazing", 13u));
+            EXPECT(devIface->DrawPrimitive(
+                kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(dummyQuad), 6u, 0u
+            ) == kD3D_OK);
+            SetBridgeModelTag(0u);
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            std::vector<uint8_t> rgba;
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtIface)->GetGpuTexture(), 0u, rgba, rw, rh));
+            EXPECT(rw == kW && rh == kH);
+
+            double sumR = 0.0, sumG = 0.0, sumB = 0.0;
+            uint32_t count = 0u;
+            for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+                if (rgba[i + 0u] > 2u || rgba[i + 1u] > 2u || rgba[i + 2u] > 2u) {
+                    sumR += static_cast<double>(rgba[i + 0u]);
+                    sumG += static_cast<double>(rgba[i + 1u]);
+                    sumB += static_cast<double>(rgba[i + 2u]);
+                    ++count;
+                }
+            }
+            outMean.pixels = count;
+            if (count > 0u) {
+                outMean.r = sumR / static_cast<double>(count);
+                outMean.g = sumG / static_cast<double>(count);
+                outMean.b = sumB / static_cast<double>(count);
+                outMean.luma = 0.299 * outMean.r + 0.587 * outMean.g + 0.114 * outMean.b;
+            }
+
+            backend->SetAssetBaseDirOverride(false, L"");
+            backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+            backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+            backend->SetTerrainConfigOverride(false, TerrainConfig{});
+        }
+
+        if (devIface) devIface->Release();
+        if (zIface) zIface->Release();
+        if (rtIface) rtIface->Release();
+        if (d3d) d3d->Release();
+        if (backend) {
+            backend->Shutdown();
+            EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+        }
+        dd->Release();
+    };
+
+    // 1. FL 10_1+ (ps_4_1): Sunlit grazing dusk card -> rich warm olive/green, zero chalky blue/white Fresnel washout.
+    MeanRgb litFl101{};
+    runGrazingCheck(false, true, litFl101);
+    EXPECT(litFl101.pixels > 800u);
+    EXPECT(litFl101.b < litFl101.r - 10.0);
+    EXPECT(litFl101.b < litFl101.g - 10.0);
+    EXPECT(litFl101.luma > 20.0 && litFl101.luma < 55.0);
+
+    // 2. FL 10_1+ (ps_4_1): Shadow-side grazing dusk card -> grounded dark pine green (no milky achromatic lift).
+    MeanRgb shadowFl101{};
+    runGrazingCheck(false, false, shadowFl101);
+    EXPECT(shadowFl101.pixels > 800u);
+    EXPECT(shadowFl101.g > shadowFl101.r);
+    EXPECT(shadowFl101.b < shadowFl101.r - 4.0);
+    EXPECT(shadowFl101.b < shadowFl101.g - 7.0);
+    EXPECT(shadowFl101.luma > 14.0 && shadowFl101.luma < 34.0);
+    EXPECT(litFl101.luma > shadowFl101.luma + 5.0);
+
+    // 3. FL 10_0 (ps_4_0) parity: exact same calibration for both sunlit and shadow-side grazing cards.
+    MeanRgb litFl100{};
+    MeanRgb shadowFl100{};
+    runGrazingCheck(true, true, litFl100);
+    runGrazingCheck(true, false, shadowFl100);
+    EXPECT(litFl100.pixels == litFl101.pixels);
+    EXPECT(shadowFl100.pixels == shadowFl101.pixels);
+    EXPECT(std::fabs(litFl100.r - litFl101.r) <= 1.5);
+    EXPECT(std::fabs(litFl100.g - litFl101.g) <= 1.5);
+    EXPECT(std::fabs(litFl100.b - litFl101.b) <= 1.5);
+    EXPECT(std::fabs(shadowFl100.r - shadowFl101.r) <= 1.5);
+    EXPECT(std::fabs(shadowFl100.g - shadowFl101.g) <= 1.5);
+    EXPECT(std::fabs(shadowFl100.b - shadowFl101.b) <= 1.5);
+
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -21087,6 +21470,7 @@ int main() {
     TestStage7InstancedMeshRendererWarp();
     TestStage7WindingAndHardeningWarp();
     TestStage7PerAxisScaleAndDedupWarp();
+    TestStage7FoliageCalibrationWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
