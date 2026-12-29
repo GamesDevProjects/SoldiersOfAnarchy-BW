@@ -13,8 +13,10 @@
 #include "dx7/dx7_ddraw.h"
 #include "dx7/dx7_device.h"
 #include "dx7/dx7_formats.h"
+#include "dx7/dx7_glb.h"
 #include "dx7/dx7_grass.h"
 #include "dx7/dx7_guids.h"
+#include "dx7/dx7_mesh_override.h"
 #include "dx7/dx7_pbr.h"
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
@@ -18036,6 +18038,772 @@ void TestStage7WindowParallaxManifestAndWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// S7-02: Clean-Room .glb Loader & Dx7MeshOverrideRegistry + _h_s2 Fall Math
+// ---------------------------------------------------------------------------
+
+std::vector<uint8_t> BuildSyntheticGlbForTest(
+    const std::string& jsonText,
+    const std::vector<uint8_t>& binData,
+    bool includeBinChunk = true
+) {
+    std::string paddedJson = jsonText;
+    while ((paddedJson.size() % 4u) != 0u) {
+        paddedJson.push_back(' ');
+    }
+
+    std::vector<uint8_t> paddedBin = binData;
+    while ((paddedBin.size() % 4u) != 0u) {
+        paddedBin.push_back(0u);
+    }
+
+    const uint32_t jsonChunkLen = static_cast<uint32_t>(paddedJson.size());
+    const uint32_t binChunkLen = static_cast<uint32_t>(paddedBin.size());
+    uint32_t totalLen = 12u + 8u + jsonChunkLen;
+    if (includeBinChunk) {
+        totalLen += 8u + binChunkLen;
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(totalLen);
+    auto pushU32 = [&](uint32_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    };
+
+    pushU32(0x46546C67u); // "glTF"
+    pushU32(2u);          // version 2
+    pushU32(totalLen);
+
+    pushU32(jsonChunkLen);
+    pushU32(0x4E4F534Au); // "JSON"
+    out.insert(out.end(), paddedJson.begin(), paddedJson.end());
+
+    if (includeBinChunk) {
+        pushU32(binChunkLen);
+        pushU32(0x004E4942u); // "BIN\0"
+        out.insert(out.end(), paddedBin.begin(), paddedBin.end());
+    }
+    return out;
+}
+
+template <typename T>
+uint32_t AppendBytesAligned4(std::vector<uint8_t>& bin, const T* data, size_t count) {
+    while ((bin.size() % 4u) != 0u) {
+        bin.push_back(0u);
+    }
+    const uint32_t offset = static_cast<uint32_t>(bin.size());
+    const auto* raw = reinterpret_cast<const uint8_t*>(data);
+    bin.insert(bin.end(), raw, raw + count * sizeof(T));
+    return offset;
+}
+
+void TransformRowVec3(const bw::dx7::D3DMATRIX& m, const float in[3], float out[3]) {
+    out[0] = in[0] * m.m[0][0] + in[1] * m.m[1][0] + in[2] * m.m[2][0] + m.m[3][0];
+    out[1] = in[0] * m.m[0][1] + in[1] * m.m[1][1] + in[2] * m.m[2][1] + m.m[3][1];
+    out[2] = in[0] * m.m[0][2] + in[1] * m.m[1][2] + in[2] * m.m[2][2] + m.m[3][2];
+}
+
+void TestStage7GlbLoaderAndMeshOverrides() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // -----------------------------------------------------------------------
+    // 1. Valid synthetic .glb: Single cube, GltfY vs SoaZ, AABB, file load
+    // -----------------------------------------------------------------------
+    {
+        // Unit cube spanning X[-0.5, 0.5], Y[0.0, 2.0], Z[-0.5, 0.5] in glTF Y-up.
+        const float pos[8][3] = {
+            {-0.5f, 0.0f,  0.5f}, { 0.5f, 0.0f,  0.5f},
+            { 0.5f, 2.0f,  0.5f}, {-0.5f, 2.0f,  0.5f},
+            {-0.5f, 0.0f, -0.5f}, { 0.5f, 0.0f, -0.5f},
+            { 0.5f, 2.0f, -0.5f}, {-0.5f, 2.0f, -0.5f},
+        };
+        const float norm[8][3] = {
+            {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+            {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f},
+            {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f},
+        };
+        const float uv[8][2] = {
+            {0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f},
+            {0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f},
+        };
+        const uint16_t idx[36] = {
+            0,1,2, 0,2,3, 5,4,7, 5,7,6,
+            4,0,3, 4,3,7, 1,5,6, 1,6,2,
+            3,2,6, 3,6,7, 4,5,1, 4,1,0,
+        };
+
+        std::vector<uint8_t> bin;
+        const uint32_t posOff = AppendBytesAligned4(bin, &pos[0][0], 24u);
+        const uint32_t normOff = AppendBytesAligned4(bin, &norm[0][0], 24u);
+        const uint32_t uvOff = AppendBytesAligned4(bin, &uv[0][0], 16u);
+        const uint32_t idxOff = AppendBytesAligned4(bin, idx, 36u);
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],"
+           << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << posOff << ",\"byteLength\":96},"
+           << "{\"buffer\":0,\"byteOffset\":" << normOff << ",\"byteLength\":96},"
+           << "{\"buffer\":0,\"byteOffset\":" << uvOff << ",\"byteLength\":64},"
+           << "{\"buffer\":0,\"byteOffset\":" << idxOff << ",\"byteLength\":72}"
+           << "],"
+           << "\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":8,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5123,\"count\":36,\"type\":\"SCALAR\"}"
+           << "]}";
+
+        const std::vector<uint8_t> glb = BuildSyntheticGlbForTest(js.str(), bin);
+
+        GlbMeshData meshY{};
+        std::string err;
+        EXPECT(LoadGlbFromMemory(glb.data(), glb.size(), GlbUpAxis::GltfY, meshY, &err));
+        EXPECT(err.empty());
+        EXPECT(meshY.vertices.size() == 8u);
+        EXPECT(meshY.indices.size() == 36u);
+        EXPECT(meshY.submeshes.size() == 1u);
+        EXPECT(meshY.submeshes[0].materialIndex == 0u);
+        EXPECT(meshY.submeshes[0].baseVertex == 0u);
+        EXPECT(meshY.submeshes[0].vertexCount == 8u);
+        EXPECT(meshY.submeshes[0].indexOffset == 0u);
+        EXPECT(meshY.submeshes[0].indexCount == 36u);
+        // GltfY maps (x, y, z) -> (x, -z, y), so Y[0..2] -> Z[0..2] and Z[-0.5..0.5] -> Y[-0.5..0.5].
+        EXPECT(std::fabs(meshY.minPos[0] - (-0.5f)) < 1e-5f);
+        EXPECT(std::fabs(meshY.maxPos[0] - 0.5f) < 1e-5f);
+        EXPECT(std::fabs(meshY.minPos[1] - (-0.5f)) < 1e-5f);
+        EXPECT(std::fabs(meshY.maxPos[1] - 0.5f) < 1e-5f);
+        EXPECT(std::fabs(meshY.minPos[2] - 0.0f) < 1e-5f);
+        EXPECT(std::fabs(meshY.maxPos[2] - 2.0f) < 1e-5f);
+        EXPECT(std::fabs(meshY.height - 2.0f) < 1e-5f);
+        // Vertex 0: (-0.5, 0, 0.5) -> (-0.5, -0.5, 0.0); normal (0, 1, 0) -> (0, 0, 1).
+        EXPECT(std::fabs(meshY.vertices[0].pos[1] - (-0.5f)) < 1e-5f);
+        EXPECT(std::fabs(meshY.vertices[0].pos[2] - 0.0f) < 1e-5f);
+        EXPECT(std::fabs(meshY.vertices[0].normal[2] - 1.0f) < 1e-5f);
+        // Vertex 4 normal: (0, 0, 1) -> (0, -1, 0).
+        EXPECT(std::fabs(meshY.vertices[4].normal[1] - (-1.0f)) < 1e-5f);
+
+        // SoaZ keeps coordinates & normals unchanged.
+        GlbMeshData meshZ{};
+        EXPECT(LoadGlbFromMemory(glb.data(), glb.size(), GlbUpAxis::SoaZ, meshZ, &err));
+        EXPECT(std::fabs(meshZ.vertices[2].pos[1] - 2.0f) < 1e-5f);
+        EXPECT(std::fabs(meshZ.vertices[2].pos[2] - 0.5f) < 1e-5f);
+        EXPECT(std::fabs(meshZ.vertices[0].normal[1] - 1.0f) < 1e-5f);
+        EXPECT(std::fabs(meshZ.height - 1.0f) < 1e-5f);
+
+        // LoadGlbFromFile round-trip on disk.
+        const auto tempDir = MakeUniqueTempDir(L"s7_glb_file");
+        const auto glbPath = tempDir / L"cube.glb";
+        {
+            std::ofstream ofs(glbPath, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+        }
+        GlbMeshData meshFromFile{};
+        EXPECT(LoadGlbFromFile(glbPath.wstring(), GlbUpAxis::GltfY, meshFromFile, &err));
+        EXPECT(meshFromFile.vertices.size() == meshY.vertices.size());
+        EXPECT(meshFromFile.indices == meshY.indices);
+        std::error_code ec;
+        std::filesystem::remove_all(tempDir, ec);
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Multi-material + embedded PNG image + COLOR_0 UBYTE/USHORT + TRS hierarchy
+    // -----------------------------------------------------------------------
+    {
+        const float tri0Pos[3][3] = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        const uint8_t tri0Idx[3] = {0u, 1u, 2u};
+        const uint8_t tri0Col[3][4] = {
+            {255u, 128u, 0u, 204u},
+            {0u, 255u, 64u, 255u},
+            {128u, 0u, 255u, 128u},
+        };
+
+        const float tri1Pos[3][3] = {{0.0f, 0.0f, 0.0f}, {0.0f, 2.0f, 0.0f}, {2.0f, 0.0f, 0.0f}};
+        const uint32_t tri1Idx[3] = {0u, 1u, 2u};
+        const uint16_t tri1Col[3][3] = {
+            {65535u, 0u, 32768u},
+            {0u, 65535u, 0u},
+            {32768u, 32768u, 65535u},
+        };
+
+        const uint8_t fakePng[12] = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au, 0xDEu, 0xADu, 0xBEu, 0xEFu};
+
+        std::vector<uint8_t> bin;
+        const uint32_t p0Off = AppendBytesAligned4(bin, &tri0Pos[0][0], 9u);
+        const uint32_t i0Off = AppendBytesAligned4(bin, tri0Idx, 3u);
+        const uint32_t c0Off = AppendBytesAligned4(bin, &tri0Col[0][0], 12u);
+        const uint32_t p1Off = AppendBytesAligned4(bin, &tri1Pos[0][0], 9u);
+        const uint32_t i1Off = AppendBytesAligned4(bin, tri1Idx, 3u);
+        const uint32_t c1Off = AppendBytesAligned4(bin, &tri1Col[0][0], 9u);
+        const uint32_t imgOff = AppendBytesAligned4(bin, fakePng, sizeof(fakePng));
+
+        // Parent node: translate(1, 2, 3), rotate +90 deg around Y (q = [0, 0.70710678, 0, 0.70710678]), scale(2, 2, 2).
+        // Child node: translate(0, 1, 0), mesh 0 (has 2 primitives: mat 0 and mat 1).
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":["
+           << "{\"translation\":[1,2,3],\"rotation\":[0,0.70710678,0,0.70710678],\"scale\":[2,2,2],\"children\":[1]},"
+           << "{\"translation\":[0,1,0],\"mesh\":0}"
+           << "],"
+           << "\"materials\":["
+           << "{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}},"
+           << "{\"name\":\"foliage\"}"
+           << "],"
+           << "\"textures\":[{\"source\":0}],"
+           << "\"images\":[{\"bufferView\":6,\"mimeType\":\"image/png\"}],"
+           << "\"meshes\":[{\"primitives\":["
+           << "{\"material\":0,\"attributes\":{\"POSITION\":0,\"COLOR_0\":2},\"indices\":1},"
+           << "{\"material\":1,\"attributes\":{\"POSITION\":3,\"COLOR_0\":5},\"indices\":4}"
+           << "]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << p0Off << ",\"byteLength\":36},"
+           << "{\"buffer\":0,\"byteOffset\":" << i0Off << ",\"byteLength\":3},"
+           << "{\"buffer\":0,\"byteOffset\":" << c0Off << ",\"byteLength\":12},"
+           << "{\"buffer\":0,\"byteOffset\":" << p1Off << ",\"byteLength\":36},"
+           << "{\"buffer\":0,\"byteOffset\":" << i1Off << ",\"byteLength\":12},"
+           << "{\"buffer\":0,\"byteOffset\":" << c1Off << ",\"byteLength\":18},"
+           << "{\"buffer\":0,\"byteOffset\":" << imgOff << ",\"byteLength\":12}"
+           << "],"
+           << "\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"},"
+           << "{\"bufferView\":2,\"componentType\":5121,\"normalized\":true,\"count\":3,\"type\":\"VEC4\"},"
+           << "{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":4,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"},"
+           << "{\"bufferView\":5,\"componentType\":5123,\"normalized\":true,\"count\":3,\"type\":\"VEC3\"}"
+           << "]}";
+
+        const std::vector<uint8_t> glb = BuildSyntheticGlbForTest(js.str(), bin);
+        GlbMeshData mesh{};
+        std::string err;
+        EXPECT(LoadGlbFromMemory(glb.data(), glb.size(), GlbUpAxis::GltfY, mesh, &err));
+        EXPECT(mesh.submeshes.size() == 2u);
+        EXPECT(mesh.submeshes[0].materialIndex == 0u && mesh.submeshes[0].baseVertex == 0u && mesh.submeshes[0].vertexCount == 3u);
+        EXPECT(mesh.submeshes[1].materialIndex == 1u && mesh.submeshes[1].baseVertex == 3u && mesh.submeshes[1].vertexCount == 3u);
+        EXPECT(mesh.submeshes[0].indexOffset == 0u && mesh.submeshes[0].indexCount == 3u);
+        EXPECT(mesh.submeshes[1].indexOffset == 3u && mesh.submeshes[1].indexCount == 3u);
+
+        // Verify TRS baking for vertex 1 of prim 0:
+        // local (1,0,0) -> child (1,1,0) -> scale(2) (2,2,0) -> rotY(+90deg) (0,2,-2) -> +t(1,2,3) = (1,4,1) glTF Y-up
+        // -> GltfY (x, -z, y) = (1, -1, 4).
+        const InstancedMeshVertex& v1 = mesh.vertices[mesh.submeshes[0].baseVertex + 1u];
+        EXPECT(std::fabs(v1.pos[0] - 1.0f) < 1e-4f);
+        EXPECT(std::fabs(v1.pos[1] - (-1.0f)) < 1e-4f);
+        EXPECT(std::fabs(v1.pos[2] - 4.0f) < 1e-4f);
+
+        // Verify UBYTE VEC4 COLOR_0 on submesh 0 vertex 0.
+        const InstancedMeshVertex& v0 = mesh.vertices[mesh.submeshes[0].baseVertex + 0u];
+        EXPECT(std::fabs(v0.color[0] - 1.0f) < 1e-3f);
+        EXPECT(std::fabs(v0.color[1] - (128.0f / 255.0f)) < 1e-3f);
+        EXPECT(std::fabs(v0.color[2] - 0.0f) < 1e-3f);
+        EXPECT(std::fabs(v0.color[3] - (204.0f / 255.0f)) < 1e-3f);
+
+        // Verify USHORT VEC3 COLOR_0 on submesh 1 vertex 0 (alpha defaults to 1.0).
+        const InstancedMeshVertex& m1v0 = mesh.vertices[mesh.submeshes[1].baseVertex + 0u];
+        EXPECT(std::fabs(m1v0.color[0] - 1.0f) < 1e-3f);
+        EXPECT(std::fabs(m1v0.color[1] - 0.0f) < 1e-3f);
+        EXPECT(std::fabs(m1v0.color[2] - (32768.0f / 65535.0f)) < 1e-3f);
+        EXPECT(std::fabs(m1v0.color[3] - 1.0f) < 1e-5f);
+
+        // Verify embedded PNG extraction and material baseColor mapping.
+        EXPECT(mesh.embeddedImages.size() == 1u);
+        EXPECT(mesh.embeddedImages[0].mimeType == "image/png");
+        EXPECT(mesh.embeddedImages[0].bytes.size() == sizeof(fakePng));
+        EXPECT(std::memcmp(mesh.embeddedImages[0].bytes.data(), fakePng, sizeof(fakePng)) == 0);
+        EXPECT(mesh.materialBaseColorImageIndex[0] == 0);
+        EXPECT(mesh.materialBaseColorImageIndex[1] == -1);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Automatic fallback normals & height-based wind/AO COLOR_0
+    // -----------------------------------------------------------------------
+    {
+        // Vertical quad spanning Y[0..10] in glTF Y-up -> Z[0..10] in SoA Z-up.
+        // Triangle winding CCW facing +Z in glTF -> faces -Y in SoA Z-up.
+        const float pos[4][3] = {
+            {0.0f,  0.0f, 0.0f},
+            {2.0f,  0.0f, 0.0f},
+            {2.0f,  5.0f, 0.0f},
+            {0.0f, 10.0f, 0.0f},
+        };
+        const uint16_t idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+
+        std::vector<uint8_t> bin;
+        const uint32_t posOff = AppendBytesAligned4(bin, &pos[0][0], 12u);
+        const uint32_t idxOff = AppendBytesAligned4(bin, idx, 6u);
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << posOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << idxOff << ",\"byteLength\":12}"
+           << "],"
+           << "\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}"
+           << "]}";
+
+        const std::vector<uint8_t> glb = BuildSyntheticGlbForTest(js.str(), bin);
+        GlbMeshData mesh{};
+        std::string err;
+        EXPECT(LoadGlbFromMemory(glb.data(), glb.size(), GlbUpAxis::GltfY, mesh, &err));
+        EXPECT(mesh.vertices.size() == 4u);
+        EXPECT(std::fabs(mesh.height - 10.0f) < 1e-5f);
+
+        // All 4 vertices lie on the same plane facing -Y in SoA space.
+        for (const InstancedMeshVertex& v : mesh.vertices) {
+            EXPECT(std::fabs(v.normal[0]) < 1e-4f);
+            EXPECT(std::fabs(v.normal[1] - (-1.0f)) < 1e-4f);
+            EXPECT(std::fabs(v.normal[2]) < 1e-4f);
+            EXPECT(v.color[1] >= 0.0f && v.color[1] <= 1.0f);
+            EXPECT(std::fabs(v.color[3] - 1.0f) < 1e-5f);
+            EXPECT(std::fabs(v.color[0] - v.color[2]) < 1e-5f);
+        }
+        // Root (z=0): r=0, Mid (z=5): r=0.5^1.8, Top (z=10): r=1.0.
+        EXPECT(std::fabs(mesh.vertices[0].color[0] - 0.0f) < 1e-5f);
+        EXPECT(std::fabs(mesh.vertices[2].color[0] - std::pow(0.5f, 1.8f)) < 1e-4f);
+        EXPECT(std::fabs(mesh.vertices[3].color[0] - 1.0f) < 1e-5f);
+        EXPECT(mesh.vertices[0].color[1] != mesh.vertices[3].color[1]);
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Malformed / truncated / OOB / cyclic .glb rejection tests
+    // -----------------------------------------------------------------------
+    {
+        GlbMeshData mesh{};
+        std::string err;
+
+        // Null / tiny input.
+        EXPECT(!LoadGlbFromMemory(nullptr, 0u, GlbUpAxis::GltfY, mesh, &err));
+        const uint8_t tiny[8] = {0};
+        EXPECT(!LoadGlbFromMemory(tiny, sizeof(tiny), GlbUpAxis::GltfY, mesh, &err));
+
+        // Build a minimal valid triangle GLB to mutate for fault injection.
+        const float pos[3][3] = {{0,0,0}, {1,0,0}, {0,1,0}};
+        const uint16_t idx[3] = {0u, 1u, 2u};
+        std::vector<uint8_t> bin;
+        const uint32_t posOff = AppendBytesAligned4(bin, &pos[0][0], 9u);
+        const uint32_t idxOff = AppendBytesAligned4(bin, idx, 3u);
+        std::ostringstream baseJs;
+        baseJs << "{\"asset\":{\"version\":\"2.0\"},"
+               << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],"
+               << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+               << "\"bufferViews\":["
+               << "{\"buffer\":0,\"byteOffset\":" << posOff << ",\"byteLength\":36},"
+               << "{\"buffer\":0,\"byteOffset\":" << idxOff << ",\"byteLength\":6}"
+               << "],\"accessors\":["
+               << "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+               << "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+               << "]}";
+        const std::vector<uint8_t> validGlb = BuildSyntheticGlbForTest(baseJs.str(), bin);
+        EXPECT(LoadGlbFromMemory(validGlb.data(), validGlb.size(), GlbUpAxis::GltfY, mesh, &err));
+
+        // Bad magic.
+        {
+            std::vector<uint8_t> bad = validGlb;
+            bad[0] = 'X';
+            EXPECT(!LoadGlbFromMemory(bad.data(), bad.size(), GlbUpAxis::GltfY, mesh, &err));
+        }
+        // Bad version.
+        {
+            std::vector<uint8_t> bad = validGlb;
+            bad[4] = 1u;
+            EXPECT(!LoadGlbFromMemory(bad.data(), bad.size(), GlbUpAxis::GltfY, mesh, &err));
+        }
+        // Truncated (header length != buffer size).
+        {
+            EXPECT(!LoadGlbFromMemory(validGlb.data(), validGlb.size() - 4u, GlbUpAxis::GltfY, mesh, &err));
+        }
+        // Excessive JSON nesting (> 32).
+        {
+            std::string deep;
+            for (int i = 0; i < 40; ++i) deep += "{\"a\":";
+            deep += "1";
+            for (int i = 0; i < 40; ++i) deep += "}";
+            const auto bad = BuildSyntheticGlbForTest(deep, {}, false);
+            EXPECT(!LoadGlbFromMemory(bad.data(), bad.size(), GlbUpAxis::GltfY, mesh, &err));
+        }
+        // OOB bufferView (byteLength past BIN size).
+        {
+            std::ostringstream oobBv;
+            oobBv << "{\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],"
+                  << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+                  << "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":9999}],"
+                  << "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]}";
+            const auto bad = BuildSyntheticGlbForTest(oobBv.str(), bin);
+            EXPECT(!LoadGlbFromMemory(bad.data(), bad.size(), GlbUpAxis::GltfY, mesh, &err));
+        }
+        // OOB accessor (count exceeds bufferView).
+        {
+            std::ostringstream oobAcc;
+            oobAcc << "{\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],"
+                   << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+                   << "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],"
+                   << "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":10,\"type\":\"VEC3\"}]}";
+            const auto bad = BuildSyntheticGlbForTest(oobAcc.str(), bin);
+            EXPECT(!LoadGlbFromMemory(bad.data(), bad.size(), GlbUpAxis::GltfY, mesh, &err));
+        }
+        // OOB triangle index (>= vertCount).
+        {
+            std::vector<uint8_t> badBin;
+            const uint16_t badIdx[3] = {0u, 1u, 3u}; // vertCount is 3 -> index 3 is OOB!
+            const uint32_t pOff = AppendBytesAligned4(badBin, &pos[0][0], 9u);
+            const uint32_t iOff = AppendBytesAligned4(badBin, badIdx, 3u);
+            std::ostringstream js;
+            js << "{\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],"
+               << "\"buffers\":[{\"byteLength\":" << badBin.size() << "}],"
+               << "\"bufferViews\":["
+               << "{\"buffer\":0,\"byteOffset\":" << pOff << ",\"byteLength\":36},"
+               << "{\"buffer\":0,\"byteOffset\":" << iOff << ",\"byteLength\":6}"
+               << "],\"accessors\":["
+               << "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+               << "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+               << "]}";
+            const auto bad = BuildSyntheticGlbForTest(js.str(), badBin);
+            EXPECT(!LoadGlbFromMemory(bad.data(), bad.size(), GlbUpAxis::GltfY, mesh, &err));
+        }
+        // Node graph cycle (0 -> 1 -> 0).
+        {
+            std::ostringstream cycJs;
+            cycJs << "{\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+                  << "\"nodes\":[{\"children\":[1],\"mesh\":0},{\"children\":[0]}],"
+                  << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],"
+                  << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+                  << "\"bufferViews\":["
+                  << "{\"buffer\":0,\"byteOffset\":" << posOff << ",\"byteLength\":36},"
+                  << "{\"buffer\":0,\"byteOffset\":" << idxOff << ",\"byteLength\":6}"
+                  << "],\"accessors\":["
+                  << "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+                  << "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+                  << "]}";
+            const auto bad = BuildSyntheticGlbForTest(cycJs.str(), bin);
+            EXPECT(!LoadGlbFromMemory(bad.data(), bad.size(), GlbUpAxis::GltfY, mesh, &err));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. overrides.ini parsing, traversal guard, clamping, priority matching & hot-reload
+    // -----------------------------------------------------------------------
+    {
+        const std::string manifest =
+            "\xEF\xBB\xBF"
+            "; Stage 7 tree override manifest\n"
+            "[override.birke1_ground]\n"
+            "Model = Birke1\n"
+            "Texture = textures/TreeGround.tga\n"
+            "Biome = *\n"
+            "Action = hide\n"
+            "\n"
+            "[override.birke1_default]\n"
+            "Model = birke1\n"
+            "Texture = birken.tga\n"
+            "Biome = *\n"
+            "Action = replace\n"
+            "Mesh = models\\trees\\birke1.glb\n"
+            "UpAxis = gltf_y\n"
+            "BaseZMode = auto_min_z\n"
+            "Scale = 1.15\n"
+            "SwayAmplitude = 0.06\n"
+            "LeafFlutter = 0.02\n"
+            "BushBend = 0\n"
+            "SnowAmount = 0.0\n"
+            "Material0.Albedo = models/trees/birke_bark_alb.dds\n"
+            "Material0.Normal = models/trees/birke_bark_nrm.dds\n"
+            "Material0.Orm = models/trees/birke_bark_orm.dds\n"
+            "Material0.NormalStrength = 1.4\n"
+            "Material0.RoughScale = 0.9\n"
+            "Material0.MetalScale = 0.0\n"
+            "Material0.AoStrength = 1.2\n"
+            "Material1.Albedo = models/trees/birke_leaf_alb.dds\n"
+            "Material1.Foliage = 1\n"
+            "Material1.AlphaCutout = 1\n"
+            "Material1.SssStrength = 0.55\n"
+            "\n"
+            "[override.birke1_winter]\n"
+            "Model = birke1\n"
+            "Texture = birken.tga\n"
+            "Biome = winter\n"
+            "Action = replace\n"
+            "Mesh = models/trees/birke1.glb\n"
+            "SnowAmount = 0.85\n"
+            "\n"
+            "[override.birke1_fall]\n"
+            "Model = birke1_h_s2\n"
+            "Texture = birken.tga\n"
+            "Action = replace\n"
+            "Mesh = models/trees/birke1.glb\n"
+            "UpAxis = soa_z\n"
+            "BaseZMode = origin\n"
+            "BaseZCm = -12.5\n"
+            "FallFromVertices = 1\n"
+            "BushBend = 1\n"
+            "Scale = 999.0\n"          // clamped -> 10.0
+            "SwayAmplitude = 5.0\n"    // clamped -> 0.50
+            "LeafFlutter = -2.0\n"     // clamped -> 0.0
+            "SnowAmount = 3.5\n"       // clamped -> 1.0
+            "Material0.NormalStrength = 9.0\n" // clamped -> 3.0
+            "Material0.RoughScale = 0.001\n"   // clamped -> 0.05
+            "Material0.MetalScale = -1.0\n"    // clamped -> 0.0
+            "Material0.AoStrength = 4.0\n"     // clamped -> 2.0
+            "Material0.SssStrength = 8.0\n"    // clamped -> 2.0
+            "\n"
+            "[override.bad_traversal]\n"
+            "Model = badtree1\n"
+            "Action = replace\n"
+            "Mesh = ../evil/escape.glb\n"
+            "\n"
+            "[override.bad_drive]\n"
+            "Model = badtree2\n"
+            "Action = replace\n"
+            "Mesh = C:\\Windows\\evil.glb\n"
+            "\n"
+            "[override.bad_leading_slash]\n"
+            "Model = badtree3\n"
+            "Action = replace\n"
+            "Mesh = /models/evil.glb\n"
+            "\n"
+            "[override.bad_ads]\n"
+            "Model = badtree4\n"
+            "Action = replace\n"
+            "Mesh = models/tree.glb:stream\n";
+
+        const std::vector<MeshOverrideSpec> specs = ParseMeshOverrideManifestText(manifest);
+        EXPECT(specs.size() == 4u); // All 4 invalid path traversal entries rejected!
+
+        const uint32_t birkeHash = HashModelTagAscii("birke1", 6u);
+        const uint32_t birkeFallHash = HashModelTagAscii("birke1_h_s2", 11u);
+        const uint32_t eicheHash = HashModelTagAscii("eiche1", 6u);
+
+        // Exact Texture hide vs replace matching.
+        const MeshOverrideSpec* mGround = MatchMeshOverrideSpec(specs, "treeground.tga", "temperate", birkeHash);
+        EXPECT(mGround != nullptr);
+        if (mGround) {
+            EXPECT(mGround->id == "birke1_ground");
+            EXPECT(mGround->action == MeshOverrideAction::Hide);
+        }
+
+        const MeshOverrideSpec* mTemp = MatchMeshOverrideSpec(specs, "birken.tga", "temperate", birkeHash);
+        EXPECT(mTemp != nullptr);
+        if (mTemp) {
+            EXPECT(mTemp->id == "birke1_default");
+            EXPECT(mTemp->action == MeshOverrideAction::Replace);
+            EXPECT(mTemp->meshKey == "models/trees/birke1.glb");
+            EXPECT(mTemp->upAxis == GlbUpAxis::GltfY);
+            EXPECT(mTemp->baseZMode == MeshBaseZMode::AutoMinZ);
+            EXPECT(std::fabs(mTemp->scale - 1.15f) < 1e-5f);
+            EXPECT(mTemp->materials[0].albedoKey == "models/trees/birke_bark_alb.dds");
+            EXPECT(mTemp->materials[0].normalKey == "models/trees/birke_bark_nrm.dds");
+            EXPECT(mTemp->materials[0].ormKey == "models/trees/birke_bark_orm.dds");
+            EXPECT(!mTemp->materials[0].foliage);
+            EXPECT(mTemp->materials[1].foliage && mTemp->materials[1].alphaCutout);
+            EXPECT(std::fabs(mTemp->materials[1].sssStrength - 0.55f) < 1e-5f);
+        }
+
+        // Exact Biome ("winter") beats wildcard Biome ("*").
+        const MeshOverrideSpec* mWinter = MatchMeshOverrideSpec(specs, "BIRKEN.TGA", "winter", birkeHash);
+        EXPECT(mWinter != nullptr);
+        if (mWinter) {
+            EXPECT(mWinter->id == "birke1_winter");
+            EXPECT(std::fabs(mWinter->snowAmount - 0.85f) < 1e-5f);
+        }
+
+        // Clamping & fall spec verification.
+        const MeshOverrideSpec* mFall = MatchMeshOverrideSpec(specs, "birken.tga", "temperate", birkeFallHash);
+        EXPECT(mFall != nullptr);
+        if (mFall) {
+            EXPECT(mFall->upAxis == GlbUpAxis::SoaZ);
+            EXPECT(mFall->baseZMode == MeshBaseZMode::Origin);
+            EXPECT(std::fabs(mFall->baseZCm - (-12.5f)) < 1e-5f);
+            EXPECT(mFall->fallFromVertices && mFall->bushBend);
+            EXPECT(std::fabs(mFall->scale - 10.0f) < 1e-5f);
+            EXPECT(std::fabs(mFall->swayAmplitude - 0.50f) < 1e-5f);
+            EXPECT(std::fabs(mFall->leafFlutter - 0.0f) < 1e-5f);
+            EXPECT(std::fabs(mFall->snowAmount - 1.0f) < 1e-5f);
+            EXPECT(std::fabs(mFall->materials[0].normalStrength - 3.0f) < 1e-5f);
+            EXPECT(std::fabs(mFall->materials[0].roughScale - 0.05f) < 1e-5f);
+            EXPECT(std::fabs(mFall->materials[0].metalScale - 0.0f) < 1e-5f);
+            EXPECT(std::fabs(mFall->materials[0].aoStrength - 2.0f) < 1e-5f);
+            EXPECT(std::fabs(mFall->materials[0].sssStrength - 2.0f) < 1e-5f);
+        }
+
+        // Non-matching model hash returns nullptr.
+        EXPECT(MatchMeshOverrideSpec(specs, "birken.tga", "temperate", eicheHash) == nullptr);
+
+        // Hot-reload registry test on disk.
+        const auto tempDir = MakeUniqueTempDir(L"s7_mesh_override_reg");
+        const auto modelsDir = tempDir / L"bw_assets" / L"models";
+        const auto iniPath = modelsDir / L"overrides.ini";
+        std::error_code ec;
+        std::filesystem::create_directories(modelsDir, ec);
+
+        Dx7MeshOverrideRegistry reg;
+        EXPECT(!reg.HasAnyOverridesAt(tempDir.wstring(), 1000u));
+
+        {
+            std::ofstream ofs(iniPath, std::ios::binary);
+            ofs << manifest;
+        }
+        // Within 500 ms throttle -> still cached empty.
+        EXPECT(!reg.HasAnyOverridesAt(tempDir.wstring(), 1200u));
+        // After 500 ms -> hot-reloads manifest!
+        EXPECT(reg.HasAnyOverridesAt(tempDir.wstring(), 1600u));
+        EXPECT(reg.GetOverrideCount() == 4u);
+
+        MeshOverrideSpec lookedUp{};
+        EXPECT(reg.LookupAt(tempDir.wstring(), birkeHash, "treeground.tga", "temperate", 1650u, lookedUp));
+        EXPECT(lookedUp.action == MeshOverrideAction::Hide);
+        EXPECT(reg.LookupAt(tempDir.wstring(), birkeHash, "birken.tga", "winter", 1650u, lookedUp));
+        EXPECT(lookedUp.id == "birke1_winter");
+        EXPECT(!reg.LookupAt(tempDir.wstring(), eicheHash, "birken.tga", "temperate", 1650u, lookedUp));
+
+        // Removing overrides.ini clears registry after throttle interval.
+        std::filesystem::remove(iniPath, ec);
+        EXPECT(!reg.HasAnyOverridesAt(tempDir.wstring(), 2200u));
+        EXPECT(reg.GetOverrideCount() == 0u);
+        reg.Reset();
+
+        std::filesystem::remove_all(tempDir, ec);
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. ComputeMinVertexZ & ComputeOverrideLocalToDiff3dMatrix alignment math
+    // -----------------------------------------------------------------------
+    {
+        NormalizedFfpVertex recVerts[3]{};
+        recVerts[0].pos[2] = 483.5f;
+        recVerts[1].pos[2] = -483.5f;
+        recVerts[2].pos[2] = 120.0f;
+        const float minZ = ComputeMinVertexZ(recVerts, 3u, 0.0f);
+        EXPECT(std::fabs(minZ - (-483.5f)) < 1e-4f);
+
+        const bw::dx7::D3DMATRIX localToDiff3d = ComputeOverrideLocalToDiff3dMatrix(minZ, 1.0f, nullptr);
+        const float rootGlb[3] = {0.0f, 0.0f, 0.0f};
+        const float topGlb[3] = {0.0f, 0.0f, 9.67f};
+        float rootDiff[3]{};
+        float topDiff[3]{};
+        TransformRowVec3(localToDiff3d, rootGlb, rootDiff);
+        TransformRowVec3(localToDiff3d, topGlb, topDiff);
+        EXPECT(std::fabs(rootDiff[0]) < 1e-4f && std::fabs(rootDiff[1]) < 1e-4f && std::fabs(rootDiff[2] - (-483.5f)) < 1e-3f);
+        EXPECT(std::fabs(topDiff[0]) < 1e-4f && std::fabs(topDiff[1]) < 1e-4f && std::fabs(topDiff[2] - 483.5f) < 1e-3f);
+
+        // Retail world matrix: 0.01 cm->m scale + +4.855 m Z translation.
+        bw::dx7::D3DMATRIX world = MakeIdentityD3DMatrix();
+        world.m[0][0] = 0.01f;
+        world.m[1][1] = 0.01f;
+        world.m[2][2] = 0.01f;
+        world.m[3][2] = 4.855f;
+
+        const bw::dx7::D3DMATRIX fullWorld = MultiplyD3DMatrix(localToDiff3d, world);
+        float rootWorld[3]{};
+        float topWorld[3]{};
+        TransformRowVec3(fullWorld, rootGlb, rootWorld);
+        TransformRowVec3(fullWorld, topGlb, topWorld);
+        EXPECT(std::fabs(rootWorld[2] - 0.02f) < 1e-4f);
+        EXPECT(std::fabs(topWorld[2] - 9.69f) < 1e-4f);
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. ComputeFallRotationFromVertices: upright vs 85-deg topple vs 180-deg flip
+    // -----------------------------------------------------------------------
+    {
+        // (a) Upright tree (within 2 deg) -> exact identity.
+        NormalizedFfpVertex upright[4]{};
+        upright[0].pos[0] = 0.0f; upright[0].pos[1] = 0.0f; upright[0].pos[2] = 0.0f;
+        upright[1].pos[0] = 1.0f; upright[1].pos[1] = 0.0f; upright[1].pos[2] = 500.0f;
+        upright[2].pos[0] = 5.0f; upright[2].pos[1] = 2.0f; upright[2].pos[2] = 900.0f;
+        upright[3].pos[0] = -3.0f; upright[3].pos[1] = 1.0f; upright[3].pos[2] = 950.0f;
+
+        bw::dx7::D3DMATRIX rotUpright{};
+        EXPECT(ComputeFallRotationFromVertices(upright, 4u, 0.0f, rotUpright));
+        const bw::dx7::D3DMATRIX id = MakeIdentityD3DMatrix();
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                EXPECT(std::fabs(rotUpright.m[r][c] - id.m[r][c]) < 1e-6f);
+            }
+        }
+
+        // (b) 85-deg toppled tree along +Y.
+        constexpr float kPi = 3.14159265358979323846f;
+        const float tiltRad = 85.0f * (kPi / 180.0f);
+        const float sin85 = std::sin(tiltRad);
+        const float cos85 = std::cos(tiltRad);
+
+        NormalizedFfpVertex toppled[5]{};
+        const float heights[5] = {0.0f, 200.0f, 600.0f, 800.0f, 1000.0f};
+        for (int i = 0; i < 5; ++i) {
+            toppled[i].pos[0] = 0.0f;
+            toppled[i].pos[1] = heights[i] * sin85;
+            toppled[i].pos[2] = heights[i] * cos85;
+        }
+
+        bw::dx7::D3DMATRIX rotFall{};
+        EXPECT(ComputeFallRotationFromVertices(toppled, 5u, 0.0f, rotFall));
+
+        // Verify orthonormality (R * R^T == I).
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                const float dot = rotFall.m[r][0] * rotFall.m[c][0] +
+                                  rotFall.m[r][1] * rotFall.m[c][1] +
+                                  rotFall.m[r][2] * rotFall.m[c][2];
+                EXPECT(std::fabs(dot - ((r == c) ? 1.0f : 0.0f)) < 1e-4f);
+            }
+        }
+
+        // Verify (0, 0, 1) * rotFall matches ~85 deg toward +Y within 2 deg.
+        const float upVec[3] = {0.0f, 0.0f, 1.0f};
+        float tiltedUp[3]{};
+        TransformRowVec3(rotFall, upVec, tiltedUp);
+        const float cosAngleErr = tiltedUp[0] * 0.0f + tiltedUp[1] * sin85 + tiltedUp[2] * cos85;
+        const float angleErrDeg = std::acos(std::clamp(cosAngleErr, -1.0f, 1.0f)) * (180.0f / kPi);
+        EXPECT(angleErrDeg < 2.0f);
+        EXPECT(std::fabs(tiltedUp[1] - sin85) < 1e-4f);
+        EXPECT(std::fabs(tiltedUp[2] - cos85) < 1e-4f);
+
+        // Verify combined local-to-diff3d keeps trunk base pinned and tilts crown.
+        const bw::dx7::D3DMATRIX fallLocal = ComputeOverrideLocalToDiff3dMatrix(0.0f, 1.0f, &rotFall);
+        const float baseM[3] = {0.0f, 0.0f, 0.0f};
+        const float crownM[3] = {0.0f, 0.0f, 10.0f};
+        float baseOut[3]{}, crownOut[3]{};
+        TransformRowVec3(fallLocal, baseM, baseOut);
+        TransformRowVec3(fallLocal, crownM, crownOut);
+        EXPECT(std::fabs(baseOut[0]) < 1e-4f && std::fabs(baseOut[1]) < 1e-4f && std::fabs(baseOut[2]) < 1e-4f);
+        EXPECT(std::fabs(crownOut[1] - 1000.0f * sin85) < 1e-2f);
+        EXPECT(std::fabs(crownOut[2] - 1000.0f * cos85) < 1e-2f);
+
+        // (c) 180-degree inverted vertices -> safe orthonormal flip, no NaNs.
+        NormalizedFfpVertex inverted[2]{};
+        inverted[0].pos[2] = 0.0f;
+        inverted[1].pos[2] = -500.0f;
+        bw::dx7::D3DMATRIX rotFlip{};
+        EXPECT(ComputeFallRotationFromVertices(inverted, 2u, 0.0f, rotFlip));
+        float flippedUp[3]{};
+        TransformRowVec3(rotFlip, upVec, flippedUp);
+        EXPECT(std::fabs(flippedUp[0]) < 1e-5f);
+        EXPECT(std::fabs(flippedUp[1]) < 1e-5f);
+        EXPECT(std::fabs(flippedUp[2] - (-1.0f)) < 1e-5f);
+
+        // (d) Degenerate / null input -> returns false and outputs identity.
+        bw::dx7::D3DMATRIX rotDegen{};
+        EXPECT(!ComputeFallRotationFromVertices(nullptr, 0u, 0.0f, rotDegen));
+        EXPECT(std::fabs(rotDegen.m[2][2] - 1.0f) < 1e-6f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -18100,6 +18868,7 @@ int main() {
     TestStage56BlastMaskCpuAndPersistence();
     TestStage56BlastCutoutAndScorchWarp();
     TestStage7WindowParallaxManifestAndWarp();
+    TestStage7GlbLoaderAndMeshOverrides();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
