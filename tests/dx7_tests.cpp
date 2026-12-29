@@ -17491,6 +17491,551 @@ void TestStage56BlastCutoutAndScorchWarp() {
     ResetBridgeState();
 }
 
+void TestStage7WindowParallaxManifestAndWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    static_assert(sizeof(PbrMaterialConstants) == 96, "PbrMaterialConstants must be 96 bytes");
+    static_assert(sizeof(PbrMaterialConstants) % 16 == 0, "PbrMaterialConstants must be 16-byte aligned");
+    static_assert(kPbrFlagWindowParallax == (1u << 6), "kPbrFlagWindowParallax bit check");
+
+    const int64_t baselineLive = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    // 1. Manifest parsing, defaults, range clamping, and NaN/Inf resilience for all 5 WindowParallax keys.
+    {
+        const std::string manifest =
+            "[material.defaults]\n"
+            "Texture=bldg_default.png\n"
+            "Albedo=pbr/buildings/default/albedo\n"
+            "\n"
+            "[material.custom]\n"
+            "Texture=bldg_custom.png\n"
+            "Albedo=pbr/buildings/custom/albedo\n"
+            "WindowParallax=1\n"
+            "WindowDepth=3.5\n"
+            "WindowRoomSize=4.25\n"
+            "WindowGlassRough=0.18\n"
+            "WindowNightGlow=0.85\n"
+            "\n"
+            "[material.clamp_low]\n"
+            "Texture=bldg_low.png\n"
+            "Albedo=pbr/buildings/low/albedo\n"
+            "WindowParallax=true\n"
+            "WindowDepth=0.01\n"
+            "WindowRoomSize=0.25\n"
+            "WindowGlassRough=0.001\n"
+            "WindowNightGlow=-2.0\n"
+            "\n"
+            "[material.clamp_high]\n"
+            "Texture=bldg_high.png\n"
+            "Albedo=pbr/buildings/high/albedo\n"
+            "WindowParallax=yes\n"
+            "WindowDepth=25.0\n"
+            "WindowRoomSize=99.0\n"
+            "WindowGlassRough=3.0\n"
+            "WindowNightGlow=8.5\n"
+            "\n"
+            "[material.bad_tokens]\n"
+            "Texture=bldg_bad.png\n"
+            "Albedo=pbr/buildings/bad/albedo\n"
+            "WindowParallax=maybe\n"
+            "WindowDepth=nan\n"
+            "WindowRoomSize=inf\n"
+            "WindowGlassRough=-inf\n"
+            "WindowNightGlow=not_a_number\n";
+
+        const std::vector<PbrMaterialSpec> specs = ParsePbrManifestText(manifest);
+        EXPECT(specs.size() == 5u);
+        if (specs.size() == 5u) {
+            // Defaults (omitted keys)
+            EXPECT(specs[0].windowParallax == false);
+            EXPECT(std::fabs(specs[0].windowDepth - 2.2f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[0].windowRoomSize - 3.2f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[0].windowGlassRough - 0.10f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[0].windowNightGlow - 0.35f) < 1.0e-5f);
+
+            // Explicit valid values
+            EXPECT(specs[1].windowParallax == true);
+            EXPECT(std::fabs(specs[1].windowDepth - 3.5f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[1].windowRoomSize - 4.25f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[1].windowGlassRough - 0.18f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[1].windowNightGlow - 0.85f) < 1.0e-5f);
+
+            // Lower-bound clamping
+            EXPECT(specs[2].windowParallax == true);
+            EXPECT(std::fabs(specs[2].windowDepth - 0.2f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[2].windowRoomSize - 1.0f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[2].windowGlassRough - 0.04f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[2].windowNightGlow - 0.0f) < 1.0e-5f);
+
+            // Upper-bound clamping
+            EXPECT(specs[3].windowParallax == true);
+            EXPECT(std::fabs(specs[3].windowDepth - 6.0f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[3].windowRoomSize - 10.0f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[3].windowGlassRough - 0.50f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[3].windowNightGlow - 2.0f) < 1.0e-5f);
+
+            // Invalid / NaN / Inf fallback to defaults
+            EXPECT(specs[4].windowParallax == false);
+            EXPECT(std::fabs(specs[4].windowDepth - 2.2f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[4].windowRoomSize - 3.2f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[4].windowGlassRough - 0.10f) < 1.0e-5f);
+            EXPECT(std::fabs(specs[4].windowNightGlow - 0.35f) < 1.0e-5f);
+        }
+    }
+
+    // 2. Headless WARP tests across both FL 10_1+ (ps_4_1) and FL 10_0 (ps_4_0):
+    //    (a) WindowParallax=0 produces identical pixels regardless of orm.a (0 vs 255).
+    //    (b) WindowParallax=1 with orm.a=0 leaves the wall/frame half untouched vs baseline.
+    //    (c) WindowParallax=1 with orm.a=255 produces distinct parallax interior shift across
+    //        two camera view angles plus Fresnel glass reflection under directional sun and
+    //        Stage 4 dynamic point light.
+    {
+        std::error_code ec;
+        const auto tempDir = MakeUniqueTempDir(L"s7_win_parallax_warp");
+        const auto pbrDir = tempDir / L"bw_assets" / L"pbr" / L"test_bldg";
+        std::filesystem::create_directories(pbrDir, ec);
+
+        auto writeFile = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+            std::ofstream ofs(p, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        };
+        auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+            for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+                rgba[i * 4u + 0u] = r;
+                rgba[i * 4u + 1u] = g;
+                rgba[i * 4u + 2u] = b;
+                rgba[i * 4u + 3u] = a;
+            }
+            return EncodeTestRgbaPng(w, h, rgba);
+        };
+        auto makeSplitOrmPng = [](uint32_t w, uint32_t h) {
+            std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+            for (uint32_t y = 0u; y < h; ++y) {
+                for (uint32_t x = 0u; x < w; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+                    rgba[idx + 0u] = 255u; // AO
+                    rgba[idx + 1u] = 220u; // Roughness (matte dusty brick)
+                    rgba[idx + 2u] = 0u;   // Metallic
+                    rgba[idx + 3u] = (x < (w / 2u)) ? 0u : 255u; // Left half = wall (0), Right half = window (255)
+                }
+            }
+            return EncodeTestRgbaPng(w, h, rgba);
+        };
+
+        writeFile(pbrDir / L"albedo.png", makeSolidPng(8u, 8u, 195u, 120u, 90u, 255u));
+        writeFile(pbrDir / L"normal.png", makeSolidPng(8u, 8u, 128u, 128u, 255u, 255u));
+        writeFile(pbrDir / L"orm_split.png", makeSplitOrmPng(64u, 4u));
+        writeFile(pbrDir / L"orm_zero.png", makeSolidPng(64u, 4u, 255u, 220u, 0u, 0u));
+
+        {
+            std::ofstream ofs(tempDir / L"bw_assets" / L"pbr" / L"materials.ini", std::ios::binary);
+            ofs << "[material.bldg_off_split]\n"
+                << "Texture=bldg_off_split.png\n"
+                << "Albedo=pbr/test_bldg/albedo\n"
+                << "Normal=pbr/test_bldg/normal\n"
+                << "Orm=pbr/test_bldg/orm_split\n"
+                << "WindowParallax=0\n"
+                << "\n"
+                << "[material.bldg_off_zero]\n"
+                << "Texture=bldg_off_zero.png\n"
+                << "Albedo=pbr/test_bldg/albedo\n"
+                << "Normal=pbr/test_bldg/normal\n"
+                << "Orm=pbr/test_bldg/orm_zero\n"
+                << "WindowParallax=0\n"
+                << "\n"
+                << "[material.bldg_on_split]\n"
+                << "Texture=bldg_on_split.png\n"
+                << "Albedo=pbr/test_bldg/albedo\n"
+                << "Normal=pbr/test_bldg/normal\n"
+                << "Orm=pbr/test_bldg/orm_split\n"
+                << "WindowParallax=1\n"
+                << "WindowDepth=2.4\n"
+                << "WindowRoomSize=3.2\n"
+                << "WindowGlassRough=0.10\n"
+                << "WindowNightGlow=0.35\n";
+        }
+
+        for (int flPass = 0; flPass < 2; ++flPass) {
+            const bool useFl100 = (flPass == 1);
+            bw::dx7::IDirectDraw7* dd7 = nullptr;
+            EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+            if (!dd7) {
+                continue;
+            }
+
+            auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+            D3D11BackendOptions opts{};
+            opts.forceWarp = true;
+            opts.debugLayer = false;
+            opts.overrideVSync = true;
+            opts.vsyncValue = false;
+            opts.forceFeatureLevel100 = useFl100;
+            ddImpl->ConfigureD3D11Backend(opts);
+
+            D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+            EXPECT(backend != nullptr && backend->IsInitialized() && backend->ArePbrShadersReady());
+            if (backend && useFl100) {
+                EXPECT(backend->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0);
+            }
+
+            if (backend) {
+                backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+                constexpr uint32_t kRtW = 64u;
+                constexpr uint32_t kRtH = 64u;
+                bw::dx7::DDSURFACEDESC2 rtDesc{};
+                rtDesc.dwSize = sizeof(rtDesc);
+                rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                rtDesc.dwWidth = kRtW;
+                rtDesc.dwHeight = kRtH;
+                rtDesc.ddsCaps.dwCaps = kDDSCAPS_3DDEVICE | kDDSCAPS_OFFSCREENPLAIN;
+                rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+                bw::dx7::IDirectDrawSurface7* rtSurf = nullptr;
+                EXPECT(dd7->CreateSurface(&rtDesc, &rtSurf, nullptr) == kDD_OK && rtSurf != nullptr);
+
+                bw::dx7::DDSURFACEDESC2 texDesc{};
+                texDesc.dwSize = sizeof(texDesc);
+                texDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                texDesc.dwWidth = 4u;
+                texDesc.dwHeight = 4u;
+                texDesc.ddsCaps.dwCaps = kDDSCAPS_TEXTURE;
+                texDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+
+                bw::dx7::IDirectDrawSurface7* texOffSplit = nullptr;
+                bw::dx7::IDirectDrawSurface7* texOffZero = nullptr;
+                bw::dx7::IDirectDrawSurface7* texOnSplit = nullptr;
+                EXPECT(dd7->CreateSurface(&texDesc, &texOffSplit, nullptr) == kDD_OK && texOffSplit != nullptr);
+                EXPECT(dd7->CreateSurface(&texDesc, &texOffZero, nullptr) == kDD_OK && texOffZero != nullptr);
+                EXPECT(dd7->CreateSurface(&texDesc, &texOnSplit, nullptr) == kDD_OK && texOnSplit != nullptr);
+
+                if (rtSurf && texOffSplit && texOffZero && texOnSplit) {
+                    TagBridgeTextureSurface(texOffSplit, "Textures\\Buildings\\bldg_off_split.png");
+                    TagBridgeTextureSurface(texOffZero, "Textures\\Buildings\\bldg_off_zero.png");
+                    TagBridgeTextureSurface(texOnSplit, "Textures\\Buildings\\bldg_on_split.png");
+
+                    ResolvedPbrMaterial matOffSplit{};
+                    ResolvedPbrMaterial matOffZero{};
+                    ResolvedPbrMaterial matOnSplit{};
+                    EXPECT(backend->ResolvePbrMaterialForSurface(Dx7Surface::FromInterface(texOffSplit), 0u, false, matOffSplit));
+                    EXPECT(backend->ResolvePbrMaterialForSurface(Dx7Surface::FromInterface(texOffZero), 0u, false, matOffZero));
+                    EXPECT(backend->ResolvePbrMaterialForSurface(Dx7Surface::FromInterface(texOnSplit), 0u, false, matOnSplit));
+
+                    EXPECT(!matOffSplit.windowParallax);
+                    EXPECT(!matOffZero.windowParallax);
+                    EXPECT(matOnSplit.windowParallax);
+                    EXPECT(std::fabs(matOnSplit.windowDepth - 2.4f) < 1.0e-5f);
+                    EXPECT(std::fabs(matOnSplit.windowRoomSize - 3.2f) < 1.0e-5f);
+                    EXPECT(std::fabs(matOnSplit.windowGlassRough - 0.10f) < 1.0e-5f);
+                    EXPECT(std::fabs(matOnSplit.windowNightGlow - 0.35f) < 1.0e-5f);
+
+                    ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(Dx7Surface::FromInterface(rtSurf));
+                    ID3D11ShaderResourceView* dummySrv = backend->SyncSurfaceTexture(Dx7Surface::FromInterface(texOffSplit), false);
+                    EXPECT(rtv != nullptr && dummySrv != nullptr);
+
+                    // Vertical building wall in SoA Z-up world space: X in [0..6.4], Y = 0, Z in [0..6.4],
+                    // outward normal geomN = (0, -1, 0). Orthographic view maps world (X, 0, Z) to NDC [-1..1]^2.
+                    FfpState st{};
+                    ResetLiveFfpState(st, kRtW, kRtH);
+                    st.viewport = {0u, 0u, kRtW, kRtH, 0.0f, 1.0f};
+                    st.world = MakeIdentityD3DMatrix();
+                    st.projection = MakeIdentityD3DMatrix();
+                    st.view = MakeIdentityD3DMatrix();
+                    st.view.m[0][0] = 1.0f / 3.2f; st.view.m[0][1] = 0.0f;        st.view.m[0][2] = 0.0f; st.view.m[0][3] = 0.0f;
+                    st.view.m[1][0] = 0.0f;        st.view.m[1][1] = 0.0f;        st.view.m[1][2] = 0.0f; st.view.m[1][3] = 0.0f;
+                    st.view.m[2][0] = 0.0f;        st.view.m[2][1] = 1.0f / 3.2f; st.view.m[2][2] = 0.0f; st.view.m[2][3] = 0.0f;
+                    st.view.m[3][0] = -1.0f;       st.view.m[3][1] = -1.0f;       st.view.m[3][2] = 0.5f; st.view.m[3][3] = 1.0f;
+
+                    st.renderStates[kD3DRENDERSTATE_ZENABLE] = kD3DZB_FALSE;
+                    st.renderStates[kD3DRENDERSTATE_CULLMODE] = kD3DCULL_NONE;
+                    st.renderStates[kD3DRENDERSTATE_LIGHTING] = 1u;
+                    st.renderStates[kD3DRENDERSTATE_AMBIENT] = 0xFF686868u;
+                    st.material.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                    st.material.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+                    st.lights[0].dltType = kD3DLIGHT_DIRECTIONAL;
+                    st.lights[0].dcvDiffuse = {0.85f, 0.82f, 0.78f, 1.0f};
+                    st.lights[0].dcvAmbient = {0.15f, 0.15f, 0.15f, 1.0f};
+                    st.lights[0].dvDirection = {0.25f, 0.88f, -0.40f}; // travel into +Y/-Z -> Lsun faces -Y/+Z
+                    st.lightSetMask = 1u;
+                    st.lightEnabledMask = 1u;
+
+                    NormalizedFfpVertex wall[4]{};
+                    const float wx[4] = {0.0f, 0.0f, 6.4f, 6.4f};
+                    const float wz[4] = {0.0f, 6.4f, 0.0f, 6.4f};
+                    const float wu[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+                    const float wv[4] = {1.0f, 0.0f, 1.0f, 0.0f};
+                    for (int k = 0; k < 4; ++k) {
+                        wall[k].pos[0] = wx[k];
+                        wall[k].pos[1] = 0.0f;
+                        wall[k].pos[2] = wz[k];
+                        wall[k].pos[3] = 1.0f;
+                        wall[k].worldPos[0] = wx[k];
+                        wall[k].worldPos[1] = 0.0f;
+                        wall[k].worldPos[2] = wz[k];
+                        wall[k].worldNormal[0] = 0.0f;
+                        wall[k].worldNormal[1] = -1.0f;
+                        wall[k].worldNormal[2] = 0.0f;
+                        wall[k].diffuse[0] = wall[k].diffuse[1] = wall[k].diffuse[2] = wall[k].diffuse[3] = 1.0f;
+                        wall[k].uv0[0] = wu[k];
+                        wall[k].uv0[1] = wv[k];
+                    }
+                    const uint16_t idxs[6] = {0, 1, 2, 2, 1, 3};
+                    const DWORD fvf = kD3DFVF_XYZ | kD3DFVF_NORMAL | kD3DFVF_TEX1;
+
+                    auto renderWall = [&](const FfpState& curSt, const CsmTerrainConstants& curCsm, const ResolvedPbrMaterial& mat, std::vector<uint8_t>& outRgba) {
+                        uint32_t rw = 0u, rh = 0u;
+                        EXPECT(backend->DrawFfpPrimitives(
+                            curSt, fvf, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                            wall, 4u, idxs, 6u, rtv, nullptr, dummySrv, nullptr, 0u, &curCsm, -1.0f, &mat));
+                        EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtSurf)->GetGpuTexture(), 0u, outRgba, rw, rh));
+                        EXPECT(rw == kRtW && rh == kRtH);
+                    };
+
+                    CsmTerrainConstants csmAngleA{};
+                    csmAngleA.sunDirWorld[0] = 0.25f;
+                    csmAngleA.sunDirWorld[1] = 0.88f;
+                    csmAngleA.sunDirWorld[2] = -0.40f;
+                    csmAngleA.cameraWorldPos[0] = 1.0f;
+                    csmAngleA.cameraWorldPos[1] = -5.0f;
+                    csmAngleA.cameraWorldPos[2] = 5.8f;
+
+                    // (a) WindowParallax=0 produces identical pixels regardless of orm.a (0 vs 255).
+                    std::vector<uint8_t> rbOffSplit, rbOffZero;
+                    renderWall(st, csmAngleA, matOffSplit, rbOffSplit);
+                    renderWall(st, csmAngleA, matOffZero, rbOffZero);
+                    EXPECT(rbOffSplit == rbOffZero);
+
+                    // (b) WindowParallax=1 with orm.a=0 leaves wall/frame half untouched.
+                    std::vector<uint8_t> rbOnAngleA;
+                    renderWall(st, csmAngleA, matOnSplit, rbOnAngleA);
+                    uint32_t wallHalfMaxDiff = 0u;
+                    for (uint32_t y = 2u; y < kRtH - 2u; ++y) {
+                        for (uint32_t x = 2u; x < 28u; ++x) {
+                            const size_t p = (static_cast<size_t>(y) * kRtW + x) * 4u;
+                            for (size_t c = 0u; c < 3u; ++c) {
+                                const uint32_t d = static_cast<uint32_t>(std::abs(
+                                    static_cast<int>(rbOnAngleA[p + c]) - static_cast<int>(rbOffSplit[p + c])));
+                                wallHalfMaxDiff = std::max(wallHalfMaxDiff, d);
+                            }
+                        }
+                    }
+                    EXPECT(wallHalfMaxDiff == 0u);
+
+                    // Verify window half (x >= 36, orm.a=255) actually renders recessed interior instead of brick wall.
+                    uint32_t winVsWallDiffSum = 0u;
+                    for (uint32_t y = 4u; y < kRtH - 4u; ++y) {
+                        for (uint32_t x = 36u; x < kRtW - 4u; ++x) {
+                            const size_t p = (static_cast<size_t>(y) * kRtW + x) * 4u;
+                            winVsWallDiffSum += static_cast<uint32_t>(std::abs(
+                                static_cast<int>(rbOnAngleA[p + 0u]) - static_cast<int>(rbOffSplit[p + 0u])));
+                        }
+                    }
+                    EXPECT(winVsWallDiffSum > 50000u);
+
+                    // (c.1) WindowParallax=1 with orm.a=255 produces distinct parallax interior shift across two view angles.
+                    CsmTerrainConstants csmAngleB = csmAngleA;
+                    csmAngleB.cameraWorldPos[0] = 8.6f;
+                    csmAngleB.cameraWorldPos[1] = -5.0f;
+                    csmAngleB.cameraWorldPos[2] = 0.6f;
+
+                    std::vector<uint8_t> rbOnAngleB;
+                    renderWall(st, csmAngleB, matOnSplit, rbOnAngleB);
+
+                    uint32_t parallaxDiffPixels = 0u;
+                    uint32_t parallaxMaxDelta = 0u;
+                    for (uint32_t y = 4u; y < kRtH - 4u; ++y) {
+                        for (uint32_t x = 36u; x < kRtW - 4u; ++x) {
+                            const size_t p = (static_cast<size_t>(y) * kRtW + x) * 4u;
+                            uint32_t pxDelta = 0u;
+                            for (size_t c = 0u; c < 3u; ++c) {
+                                pxDelta = std::max(pxDelta, static_cast<uint32_t>(std::abs(
+                                    static_cast<int>(rbOnAngleA[p + c]) - static_cast<int>(rbOnAngleB[p + c]))));
+                            }
+                            if (pxDelta >= 6u) {
+                                ++parallaxDiffPixels;
+                            }
+                            parallaxMaxDelta = std::max(parallaxMaxDelta, pxDelta);
+                        }
+                    }
+                    EXPECT(parallaxDiffPixels > 200u);
+                    EXPECT(parallaxMaxDelta >= 12u);
+
+                    // (c.2) Fresnel outer glass reflection under directional sun (mirror alignment vs sun behind wall).
+                    FfpState stSpec = st;
+                    stSpec.lights[0].dcvDiffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                    stSpec.lights[0].dvDirection = {0.0f, 0.92f, -0.39f}; // Lsun = (0, -0.92, +0.39)
+
+                    CsmTerrainConstants csmSunGlint{};
+                    csmSunGlint.sunDirWorld[0] = 0.0f;
+                    csmSunGlint.sunDirWorld[1] = 0.92f;
+                    csmSunGlint.sunDirWorld[2] = -0.39f;
+                    // For window point (4.8, 0, 3.2), V = normalize((0, -3.68, -1.56)) = (0, -0.92, -0.39) -> H = (0, -1, 0) = geomN!
+                    csmSunGlint.cameraWorldPos[0] = 4.8f;
+                    csmSunGlint.cameraWorldPos[1] = -3.68f;
+                    csmSunGlint.cameraWorldPos[2] = 1.64f;
+
+                    std::vector<uint8_t> rbSunGlint;
+                    renderWall(stSpec, csmSunGlint, matOnSplit, rbSunGlint);
+
+                    // Same camera, sun moved behind wall so direct sun specular is zero.
+                    FfpState stNoSun = stSpec;
+                    stNoSun.lights[0].dvDirection = {0.0f, -1.0f, 0.0f};
+                    CsmTerrainConstants csmNoSun = csmSunGlint;
+                    csmNoSun.sunDirWorld[0] = 0.0f;
+                    csmNoSun.sunDirWorld[1] = -1.0f;
+                    csmNoSun.sunDirWorld[2] = 0.0f;
+
+                    std::vector<uint8_t> rbNoSun;
+                    renderWall(stNoSun, csmNoSun, matOnSplit, rbNoSun);
+
+                    // Sample center of window half (x=48, y=32 -> world (4.8, 0, 3.2)).
+                    const size_t glintIdx = (32u * kRtW + 48u) * 4u;
+                    const int glintLuma = static_cast<int>(rbSunGlint[glintIdx + 0u]) +
+                                          static_cast<int>(rbSunGlint[glintIdx + 1u]) +
+                                          static_cast<int>(rbSunGlint[glintIdx + 2u]);
+                    const int noSunLuma = static_cast<int>(rbNoSun[glintIdx + 0u]) +
+                                          static_cast<int>(rbNoSun[glintIdx + 1u]) +
+                                          static_cast<int>(rbNoSun[glintIdx + 2u]);
+                    EXPECT(glintLuma > noSunLuma + 120);
+
+                    // (c.3) Fresnel outer glass reflection from a Stage 4 dynamic point light.
+                    DynamicLightsConstants dynCb{};
+                    dynCb.posRadius[0][0] = 4.8f;
+                    dynCb.posRadius[0][1] = -3.68f;
+                    dynCb.posRadius[0][2] = 4.76f; // L = (0, -0.92, +0.39) -> mirror reflection of V!
+                    dynCb.posRadius[0][3] = 15.0f;
+                    dynCb.dirConeCos[0][3] = -2.0f; // point light
+                    dynCb.colorIntensity[0][0] = 0.15f;
+                    dynCb.colorIntensity[0][1] = 0.55f;
+                    dynCb.colorIntensity[0][2] = 1.00f;
+                    dynCb.colorIntensity[0][3] = 3.0f;
+                    dynCb.lightParams[0] = 1.0f;
+                    dynCb.lightInfo[0] = 1u;
+                    dynCb.lightInfo[1] = kDynLightFlagEnabled;
+                    EXPECT(backend->UpdateDynamicLightsConstants(dynCb));
+
+                    CsmTerrainConstants csmDynGlint = csmNoSun;
+                    csmDynGlint.csmFlags[0] = kCsmFlagDynamicLightsEligible;
+
+                    std::vector<uint8_t> rbDynGlint;
+                    renderWall(stNoSun, csmDynGlint, matOnSplit, rbDynGlint);
+                    EXPECT(static_cast<int>(rbDynGlint[glintIdx + 2u]) > static_cast<int>(rbNoSun[glintIdx + 2u]) + 35);
+
+                    // (c.4) WindowNightGlow & Fog-of-War / Shroud isolation:
+                    //   (1) Bright daytime FoW (material.diffuse = material.ambient = 0.25) must NOT trigger WindowNightGlow.
+                    //   (2) Dim night scene activates WindowNightGlow in LoS and scales cleanly with FoW.
+                    //   (3) Black shroud (material.diffuse = material.ambient = 0.0) leaks zero night glow or dynamic-light glass spec.
+                    {
+                        ResolvedPbrMaterial matGlowOn = matOnSplit;
+                        matGlowOn.windowRoomSize = 1.0f; // 3x6 = 18 distinct cells across window half
+                        matGlowOn.windowNightGlow = 1.5f;
+                        ResolvedPbrMaterial matGlowOff = matGlowOn;
+                        matGlowOff.windowNightGlow = 0.0f;
+
+                        // (1) Daytime Fog of War: un-tinted scene lighting is bright midday, so night glow must be 0.0.
+                        FfpState stDayFow = st;
+                        stDayFow.material.diffuse = {0.25f, 0.25f, 0.25f, 1.0f};
+                        stDayFow.material.ambient = {0.25f, 0.25f, 0.25f, 1.0f};
+
+                        std::vector<uint8_t> rbDayFowGlowOn, rbDayFowGlowOff;
+                        renderWall(stDayFow, csmAngleA, matGlowOn, rbDayFowGlowOn);
+                        renderWall(stDayFow, csmAngleA, matGlowOff, rbDayFowGlowOff);
+                        EXPECT(rbDayFowGlowOn == rbDayFowGlowOff);
+
+                        // (2) Dim night scene: full LoS vs explored FoW (0.35).
+                        FfpState stNightLos = st;
+                        stNightLos.renderStates[kD3DRENDERSTATE_AMBIENT] = 0xFF141414u; // ~0.08
+                        stNightLos.lights[0].dcvDiffuse = {0.10f, 0.10f, 0.12f, 1.0f};
+                        stNightLos.lights[0].dcvAmbient = {0.02f, 0.02f, 0.03f, 1.0f};
+                        stNightLos.lights[0].dvDirection = {0.0f, -1.0f, 0.0f};
+                        stNightLos.material.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                        stNightLos.material.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+
+                        CsmTerrainConstants csmNight = csmNoSun;
+                        csmNight.csmFlags[0] = 0u;
+
+                        std::vector<uint8_t> rbNightLosOn, rbNightLosOff;
+                        renderWall(stNightLos, csmNight, matGlowOn, rbNightLosOn);
+                        renderWall(stNightLos, csmNight, matGlowOff, rbNightLosOff);
+
+                        FfpState stNightFow = stNightLos;
+                        stNightFow.material.diffuse = {0.35f, 0.35f, 0.35f, 1.0f};
+                        stNightFow.material.ambient = {0.35f, 0.35f, 0.35f, 1.0f};
+
+                        std::vector<uint8_t> rbNightFowOn, rbNightFowOff;
+                        renderWall(stNightFow, csmNight, matGlowOn, rbNightFowOn);
+                        renderWall(stNightFow, csmNight, matGlowOff, rbNightFowOff);
+
+                        uint32_t losSumOn = 0u, losSumOff = 0u, losPeakDelta = 0u, losMaxR = 0u;
+                        uint32_t fowSumOn = 0u, fowSumOff = 0u, fowMaxR = 0u;
+                        for (uint32_t y = 4u; y < kRtH - 4u; ++y) {
+                            for (uint32_t x = 36u; x < kRtW - 4u; ++x) {
+                                const size_t p = (static_cast<size_t>(y) * kRtW + x) * 4u;
+                                const uint32_t rLosOn = rbNightLosOn[p + 0u];
+                                const uint32_t rLosOff = rbNightLosOff[p + 0u];
+                                const uint32_t rFowOn = rbNightFowOn[p + 0u];
+                                const uint32_t rFowOff = rbNightFowOff[p + 0u];
+                                losSumOn += rLosOn;
+                                losSumOff += rLosOff;
+                                losMaxR = std::max(losMaxR, rLosOn);
+                                if (rLosOn > rLosOff) {
+                                    losPeakDelta = std::max(losPeakDelta, rLosOn - rLosOff);
+                                }
+                                fowSumOn += rFowOn;
+                                fowSumOff += rFowOff;
+                                fowMaxR = std::max(fowMaxR, rFowOn);
+                            }
+                        }
+                        EXPECT(losPeakDelta >= 20u);
+                        EXPECT(losSumOn > losSumOff + 2000u);
+                        EXPECT(fowSumOn > fowSumOff + 200u);
+                        EXPECT(fowMaxR * 2u < losMaxR); // FoW 0.35 scales night glow down cleanly vs LoS
+
+                        // (3) Black shroud (0.0) with active night glow + dynamic point light + non-black fog color:
+                        //     window half must remain completely black (zero glow/specular leak).
+                        FfpState stShroud = stNightLos;
+                        stShroud.renderStates[kD3DRENDERSTATE_FOGCOLOR] = 0xFF808080u;
+                        stShroud.material.diffuse = {0.0f, 0.0f, 0.0f, 1.0f};
+                        stShroud.material.ambient = {0.0f, 0.0f, 0.0f, 1.0f};
+
+                        std::vector<uint8_t> rbShroud;
+                        renderWall(stShroud, csmDynGlint, matGlowOn, rbShroud);
+                        uint32_t shroudMaxChannel = 0u;
+                        for (uint32_t y = 4u; y < kRtH - 4u; ++y) {
+                            for (uint32_t x = 36u; x < kRtW - 4u; ++x) {
+                                const size_t p = (static_cast<size_t>(y) * kRtW + x) * 4u;
+                                shroudMaxChannel = std::max<uint32_t>(shroudMaxChannel, rbShroud[p + 0u]);
+                                shroudMaxChannel = std::max<uint32_t>(shroudMaxChannel, rbShroud[p + 1u]);
+                                shroudMaxChannel = std::max<uint32_t>(shroudMaxChannel, rbShroud[p + 2u]);
+                            }
+                        }
+                        EXPECT(shroudMaxChannel == 0u);
+                    }
+
+                    // Reset dynamic lights CB cleanly.
+                    DynamicLightsConstants zeroDyn{};
+                    EXPECT(backend->UpdateDynamicLightsConstants(zeroDyn));
+                }
+
+                if (texOnSplit) texOnSplit->Release();
+                if (texOffZero) texOffZero->Release();
+                if (texOffSplit) texOffSplit->Release();
+                if (rtSurf) rtSurf->Release();
+            }
+
+            dd7->Release();
+        }
+
+        std::filesystem::remove_all(tempDir, ec);
+    }
+
+    ResetBridgeState();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineLive);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -17554,6 +18099,7 @@ int main() {
     TestStage56BridgeBlastOpsAndCallbacks();
     TestStage56BlastMaskCpuAndPersistence();
     TestStage56BlastCutoutAndScorchWarp();
+    TestStage7WindowParallaxManifestAndWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

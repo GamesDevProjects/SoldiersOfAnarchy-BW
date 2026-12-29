@@ -26,7 +26,7 @@ struct PbrMaterialSpec {
 
     std::string albedoKey;    // logical key under bw_assets/ (required)
     std::string normalKey;    // logical key under bw_assets/ (optional)
-    std::string ormKey;       // logical key under bw_assets/ (optional: R=AO, G=Rough, B=Metal)
+    std::string ormKey;       // logical key under bw_assets/ (optional: R=AO, G=Rough, B=Metal, A=WindowMask)
     std::string emissiveKey;  // logical key under bw_assets/ (optional)
 
     float normalStrength = 1.0f;
@@ -36,6 +36,13 @@ struct PbrMaterialSpec {
     float aoStrength = 1.0f;
     float emissiveIntensity = 1.0f;
     bool alphaCutout = false;
+
+    // Stage 7 Building Recessed Window Parallax (driven by orm.a WindowMask; disabled by default).
+    bool windowParallax = false;
+    float windowDepth = 2.2f;
+    float windowRoomSize = 3.2f;
+    float windowGlassRough = 0.10f;
+    float windowNightGlow = 0.35f;
 };
 
 struct ResolvedPbrMaterial {
@@ -50,6 +57,11 @@ struct ResolvedPbrMaterial {
     float metalScale = 1.0f;
     float aoStrength = 1.0f;
     float emissiveIntensity = 1.0f;
+    bool windowParallax = false;
+    float windowDepth = 2.2f;
+    float windowRoomSize = 3.2f;
+    float windowGlassRough = 0.10f;
+    float windowNightGlow = 0.35f;
 };
 
 // Pure parser for bw_assets/pbr/materials.ini (exposed for unit tests).

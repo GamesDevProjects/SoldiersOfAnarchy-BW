@@ -153,13 +153,14 @@ struct alignas(16) ShadowPassConstants {
 static_assert(sizeof(ShadowPassConstants) == 112, "ShadowPassConstants exact size check");
 static_assert(sizeof(ShadowPassConstants) % 16 == 0, "ShadowPassConstants must be 16-byte aligned");
 
-// Stage 6 Clean-Room PBR Material Constant Buffer (register b4, used strictly by PbrPSMain)
+// Stage 6/7 Clean-Room PBR Material Constant Buffer (register b4, used strictly by PbrPSMain)
 inline constexpr uint32_t kPbrFlagHasNormal       = 1u << 0;
 inline constexpr uint32_t kPbrFlagHasOrm          = 1u << 1;
 inline constexpr uint32_t kPbrFlagHasEmissive     = 1u << 2;
 inline constexpr uint32_t kPbrFlagFlipNormalY     = 1u << 3;
 inline constexpr uint32_t kPbrFlagBc5Normal       = 1u << 4;
 inline constexpr uint32_t kPbrFlagHasVertexNormal = 1u << 5;
+inline constexpr uint32_t kPbrFlagWindowParallax  = 1u << 6;
 
 struct alignas(16) PbrMaterialConstants {
     float sunDiffuse[4];   // rgb = live directional sun diffuse (sRGB), w = 1 if active else 0
@@ -167,9 +168,11 @@ struct alignas(16) PbrMaterialConstants {
     float matParams[4];    // x = normalStrength, y = roughScale, z = metalScale, w = aoStrength
     float matTint[4];      // rgb = material diffuse tint, w = emissiveIntensity
     uint32_t pbrFlags[4];  // x = kPbrFlag* mask, y/z/w = reserved
+    float windowParams[4]; // x = windowDepth, y = windowRoomSize, z = windowGlassRough, w = windowNightGlow
 };
-static_assert(sizeof(PbrMaterialConstants) == 80, "PbrMaterialConstants exact size check");
+static_assert(sizeof(PbrMaterialConstants) == 96, "PbrMaterialConstants exact size check");
 static_assert(sizeof(PbrMaterialConstants) % 16 == 0, "PbrMaterialConstants must be 16-byte aligned");
+static_assert(offsetof(PbrMaterialConstants, windowParams) == 80, "PbrMaterialConstants::windowParams offset");
 
 // ---------------------------------------------------------------------------
 // D3DCOLOR Unpacking, Normal-Matrix & FVF Normalization Helpers
@@ -920,11 +923,12 @@ cbuffer DynamicLightsCB : register(b3)
 #ifdef BW_PBR_PIXEL_SHADER
 cbuffer PbrMaterialCB : register(b4)
 {
-    float4 gPbrSunDiffuse; // rgb = sRGB directional sun diffuse, w = 1 if active
-    float4 gPbrSunAmbient; // rgb = sRGB global + sun ambient, w = iblStrength
-    float4 gPbrMatParams;  // x = normalStrength, y = roughScale, z = metalScale, w = aoStrength
-    float4 gPbrMatTint;    // rgb = matDiffuse tint, w = emissiveIntensity
-    uint4  gPbrFlags;      // x = PBR_FLAG_* mask
+    float4 gPbrSunDiffuse;   // rgb = sRGB directional sun diffuse, w = 1 if active
+    float4 gPbrSunAmbient;   // rgb = sRGB global + sun ambient, w = iblStrength
+    float4 gPbrMatParams;    // x = normalStrength, y = roughScale, z = metalScale, w = aoStrength
+    float4 gPbrMatTint;      // rgb = matDiffuse tint, w = emissiveIntensity
+    uint4  gPbrFlags;        // x = PBR_FLAG_* mask
+    float4 gPbrWindowParams; // x = windowDepth, y = windowRoomSize, z = windowGlassRough, w = windowNightGlow
 };
 #endif
 
@@ -1743,6 +1747,7 @@ static const uint PBR_FLAG_HAS_EMISSIVE      = 1u << 2;
 static const uint PBR_FLAG_FLIP_NORMAL_Y     = 1u << 3;
 static const uint PBR_FLAG_BC5_NORMAL        = 1u << 4;
 static const uint PBR_FLAG_HAS_VERTEX_NORMAL = 1u << 5;
+static const uint PBR_FLAG_WINDOW_PARALLAX   = 1u << 6;
 static const float PBR_PI                    = 3.14159265359f;
 
 float3 PbrSrgbToLinear(float3 c)
@@ -1799,6 +1804,38 @@ float3 PbrEvalCookTorrance(float3 N, float3 V, float3 L, float3 albedoLin, float
     float3 spec = (D * G * F) / max(4.0f * NdotV * NdotL, 1.0e-4f);
     float3 kD = (1.0f - F) * (1.0f - metal);
     return (kD * albedoLin / PBR_PI + spec) * NdotL;
+}
+
+float3 PbrEvalGlassSpecular(float3 N, float3 V, float3 L, float rough, float3 F0)
+{
+    float NdotL = saturate(dot(N, L));
+    if (NdotL <= 1.0e-5f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    float NdotV = max(dot(N, V), 1.0e-4f);
+    float3 H = normalize(V + L);
+    float NdotH = saturate(dot(N, H));
+    float HdotV = saturate(dot(H, V));
+
+    float D = PbrDistributionGGX(NdotH, rough);
+    float G = PbrGeometrySmith(NdotV, NdotL, rough);
+    float3 F = PbrFresnelSchlick(HdotV, F0);
+    return ((D * G * F) / max(4.0f * NdotV * NdotL, 1.0e-4f)) * NdotL;
+}
+
+float3 PbrWindowHash3(int3 cell)
+{
+    uint hx = asuint(cell.x) * 374761393u + asuint(cell.y) * 668265263u + asuint(cell.z) * 2147483647u;
+    hx = (hx ^ (hx >> 13u)) * 1274126177u;
+    hx = hx ^ (hx >> 16u);
+    uint hy = hx * 1664525u + 1013904223u;
+    uint hz = hy * 1664525u + 1013904223u;
+    return float3(
+        (float)(hx & 0x00FFFFFFu) * (1.0f / 16777215.0f),
+        (float)(hy & 0x00FFFFFFu) * (1.0f / 16777215.0f),
+        (float)(hz & 0x00FFFFFFu) * (1.0f / 16777215.0f)
+    );
 }
 
 float3x3 PbrCotangentFrameD3D11(float3 N, float3 p, float2 uv)
@@ -1883,16 +1920,18 @@ float4 PbrPSMain(VSOut i) : SV_Target
         N = normalize(mul(mapN, tbn));
     }
 
-    // Channel-packed ORM: R = AO, G = Roughness, B = Metallic.
+    // Channel-packed ORM: R = AO, G = Roughness, B = Metallic, A = WindowMask (Stage 7).
     float ao = 1.0f;
     float rough = clamp(0.75f * gPbrMatParams.y, 0.04f, 1.0f);
     float metal = 0.0f;
+    float windowAlpha = 0.0f;
     if ((pbrFlags & PBR_FLAG_HAS_ORM) != 0u)
     {
-        float3 orm = gPbrOrm.Sample(gSamp0, uv).rgb;
-        ao = lerp(1.0f, orm.r, gPbrMatParams.w);
-        rough = clamp(orm.g * gPbrMatParams.y, 0.04f, 1.0f);
-        metal = saturate(orm.b * gPbrMatParams.z);
+        float4 ormSample = gPbrOrm.Sample(gSamp0, uv);
+        ao = lerp(1.0f, ormSample.r, gPbrMatParams.w);
+        rough = clamp(ormSample.g * gPbrMatParams.y, 0.04f, 1.0f);
+        metal = saturate(ormSample.b * gPbrMatParams.z);
+        windowAlpha = ormSample.a;
     }
 
     // Dust-coated high-roughness dielectrics scatter incoherently rather than acting like smooth plastic
@@ -2005,6 +2044,206 @@ float4 PbrPSMain(VSOut i) : SV_Target
 
     // Soft highlight roll-off (preserves midtone parity with FFP terrain while preventing harsh clipping).
     float3 linearCol = directLit + dynLit + ambientLit + emissiveLin;
+
+    // Stage 7 Building Recessed Window Parallax (analytical world-space room + Fresnel glass).
+    // Strictly gated on PBR_FLAG_WINDOW_PARALLAX, PBR_FLAG_HAS_ORM, and orm.a > 0.08 so
+    // vehicles and non-window wall/frame/roof pixels incur zero cost and zero pixel change.
+    if ((pbrFlags & PBR_FLAG_WINDOW_PARALLAX) != 0u &&
+        (pbrFlags & PBR_FLAG_HAS_ORM) != 0u &&
+        windowAlpha > 0.08f)
+    {
+        float winMask = smoothstep(0.15f, 0.55f, windowAlpha);
+
+        // Build orthonormal world-space wall frame (W_right, W_up, W_in) from geomN.
+        // Never shifts atlas UV (zero UV-atlas bleeding on packed building sheets).
+        float3 W_in = -geomN;
+        float3 worldUp = (abs(geomN.z) < 0.95f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+        float3 W_right = normalize(cross(worldUp, geomN));
+        float3 W_up = normalize(cross(geomN, W_right));
+
+        // Project inward view ray D = -V into wall frame with safe dz clamp.
+        float3 D = -V;
+        float dx = dot(D, W_right);
+        float dy = dot(D, W_up);
+        float dz = max(dot(D, W_in), 0.12f);
+
+        float winDepth = max(gPbrWindowParams.x, 0.2f);
+        float roomSize = max(gPbrWindowParams.y, 1.0f);
+        float glassRough = clamp(gPbrWindowParams.z, 0.04f, 0.50f);
+        float nightGlow = max(gPbrWindowParams.w, 0.0f);
+
+        // Analytical world-space room grid aligned to the wall plane (biased inward along W_in
+        // to avoid floating-point cell flicker on axis-aligned walls at integer multiples).
+        float coordU = dot(i.worldPos, W_right) / roomSize;
+        float coordV = dot(i.worldPos, W_up) / roomSize;
+        float u = frac(coordU);
+        float v = frac(coordV);
+        int3 roomCell = int3(
+            (int)floor(coordU),
+            (int)floor(coordV),
+            (int)floor((dot(i.worldPos, W_in) + 0.25f * roomSize) / roomSize)
+        );
+        float3 cellSeed = PbrWindowHash3(roomCell);
+
+        // Analytical ray-box intersection inside normalized room [0,1] x [0,1] x [0, depthRatio].
+        float depthRatio = winDepth / roomSize;
+        float tBack = depthRatio / dz;
+        float tSide = (dx > 1.0e-5f) ? ((1.0f - u) / dx) : ((dx < -1.0e-5f) ? (-u / dx) : 1.0e6f);
+        float tVert = (dy > 1.0e-5f) ? ((1.0f - v) / dy) : ((dy < -1.0e-5f) ? (-v / dy) : 1.0e6f);
+        float tHit = min(tBack, min(tSide, tVert));
+
+        float3 hitP = float3(saturate(u + dx * tHit), saturate(v + dy * tHit), dz * tHit);
+        float hitDepthM = hitP.z * roomSize;
+        float depthFrac = saturate(hitDepthM / winDepth);
+
+        // Muted dusty post-apocalyptic interior palette varied per room cell.
+        float3 coolPlaster = float3(0.085f, 0.092f, 0.098f);
+        float3 warmPlaster = float3(0.115f, 0.100f, 0.082f);
+        float3 roomBase = lerp(coolPlaster, warmPlaster, cellSeed.x) * lerp(0.80f, 1.18f, cellSeed.y);
+
+        float3 interiorCol = roomBase;
+        float roomCornerAo = 1.0f;
+        if (tBack <= tSide && tBack <= tVert)
+        {
+            // Back wall: depth-darkened plaster with subtle wainscot and recessed doorway/partition band.
+            float wainscot = lerp(0.70f, 1.0f, smoothstep(0.24f, 0.30f, hitP.y));
+            float doorCenter = 0.28f + 0.44f * cellSeed.y;
+            float inDoorX = 1.0f - smoothstep(0.12f, 0.17f, abs(hitP.x - doorCenter));
+            float inDoorY = 1.0f - smoothstep(0.68f, 0.74f, hitP.y);
+            float doorDark = lerp(1.0f, 0.48f, inDoorX * inDoorY);
+            interiorCol = roomBase * (0.82f * wainscot * doorDark);
+
+            float cU = smoothstep(0.0f, 0.14f, hitP.x) * smoothstep(1.0f, 0.86f, hitP.x);
+            float cV = smoothstep(0.0f, 0.14f, hitP.y) * smoothstep(1.0f, 0.86f, hitP.y);
+            roomCornerAo = lerp(0.68f, 1.0f, cU * cV);
+        }
+        else if (tVert <= tSide)
+        {
+            if (dy < 0.0f)
+            {
+                // Floor: darker dusty concrete/timber with subtle plank bands.
+                float plank = lerp(0.86f, 1.06f, smoothstep(0.15f, 0.85f, frac(hitP.x * 4.0f)));
+                interiorCol = roomBase * (0.50f * plank);
+            }
+            else
+            {
+                // Ceiling: lighter dusty plaster with subtle beam strip at mid-depth.
+                float beam = 1.0f - 0.18f * smoothstep(0.40f, 0.46f, depthFrac) *
+                                    (1.0f - smoothstep(0.54f, 0.60f, depthFrac));
+                interiorCol = roomBase * (1.38f * beam);
+            }
+            float cU = smoothstep(0.0f, 0.14f, hitP.x) * smoothstep(1.0f, 0.86f, hitP.x);
+            float cD = smoothstep(1.0f, 0.82f, depthFrac);
+            roomCornerAo = lerp(0.72f, 1.0f, cU * cD);
+        }
+        else
+        {
+            // Left / right side wall: mid-tone plaster with directional asymmetry and wainscot.
+            float sideShade = (dx > 0.0f) ? 0.98f : 0.82f;
+            float wainscot = lerp(0.72f, 1.0f, smoothstep(0.22f, 0.28f, hitP.y));
+            interiorCol = roomBase * (sideShade * wainscot);
+
+            float cV = smoothstep(0.0f, 0.14f, hitP.y) * smoothstep(1.0f, 0.86f, hitP.y);
+            float cD = smoothstep(1.0f, 0.82f, depthFrac);
+            roomCornerAo = lerp(0.72f, 1.0f, cV * cD);
+        }
+
+        // Depth falloff, ~0.20 m recessed jamb/sill shadow, and frame border AO.
+        float depthFade = lerp(1.0f, 0.34f, depthFrac);
+        float jambDepth = min(0.22f, winDepth * 0.35f);
+        float jambMask = 1.0f - smoothstep(jambDepth * 0.55f, jambDepth, hitDepthM);
+        float jambAo = lerp(1.0f, 0.50f, jambMask);
+        float edgeAo = lerp(0.58f, 1.0f, smoothstep(0.15f, 0.85f, windowAlpha));
+
+        // Per-object Fog-of-War / material tint attenuation in linear space.
+        float3 fowLin = hwLit ? PbrSrgbToLinear(saturate(gPbrMatTint.rgb)) : float3(1.0f, 1.0f, 1.0f);
+
+        float sunNdotW = saturate(dot(geomN, Lsun));
+        float3 interiorEnv = sunAmbientLin * (0.95f * skyOcc) +
+                             sunRadiance * (0.08f * sunNdotW * sunVis / PBR_PI);
+        float3 interiorLit = interiorCol * (depthFade * jambAo * roomCornerAo * edgeAo) * interiorEnv;
+
+        // Restrained warm interior glow only when un-tinted scene sun/ambient luminance is low
+        // (dusk/night missions), attenuated by per-object FoW so daytime Fog of War never triggers
+        // false night lights and night glow never leaks through FoW or shroud.
+        float3 sceneAmbSrgb = gPbrSunAmbient.rgb * stageMult;
+        float3 sceneSunSrgb = ((!hwLit || gPbrSunDiffuse.w > 0.5f)
+            ? gPbrSunDiffuse.rgb
+            : max(i.directLight, 0.0f)) * stageMult;
+        float3 sceneAmbLin = PbrSrgbToLinear(min(sceneAmbSrgb, 1.08f));
+        float3 sceneSunLin = PbrSrgbToLinear(min(sceneSunSrgb, 1.12f));
+        float sunLuma = dot(sceneAmbLin + sceneSunLin * 0.65f, float3(0.2126f, 0.7152f, 0.0722f));
+        float nightFactor = smoothstep(0.32f, 0.08f, sunLuma);
+        float roomLitMask = smoothstep(0.58f, 0.72f, cellSeed.z);
+        float glowStrength = nightGlow * nightFactor * roomLitMask;
+        if (glowStrength > 1.0e-4f)
+        {
+            float3 warmLamp = float3(1.0f, 0.68f, 0.34f);
+            float lampFalloff = lerp(0.55f, 1.15f, smoothstep(0.15f, 0.85f, hitP.y)) *
+                                lerp(0.65f, 1.0f, depthFrac);
+            interiorLit += interiorCol * warmLamp * (glowStrength * lampFalloff * 2.2f) * fowLin;
+        }
+
+        // Physical outer glass Fresnel & specular (F0 = 0.04, subtle world-space glass waviness).
+        float waveX = sin(dot(i.worldPos, W_right) * 3.1f + dot(i.worldPos, W_up) * 1.7f) * 0.018f;
+        float waveY = cos(dot(i.worldPos, W_up) * 2.9f - dot(i.worldPos, W_right) * 1.3f) * 0.018f;
+        float3 glassN = normalize(geomN + W_right * waveX + W_up * waveY);
+        float glassNdotV = max(dot(glassN, V), 1.0e-4f);
+        float3 F0_glass = float3(0.04f, 0.04f, 0.04f);
+        float3 F_glass = PbrFresnelSchlick(glassNdotV, F0_glass);
+
+        // Sky / horizon hemisphere IBL reflection on outer glass plane.
+        float3 glassR = reflect(-V, glassN);
+        float3 glassSkyCol = sunAmbientLin * 1.65f + fogLin * fowLin * 0.22f + sunDiffOnlyLin * 0.28f;
+        float3 glassHorizonCol = sunAmbientLin * 1.15f + fogLin * fowLin * 0.35f;
+        float3 glassGroundCol = sunAmbientLin * 0.48f;
+        float3 glassEnvCol = (glassR.z >= 0.0f)
+            ? lerp(glassHorizonCol, glassSkyCol, saturate(glassR.z * 1.6f))
+            : lerp(glassHorizonCol, glassGroundCol, saturate(-glassR.z * 2.2f));
+        float glassEnvAtten = lerp(1.0f, 0.28f, glassRough * glassRough);
+        float3 glassSpec = glassEnvCol * F_glass * (glassEnvAtten * skyOcc * gPbrSunAmbient.w);
+
+        // Direct sun Cook-Torrance specular (CSM-attenuated).
+        glassSpec += PbrEvalGlassSpecular(glassN, V, Lsun, glassRough, F0_glass) * sunRadiance * sunVis;
+
+        // Specular reflections from all 32 Stage 4 dynamic point & spot lights.
+        if (dynamicLightsEligible && gDynLightInfo.x > 0u && (gDynLightInfo.y & DYN_LIGHT_FLAG_ENABLED) != 0u)
+        {
+            uint winLightCount = min(gDynLightInfo.x, 32u);
+            [loop]
+            for (uint wli = 0u; wli < winLightCount; ++wli)
+            {
+                float4 pr = gDynLightPosRadius[wli];
+                float3 toLight = pr.xyz - i.worldPos;
+                float distSq = dot(toLight, toLight);
+                float radius = max(pr.w, 1.0e-4f);
+                if (distSq >= radius * radius)
+                {
+                    continue;
+                }
+                float dist = sqrt(max(distSq, 1.0e-8f));
+                float falloff = 1.0f - saturate(dist / radius);
+                float atten = falloff * falloff;
+                float3 L = toLight / dist;
+
+                float4 dc = gDynLightDirConeCos[wli];
+                if (dc.w > -1.5f)
+                {
+                    float cosAngle = dot(-L, dc.xyz);
+                    float innerCos = lerp(dc.w, 1.0f, 0.35f);
+                    atten *= smoothstep(dc.w, max(dc.w + 0.02f, innerCos), cosAngle);
+                }
+
+                float4 ci = gDynLightColorIntensity[wli];
+                float3 lightRad = PbrSrgbToLinear(ci.rgb) * (ci.w * atten * gDynLightParams.x * PBR_PI);
+                glassSpec += PbrEvalGlassSpecular(glassN, V, L, glassRough, F0_glass) * lightRad * fowLin;
+            }
+        }
+
+        float3 windowLinear = interiorLit * (1.0f - F_glass) + glassSpec;
+        linearCol = lerp(linearCol, windowLinear, winMask);
+    }
+
     linearCol = linearCol / (1.0f + max(linearCol - 0.85f, 0.0f) * 0.50f);
 
     float3 outRgb = PbrLinearToSrgb(linearCol);

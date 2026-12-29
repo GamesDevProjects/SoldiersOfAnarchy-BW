@@ -2784,7 +2784,19 @@ bool D3D11Backend::BindFfpPipeline(
         if (pbrMat->flipNormalY) pf |= kPbrFlagFlipNormalY;
         if (pbrMat->normalIsBc5) pf |= kPbrFlagBc5Normal;
         if (layout.hasNormal)    pf |= kPbrFlagHasVertexNormal;
+        if (pbrMat->windowParallax && pbrMat->ormSrv != nullptr) {
+            pf |= kPbrFlagWindowParallax;
+        }
         pbrCb.pbrFlags[0] = pf;
+
+        pbrCb.windowParams[0] = std::isfinite(pbrMat->windowDepth)
+            ? std::clamp(pbrMat->windowDepth, 0.2f, 6.0f) : 2.2f;
+        pbrCb.windowParams[1] = std::isfinite(pbrMat->windowRoomSize)
+            ? std::clamp(pbrMat->windowRoomSize, 1.0f, 10.0f) : 3.2f;
+        pbrCb.windowParams[2] = std::isfinite(pbrMat->windowGlassRough)
+            ? std::clamp(pbrMat->windowGlassRough, 0.04f, 0.50f) : 0.10f;
+        pbrCb.windowParams[3] = std::isfinite(pbrMat->windowNightGlow)
+            ? std::clamp(pbrMat->windowNightGlow, 0.0f, 2.0f) : 0.35f;
 
         if (stats_.pbrDrawsRendered == 0u) {
             BW_LOG_INFO(

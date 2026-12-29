@@ -79,6 +79,10 @@ void FinalizeSpec(PbrMaterialSpec& spec, std::vector<PbrMaterialSpec>& out) {
     spec.metalScale = std::clamp(spec.metalScale, 0.0f, 3.0f);
     spec.aoStrength = std::clamp(spec.aoStrength, 0.0f, 2.0f);
     spec.emissiveIntensity = std::clamp(spec.emissiveIntensity, 0.0f, 8.0f);
+    spec.windowDepth = std::clamp(spec.windowDepth, 0.2f, 6.0f);
+    spec.windowRoomSize = std::clamp(spec.windowRoomSize, 1.0f, 10.0f);
+    spec.windowGlassRough = std::clamp(spec.windowGlassRough, 0.04f, 0.50f);
+    spec.windowNightGlow = std::clamp(spec.windowNightGlow, 0.0f, 2.0f);
     if (!spec.modelStem.empty()) {
         spec.modelTagHash = dx7_bridge::HashModelTagAscii(spec.modelStem.data(), spec.modelStem.size());
     } else {
@@ -189,6 +193,16 @@ std::vector<PbrMaterialSpec> ParsePbrManifestText(const std::string& text) {
             cur.emissiveIntensity = ParseFloat(val, cur.emissiveIntensity);
         } else if (key == "alphacutout") {
             cur.alphaCutout = ParseBool(val, cur.alphaCutout);
+        } else if (key == "windowparallax") {
+            cur.windowParallax = ParseBool(val, cur.windowParallax);
+        } else if (key == "windowdepth") {
+            cur.windowDepth = ParseFloat(val, cur.windowDepth);
+        } else if (key == "windowroomsize") {
+            cur.windowRoomSize = ParseFloat(val, cur.windowRoomSize);
+        } else if (key == "windowglassrough") {
+            cur.windowGlassRough = ParseFloat(val, cur.windowGlassRough);
+        } else if (key == "windownightglow") {
+            cur.windowNightGlow = ParseFloat(val, cur.windowNightGlow);
         }
     }
 
@@ -391,6 +405,11 @@ bool Dx7PbrRegistry::ResolveForDraw(
     outMaterial.metalScale = matched.metalScale;
     outMaterial.aoStrength = matched.aoStrength;
     outMaterial.emissiveIntensity = matched.emissiveIntensity;
+    outMaterial.windowParallax = matched.windowParallax;
+    outMaterial.windowDepth = matched.windowDepth;
+    outMaterial.windowRoomSize = matched.windowRoomSize;
+    outMaterial.windowGlassRough = matched.windowGlassRough;
+    outMaterial.windowNightGlow = matched.windowNightGlow;
     return true;
 }
 
