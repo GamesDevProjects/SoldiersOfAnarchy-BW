@@ -17,6 +17,9 @@
 namespace bw::dx7 {
 
 inline constexpr uint64_t kMeshOverrideHotReloadIntervalMs = 500u;
+inline constexpr size_t kMeshOverrideMaxExtraVariants = 7u;
+inline constexpr float kMeshOverrideMaxRandomScale = 0.35f;
+inline constexpr float kMeshOverrideVariationGridM = 0.25f;
 
 enum class MeshOverrideAction : uint8_t {
     Replace = 0u,
@@ -51,6 +54,7 @@ struct MeshOverrideSpec {
 
     MeshOverrideAction action = MeshOverrideAction::Replace;
     std::string meshKey;         // required for Replace; validated logical path under bw_assets/
+    std::vector<std::string> variantMeshKeys; // optional MeshVariants (up to 7 extra -> 8 total with meshKey)
     GlbUpAxis upAxis = GlbUpAxis::GltfY;
 
     MeshBaseZMode baseZMode = MeshBaseZMode::AutoMinZ;
@@ -59,6 +63,9 @@ struct MeshOverrideSpec {
     float scaleX = 1.0f;         // clamped [0.05, 10.0]; defaults to scale when ScaleX omitted
     float scaleY = 1.0f;         // clamped [0.05, 10.0]; defaults to scale when ScaleY omitted
     float scaleZ = 1.0f;         // clamped [0.05, 10.0]; defaults to scale when ScaleZ omitted
+
+    bool randomYaw = false;      // optional RandomYaw (default 0)
+    float randomScale = 0.0f;    // optional RandomScale (default 0.0, clamped [0.0, 0.35])
 
     bool fallFromVertices = false;
     float swayAmplitude = 0.05f; // clamped [0.0, 0.50]
@@ -87,6 +94,23 @@ const MeshOverrideSpec* MatchMeshOverrideSpec(
     uint32_t modelTagHash = 0u
 ) noexcept;
 
+struct InstanceVariation {
+    uint32_t variantIndex = 0u; // 0 = primary spec.meshKey, 1..N = spec.variantMeshKeys[idx - 1]
+    float yawRadians = 0.0f;    // [0, 2*pi) when spec.randomYaw is true, else 0.0f
+    float scaleXY = 1.0f;       // [1 - randomScale, 1 + randomScale] when randomScale > 0, else 1.0f
+    float scaleZ = 1.0f;        // [1 - randomScale, 1 + randomScale] when randomScale > 0, else 1.0f
+};
+
+// Pure deterministic world-position variation helper.
+// Quantizes worldBaseXM/worldBaseYM (meters) to a 0.25m (25cm) grid so living trees and
+// fallen *_h_s2 replacements at matching world XY hash identically while nearby placements
+// 1m+ apart receive uncorrelated variant, yaw, and independent scaleXY/scaleZ variation.
+InstanceVariation ComputeInstanceVariation(
+    const MeshOverrideSpec& spec,
+    float worldBaseXM,
+    float worldBaseYM
+) noexcept;
+
 // Computes minimum finite local Z coordinate from recorded vanilla vertices (for BaseZMode::AutoMinZ).
 float ComputeMinVertexZ(
     const NormalizedFfpVertex* verts,
@@ -95,14 +119,20 @@ float ComputeMinVertexZ(
 ) noexcept;
 
 // Builds row-vector D3D matrix
-// M = (optionalFallRot ? *optionalFallRot : I) * S(100*scaleX, 100*scaleY, 100*scaleZ) * T(0, 0, baseZCm)
+// M = S_var(scaleXY, scaleXY, scaleZVar) * R_yaw(yawRadians) * (optionalFallRot ? *optionalFallRot : I)
+//     * S_cancel(100*scaleX, 100*scaleY, 100*scaleZ) * T(0, 0, baseZCm)
 // mapping .glb meter coordinates (trunk base at (0,0,0)) into retail .diff3D centimeter space.
+// When yawRadians == 0, scaleXY == 1, scaleZVar == 1, returns bit-for-bit identical result to
+// (optionalFallRot ? *optionalFallRot : I) * S_cancel * T.
 D3DMATRIX ComputeOverrideLocalToDiff3dMatrix(
     float baseZCm,
     float scaleX,
     float scaleY,
     float scaleZ,
-    const D3DMATRIX* optionalFallRot = nullptr
+    const D3DMATRIX* optionalFallRot = nullptr,
+    float yawRadians = 0.0f,
+    float scaleXY = 1.0f,
+    float scaleZVar = 1.0f
 ) noexcept;
 
 D3DMATRIX ComputeOverrideLocalToDiff3dMatrix(

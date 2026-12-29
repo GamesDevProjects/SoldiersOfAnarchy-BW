@@ -18,6 +18,34 @@ namespace {
 
 // cos(2.0 degrees) for upright snap threshold in ComputeFallRotationFromVertices.
 constexpr float kUprightCosThreshold = 0.999390827f;
+constexpr float kTwoPiF = 6.28318530717958647692f;
+
+uint32_t AvalancheHash32(uint32_t x) noexcept {
+    x ^= x >> 16u;
+    x *= 0x85EBCA6Bu;
+    x ^= x >> 13u;
+    x *= 0xC2B2AE35u;
+    x ^= x >> 16u;
+    return x;
+}
+
+int32_t QuantizeVariationCoordMeters(float meters) noexcept {
+    if (!std::isfinite(meters)) {
+        return 0;
+    }
+    const double scaled = static_cast<double>(meters) / static_cast<double>(kMeshOverrideVariationGridM);
+    const double clamped = std::clamp(
+        scaled,
+        static_cast<double>(std::numeric_limits<int32_t>::min() / 2),
+        static_cast<double>(std::numeric_limits<int32_t>::max() / 2)
+    );
+    return static_cast<int32_t>(std::llround(clamped));
+}
+
+float HashToUnitFloat(uint32_t h) noexcept {
+    // Top 24 bits produce an exact IEEE-754 float strictly in [0.0f, 1.0f).
+    return static_cast<float>(h >> 8u) * (1.0f / 16777216.0f);
+}
 
 std::string Trim(std::string s) {
     auto notSpace = [](unsigned char c) { return !std::isspace(c); };
@@ -146,6 +174,14 @@ void FinalizeOverrideSpec(
     spec.scaleZ = hasScaleZ
         ? std::clamp(std::isfinite(spec.scaleZ) ? spec.scaleZ : spec.scale, 0.05f, 10.0f)
         : spec.scale;
+    spec.randomScale = std::clamp(
+        std::isfinite(spec.randomScale) ? spec.randomScale : 0.0f,
+        0.0f,
+        kMeshOverrideMaxRandomScale
+    );
+    if (spec.variantMeshKeys.size() > kMeshOverrideMaxExtraVariants) {
+        spec.variantMeshKeys.resize(kMeshOverrideMaxExtraVariants);
+    }
     spec.swayAmplitude = std::clamp(std::isfinite(spec.swayAmplitude) ? spec.swayAmplitude : 0.05f, 0.0f, 0.50f);
     spec.leafFlutter = std::clamp(std::isfinite(spec.leafFlutter) ? spec.leafFlutter : 0.015f, 0.0f, 0.15f);
     spec.snowAmount = std::clamp(std::isfinite(spec.snowAmount) ? spec.snowAmount : 0.0f, 0.0f, 1.0f);
@@ -317,6 +353,24 @@ std::vector<MeshOverrideSpec> ParseMeshOverrideManifestText(const std::string& t
                 cur.meshKey.clear();
                 invalidMeshPath = true;
             }
+        } else if (key == "meshvariants") {
+            cur.variantMeshKeys.clear();
+            size_t pos = 0u;
+            while (pos <= val.size() && cur.variantMeshKeys.size() < kMeshOverrideMaxExtraVariants) {
+                const size_t comma = val.find(',', pos);
+                const size_t len = (comma == std::string::npos) ? (val.size() - pos) : (comma - pos);
+                const std::string item = Trim(val.substr(pos, len));
+                if (!item.empty()) {
+                    std::string normalized;
+                    if (ValidateOverrideLogicalPath(item, normalized)) {
+                        cur.variantMeshKeys.push_back(std::move(normalized));
+                    }
+                }
+                if (comma == std::string::npos) {
+                    break;
+                }
+                pos = comma + 1u;
+            }
         } else if (key == "upaxis") {
             const std::string u = ToLower(val);
             if (u == "soa_z") {
@@ -355,6 +409,10 @@ std::vector<MeshOverrideSpec> ParseMeshOverrideManifestText(const std::string& t
                 cur.scaleZ = parsed;
                 hasScaleZ = true;
             }
+        } else if (key == "randomyaw") {
+            cur.randomYaw = ParseBool(val, cur.randomYaw);
+        } else if (key == "randomscale") {
+            cur.randomScale = ParseFloat(val, cur.randomScale);
         } else if (key == "fallfromvertices") {
             cur.fallFromVertices = ParseBool(val, cur.fallFromVertices);
         } else if (key == "swayamplitude") {
@@ -459,6 +517,54 @@ const MeshOverrideSpec* MatchMeshOverrideSpec(
     return best;
 }
 
+InstanceVariation ComputeInstanceVariation(
+    const MeshOverrideSpec& spec,
+    float worldBaseXM,
+    float worldBaseYM
+) noexcept {
+    InstanceVariation out{};
+
+    const size_t extraVariants = std::min(spec.variantMeshKeys.size(), kMeshOverrideMaxExtraVariants);
+    const size_t totalVariants = 1u + extraVariants;
+    const float clampedRandomScale = std::clamp(
+        std::isfinite(spec.randomScale) ? spec.randomScale : 0.0f,
+        0.0f,
+        kMeshOverrideMaxRandomScale
+    );
+
+    if (totalVariants <= 1u && !spec.randomYaw && clampedRandomScale <= 0.0f) {
+        return out;
+    }
+
+    const int32_t qx = QuantizeVariationCoordMeters(worldBaseXM);
+    const int32_t qy = QuantizeVariationCoordMeters(worldBaseYM);
+    const uint32_t ux = static_cast<uint32_t>(qx);
+    const uint32_t uy = static_cast<uint32_t>(qy);
+
+    const uint32_t seed = AvalancheHash32(
+        AvalancheHash32(ux ^ 0x9E3779B9u) ^ (uy * 0x85EBCA6Bu + 0x7F4A7C15u)
+    );
+
+    if (totalVariants > 1u) {
+        const uint32_t h0 = AvalancheHash32(seed ^ 0xA511E9B3u);
+        out.variantIndex = h0 % static_cast<uint32_t>(totalVariants);
+    }
+
+    if (spec.randomYaw) {
+        const uint32_t h1 = AvalancheHash32(seed + 0x9E3779B9u);
+        out.yawRadians = HashToUnitFloat(h1) * kTwoPiF;
+    }
+
+    if (clampedRandomScale > 0.0f) {
+        const uint32_t h2 = AvalancheHash32(seed + 0x3C6EF372u);
+        const uint32_t h3 = AvalancheHash32(seed + 0xDAA66D2Bu);
+        out.scaleXY = 1.0f + (HashToUnitFloat(h2) * 2.0f - 1.0f) * clampedRandomScale;
+        out.scaleZ = 1.0f + (HashToUnitFloat(h3) * 2.0f - 1.0f) * clampedRandomScale;
+    }
+
+    return out;
+}
+
 float ComputeMinVertexZ(
     const NormalizedFfpVertex* verts,
     uint32_t vertCount,
@@ -484,7 +590,10 @@ D3DMATRIX ComputeOverrideLocalToDiff3dMatrix(
     float scaleX,
     float scaleY,
     float scaleZ,
-    const D3DMATRIX* optionalFallRot
+    const D3DMATRIX* optionalFallRot,
+    float yawRadians,
+    float scaleXY,
+    float scaleZVar
 ) noexcept {
     const float safeScaleX = std::isfinite(scaleX) ? std::clamp(scaleX, 0.05f, 10.0f) : 1.0f;
     const float safeScaleY = std::isfinite(scaleY) ? std::clamp(scaleY, 0.05f, 10.0f) : 1.0f;
@@ -500,7 +609,36 @@ D3DMATRIX ComputeOverrideLocalToDiff3dMatrix(
     transMat.m[3][2] = safeBaseZ;
 
     const D3DMATRIX rotMat = optionalFallRot ? *optionalFallRot : MakeIdentityD3DMatrix();
-    return MultiplyD3DMatrix(MultiplyD3DMatrix(rotMat, scaleMat), transMat);
+
+    const bool hasYaw = std::isfinite(yawRadians) && (yawRadians != 0.0f);
+    const float safeVarXY = std::isfinite(scaleXY) ? std::clamp(scaleXY, 0.2f, 5.0f) : 1.0f;
+    const float safeVarZ = std::isfinite(scaleZVar) ? std::clamp(scaleZVar, 0.2f, 5.0f) : 1.0f;
+    const bool hasVarScale = (safeVarXY != 1.0f) || (safeVarZ != 1.0f);
+
+    if (!hasYaw && !hasVarScale) {
+        return MultiplyD3DMatrix(MultiplyD3DMatrix(rotMat, scaleMat), transMat);
+    }
+
+    D3DMATRIX preMat = rotMat;
+    if (hasYaw) {
+        const float c = std::cos(yawRadians);
+        const float s = std::sin(yawRadians);
+        D3DMATRIX yawMat = MakeIdentityD3DMatrix();
+        yawMat.m[0][0] = c;
+        yawMat.m[0][1] = s;
+        yawMat.m[1][0] = -s;
+        yawMat.m[1][1] = c;
+        preMat = MultiplyD3DMatrix(yawMat, preMat);
+    }
+    if (hasVarScale) {
+        D3DMATRIX varScaleMat = MakeIdentityD3DMatrix();
+        varScaleMat.m[0][0] = safeVarXY;
+        varScaleMat.m[1][1] = safeVarXY;
+        varScaleMat.m[2][2] = safeVarZ;
+        preMat = MultiplyD3DMatrix(varScaleMat, preMat);
+    }
+
+    return MultiplyD3DMatrix(MultiplyD3DMatrix(preMat, scaleMat), transMat);
 }
 
 D3DMATRIX ComputeOverrideLocalToDiff3dMatrix(

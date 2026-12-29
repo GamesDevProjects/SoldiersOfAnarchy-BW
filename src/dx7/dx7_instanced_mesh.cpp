@@ -283,6 +283,34 @@ uint8_t ComputeMaterialAlphaCutoutMask(const MeshOverrideSpec& spec) noexcept {
     return mask;
 }
 
+float ComputeOverrideBaseZCm(
+    const MeshOverrideSpec& spec,
+    const NormalizedFfpVertex* recordedVerts,
+    uint32_t recordedVertCount
+) noexcept {
+    switch (spec.baseZMode) {
+        case MeshBaseZMode::AutoMinZ:
+            return ComputeMinVertexZ(recordedVerts, recordedVertCount, 0.0f);
+        case MeshBaseZMode::Origin:
+            return 0.0f;
+        case MeshBaseZMode::Fixed:
+            return spec.baseZCm;
+    }
+    return 0.0f;
+}
+
+void ComputeWorldBaseXYMeters(
+    const D3DMATRIX& stateWorld,
+    float baseZCm,
+    float& outWorldBaseXM,
+    float& outWorldBaseYM
+) noexcept {
+    const float safeBaseZ = std::isfinite(baseZCm) ? baseZCm : 0.0f;
+    // Matches local (0, 0, 0) transformed by localToDiff3d * stateWorld, independent of S_var / R_yaw / R_fall.
+    outWorldBaseXM = safeBaseZ * stateWorld.m[2][0] + stateWorld.m[3][0];
+    outWorldBaseYM = safeBaseZ * stateWorld.m[2][1] + stateWorld.m[3][1];
+}
+
 constexpr double kDedupRadiusSqM =
     static_cast<double>(kInstancedMeshDedupRadiusM) * static_cast<double>(kInstancedMeshDedupRadiusM);
 constexpr double kInvDedupCellSizeM = 1.0 / static_cast<double>(kInstancedMeshDedupRadiusM);
@@ -629,6 +657,7 @@ void Dx7InstancedMeshPass::ReleaseMeshCache() noexcept {
         entry.ReleaseGpu();
     }
     meshCache_.clear();
+    missingMeshProbes_.clear();
 }
 
 void Dx7InstancedMeshPass::ReleaseGpuResources() noexcept {
@@ -698,14 +727,14 @@ const Dx7InstancedMeshPass::CachedGpuMesh* Dx7InstancedMeshPass::GetOrLoadGpuMes
         ownerDevice_ = device;
     }
 
-    const std::wstring resolvedPath = ResolveGlbPath(baseDir, meshKey);
-    if (resolvedPath.empty()) {
-        return nullptr;
-    }
-
     const uint64_t nowTick = GetTickCount64();
     const uint8_t maskedCutout = static_cast<uint8_t>(alphaCutoutMask & 0x0Fu);
-    const MeshCacheKey cacheKey{resolvedPath, upAxis, maskedCutout};
+    const MeshCacheKey cacheKey{baseDir, meshKey, upAxis, maskedCutout};
+
+    std::wstring resolvedPath;
+    FILETIME writeTime{};
+    uint64_t fileSize = 0u;
+
     auto it = meshCache_.find(cacheKey);
     if (it != meshCache_.end()) {
         CachedGpuMesh& existing = it->second;
@@ -715,9 +744,8 @@ const Dx7InstancedMeshPass::CachedGpuMesh* Dx7InstancedMeshPass::GetOrLoadGpuMes
         }
         existing.lastProbeTickMs = nowTick;
 
-        FILETIME writeTime{};
-        uint64_t fileSize = 0u;
-        if (!QueryFileMetaInst(resolvedPath, writeTime, fileSize)) {
+        resolvedPath = ResolveGlbPath(baseDir, meshKey);
+        if (resolvedPath.empty() || !QueryFileMetaInst(resolvedPath, writeTime, fileSize)) {
             existing.ReleaseGpu();
             existing.failed = true;
             return nullptr;
@@ -731,12 +759,23 @@ const Dx7InstancedMeshPass::CachedGpuMesh* Dx7InstancedMeshPass::GetOrLoadGpuMes
         }
         // File changed on disk or previously failed and updated: fall through to reload.
         existing.ReleaseGpu();
-    }
+    } else {
+        const MissingMeshProbeKey missingKey{baseDir, meshKey};
+        const auto missIt = missingMeshProbes_.find(missingKey);
+        if (missIt != missingMeshProbes_.end() &&
+            nowTick >= missIt->second &&
+            (nowTick - missIt->second) < kMeshOverrideHotReloadIntervalMs) {
+            return nullptr;
+        }
 
-    FILETIME writeTime{};
-    uint64_t fileSize = 0u;
-    if (!QueryFileMetaInst(resolvedPath, writeTime, fileSize)) {
-        return nullptr;
+        resolvedPath = ResolveGlbPath(baseDir, meshKey);
+        if (resolvedPath.empty() || !QueryFileMetaInst(resolvedPath, writeTime, fileSize)) {
+            missingMeshProbes_[missingKey] = nowTick;
+            return nullptr;
+        }
+        if (missIt != missingMeshProbes_.end()) {
+            missingMeshProbes_.erase(missIt);
+        }
     }
 
     CachedGpuMesh& slot = meshCache_[cacheKey];
@@ -827,6 +866,38 @@ const Dx7InstancedMeshPass::CachedGpuMesh* Dx7InstancedMeshPass::GetOrLoadGpuMes
         static_cast<unsigned>(slot.submeshes.size())
     );
     return &slot;
+}
+
+const Dx7InstancedMeshPass::CachedGpuMesh* Dx7InstancedMeshPass::ResolveVariantGpuMesh(
+    ID3D11Device* device,
+    const std::wstring& baseDir,
+    const MeshOverrideSpec& spec,
+    uint32_t requestedVariantIdx,
+    uint8_t alphaCutoutMask,
+    std::string& outResolvedMeshKey
+) {
+    outResolvedMeshKey.clear();
+
+    if (requestedVariantIdx > 0u) {
+        const size_t varPos = static_cast<size_t>(requestedVariantIdx - 1u);
+        if (varPos < spec.variantMeshKeys.size() && !spec.variantMeshKeys[varPos].empty()) {
+            const std::string& candidateKey = spec.variantMeshKeys[varPos];
+            const CachedGpuMesh* variantMesh =
+                GetOrLoadGpuMesh(device, baseDir, candidateKey, spec.upAxis, alphaCutoutMask);
+            if (variantMesh && variantMesh->vb && variantMesh->ib && !variantMesh->submeshes.empty()) {
+                outResolvedMeshKey = candidateKey;
+                return variantMesh;
+            }
+        }
+    }
+
+    const CachedGpuMesh* primaryMesh =
+        GetOrLoadGpuMesh(device, baseDir, spec.meshKey, spec.upAxis, alphaCutoutMask);
+    if (primaryMesh && primaryMesh->vb && primaryMesh->ib && !primaryMesh->submeshes.empty()) {
+        outResolvedMeshKey = spec.meshKey;
+        return primaryMesh;
+    }
+    return nullptr;
 }
 
 bool Dx7InstancedMeshPass::EnsureInstanceBuffer(ID3D11Device* device, uint32_t requiredInstances) {
@@ -940,7 +1011,8 @@ bool Dx7InstancedMeshPass::UploadGrassBenders(
 void Dx7InstancedMeshPass::BeginFrameBatches(size_t recordedDrawCount) {
     skipDrawMask_.assign(recordedDrawCount, 0u);
     queuedBatches_.clear();
-    batchIndexByOverrideId_.clear();
+    batchIndexByKey_.clear();
+    dedupBySpecId_.clear();
     flatInstances_.clear();
     totalQueuedInstances_ = 0u;
     instancesUploaded_ = false;
@@ -949,7 +1021,8 @@ void Dx7InstancedMeshPass::BeginFrameBatches(size_t recordedDrawCount) {
 void Dx7InstancedMeshPass::ClearFrameBatches() noexcept {
     skipDrawMask_.clear();
     queuedBatches_.clear();
-    batchIndexByOverrideId_.clear();
+    batchIndexByKey_.clear();
+    dedupBySpecId_.clear();
     flatInstances_.clear();
     totalQueuedInstances_ = 0u;
     instancesUploaded_ = false;
@@ -961,21 +1034,10 @@ InstancedMeshInstance Dx7InstancedMeshPass::BuildInstanceData(
     const float fowRgb[3],
     float fadeAlpha,
     const NormalizedFfpVertex* recordedVerts,
-    uint32_t recordedVertCount
+    uint32_t recordedVertCount,
+    float baseZCm,
+    const InstanceVariation& variation
 ) noexcept {
-    float baseZCm = 0.0f;
-    switch (spec.baseZMode) {
-        case MeshBaseZMode::AutoMinZ:
-            baseZCm = ComputeMinVertexZ(recordedVerts, recordedVertCount, 0.0f);
-            break;
-        case MeshBaseZMode::Origin:
-            baseZCm = 0.0f;
-            break;
-        case MeshBaseZMode::Fixed:
-            baseZCm = spec.baseZCm;
-            break;
-    }
-
     D3DMATRIX fallRot{};
     bool hasFallRot = false;
     if (spec.fallFromVertices) {
@@ -987,7 +1049,10 @@ InstancedMeshInstance Dx7InstancedMeshPass::BuildInstanceData(
         spec.scaleX,
         spec.scaleY,
         spec.scaleZ,
-        hasFallRot ? &fallRot : nullptr
+        hasFallRot ? &fallRot : nullptr,
+        variation.yawRadians,
+        variation.scaleXY,
+        variation.scaleZ
     );
 
     InstancedMeshInstance inst{};
@@ -1036,15 +1101,26 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
         return true;
     }
 
-    // Action == Replace: load/cache the .glb first (fail-open to vanilla if asset is unavailable).
+    // Action == Replace: compute deterministic variation from world-meter base XY and load/cache
+    // the selected variant (falling back to primary spec.meshKey if variant is unavailable,
+    // and failing open to vanilla if primary is also unavailable).
+    const float baseZCm = ComputeOverrideBaseZCm(spec, recordedVerts, recordedVertCount);
+    float worldBaseXM = 0.0f;
+    float worldBaseYM = 0.0f;
+    ComputeWorldBaseXYMeters(stateWorld, baseZCm, worldBaseXM, worldBaseYM);
+    const InstanceVariation variation = ComputeInstanceVariation(spec, worldBaseXM, worldBaseYM);
+
     const uint8_t alphaCutoutMask = ComputeMaterialAlphaCutoutMask(spec);
-    const CachedGpuMesh* mesh = GetOrLoadGpuMesh(device, baseDir, spec.meshKey, spec.upAxis, alphaCutoutMask);
+    std::string resolvedMeshKey;
+    const CachedGpuMesh* mesh = ResolveVariantGpuMesh(
+        device, baseDir, spec, variation.variantIndex, alphaCutoutMask, resolvedMeshKey
+    );
     if (!mesh || !mesh->vb || !mesh->ib || mesh->submeshes.empty()) {
         return false;
     }
 
     const InstancedMeshInstance inst = BuildInstanceData(
-        spec, stateWorld, fowRgb, fadeAlpha, recordedVerts, recordedVertCount
+        spec, stateWorld, fowRgb, fadeAlpha, recordedVerts, recordedVertCount, baseZCm, variation
     );
 
     const float wx = inst.worldMatrix.m[3][0];
@@ -1054,91 +1130,188 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
     int32_t cy = 0;
     const bool hasCell = ComputeDedupCellCoords(wx, wy, cx, cy);
 
-    auto it = batchIndexByOverrideId_.find(spec.id);
-    if (it == batchIndexByOverrideId_.end()) {
-        const size_t newIdx = queuedBatches_.size();
-        batchIndexByOverrideId_.emplace(spec.id, newIdx);
-        QueuedBatch batch{};
-        batch.spec = std::move(spec);
-        batch.mesh = mesh;
-        batch.hasFadedInstance = (inst.fowFadeParams[3] < 0.99f);
-        batch.instances.push_back(inst);
-        if (hasCell) {
-            batch.xySpatialBuckets[PackDedupCellKey(cx, cy)].push_back(0u);
-        }
-        queuedBatches_.push_back(std::move(batch));
-        ++totalQueuedInstances_;
-        instancesUploaded_ = false;
-    } else {
-        QueuedBatch& batch = queuedBatches_[it->second];
+    // O(1) XY deduplication scoped per spec.id across ALL variant batches so multi-submesh draws
+    // straddling a 0.25m quantization boundary still collapse cleanly to one lower-Z instance.
+    SpecDedupTable& dedup = dedupBySpecId_[spec.id];
 
-        bool foundDuplicate = false;
-        size_t matchIdx = 0u;
-        double bestDistSq = kDedupRadiusSqM + 1.0;
+    bool foundDuplicate = false;
+    size_t matchEntryId = 0u;
+    double bestDistSq = kDedupRadiusSqM + 1.0;
 
-        if (hasCell) {
-            for (int32_t dyCell = -1; dyCell <= 1; ++dyCell) {
-                for (int32_t dxCell = -1; dxCell <= 1; ++dxCell) {
-                    const auto bucketIt = batch.xySpatialBuckets.find(PackDedupCellKey(cx + dxCell, cy + dyCell));
-                    if (bucketIt == batch.xySpatialBuckets.end()) {
+    if (hasCell && !dedup.xySpatialBuckets.empty()) {
+        for (int32_t dyCell = -1; dyCell <= 1; ++dyCell) {
+            for (int32_t dxCell = -1; dxCell <= 1; ++dxCell) {
+                const auto bucketIt = dedup.xySpatialBuckets.find(PackDedupCellKey(cx + dxCell, cy + dyCell));
+                if (bucketIt == dedup.xySpatialBuckets.end()) {
+                    continue;
+                }
+                for (const size_t entryId : bucketIt->second) {
+                    if (entryId >= dedup.entries.size()) {
                         continue;
                     }
-                    for (const size_t idx : bucketIt->second) {
-                        if (idx >= batch.instances.size()) {
-                            continue;
-                        }
-                        const InstancedMeshInstance& existing = batch.instances[idx];
-                        const double dx = static_cast<double>(wx) - static_cast<double>(existing.worldMatrix.m[3][0]);
-                        const double dy = static_cast<double>(wy) - static_cast<double>(existing.worldMatrix.m[3][1]);
-                        const double distSq = dx * dx + dy * dy;
-                        if (distSq <= kDedupRadiusSqM && (!foundDuplicate || distSq < bestDistSq)) {
-                            foundDuplicate = true;
-                            matchIdx = idx;
-                            bestDistSq = distSq;
-                        }
+                    const DedupEntryRef& ref = dedup.entries[entryId];
+                    if (ref.batchIdx >= queuedBatches_.size() ||
+                        ref.instIdx >= queuedBatches_[ref.batchIdx].instances.size()) {
+                        continue;
+                    }
+                    const InstancedMeshInstance& existing = queuedBatches_[ref.batchIdx].instances[ref.instIdx];
+                    const double dx = static_cast<double>(wx) - static_cast<double>(existing.worldMatrix.m[3][0]);
+                    const double dy = static_cast<double>(wy) - static_cast<double>(existing.worldMatrix.m[3][1]);
+                    const double distSq = dx * dx + dy * dy;
+                    if (distSq <= kDedupRadiusSqM && (!foundDuplicate || distSq < bestDistSq)) {
+                        foundDuplicate = true;
+                        matchEntryId = entryId;
+                        bestDistSq = distSq;
                     }
                 }
             }
         }
+    }
 
-        if (foundDuplicate) {
-            InstancedMeshInstance& existing = batch.instances[matchIdx];
-            const float existingZ = existing.worldMatrix.m[3][2];
-            if (std::isfinite(wz) && (!std::isfinite(existingZ) || wz < existingZ)) {
-                int32_t oldCx = 0;
-                int32_t oldCy = 0;
-                const bool hadOldCell = ComputeDedupCellCoords(
-                    existing.worldMatrix.m[3][0],
-                    existing.worldMatrix.m[3][1],
-                    oldCx,
-                    oldCy
-                );
-                existing = inst;
+    auto updateSpatialCell = [&](size_t entryId, float oldX, float oldY) {
+        int32_t oldCx = 0;
+        int32_t oldCy = 0;
+        const bool hadOldCell = ComputeDedupCellCoords(oldX, oldY, oldCx, oldCy);
+        if (hadOldCell && hasCell && oldCx == cx && oldCy == cy) {
+            return;
+        }
+        if (hadOldCell) {
+            const auto oldIt = dedup.xySpatialBuckets.find(PackDedupCellKey(oldCx, oldCy));
+            if (oldIt != dedup.xySpatialBuckets.end()) {
+                auto& vec = oldIt->second;
+                vec.erase(std::remove(vec.begin(), vec.end(), entryId), vec.end());
+            }
+        }
+        if (hasCell) {
+            dedup.xySpatialBuckets[PackDedupCellKey(cx, cy)].push_back(entryId);
+        }
+    };
+
+    if (foundDuplicate) {
+        DedupEntryRef& ref = dedup.entries[matchEntryId];
+        const size_t oldBatchIdx = ref.batchIdx;
+        const size_t oldInstIdx = ref.instIdx;
+        const InstancedMeshInstance oldInst = queuedBatches_[oldBatchIdx].instances[oldInstIdx];
+        const float existingZ = oldInst.worldMatrix.m[3][2];
+
+        if (std::isfinite(wz) && (!std::isfinite(existingZ) || wz < existingZ)) {
+            const auto targetKey = std::make_pair(spec.id, resolvedMeshKey);
+            const auto targetBatchIt = batchIndexByKey_.find(targetKey);
+            const bool sameBatch = (targetBatchIt != batchIndexByKey_.end() && targetBatchIt->second == oldBatchIdx);
+
+            if (sameBatch) {
+                QueuedBatch& batch = queuedBatches_[oldBatchIdx];
+                batch.instances[oldInstIdx] = inst;
                 if (inst.fowFadeParams[3] < 0.99f) {
                     batch.hasFadedInstance = true;
                 }
-                if (hadOldCell && (oldCx != cx || oldCy != cy)) {
-                    const auto oldIt = batch.xySpatialBuckets.find(PackDedupCellKey(oldCx, oldCy));
-                    if (oldIt != batch.xySpatialBuckets.end()) {
-                        auto& vec = oldIt->second;
-                        vec.erase(std::remove(vec.begin(), vec.end(), matchIdx), vec.end());
-                    }
-                    batch.xySpatialBuckets[PackDedupCellKey(cx, cy)].push_back(matchIdx);
+            } else {
+                // Remove oldInstIdx from oldBatch in O(1) via swap-with-back, updating the
+                // swapped entry's instIdx so all spatial bucket references stay valid.
+                QueuedBatch& oldBatch = queuedBatches_[oldBatchIdx];
+                const size_t lastInstIdx = oldBatch.instances.size() - 1u;
+                if (oldInstIdx != lastInstIdx) {
+                    oldBatch.instances[oldInstIdx] = oldBatch.instances[lastInstIdx];
+                    const size_t movedEntryId = oldBatch.dedupEntryIds[lastInstIdx];
+                    oldBatch.dedupEntryIds[oldInstIdx] = movedEntryId;
+                    dedup.entries[movedEntryId].instIdx = oldInstIdx;
                 }
-                instancesUploaded_ = false;
+                oldBatch.instances.pop_back();
+                oldBatch.dedupEntryIds.pop_back();
+
+                if (oldBatch.instances.empty() && targetBatchIt == batchIndexByKey_.end()) {
+                    // Repurpose oldBatch in place for the winning variant mesh.
+                    batchIndexByKey_.erase(std::make_pair(oldBatch.spec.id, oldBatch.meshKey));
+                    oldBatch.meshKey = std::move(resolvedMeshKey);
+                    oldBatch.mesh = mesh;
+                    oldBatch.hasFadedInstance = (inst.fowFadeParams[3] < 0.99f);
+                    oldBatch.instances.push_back(inst);
+                    oldBatch.dedupEntryIds.push_back(matchEntryId);
+                    batchIndexByKey_.emplace(targetKey, oldBatchIdx);
+                    ref.batchIdx = oldBatchIdx;
+                    ref.instIdx = 0u;
+                } else {
+                    size_t targetBatchIdx = 0u;
+                    if (targetBatchIt != batchIndexByKey_.end()) {
+                        targetBatchIdx = targetBatchIt->second;
+                    } else {
+                        targetBatchIdx = queuedBatches_.size();
+                        batchIndexByKey_.emplace(targetKey, targetBatchIdx);
+                        QueuedBatch newBatch{};
+                        newBatch.spec = spec;
+                        newBatch.meshKey = std::move(resolvedMeshKey);
+                        newBatch.mesh = mesh;
+                        queuedBatches_.push_back(std::move(newBatch));
+                    }
+
+                    // Keep queuedBatches_ compact by removing oldBatch if it became empty.
+                    if (queuedBatches_[oldBatchIdx].instances.empty()) {
+                        batchIndexByKey_.erase(
+                            std::make_pair(queuedBatches_[oldBatchIdx].spec.id, queuedBatches_[oldBatchIdx].meshKey)
+                        );
+                        const size_t lastBatchIdx = queuedBatches_.size() - 1u;
+                        if (oldBatchIdx != lastBatchIdx) {
+                            queuedBatches_[oldBatchIdx] = std::move(queuedBatches_[lastBatchIdx]);
+                            QueuedBatch& movedBatch = queuedBatches_[oldBatchIdx];
+                            batchIndexByKey_[std::make_pair(movedBatch.spec.id, movedBatch.meshKey)] = oldBatchIdx;
+                            const auto movedDedupIt = dedupBySpecId_.find(movedBatch.spec.id);
+                            if (movedDedupIt != dedupBySpecId_.end()) {
+                                for (const size_t movedEid : movedBatch.dedupEntryIds) {
+                                    movedDedupIt->second.entries[movedEid].batchIdx = oldBatchIdx;
+                                }
+                            }
+                            if (targetBatchIdx == lastBatchIdx) {
+                                targetBatchIdx = oldBatchIdx;
+                            }
+                        }
+                        queuedBatches_.pop_back();
+                    }
+
+                    QueuedBatch& targetBatch = queuedBatches_[targetBatchIdx];
+                    const size_t newInstIdx = targetBatch.instances.size();
+                    targetBatch.instances.push_back(inst);
+                    targetBatch.dedupEntryIds.push_back(matchEntryId);
+                    if (inst.fowFadeParams[3] < 0.99f) {
+                        targetBatch.hasFadedInstance = true;
+                    }
+                    ref.batchIdx = targetBatchIdx;
+                    ref.instIdx = newInstIdx;
+                }
             }
-        } else {
-            const size_t newInstIdx = batch.instances.size();
-            if (inst.fowFadeParams[3] < 0.99f) {
-                batch.hasFadedInstance = true;
-            }
-            batch.instances.push_back(inst);
-            if (hasCell) {
-                batch.xySpatialBuckets[PackDedupCellKey(cx, cy)].push_back(newInstIdx);
-            }
-            ++totalQueuedInstances_;
+
+            updateSpatialCell(matchEntryId, oldInst.worldMatrix.m[3][0], oldInst.worldMatrix.m[3][1]);
             instancesUploaded_ = false;
         }
+    } else {
+        const auto targetKey = std::make_pair(spec.id, resolvedMeshKey);
+        const auto batchIt = batchIndexByKey_.find(targetKey);
+        size_t targetBatchIdx = 0u;
+        if (batchIt == batchIndexByKey_.end()) {
+            targetBatchIdx = queuedBatches_.size();
+            batchIndexByKey_.emplace(targetKey, targetBatchIdx);
+            QueuedBatch batch{};
+            batch.spec = std::move(spec);
+            batch.meshKey = std::move(resolvedMeshKey);
+            batch.mesh = mesh;
+            queuedBatches_.push_back(std::move(batch));
+        } else {
+            targetBatchIdx = batchIt->second;
+        }
+
+        QueuedBatch& batch = queuedBatches_[targetBatchIdx];
+        const size_t newInstIdx = batch.instances.size();
+        const size_t newEntryId = dedup.entries.size();
+        dedup.entries.push_back(DedupEntryRef{targetBatchIdx, newInstIdx});
+        batch.instances.push_back(inst);
+        batch.dedupEntryIds.push_back(newEntryId);
+        if (inst.fowFadeParams[3] < 0.99f) {
+            batch.hasFadedInstance = true;
+        }
+        if (hasCell) {
+            dedup.xySpatialBuckets[PackDedupCellKey(cx, cy)].push_back(newEntryId);
+        }
+        ++totalQueuedInstances_;
+        instancesUploaded_ = false;
     }
 
     outShouldSkip = true;
@@ -1632,8 +1805,17 @@ bool Dx7InstancedMeshPass::RenderSingleImmediate(
         return true;
     }
 
+    const float baseZCm = ComputeOverrideBaseZCm(spec, recordedVerts, recordedVertCount);
+    float worldBaseXM = 0.0f;
+    float worldBaseYM = 0.0f;
+    ComputeWorldBaseXYMeters(stateWorld, baseZCm, worldBaseXM, worldBaseYM);
+    const InstanceVariation variation = ComputeInstanceVariation(spec, worldBaseXM, worldBaseYM);
+
     const uint8_t alphaCutoutMask = ComputeMaterialAlphaCutoutMask(spec);
-    const CachedGpuMesh* mesh = GetOrLoadGpuMesh(device, params.baseDir, spec.meshKey, spec.upAxis, alphaCutoutMask);
+    std::string resolvedMeshKey;
+    const CachedGpuMesh* mesh = ResolveVariantGpuMesh(
+        device, params.baseDir, spec, variation.variantIndex, alphaCutoutMask, resolvedMeshKey
+    );
     if (!mesh || !mesh->vb || !mesh->ib || mesh->submeshes.empty()) {
         return false;
     }
@@ -1643,7 +1825,7 @@ bool Dx7InstancedMeshPass::RenderSingleImmediate(
     }
 
     const InstancedMeshInstance inst = BuildInstanceData(
-        spec, stateWorld, fowRgb, fadeAlpha, recordedVerts, recordedVertCount
+        spec, stateWorld, fowRgb, fadeAlpha, recordedVerts, recordedVertCount, baseZCm, variation
     );
 
     {

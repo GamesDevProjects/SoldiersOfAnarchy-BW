@@ -111,6 +111,13 @@ public:
     bool HasQueuedInstances() const noexcept { return totalQueuedInstances_ > 0u; }
     uint32_t GetQueuedInstanceCount() const noexcept { return totalQueuedInstances_; }
     size_t GetQueuedBatchCount() const noexcept { return queuedBatches_.size(); }
+    bool TryGetQueuedBatchMeshKey(size_t batchIndex, std::string& outMeshKey) const {
+        if (batchIndex >= queuedBatches_.size()) {
+            return false;
+        }
+        outMeshKey = queuedBatches_[batchIndex].meshKey;
+        return true;
+    }
     bool TryGetQueuedInstance(
         size_t batchIndex,
         size_t instanceIndex,
@@ -198,16 +205,28 @@ public:
 
 private:
     struct MeshCacheKey {
-        std::wstring resolvedPath;
+        std::wstring baseDir;
+        std::string meshKey;
         GlbUpAxis upAxis = GlbUpAxis::GltfY;
         uint8_t alphaCutoutMask = 0u;
 
         bool operator<(const MeshCacheKey& rhs) const noexcept {
-            if (resolvedPath != rhs.resolvedPath) return resolvedPath < rhs.resolvedPath;
+            if (baseDir != rhs.baseDir) return baseDir < rhs.baseDir;
+            if (meshKey != rhs.meshKey) return meshKey < rhs.meshKey;
             if (upAxis != rhs.upAxis) {
                 return static_cast<uint8_t>(upAxis) < static_cast<uint8_t>(rhs.upAxis);
             }
             return alphaCutoutMask < rhs.alphaCutoutMask;
+        }
+    };
+
+    struct MissingMeshProbeKey {
+        std::wstring baseDir;
+        std::string meshKey;
+
+        bool operator<(const MissingMeshProbeKey& rhs) const noexcept {
+            if (baseDir != rhs.baseDir) return baseDir < rhs.baseDir;
+            return meshKey < rhs.meshKey;
         }
     };
 
@@ -232,11 +251,22 @@ private:
 
     struct QueuedBatch {
         MeshOverrideSpec spec;
+        std::string meshKey; // resolved logical mesh key (primary or variant)
         const CachedGpuMesh* mesh = nullptr;
         std::vector<InstancedMeshInstance> instances;
-        std::unordered_map<uint64_t, std::vector<size_t>> xySpatialBuckets;
+        std::vector<size_t> dedupEntryIds; // parallel to instances -> SpecDedupTable::entries
         uint32_t flatStartInstance = 0u;
         bool hasFadedInstance = false;
+    };
+
+    struct DedupEntryRef {
+        size_t batchIdx = 0u;
+        size_t instIdx = 0u;
+    };
+
+    struct SpecDedupTable {
+        std::unordered_map<uint64_t, std::vector<size_t>> xySpatialBuckets;
+        std::vector<DedupEntryRef> entries;
     };
 
     struct ResolvedSubmeshViews {
@@ -252,6 +282,14 @@ private:
         const std::string& meshKey,
         GlbUpAxis upAxis,
         uint8_t alphaCutoutMask
+    );
+    const CachedGpuMesh* ResolveVariantGpuMesh(
+        ID3D11Device* device,
+        const std::wstring& baseDir,
+        const MeshOverrideSpec& spec,
+        uint32_t requestedVariantIdx,
+        uint8_t alphaCutoutMask,
+        std::string& outResolvedMeshKey
     );
     void ReleaseMeshCache() noexcept;
 
@@ -270,7 +308,9 @@ private:
         const float fowRgb[3],
         float fadeAlpha,
         const NormalizedFfpVertex* recordedVerts,
-        uint32_t recordedVertCount
+        uint32_t recordedVertCount,
+        float baseZCm,
+        const InstanceVariation& variation
     ) noexcept;
 
     static ResolvedSubmeshViews ResolveSubmeshViews(
@@ -325,11 +365,13 @@ private:
     ID3D11SamplerState* anisoSampler_ = nullptr;
 
     std::map<MeshCacheKey, CachedGpuMesh> meshCache_;
+    std::map<MissingMeshProbeKey, uint64_t> missingMeshProbes_;
 
     // Active recorded-frame state (cleared cleanly at end of FlushRecordedFrame).
     std::vector<uint8_t> skipDrawMask_;
     std::vector<QueuedBatch> queuedBatches_;
-    std::unordered_map<std::string, size_t> batchIndexByOverrideId_;
+    std::map<std::pair<std::string, std::string>, size_t> batchIndexByKey_;
+    std::unordered_map<std::string, SpecDedupTable> dedupBySpecId_;
     std::vector<InstancedMeshInstance> flatInstances_;
     uint32_t totalQueuedInstances_ = 0u;
     bool instancesUploaded_ = false;
