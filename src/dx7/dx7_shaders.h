@@ -3202,7 +3202,7 @@ float4 InstMeshPSMain(InstMeshVSOut i) : SV_Target
     float sunVis = lerp(1.0f - shadowStrength, 1.0f, csmVis);
     if (isFoliage)
     {
-        sunVis = lerp(0.45f, 1.0f, sunVis);
+        sunVis = lerp(0.62f, 1.0f, sunVis);
     }
     float skyOcc = lerp(1.0f - shadowStrength * (isFoliage ? 0.18f : 0.35f), 1.0f, csmVis);
 

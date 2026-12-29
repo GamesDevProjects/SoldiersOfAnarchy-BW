@@ -30,6 +30,12 @@ inline constexpr float kInstancedMeshDedupRadiusM = 0.15f;
 // D3D11_RASTERIZER_DESC::FrontCounterClockwise = TRUE for correct culling and SV_IsFrontFace.
 bool ShouldUseFrontCounterClockwiseForGlb(const D3DMATRIX& viewProj) noexcept;
 
+enum class InstancedMeshSubmeshFilter : uint8_t {
+    All = 0u,
+    OpaqueOnly = 1u,
+    FoliageOnly = 2u,
+};
+
 struct InstancedMeshMainFrameParams {
     ID3D11RenderTargetView* targetRtv = nullptr;
     ID3D11DepthStencilView* targetDsv = nullptr;
@@ -56,6 +62,7 @@ struct InstancedMeshMainFrameParams {
     bool interactiveBenders = true;
     Dx7AssetManager* assetManager = nullptr;
     std::wstring baseDir;
+    InstancedMeshSubmeshFilter submeshFilter = InstancedMeshSubmeshFilter::All;
 };
 
 struct InstancedMeshStats {
@@ -70,6 +77,8 @@ struct InstancedMeshStats {
 // (matching Dx7GrassPass / Dx7BlastMask / Dx7AssetManager).
 class Dx7InstancedMeshPass final {
 public:
+    using SubmeshFilter = InstancedMeshSubmeshFilter;
+
     Dx7InstancedMeshPass() = default;
     ~Dx7InstancedMeshPass() { Shutdown(); }
 
@@ -109,7 +118,9 @@ public:
         return (drawIndex < skipDrawMask_.size()) && (skipDrawMask_[drawIndex] != 0u);
     }
     bool HasQueuedInstances() const noexcept { return totalQueuedInstances_ > 0u; }
+    bool HasQueuedSubmeshesForFilter(InstancedMeshSubmeshFilter filter) const noexcept;
     uint32_t GetQueuedInstanceCount() const noexcept { return totalQueuedInstances_; }
+    uint64_t GetInstanceBufferUploadCount() const noexcept { return instanceBufferUploadCount_; }
     size_t GetQueuedBatchCount() const noexcept { return queuedBatches_.size(); }
     bool TryGetQueuedBatchMeshKey(size_t batchIndex, std::string& outMeshKey) const {
         if (batchIndex >= queuedBatches_.size()) {
@@ -168,7 +179,8 @@ public:
         InstancedMeshStats* ioStats = nullptr
     );
 
-    // Renders all queued batches into params.targetRtv / params.targetDsv using DrawIndexedInstanced.
+    // Renders queued batches into params.targetRtv / params.targetDsv using DrawIndexedInstanced.
+    // Honors params.submeshFilter (defaults to All).
     bool RenderMainPass(
         ID3D11Device* device,
         ID3D11DeviceContext* context,
@@ -178,6 +190,19 @@ public:
         ID3D11SamplerState* csmCmpSampler,
         ID3D11Buffer* dynLightsCb,
         InstancedMeshStats* ioStats = nullptr
+    );
+
+    // Explicit SubmeshFilter overload (reuses already-uploaded instanceVb_ across split passes).
+    bool RenderMainPass(
+        ID3D11Device* device,
+        ID3D11DeviceContext* context,
+        const InstancedMeshMainFrameParams& params,
+        ID3D11Buffer* csmCb,
+        ID3D11ShaderResourceView* csmSrv,
+        ID3D11SamplerState* csmCmpSampler,
+        ID3D11Buffer* dynLightsCb,
+        InstancedMeshStats* ioStats,
+        InstancedMeshSubmeshFilter filter
     );
 
     // Single-instance immediate-mode fallback (used when !ShouldRecordCurrentPass, e.g. Shadows=0).
@@ -257,6 +282,7 @@ private:
         std::vector<size_t> dedupEntryIds; // parallel to instances -> SpecDedupTable::entries
         uint32_t flatStartInstance = 0u;
         bool hasFadedInstance = false;
+        bool mainStatsCounted = false;
     };
 
     struct DedupEntryRef {
@@ -331,7 +357,8 @@ private:
         uint32_t startInstance,
         uint32_t instanceCount,
         bool hasFadedInstance,
-        const InstMeshFrameConstants& baseFrameCb
+        const InstMeshFrameConstants& baseFrameCb,
+        InstancedMeshSubmeshFilter filter = InstancedMeshSubmeshFilter::All
     );
 
     void UnbindMainPass(ID3D11DeviceContext* context) noexcept;
@@ -375,6 +402,7 @@ private:
     std::vector<InstancedMeshInstance> flatInstances_;
     uint32_t totalQueuedInstances_ = 0u;
     bool instancesUploaded_ = false;
+    uint64_t instanceBufferUploadCount_ = 0u;
 };
 
 } // namespace bw::dx7

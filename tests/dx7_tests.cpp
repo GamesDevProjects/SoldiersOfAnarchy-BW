@@ -22838,6 +22838,886 @@ void TestStage7InstanceVariationAndVariantsWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// S7-05E: Opaque-vs-Foliage Post-SSAO Split & 0.62 Foliage CSM Floor WARP
+// ---------------------------------------------------------------------------
+void TestStage7FoliagePostSsaoSplitAndCsmFloorWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    const auto tempDir = MakeUniqueTempDir(L"s7_5e_post_ssao_split");
+    const auto modelsDir = tempDir / L"bw_assets" / L"models";
+    std::error_code ec;
+    std::filesystem::create_directories(modelsDir, ec);
+
+    auto writeFileBytes = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    };
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    // Build a 2-submesh glTF 2.0 .glb with symmetric concave L-corners:
+    //  - Submesh 0 (material 0, Foliage=0): red opaque L-corner on left (x in [-1.8, -0.3])
+    //  - Submesh 1 (material 1, Foliage=1): green cutout L-corner on right (x in [+0.3, +1.8])
+    // In glTF Y-up (x_g, y_g, z_g) -> SoA Z-up (x_g, -z_g, y_g).
+    auto buildSplitCornerGlb = [&]() -> std::vector<uint8_t> {
+        const std::vector<uint8_t> redPng = makeSolidPng(8u, 8u, 220u, 44u, 36u, 255u);
+        const std::vector<uint8_t> greenPng = makeSolidPng(8u, 8u, 42u, 218u, 52u, 255u);
+
+        // Submesh 0: back wall (z_g = 0, normal +Z_g -> -Y_soa) + left side wall (x_g = -1.8, normal +X_g).
+        const float pos0[8][3] = {
+            {-1.8f, 0.0f, 0.0f}, {-0.3f, 0.0f, 0.0f}, {-0.3f, 2.0f, 0.0f}, {-1.8f, 2.0f, 0.0f},
+            {-1.8f, 0.0f, 1.2f}, {-1.8f, 0.0f, 0.0f}, {-1.8f, 2.0f, 0.0f}, {-1.8f, 2.0f, 1.2f},
+        };
+        const float norm0[8][3] = {
+            {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f},
+            {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f},
+        };
+        const float uv0[8][2] = {
+            {0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f},
+            {0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f},
+        };
+        const uint16_t idx0[12] = {0u, 1u, 2u, 0u, 2u, 3u, 4u, 5u, 6u, 4u, 6u, 7u};
+
+        // Submesh 1: symmetric concave L-corner on right: back wall (z_g = 0) + right side wall (x_g = 1.8).
+        const float pos1[8][3] = {
+            {0.3f, 0.0f, 0.0f}, {1.8f, 0.0f, 0.0f}, {1.8f, 2.0f, 0.0f}, {0.3f, 2.0f, 0.0f},
+            {1.8f, 0.0f, 0.0f}, {1.8f, 0.0f, 1.2f}, {1.8f, 2.0f, 1.2f}, {1.8f, 2.0f, 0.0f},
+        };
+        const float norm1[8][3] = {
+            {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f},
+            {-1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f},
+        };
+        const float uv1[8][2] = {
+            {0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f},
+            {0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f},
+        };
+        const uint16_t idx1[12] = {0u, 1u, 2u, 0u, 2u, 3u, 4u, 5u, 6u, 4u, 6u, 7u};
+
+        std::vector<uint8_t> bin;
+        const uint32_t p0Off = AppendBytesAligned4(bin, &pos0[0][0], 24u);
+        const uint32_t n0Off = AppendBytesAligned4(bin, &norm0[0][0], 24u);
+        const uint32_t u0Off = AppendBytesAligned4(bin, &uv0[0][0], 16u);
+        const uint32_t i0Off = AppendBytesAligned4(bin, idx0, 12u);
+        const uint32_t p1Off = AppendBytesAligned4(bin, &pos1[0][0], 24u);
+        const uint32_t n1Off = AppendBytesAligned4(bin, &norm1[0][0], 24u);
+        const uint32_t u1Off = AppendBytesAligned4(bin, &uv1[0][0], 16u);
+        const uint32_t i1Off = AppendBytesAligned4(bin, idx1, 12u);
+        const uint32_t img0Off = AppendBytesAligned4(bin, redPng.data(), redPng.size());
+        const uint32_t img1Off = AppendBytesAligned4(bin, greenPng.data(), greenPng.size());
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],"
+           << "\"materials\":["
+           << "{\"name\":\"trunk\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}},"
+           << "{\"name\":\"canopy\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":1}}}"
+           << "],"
+           << "\"textures\":[{\"source\":0},{\"source\":1}],"
+           << "\"images\":["
+           << "{\"bufferView\":8,\"mimeType\":\"image/png\"},"
+           << "{\"bufferView\":9,\"mimeType\":\"image/png\"}"
+           << "],"
+           << "\"meshes\":[{\"primitives\":["
+           << "{\"material\":0,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3},"
+           << "{\"material\":1,\"attributes\":{\"POSITION\":4,\"NORMAL\":5,\"TEXCOORD_0\":6},\"indices\":7}"
+           << "]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << p0Off << ",\"byteLength\":96},"
+           << "{\"buffer\":0,\"byteOffset\":" << n0Off << ",\"byteLength\":96},"
+           << "{\"buffer\":0,\"byteOffset\":" << u0Off << ",\"byteLength\":64},"
+           << "{\"buffer\":0,\"byteOffset\":" << i0Off << ",\"byteLength\":24},"
+           << "{\"buffer\":0,\"byteOffset\":" << p1Off << ",\"byteLength\":96},"
+           << "{\"buffer\":0,\"byteOffset\":" << n1Off << ",\"byteLength\":96},"
+           << "{\"buffer\":0,\"byteOffset\":" << u1Off << ",\"byteLength\":64},"
+           << "{\"buffer\":0,\"byteOffset\":" << i1Off << ",\"byteLength\":24},"
+           << "{\"buffer\":0,\"byteOffset\":" << img0Off << ",\"byteLength\":" << redPng.size() << "},"
+           << "{\"buffer\":0,\"byteOffset\":" << img1Off << ",\"byteLength\":" << greenPng.size() << "}"
+           << "],\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":8,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5123,\"count\":12,\"type\":\"SCALAR\"},"
+           << "{\"bufferView\":4,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":5,\"componentType\":5126,\"count\":8,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":6,\"componentType\":5126,\"count\":8,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":7,\"componentType\":5123,\"count\":12,\"type\":\"SCALAR\"}"
+           << "]}";
+        return BuildSyntheticGlbForTest(js.str(), bin);
+    };
+
+    auto buildSingleCardGlb = [&](uint8_t r, uint8_t g, uint8_t b) -> std::vector<uint8_t> {
+        const std::vector<uint8_t> png = makeSolidPng(8u, 8u, r, g, b, 255u);
+        const float pos[4][3] = {
+            {-1.1f, 0.0f, 0.0f}, {1.1f, 0.0f, 0.0f}, {1.1f, 2.0f, 0.0f}, {-1.1f, 2.0f, 0.0f},
+        };
+        const float norm[4][3] = {
+            {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f},
+        };
+        const float uv[4][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+        const uint16_t idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+
+        std::vector<uint8_t> bin;
+        const uint32_t pOff = AppendBytesAligned4(bin, &pos[0][0], 12u);
+        const uint32_t nOff = AppendBytesAligned4(bin, &norm[0][0], 12u);
+        const uint32_t uOff = AppendBytesAligned4(bin, &uv[0][0], 8u);
+        const uint32_t iOff = AppendBytesAligned4(bin, idx, 6u);
+        const uint32_t imgOff = AppendBytesAligned4(bin, png.data(), png.size());
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],"
+           << "\"materials\":[{\"name\":\"mat0\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],"
+           << "\"textures\":[{\"source\":0}],"
+           << "\"images\":[{\"bufferView\":4,\"mimeType\":\"image/png\"}],"
+           << "\"meshes\":[{\"primitives\":[{\"material\":0,"
+           << "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << pOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << nOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << uOff << ",\"byteLength\":32},"
+           << "{\"buffer\":0,\"byteOffset\":" << iOff << ",\"byteLength\":12},"
+           << "{\"buffer\":0,\"byteOffset\":" << imgOff << ",\"byteLength\":" << png.size() << "}"
+           << "],\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}"
+           << "]}";
+        return BuildSyntheticGlbForTest(js.str(), bin);
+    };
+
+    writeFileBytes(modelsDir / L"split_corner.glb", buildSplitCornerGlb());
+    writeFileBytes(modelsDir / L"card_opaque.glb", buildSingleCardGlb(78u, 148u, 62u));
+    writeFileBytes(modelsDir / L"card_foliage.glb", buildSingleCardGlb(78u, 148u, 62u));
+
+    {
+        std::ofstream ofs(modelsDir / L"overrides.ini", std::ios::binary);
+        ofs << "[override.split_tree]\n"
+            << "Model = split_tree\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/split_corner.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 0\n"
+            << "Material0.AlphaCutout = 0\n"
+            << "Material1.Foliage = 1\n"
+            << "Material1.AlphaCutout = 1\n"
+            << "Material1.SssStrength = 0.0\n"
+            << "\n"
+            << "[override.card_opaque]\n"
+            << "Model = card_opaque\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/card_opaque.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 0\n"
+            << "\n"
+            << "[override.card_foliage]\n"
+            << "Model = card_foliage\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/card_foliage.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 1\n"
+            << "Material0.AlphaCutout = 1\n"
+            << "Material0.SssStrength = 0.0\n";
+    }
+
+    auto srgbByteToLinear = [](double v) -> double {
+        const double s = std::clamp(v / 255.0, 0.0, 1.0);
+        return (s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4);
+    };
+
+    auto isRedSubmesh = [](uint8_t r, uint8_t g, uint8_t b) {
+        return r > 55u && static_cast<int>(r) > static_cast<int>(g) + 30 && static_cast<int>(r) > static_cast<int>(b) + 30;
+    };
+    auto isGreenSubmesh = [](uint8_t r, uint8_t g, uint8_t b) {
+        return g > 55u && static_cast<int>(g) > static_cast<int>(r) + 30 && static_cast<int>(g) > static_cast<int>(b) + 30;
+    };
+    auto isBlueBehind = [](uint8_t r, uint8_t g, uint8_t b) {
+        return b > 140u && static_cast<int>(b) > static_cast<int>(r) + 60 && static_cast<int>(b) > static_cast<int>(g) + 60;
+    };
+    auto countMatching = [](const std::vector<uint8_t>& rgba, auto pred) -> uint32_t {
+        uint32_t n = 0u;
+        for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+            if (pred(rgba[i + 0u], rgba[i + 1u], rgba[i + 2u])) {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    // Shared RTS camera looking down ~37 deg at (0, 0, 0) from (0, -4, 3).
+    bw::dx7::D3DMATRIX rtsView = MakeIdentityD3DMatrix();
+    rtsView.m[0][0] = 1.0f; rtsView.m[0][1] = 0.0f; rtsView.m[0][2] =  0.0f;
+    rtsView.m[1][0] = 0.0f; rtsView.m[1][1] = 0.6f; rtsView.m[1][2] =  0.8f;
+    rtsView.m[2][0] = 0.0f; rtsView.m[2][1] = 0.8f; rtsView.m[2][2] = -0.6f;
+    rtsView.m[3][0] = 0.0f; rtsView.m[3][1] = 0.0f; rtsView.m[3][2] =  5.0f;
+
+    bw::dx7::D3DMATRIX perspProj{};
+    {
+        const float cotHalfFov = 1.7320508f;
+        const float zNear = 0.5f;
+        const float zFar = 50.0f;
+        perspProj.m[0][0] = cotHalfFov;
+        perspProj.m[1][1] = cotHalfFov;
+        perspProj.m[2][2] = zFar / (zFar - zNear);
+        perspProj.m[2][3] = 1.0f;
+        perspProj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+    }
+
+    double fl101FoliageUnshadowedLuma = 0.0;
+
+    // Run both FL 10_1+ (full CSM + SSAO + direct filter tests) and FL 10_0 (ps_4_0 parity + SSAO split).
+    const bool flModes[2] = {false, true};
+    for (bool forceFl100 : flModes) {
+        using BwDD7 = bw::dx7::IDirectDraw7;
+        using BwD3D7 = bw::dx7::IDirect3D7;
+        using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+        using BwDev7 = bw::dx7::IDirect3DDevice7;
+        using BwSDesc2 = bw::dx7::DDSURFACEDESC2;
+        using BwMat4 = bw::dx7::D3DMATRIX;
+        using BwVp7 = bw::dx7::D3DVIEWPORT7;
+        using BwLight7 = bw::dx7::D3DLIGHT7;
+        using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+        BwDD7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        if (!ddImpl) {
+            if (dd) dd->Release();
+            continue;
+        }
+
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.overrideVSync = true;
+        opts.vsyncValue = false;
+        opts.forceFeatureLevel100 = forceFl100;
+        ddImpl->ConfigureD3D11Backend(opts);
+        D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+        EXPECT(backend != nullptr && backend->IsInitialized());
+        EXPECT(backend != nullptr && backend->AreInstancedMeshShadersReady());
+        EXPECT(backend != nullptr && backend->ArePostProcessShadersReady());
+        if (forceFl100) {
+            EXPECT(backend != nullptr && backend->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0);
+        } else {
+            EXPECT(backend != nullptr && backend->GetFeatureLevel() >= D3D_FEATURE_LEVEL_10_1);
+        }
+
+        constexpr uint32_t kW = 192u;
+        constexpr uint32_t kH = 192u;
+
+        BwD3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+        BwSurf7* rtIface = nullptr;
+        BwSurf7* zIface = nullptr;
+        {
+            BwSDesc2 rtDesc{};
+            rtDesc.dwSize = sizeof(rtDesc);
+            rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+            rtDesc.dwWidth = kW;
+            rtDesc.dwHeight = kH;
+            rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+            EXPECT(dd->CreateSurface(&rtDesc, &rtIface, nullptr) == kDD_OK && rtIface != nullptr);
+
+            BwSDesc2 zDesc{};
+            zDesc.dwSize = sizeof(zDesc);
+            zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+            zDesc.dwWidth = kW;
+            zDesc.dwHeight = kH;
+            zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+            EXPECT(dd->CreateSurface(&zDesc, &zIface, nullptr) == kDD_OK && zIface != nullptr);
+            if (rtIface && zIface) {
+                EXPECT(rtIface->AddAttachedSurface(zIface) == kDD_OK);
+            }
+        }
+
+        BwDev7* devIface = nullptr;
+        EXPECT(d3d && rtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, rtIface, &devIface) == kD3D_OK);
+
+        if (backend && devIface && rtIface && zIface) {
+            backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+            const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+            const std::wstring baseDirW = tempDir.wstring();
+            auto* rtSurf = Dx7Surface::FromInterface(rtIface);
+            auto* zSurf = Dx7Surface::FromInterface(zIface);
+
+            // --- Part A (FL 10_1+): Direct SubmeshFilter separation, single instanceVb_ upload reuse & early-out ---
+            if (!forceFl100) {
+                Dx7InstancedMeshPass& pass = backend->GetInstancedMeshPass();
+                Dx7AssetManager assetMgr;
+                ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(rtSurf);
+                ID3D11DepthStencilView* dsv = backend->EnsureSurfaceDsv(zSurf, /*shaderReadable=*/true);
+                EXPECT(rtv != nullptr && dsv != nullptr);
+
+                BwMat4 cmWorld = MakeIdentityD3DMatrix();
+                cmWorld.m[0][0] = 0.01f;
+                cmWorld.m[1][1] = 0.01f;
+                cmWorld.m[2][2] = 0.01f;
+                const float fowOne[3] = {1.0f, 1.0f, 1.0f};
+
+                InstancedMeshMainFrameParams mp{};
+                mp.targetRtv = rtv;
+                mp.targetDsv = dsv;
+                mp.viewport = vp;
+                mp.view = rtsView;
+                mp.proj = perspProj;
+                mp.cameraWorldPos[0] = 0.0f;
+                mp.cameraWorldPos[1] = -4.0f;
+                mp.cameraWorldPos[2] = 3.0f;
+                mp.sunDir[0] = 0.0f;
+                mp.sunDir[1] = 0.8f;
+                mp.sunDir[2] = -0.6f;
+                mp.sunDiffuse[0] = 0.85f;
+                mp.sunDiffuse[1] = 0.85f;
+                mp.sunDiffuse[2] = 0.85f;
+                mp.hasDirSun = true;
+                mp.sunAmbient[0] = 0.30f;
+                mp.sunAmbient[1] = 0.30f;
+                mp.sunAmbient[2] = 0.30f;
+                mp.windScale = 0.0f;
+                mp.assetManager = &assetMgr;
+                mp.baseDir = baseDirW;
+
+                auto clearRtDsv = [&]() {
+                    const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                    backend->GetContext()->ClearRenderTargetView(rtv, black);
+                    backend->GetContext()->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
+                };
+
+                // 1. Queue 2-submesh split_tree once; run OpaqueOnly then FoliageOnly -> strictly 1 upload & 1 batch stat!
+                pass.BeginFrameBatches(1u);
+                bool shouldSkip = false;
+                EXPECT(pass.TryInterceptDraw(
+                    backend->GetDevice(), assetMgr, baseDirW, 0u,
+                    HashModelTagAscii("split_tree", 10u), "", "",
+                    cmWorld, fowOne, 1.0f, nullptr, 0u, shouldSkip
+                ));
+                EXPECT(shouldSkip);
+                EXPECT(pass.HasQueuedSubmeshesForFilter(InstancedMeshSubmeshFilter::OpaqueOnly));
+                EXPECT(pass.HasQueuedSubmeshesForFilter(InstancedMeshSubmeshFilter::FoliageOnly));
+
+                const uint64_t uploadsBefore = pass.GetInstanceBufferUploadCount();
+                InstancedMeshStats splitStats{};
+
+                clearRtDsv();
+                EXPECT(pass.RenderMainPass(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    nullptr, nullptr, nullptr, nullptr, &splitStats,
+                    InstancedMeshSubmeshFilter::OpaqueOnly
+                ));
+                EXPECT(pass.GetInstanceBufferUploadCount() == uploadsBefore + 1u);
+                EXPECT(splitStats.mainBatchesRendered == 1u);
+                EXPECT(splitStats.instancesRendered == 1u);
+
+                std::vector<uint8_t> imgOpaqueOnly, imgFoliageOnly, imgSplitCombined, imgAll;
+                uint32_t rw = 0u, rh = 0u;
+                EXPECT(backend->ReadbackTexture2D(rtSurf->GetGpuTexture(), 0u, imgOpaqueOnly, rw, rh));
+                EXPECT(countMatching(imgOpaqueOnly, isRedSubmesh) > 500u);
+                EXPECT(countMatching(imgOpaqueOnly, isGreenSubmesh) == 0u);
+
+                // FoliageOnly on same queued frame reuses instanceVb_ (0 extra uploads, no double-counted stats!).
+                clearRtDsv();
+                EXPECT(pass.RenderMainPass(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    nullptr, nullptr, nullptr, nullptr, &splitStats,
+                    InstancedMeshSubmeshFilter::FoliageOnly
+                ));
+                EXPECT(pass.GetInstanceBufferUploadCount() == uploadsBefore + 1u);
+                EXPECT(splitStats.mainBatchesRendered == 1u);
+                EXPECT(splitStats.instancesRendered == 1u);
+
+                EXPECT(backend->ReadbackTexture2D(rtSurf->GetGpuTexture(), 0u, imgFoliageOnly, rw, rh));
+                EXPECT(countMatching(imgFoliageOnly, isGreenSubmesh) > 500u);
+                EXPECT(countMatching(imgFoliageOnly, isRedSubmesh) == 0u);
+
+                // Sequential OpaqueOnly + FoliageOnly into the same RT+DSV matches single All pixel-for-pixel!
+                clearRtDsv();
+                EXPECT(pass.RenderMainPass(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                    InstancedMeshSubmeshFilter::OpaqueOnly
+                ));
+                EXPECT(pass.RenderMainPass(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                    InstancedMeshSubmeshFilter::FoliageOnly
+                ));
+                EXPECT(pass.GetInstanceBufferUploadCount() == uploadsBefore + 1u);
+                EXPECT(backend->ReadbackTexture2D(rtSurf->GetGpuTexture(), 0u, imgSplitCombined, rw, rh));
+
+                clearRtDsv();
+                EXPECT(pass.RenderMainPass(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                    InstancedMeshSubmeshFilter::All
+                ));
+                EXPECT(pass.GetInstanceBufferUploadCount() == uploadsBefore + 1u);
+                EXPECT(backend->ReadbackTexture2D(rtSurf->GetGpuTexture(), 0u, imgAll, rw, rh));
+                EXPECT(countMatching(imgSplitCombined, isRedSubmesh) > 500u);
+                EXPECT(countMatching(imgSplitCombined, isGreenSubmesh) > 500u);
+                EXPECT(imgSplitCombined == imgAll);
+
+                // 2. Early-out with zero matching submeshes performs zero GPU uploads.
+                pass.BeginFrameBatches(1u);
+                EXPECT(pass.TryInterceptDraw(
+                    backend->GetDevice(), assetMgr, baseDirW, 0u,
+                    HashModelTagAscii("card_opaque", 11u), "", "",
+                    cmWorld, fowOne, 1.0f, nullptr, 0u, shouldSkip
+                ));
+                const uint64_t upBeforeMiss1 = pass.GetInstanceBufferUploadCount();
+                EXPECT(!pass.HasQueuedSubmeshesForFilter(InstancedMeshSubmeshFilter::FoliageOnly));
+                EXPECT(!pass.RenderMainPass(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                    InstancedMeshSubmeshFilter::FoliageOnly
+                ));
+                EXPECT(pass.GetInstanceBufferUploadCount() == upBeforeMiss1);
+
+                pass.BeginFrameBatches(1u);
+                EXPECT(pass.TryInterceptDraw(
+                    backend->GetDevice(), assetMgr, baseDirW, 0u,
+                    HashModelTagAscii("card_foliage", 12u), "", "",
+                    cmWorld, fowOne, 1.0f, nullptr, 0u, shouldSkip
+                ));
+                const uint64_t upBeforeMiss2 = pass.GetInstanceBufferUploadCount();
+                EXPECT(!pass.HasQueuedSubmeshesForFilter(InstancedMeshSubmeshFilter::OpaqueOnly));
+                EXPECT(!pass.RenderMainPass(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                    InstancedMeshSubmeshFilter::OpaqueOnly
+                ));
+                EXPECT(pass.GetInstanceBufferUploadCount() == upBeforeMiss2);
+
+                pass.ClearFrameBatches();
+                assetMgr.ReleaseAll();
+            }
+
+            // --- Part B (FL 10_1+ and FL 10_0): End-to-end SSAO exclusion on Foliage=1 vs retention on Foliage=0,
+            //     post-SSAO depth write, single instanceVb_ upload per frame, and fallback without WorldGeometryEnd ---
+            struct ObjV152 {
+                float x, y, z;
+                float nx, ny, nz;
+                uint32_t diffuse;
+                float u, v;
+            };
+            const ObjV152 groundQuad[6] = {
+                {-10.0f, -10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u, 0.0f, 0.0f},
+                { 10.0f, -10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u, 1.0f, 0.0f},
+                { 10.0f,  10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u, 1.0f, 1.0f},
+                {-10.0f, -10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u, 0.0f, 0.0f},
+                { 10.0f,  10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u, 1.0f, 1.0f},
+                {-10.0f,  10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u, 0.0f, 1.0f},
+            };
+            const ObjV152 dummyQuad[6] = {
+                {-50.0f, 0.0f,  0.0f, 0.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+                { 50.0f, 0.0f,  0.0f, 0.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+                { 50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                {-50.0f, 0.0f,  0.0f, 0.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+                { 50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                {-50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+            };
+            // Bright blue 3D quad placed BEHIND the canopy (y = +1.5, z in [0.2..2.2]) drawn AFTER WorldGeometryEnd.
+            const ObjV152 behindBlueQuad[6] = {
+                {0.2f, 1.5f, 0.2f, 0.0f, -1.0f, 0.0f, 0xFF1020FFu, 0.0f, 1.0f},
+                {2.0f, 1.5f, 0.2f, 0.0f, -1.0f, 0.0f, 0xFF1020FFu, 1.0f, 1.0f},
+                {2.0f, 1.5f, 2.2f, 0.0f, -1.0f, 0.0f, 0xFF1020FFu, 1.0f, 0.0f},
+                {0.2f, 1.5f, 0.2f, 0.0f, -1.0f, 0.0f, 0xFF1020FFu, 0.0f, 1.0f},
+                {2.0f, 1.5f, 2.2f, 0.0f, -1.0f, 0.0f, 0xFF1020FFu, 1.0f, 0.0f},
+                {0.2f, 1.5f, 2.2f, 0.0f, -1.0f, 0.0f, 0xFF1020FFu, 0.0f, 0.0f},
+            };
+
+            auto renderSsaoScene = [&](
+                bool ssaoOn,
+                bool emitWorldGeomEnd,
+                bool drawBehindAfterGeomEnd,
+                std::vector<uint8_t>& outRgba,
+                uint64_t& outUploadDelta,
+                uint64_t& outMainBatchDelta
+            ) {
+                ShadowsConfig sc{};
+                sc.enabled = !forceFl100;
+                sc.resolution = 512u;
+                sc.strength = 0.0f;
+                GraphicsConfig gc{};
+                gc.hdContent = true;
+                gc.ssao = ssaoOn;
+                gc.ssaoStrength = ssaoOn ? 0.90f : 0.0f;
+                gc.fxaa = false;
+                gc.dynamicLights = false;
+                gc.adaptiveFog = false;
+                TerrainConfig tc{};
+                tc.microDetail = false;
+                tc.grassQuality = 0u;
+                tc.grassWind = 0.0f;
+                tc.grassInteractive = false;
+
+                backend->SetShadowsConfigOverride(true, sc);
+                backend->SetGraphicsConfigOverride(true, gc);
+                backend->SetTerrainConfigOverride(true, tc);
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                SetBridgeSimTime(0.0f);
+
+                const uint64_t upBefore = backend->GetInstancedMeshPass().GetInstanceBufferUploadCount();
+                const uint64_t batchBefore = backend->GetStats().instancedMeshMainBatches;
+
+                EXPECT(devIface->SetRenderTarget(rtIface, 0u) == kD3D_OK);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &rtsView);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &perspProj);
+                devIface->SetViewport(const_cast<BwVp7*>(&vp));
+                devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF383838u);
+                devIface->SetRenderState(kD3DRENDERSTATE_COLORVERTEX, TRUE);
+
+                for (uint32_t s = 0u; s < kMaxLights; ++s) {
+                    devIface->LightEnable(s, FALSE);
+                }
+                BwLight7 sun{};
+                sun.dltType = kD3DLIGHT_DIRECTIONAL;
+                sun.dcvDiffuse = {0.75f, 0.75f, 0.75f, 1.0f};
+                sun.dcvAmbient = {0.35f, 0.35f, 0.35f, 1.0f};
+                sun.dvDirection = {0.0f, 0.8f, -0.6f};
+                devIface->SetLight(0u, &sun);
+                devIface->LightEnable(0u, TRUE);
+
+                BwMaterial7 mat{};
+                mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+                devIface->SetMaterial(&mat);
+                devIface->SetTexture(0u, nullptr);
+                devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE);
+
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF10141Au, 1.0f, 0u) == kD3D_OK);
+
+                BwMat4 idWorld = MakeIdentityD3DMatrix();
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idWorld);
+                devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+                SetBridgeModelTag(0u);
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x152u, const_cast<ObjV152*>(groundQuad), 6u, 0u
+                ) == kD3D_OK);
+
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+                devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
+                BwMat4 cmWorld = MakeIdentityD3DMatrix();
+                cmWorld.m[0][0] = 0.01f;
+                cmWorld.m[1][1] = 0.01f;
+                cmWorld.m[2][2] = 0.01f;
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &cmWorld);
+                SetBridgeModelTag(HashModelTagAscii("split_tree", 10u));
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x152u, const_cast<ObjV152*>(dummyQuad), 6u, 0u
+                ) == kD3D_OK);
+                SetBridgeModelTag(0u);
+
+                if (emitWorldGeomEnd) {
+                    MarkBridgeWorldGeometryEnd();
+                }
+
+                if (drawBehindAfterGeomEnd) {
+                    devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idWorld);
+                    devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE);
+                    devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, FALSE);
+                    EXPECT(devIface->DrawPrimitive(
+                        kD3DPT_TRIANGLELIST, 0x152u, const_cast<ObjV152*>(behindBlueQuad), 6u, 0u
+                    ) == kD3D_OK);
+                    devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                }
+
+                MarkBridgeWorldEnd();
+                EXPECT(devIface->EndScene() == kD3D_OK);
+
+                outUploadDelta = backend->GetInstancedMeshPass().GetInstanceBufferUploadCount() - upBefore;
+                outMainBatchDelta = backend->GetStats().instancedMeshMainBatches - batchBefore;
+                uint32_t rw = 0u, rh = 0u;
+                EXPECT(backend->ReadbackTexture2D(rtSurf->GetGpuTexture(), 0u, outRgba, rw, rh));
+                EXPECT(rw == kW && rh == kH);
+            };
+
+            std::vector<uint8_t> imgSsaoOff, imgSsaoOn, imgDepthBehind, imgNoWorldEnd;
+            uint64_t upOff = 0u, batchOff = 0u;
+            uint64_t upOn = 0u, batchOn = 0u;
+            uint64_t upDepth = 0u, batchDepth = 0u;
+            uint64_t upFallback = 0u, batchFallback = 0u;
+
+            renderSsaoScene(false, true, false, imgSsaoOff, upOff, batchOff);
+            renderSsaoScene(true, true, false, imgSsaoOn, upOn, batchOn);
+            renderSsaoScene(true, true, true, imgDepthBehind, upDepth, batchDepth);
+            renderSsaoScene(true, false, false, imgNoWorldEnd, upFallback, batchFallback);
+
+            // Strictly 1 instanceVb_ upload & 1 counted main batch across the OpaqueOnly + FoliageOnly split!
+            EXPECT(upOff == 1u && batchOff == 1u);
+            EXPECT(upOn == 1u && batchOn == 1u);
+            EXPECT(upDepth == 1u && batchDepth == 1u);
+            EXPECT(upFallback == 1u && batchFallback == 1u);
+
+            // Measure SSAO impact on opaque red trunk (Foliage=0) vs crossed green foliage (Foliage=1).
+            uint32_t trunkPx = 0u;
+            uint32_t trunkDarkenedPx = 0u;
+            double trunkLumaOff = 0.0;
+            double trunkLumaOn = 0.0;
+
+            uint32_t foliagePx = 0u;
+            uint32_t foliageDiffPx = 0u;
+            uint32_t blueLeakedOverFoliagePx = 0u;
+
+            for (size_t i = 0u; i + 3u < imgSsaoOff.size(); i += 4u) {
+                const uint8_t r0 = imgSsaoOff[i + 0u];
+                const uint8_t g0 = imgSsaoOff[i + 1u];
+                const uint8_t b0 = imgSsaoOff[i + 2u];
+                const uint8_t r1 = imgSsaoOn[i + 0u];
+                const uint8_t g1 = imgSsaoOn[i + 1u];
+                const uint8_t b1 = imgSsaoOn[i + 2u];
+
+                if (isRedSubmesh(r0, g0, b0)) {
+                    const double l0 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
+                    const double l1 = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
+                    trunkLumaOff += l0;
+                    trunkLumaOn += l1;
+                    if (l0 - l1 >= 8.0) {
+                        ++trunkDarkenedPx;
+                    }
+                    ++trunkPx;
+                } else if (isGreenSubmesh(r0, g0, b0)) {
+                    ++foliagePx;
+                    if (r0 != r1 || g0 != g1 || b0 != b1) {
+                        ++foliageDiffPx;
+                    }
+                    if (isBlueBehind(imgDepthBehind[i + 0u], imgDepthBehind[i + 1u], imgDepthBehind[i + 2u])) {
+                        ++blueLeakedOverFoliagePx;
+                    }
+                }
+            }
+
+            EXPECT(trunkPx > 500u);
+            EXPECT(foliagePx > 500u);
+            // Opaque Foliage=0 trunk retains crisp SSAO corner/ground-contact darkening!
+            EXPECT(trunkDarkenedPx > 80u);
+            if (trunkPx > 0u) {
+                EXPECT((trunkLumaOff / static_cast<double>(trunkPx)) -
+                       (trunkLumaOn / static_cast<double>(trunkPx)) > 4.0);
+            }
+            // Post-SSAO Foliage=1 crossed cards have ZERO SSAO crease darkening (bit-for-bit identical)!
+            EXPECT(foliageDiffPx == 0u);
+            // Post-SSAO Foliage=1 still writes main depth, cleanly occluding the blue quad behind it!
+            EXPECT(blueLeakedOverFoliagePx == 0u);
+            // Fallback without WorldGeometryEnd still flushes both opaque trunk and foliage canopy!
+            EXPECT(countMatching(imgNoWorldEnd, isRedSubmesh) > 500u);
+            EXPECT(countMatching(imgNoWorldEnd, isGreenSubmesh) > 500u);
+
+            // --- Part C: 0.62 Foliage CSM Receiver Floor vs 100% Opaque CSM Darkening, Crisp Casting & FL 10_0 Parity ---
+            const ObjV152 occluderQuad[6] = {
+                {2.4f, -3.5f, 1.5f, -1.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+                {2.4f,  3.5f, 1.5f, -1.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+                {2.4f,  3.5f, 7.5f, -1.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                {2.4f, -3.5f, 1.5f, -1.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+                {2.4f,  3.5f, 7.5f, -1.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                {2.4f, -3.5f, 7.5f, -1.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+            };
+
+            auto measureCardMeanGreen = [&](const char* modelName, float shadowStrength, bool drawOccluder, double& outMeanG, double& outMeanLuma, uint32_t& outPx) {
+                ShadowsConfig sc{};
+                sc.enabled = !forceFl100;
+                sc.resolution = 1024u;
+                sc.strength = shadowStrength;
+                GraphicsConfig gc{};
+                gc.hdContent = true;
+                gc.ssao = false;
+                gc.fxaa = false;
+                gc.dynamicLights = false;
+                gc.adaptiveFog = false;
+                TerrainConfig tc{};
+                tc.microDetail = false;
+                tc.grassQuality = 0u;
+                tc.grassWind = 0.0f;
+                tc.grassInteractive = false;
+
+                backend->SetShadowsConfigOverride(true, sc);
+                backend->SetGraphicsConfigOverride(true, gc);
+                backend->SetTerrainConfigOverride(true, tc);
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                SetBridgeSimTime(0.0f);
+
+                EXPECT(devIface->SetRenderTarget(rtIface, 0u) == kD3D_OK);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &rtsView);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &perspProj);
+                devIface->SetViewport(const_cast<BwVp7*>(&vp));
+                devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF000000u);
+                devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
+
+                for (uint32_t s = 0u; s < kMaxLights; ++s) {
+                    devIface->LightEnable(s, FALSE);
+                }
+                // Zero ambient + moderate direct sun so linearCol stays strictly below the 0.85 soft rolloff knee,
+                // isolating the exact sunVis multiplier (0.62 for Foliage=1 vs 0.00 for Foliage=0 in full shadow).
+                BwLight7 sun{};
+                sun.dltType = kD3DLIGHT_DIRECTIONAL;
+                sun.dcvDiffuse = {0.72f, 0.72f, 0.72f, 1.0f};
+                sun.dcvAmbient = {0.0f, 0.0f, 0.0f, 1.0f};
+                sun.dvDirection = {-0.55f, 0.50f, -0.67f};
+                devIface->SetLight(0u, &sun);
+                devIface->LightEnable(0u, TRUE);
+
+                BwMaterial7 mat{};
+                mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+                devIface->SetMaterial(&mat);
+                devIface->SetTexture(0u, nullptr);
+
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+                if (drawOccluder) {
+                    BwMat4 idWorld = MakeIdentityD3DMatrix();
+                    devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idWorld);
+                    SetBridgeModelTag(0u);
+                    EXPECT(devIface->DrawPrimitive(
+                        kD3DPT_TRIANGLELIST, 0x152u, const_cast<ObjV152*>(occluderQuad), 6u, 0u
+                    ) == kD3D_OK);
+                }
+
+                BwMat4 cmWorld = MakeIdentityD3DMatrix();
+                cmWorld.m[0][0] = 0.01f;
+                cmWorld.m[1][1] = 0.01f;
+                cmWorld.m[2][2] = 0.01f;
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &cmWorld);
+                SetBridgeModelTag(HashModelTagAscii(modelName, std::strlen(modelName)));
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x152u, const_cast<ObjV152*>(dummyQuad), 6u, 0u
+                ) == kD3D_OK);
+                SetBridgeModelTag(0u);
+
+                MarkBridgeWorldGeometryEnd();
+                MarkBridgeWorldEnd();
+                EXPECT(devIface->EndScene() == kD3D_OK);
+
+                std::vector<uint8_t> rgba;
+                uint32_t rw = 0u, rh = 0u;
+                EXPECT(backend->ReadbackTexture2D(rtSurf->GetGpuTexture(), 0u, rgba, rw, rh));
+
+                double sumG = 0.0;
+                double sumL = 0.0;
+                uint32_t cnt = 0u;
+                // Center ROI over the card at x in [-1.1, +1.1], z in [0.0, 2.0].
+                for (uint32_t y = 36u; y < 90u; ++y) {
+                    for (uint32_t x = 66u; x < 126u; ++x) {
+                        const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                        sumG += static_cast<double>(rgba[idx + 1u]);
+                        sumL += 0.299 * rgba[idx + 0u] + 0.587 * rgba[idx + 1u] + 0.114 * rgba[idx + 2u];
+                        ++cnt;
+                    }
+                }
+                outPx = cnt;
+                outMeanG = (cnt > 0u) ? (sumG / static_cast<double>(cnt)) : 0.0;
+                outMeanLuma = (cnt > 0u) ? (sumL / static_cast<double>(cnt)) : 0.0;
+            };
+
+            if (!forceFl100) {
+                double opLitG = 0.0, opLitL = 0.0, opShadG = 0.0, opShadL = 0.0;
+                double folLitG = 0.0, folLitL = 0.0, folShadG = 0.0, folShadL = 0.0;
+                uint32_t px0 = 0u, px1 = 0u, px2 = 0u, px3 = 0u;
+
+                measureCardMeanGreen("card_opaque", 0.0f, false, opLitG, opLitL, px0);
+                measureCardMeanGreen("card_opaque", 1.0f, true, opShadG, opShadL, px1);
+                measureCardMeanGreen("card_foliage", 0.0f, false, folLitG, folLitL, px2);
+                measureCardMeanGreen("card_foliage", 1.0f, true, folShadG, folShadL, px3);
+                fl101FoliageUnshadowedLuma = folLitL;
+
+                EXPECT(px0 > 1000u && px1 > 1000u && px2 > 1000u && px3 > 1000u);
+                EXPECT(opLitG > 60.0);
+                EXPECT(folLitG > 60.0);
+
+                const double opLinRatio = srgbByteToLinear(opShadG) / std::max(srgbByteToLinear(opLitG), 1e-6);
+                const double folLinRatio = srgbByteToLinear(folShadG) / std::max(srgbByteToLinear(folLitG), 1e-6);
+
+                // Opaque Foliage=0 receives 100% full CSM darkening (un-floored sunVis -> 0.0).
+                EXPECT(opLinRatio < 0.03);
+                // Foliage=1 enforces the raised 0.62 CSM receiver floor (strictly above old 0.45 floor!).
+                EXPECT(folLinRatio > 0.56 && folLinRatio < 0.68);
+            } else {
+                // FL 10_0 (ps_4_0) parity: compiles and shades Foliage=1 identically to FL 10_1+ when unshadowed.
+                double folLitG100 = 0.0, folLitL100 = 0.0;
+                uint32_t px100 = 0u;
+                measureCardMeanGreen("card_foliage", 0.0f, false, folLitG100, folLitL100, px100);
+                EXPECT(px100 > 1000u);
+                EXPECT(folLitG100 > 60.0);
+                EXPECT(std::fabs(folLitL100 - fl101FoliageUnshadowedLuma) <= 1.5);
+            }
+
+            backend->SetAssetBaseDirOverride(false, L"");
+            backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+            backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+            backend->SetTerrainConfigOverride(false, TerrainConfig{});
+        }
+
+        if (devIface) devIface->Release();
+        if (zIface) zIface->Release();
+        if (rtIface) rtIface->Release();
+        if (d3d) d3d->Release();
+        if (backend) {
+            backend->Shutdown();
+            EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+        }
+        dd->Release();
+    }
+
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -22909,6 +23789,7 @@ int main() {
     TestStage7FoliageCalibrationWarp();
     TestStage7FoliageBentNormalShadingWarp();
     TestStage7InstanceVariationAndVariantsWarp();
+    TestStage7FoliagePostSsaoSplitAndCsmFloorWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

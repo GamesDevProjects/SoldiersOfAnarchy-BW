@@ -337,6 +337,35 @@ bool ComputeDedupCellCoords(float x, float y, int32_t& outCx, int32_t& outCy) no
     return true;
 }
 
+bool SubmeshMatchesFilter(bool isFoliage, InstancedMeshSubmeshFilter filter) noexcept {
+    switch (filter) {
+        case InstancedMeshSubmeshFilter::OpaqueOnly:
+            return !isFoliage;
+        case InstancedMeshSubmeshFilter::FoliageOnly:
+            return isFoliage;
+        case InstancedMeshSubmeshFilter::All:
+        default:
+            return true;
+    }
+}
+
+bool BatchHasMatchingSubmesh(
+    const MeshOverrideSpec& spec,
+    const std::vector<GlbSubmesh>& submeshes,
+    InstancedMeshSubmeshFilter filter
+) noexcept {
+    for (const GlbSubmesh& sub : submeshes) {
+        if (sub.indexCount == 0u) {
+            continue;
+        }
+        const uint32_t matIdx = std::min<uint32_t>(sub.materialIndex, kGlbMaxMaterials - 1u);
+        if (SubmeshMatchesFilter(spec.materials[matIdx].foliage, filter)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 bool ShouldUseFrontCounterClockwiseForGlb(const D3DMATRIX& viewProj) noexcept {
@@ -976,6 +1005,7 @@ bool Dx7InstancedMeshPass::UploadQueuedInstances(ID3D11Device* device, ID3D11Dev
     );
     context->Unmap(instanceVb_, 0u);
     instancesUploaded_ = true;
+    ++instanceBufferUploadCount_;
     return true;
 }
 
@@ -1026,6 +1056,19 @@ void Dx7InstancedMeshPass::ClearFrameBatches() noexcept {
     flatInstances_.clear();
     totalQueuedInstances_ = 0u;
     instancesUploaded_ = false;
+}
+
+bool Dx7InstancedMeshPass::HasQueuedSubmeshesForFilter(InstancedMeshSubmeshFilter filter) const noexcept {
+    if (queuedBatches_.empty() || totalQueuedInstances_ == 0u) {
+        return false;
+    }
+    for (const QueuedBatch& batch : queuedBatches_) {
+        if (batch.mesh && batch.mesh->vb && batch.mesh->ib && !batch.instances.empty() &&
+            BatchHasMatchingSubmesh(batch.spec, batch.mesh->submeshes, filter)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 InstancedMeshInstance Dx7InstancedMeshPass::BuildInstanceData(
@@ -1571,9 +1614,13 @@ bool Dx7InstancedMeshPass::DrawBatchMainPass(
     uint32_t startInstance,
     uint32_t instanceCount,
     bool hasFadedInstance,
-    const InstMeshFrameConstants& baseFrameCb
+    const InstMeshFrameConstants& baseFrameCb,
+    InstancedMeshSubmeshFilter filter
 ) {
     if (!mesh.vb || !mesh.ib || mesh.submeshes.empty() || instanceCount == 0u) {
+        return true;
+    }
+    if (!BatchHasMatchingSubmesh(spec, mesh.submeshes, filter)) {
         return true;
     }
 
@@ -1619,6 +1666,9 @@ bool Dx7InstancedMeshPass::DrawBatchMainPass(
         }
         const uint32_t matIdx = std::min<uint32_t>(sub.materialIndex, kGlbMaxMaterials - 1u);
         const MeshOverrideSubmeshMaterial& matSpec = spec.materials[matIdx];
+        if (!SubmeshMatchesFilter(matSpec.foliage, filter)) {
+            continue;
+        }
         const ResolvedSubmeshViews views = ResolveSubmeshViews(
             device, params.assetManager, params.baseDir, spec, mesh, matIdx
         );
@@ -1685,11 +1735,38 @@ bool Dx7InstancedMeshPass::RenderMainPass(
     ID3D11Buffer* dynLightsCb,
     InstancedMeshStats* ioStats
 ) {
+    return RenderMainPass(
+        device,
+        context,
+        params,
+        csmCb,
+        csmSrv,
+        csmCmpSampler,
+        dynLightsCb,
+        ioStats,
+        params.submeshFilter
+    );
+}
+
+bool Dx7InstancedMeshPass::RenderMainPass(
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    const InstancedMeshMainFrameParams& params,
+    ID3D11Buffer* csmCb,
+    ID3D11ShaderResourceView* csmSrv,
+    ID3D11SamplerState* csmCmpSampler,
+    ID3D11Buffer* dynLightsCb,
+    InstancedMeshStats* ioStats,
+    InstancedMeshSubmeshFilter filter
+) {
     if (!IsReady() || !device || !context || !params.targetRtv ||
         queuedBatches_.empty() || totalQueuedInstances_ == 0u) {
         return false;
     }
     if (params.viewport.dwWidth == 0u || params.viewport.dwHeight == 0u) {
+        return false;
+    }
+    if (!HasQueuedSubmeshesForFilter(filter)) {
         return false;
     }
 
@@ -1701,6 +1778,7 @@ bool Dx7InstancedMeshPass::RenderMainPass(
     }
 
     InstancedMeshMainFrameParams effParams = params;
+    effParams.submeshFilter = filter;
     const bool bindCsm = params.csmActive && csmCb != nullptr && csmSrv != nullptr && csmCmpSampler != nullptr;
     effParams.csmActive = bindCsm;
     effParams.dynamicLightsActive = params.dynamicLightsActive && dynLightsCb != nullptr;
@@ -1736,8 +1814,11 @@ bool Dx7InstancedMeshPass::RenderMainPass(
     context->PSSetShaderResources(2u, 1u, &csmSrvBind);
 
     bool drewAny = false;
-    for (const QueuedBatch& batch : queuedBatches_) {
-        if (!batch.mesh || batch.instances.empty()) {
+    for (QueuedBatch& batch : queuedBatches_) {
+        if (!batch.mesh || !batch.mesh->vb || !batch.mesh->ib || batch.instances.empty()) {
+            continue;
+        }
+        if (!BatchHasMatchingSubmesh(batch.spec, batch.mesh->submeshes, filter)) {
             continue;
         }
         const uint32_t instCount = static_cast<uint32_t>(batch.instances.size());
@@ -1750,12 +1831,14 @@ bool Dx7InstancedMeshPass::RenderMainPass(
                 batch.flatStartInstance,
                 instCount,
                 batch.hasFadedInstance,
-                baseFrameCb)) {
+                baseFrameCb,
+                filter)) {
             UnbindMainPass(context);
             return false;
         }
         drewAny = true;
-        if (ioStats != nullptr) {
+        if (ioStats != nullptr && !batch.mainStatsCounted) {
+            batch.mainStatsCounted = true;
             ++ioStats->mainBatchesRendered;
             ioStats->instancesRendered += instCount;
         }
@@ -1837,6 +1920,7 @@ bool Dx7InstancedMeshPass::RenderSingleImmediate(
         std::memcpy(mapped.pData, &inst, sizeof(inst));
         context->Unmap(instanceVb_, 0u);
         instancesUploaded_ = false;
+        ++instanceBufferUploadCount_;
     }
 
     if (!UploadGrassBenders(context, params.cameraWorldPos, params.submittedBenders, params.interactiveBenders)) {

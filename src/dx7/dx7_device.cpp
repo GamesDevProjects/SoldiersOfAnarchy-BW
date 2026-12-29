@@ -2312,10 +2312,15 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     }
 
     HRESULT replayHr = kD3D_OK;
-    bool instancedFlushed = false;
+    bool instancedOpaqueFlushed = false;
+    bool instancedFoliageFlushed = false;
 
-    auto flushInstancedMeshes = [&]() noexcept {
-        if (instancedFlushed ||
+    auto flushInstancedMeshes = [&](InstancedMeshSubmeshFilter filter) noexcept {
+        const bool alreadyFlushed =
+            (filter == InstancedMeshSubmeshFilter::OpaqueOnly && instancedOpaqueFlushed) ||
+            (filter == InstancedMeshSubmeshFilter::FoliageOnly && instancedFoliageFlushed) ||
+            (filter == InstancedMeshSubmeshFilter::All && instancedOpaqueFlushed && instancedFoliageFlushed);
+        if (alreadyFlushed ||
             vanillaOverride ||
             !mutateSceneState ||
             bwReplayCtx == nullptr ||
@@ -2327,12 +2332,23 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
             !backend->GetInstancedMeshPass().HasQueuedInstances()) {
             return;
         }
-        instancedFlushed = true;
+        if (filter == InstancedMeshSubmeshFilter::OpaqueOnly) {
+            instancedOpaqueFlushed = true;
+        } else if (filter == InstancedMeshSubmeshFilter::FoliageOnly) {
+            instancedFoliageFlushed = true;
+        } else {
+            instancedOpaqueFlushed = true;
+            instancedFoliageFlushed = true;
+        }
+        if (!backend->GetInstancedMeshPass().HasQueuedSubmeshesForFilter(filter)) {
+            return;
+        }
 
         try {
             InstancedMeshMainFrameParams params{};
             params.targetRtv = targetRtv;
             params.targetDsv = targetDsv;
+            params.submeshFilter = filter;
 
             if (capturedCameraPriority_ > 0u) {
                 params.view = capturedCameraView_;
@@ -2430,13 +2446,13 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     for (size_t cmdIdx = 0u; cmdIdx < recordedCommands_.size(); ++cmdIdx) {
         const RecordedCommand& cmd = recordedCommands_[cmdIdx];
         if (cmd.kind == RecordedCmdKind::WorldGeometryEnd) {
-            // Stage 7 GPU-instanced 3D foliage/mesh flush: runs strictly BEFORE SSAO so
-            // 3D trees write to main color/depth buffers and receive SSAO contact darkening
-            // before Dx7GrassPass, particles, FXAA, overlays, and 2D HUD compose cleanly.
-            flushInstancedMeshes();
+            // Stage 7 GPU-instanced opaque meshes (Foliage=0 trunks/rocks): run strictly BEFORE
+            // SSAO so opaque trunks write to main color/depth buffers and retain ground-contact SSAO.
+            flushInstancedMeshes(InstancedMeshSubmeshFilter::OpaqueOnly);
 
             // Explicit world-geometry boundary marker: run depth-based contact-shadow SSAO
-            // once per scene right after opaque terrain/buildings/units and BEFORE particles/HUD.
+            // once per scene right after opaque terrain/buildings/units/trunks and BEFORE
+            // foliage canopies, 3D grass, particles, and HUD.
             // Skipped when vanillaOverride is true or when replaying non-destructively into scratch.
             if (!vanillaOverride &&
                 mutateSceneState &&
@@ -2460,6 +2476,12 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
                     ssaoExecutedThisScene_ = true;
                 }
             }
+
+            // Stage 7 GPU-instanced foliage canopies (Foliage=1): run immediately AFTER SSAO
+            // (outside the ssao guard so canopies render whether SSAO is enabled or disabled)
+            // and strictly BEFORE Dx7GrassPass, particles, FXAA, overlays, and 2D HUD.
+            // Eliminates depth-reconstructed flat card SSAO creases while writing main depth.
+            flushInstancedMeshes(InstancedMeshSubmeshFilter::FoliageOnly);
 
             // Stage 5 procedural 3D GPU grass pass: runs immediately AFTER SSAO (and outside
             // the ssao guard so grass works with SSAO on or off), strictly BEFORE particles,
@@ -2652,7 +2674,16 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     }
 
     if (SUCCEEDED(replayHr)) {
-        flushInstancedMeshes();
+        if (!instancedOpaqueFlushed && !instancedFoliageFlushed) {
+            flushInstancedMeshes(InstancedMeshSubmeshFilter::All);
+        } else {
+            if (!instancedOpaqueFlushed) {
+                flushInstancedMeshes(InstancedMeshSubmeshFilter::OpaqueOnly);
+            }
+            if (!instancedFoliageFlushed) {
+                flushInstancedMeshes(InstancedMeshSubmeshFilter::FoliageOnly);
+            }
+        }
     }
 
     return replayHr;
