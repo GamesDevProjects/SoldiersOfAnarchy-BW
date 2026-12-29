@@ -273,7 +273,63 @@ InstMeshFrameConstants BuildBaseFrameConstants(const InstancedMeshMainFrameParam
     return cb;
 }
 
+uint8_t ComputeMaterialAlphaCutoutMask(const MeshOverrideSpec& spec) noexcept {
+    uint8_t mask = 0u;
+    for (uint32_t m = 0u; m < kGlbMaxMaterials; ++m) {
+        if (spec.materials[m].alphaCutout) {
+            mask |= static_cast<uint8_t>(1u << m);
+        }
+    }
+    return mask;
+}
+
 } // namespace
+
+bool ShouldUseFrontCounterClockwiseForGlb(const D3DMATRIX& viewProj) noexcept {
+    // For any non-degenerate 4x4 row-vector transform mapping RH world space into D3D NDC
+    // (+X right, +Y up, +Z in [0, 1]), the projective Jacobian satisfies det(J) = det(M) / w^4.
+    // Standard glTF 2.0 CCW front faces wind CCW on screen (FrontCounterClockwise = TRUE)
+    // iff det(viewProj) < 0, covering LH/RH perspective and orthographic transforms uniformly.
+    const double a00 = static_cast<double>(viewProj.m[0][0]);
+    const double a01 = static_cast<double>(viewProj.m[0][1]);
+    const double a02 = static_cast<double>(viewProj.m[0][2]);
+    const double a03 = static_cast<double>(viewProj.m[0][3]);
+
+    const double a10 = static_cast<double>(viewProj.m[1][0]);
+    const double a11 = static_cast<double>(viewProj.m[1][1]);
+    const double a12 = static_cast<double>(viewProj.m[1][2]);
+    const double a13 = static_cast<double>(viewProj.m[1][3]);
+
+    const double a20 = static_cast<double>(viewProj.m[2][0]);
+    const double a21 = static_cast<double>(viewProj.m[2][1]);
+    const double a22 = static_cast<double>(viewProj.m[2][2]);
+    const double a23 = static_cast<double>(viewProj.m[2][3]);
+
+    const double a30 = static_cast<double>(viewProj.m[3][0]);
+    const double a31 = static_cast<double>(viewProj.m[3][1]);
+    const double a32 = static_cast<double>(viewProj.m[3][2]);
+    const double a33 = static_cast<double>(viewProj.m[3][3]);
+
+    const double s0 = a00 * a11 - a01 * a10;
+    const double s1 = a00 * a12 - a02 * a10;
+    const double s2 = a00 * a13 - a03 * a10;
+    const double s3 = a01 * a12 - a02 * a11;
+    const double s4 = a01 * a13 - a03 * a11;
+    const double s5 = a02 * a13 - a03 * a12;
+
+    const double c5 = a22 * a33 - a23 * a32;
+    const double c4 = a21 * a33 - a23 * a31;
+    const double c3 = a21 * a32 - a22 * a31;
+    const double c2 = a20 * a33 - a23 * a30;
+    const double c1 = a20 * a32 - a22 * a30;
+    const double c0 = a20 * a31 - a21 * a30;
+
+    const double det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+    if (!std::isfinite(det)) {
+        return false;
+    }
+    return det < 0.0;
+}
 
 // ---------------------------------------------------------------------------
 // CachedGpuMesh
@@ -452,17 +508,34 @@ bool Dx7InstancedMeshPass::Initialize(ID3D11Device* device, D3D_FEATURE_LEVEL fe
     rsDesc.FrontCounterClockwise = FALSE;
     rsDesc.DepthClipEnable = TRUE;
     rsDesc.ScissorEnable = FALSE;
-    hr = device->CreateRasterizerState(&rsDesc, &rsOpaque_);
-    if (FAILED(hr) || !rsOpaque_) {
-        BW_LOG_ERROR("Dx7InstancedMeshPass CreateRasterizerState(Opaque) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+    hr = device->CreateRasterizerState(&rsDesc, &rsOpaqueCw_);
+    if (FAILED(hr) || !rsOpaqueCw_) {
+        BW_LOG_ERROR("Dx7InstancedMeshPass CreateRasterizerState(OpaqueCW) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        ReleaseGpuResources();
+        return false;
+    }
+
+    rsDesc.FrontCounterClockwise = TRUE;
+    hr = device->CreateRasterizerState(&rsDesc, &rsOpaqueCcw_);
+    if (FAILED(hr) || !rsOpaqueCcw_) {
+        BW_LOG_ERROR("Dx7InstancedMeshPass CreateRasterizerState(OpaqueCCW) failed (hr=0x%08X)", static_cast<unsigned>(hr));
         ReleaseGpuResources();
         return false;
     }
 
     rsDesc.CullMode = D3D11_CULL_NONE;
-    hr = device->CreateRasterizerState(&rsDesc, &rsFoliage_);
-    if (FAILED(hr) || !rsFoliage_) {
-        BW_LOG_ERROR("Dx7InstancedMeshPass CreateRasterizerState(Foliage) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+    rsDesc.FrontCounterClockwise = FALSE;
+    hr = device->CreateRasterizerState(&rsDesc, &rsFoliageCw_);
+    if (FAILED(hr) || !rsFoliageCw_) {
+        BW_LOG_ERROR("Dx7InstancedMeshPass CreateRasterizerState(FoliageCW) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        ReleaseGpuResources();
+        return false;
+    }
+
+    rsDesc.FrontCounterClockwise = TRUE;
+    hr = device->CreateRasterizerState(&rsDesc, &rsFoliageCcw_);
+    if (FAILED(hr) || !rsFoliageCcw_) {
+        BW_LOG_ERROR("Dx7InstancedMeshPass CreateRasterizerState(FoliageCCW) failed (hr=0x%08X)", static_cast<unsigned>(hr));
         ReleaseGpuResources();
         return false;
     }
@@ -540,8 +613,10 @@ void Dx7InstancedMeshPass::ReleaseGpuResources() noexcept {
     SafeReleaseInst(fadeBs_);
     SafeReleaseInst(opaqueBs_);
     SafeReleaseInst(dss_);
-    SafeReleaseInst(rsFoliage_);
-    SafeReleaseInst(rsOpaque_);
+    SafeReleaseInst(rsFoliageCcw_);
+    SafeReleaseInst(rsFoliageCw_);
+    SafeReleaseInst(rsOpaqueCcw_);
+    SafeReleaseInst(rsOpaqueCw_);
     SafeReleaseInst(instanceVb_);
     SafeReleaseInst(bendersCb_);
     SafeReleaseInst(matCb_);
@@ -585,7 +660,8 @@ const Dx7InstancedMeshPass::CachedGpuMesh* Dx7InstancedMeshPass::GetOrLoadGpuMes
     ID3D11Device* device,
     const std::wstring& baseDir,
     const std::string& meshKey,
-    GlbUpAxis upAxis
+    GlbUpAxis upAxis,
+    uint8_t alphaCutoutMask
 ) {
     if (!device || baseDir.empty() || meshKey.empty()) {
         return nullptr;
@@ -602,7 +678,8 @@ const Dx7InstancedMeshPass::CachedGpuMesh* Dx7InstancedMeshPass::GetOrLoadGpuMes
     }
 
     const uint64_t nowTick = GetTickCount64();
-    const MeshCacheKey cacheKey{resolvedPath, upAxis};
+    const uint8_t maskedCutout = static_cast<uint8_t>(alphaCutoutMask & 0x0Fu);
+    const MeshCacheKey cacheKey{resolvedPath, upAxis, maskedCutout};
     auto it = meshCache_.find(cacheKey);
     if (it != meshCache_.end()) {
         CachedGpuMesh& existing = it->second;
@@ -685,15 +762,24 @@ const Dx7InstancedMeshPass::CachedGpuMesh* Dx7InstancedMeshPass::GetOrLoadGpuMes
     slot.materialBaseColorImageIndex = glbData.materialBaseColorImageIndex;
     slot.embeddedTextures.resize(glbData.embeddedImages.size());
 
-    TextureLoadOptions embOpts{};
-    embOpts.srgb = true;
-    embOpts.generateMips = true;
-    embOpts.preserveAlphaCoverage = false;
     for (size_t i = 0u; i < glbData.embeddedImages.size(); ++i) {
         const GlbEmbeddedImage& img = glbData.embeddedImages[i];
         if (img.bytes.empty()) {
             continue;
         }
+        bool preserveCoverage = false;
+        for (uint32_t m = 0u; m < kGlbMaxMaterials; ++m) {
+            if ((maskedCutout & static_cast<uint8_t>(1u << m)) != 0u &&
+                slot.materialBaseColorImageIndex[m] == static_cast<int32_t>(i)) {
+                preserveCoverage = true;
+                break;
+            }
+        }
+        TextureLoadOptions embOpts{};
+        embOpts.srgb = true;
+        embOpts.generateMips = true;
+        embOpts.preserveAlphaCoverage = preserveCoverage;
+        embOpts.alphaCoverageRef = kInstancedMeshAlphaCutoutRef;
         DecodedTexture2D decoded{};
         if (!DecodeImageFromMemory(img.bytes.data(), img.bytes.size(), embOpts, decoded)) {
             continue;
@@ -923,7 +1009,8 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
     }
 
     // Action == Replace: load/cache the .glb first (fail-open to vanilla if asset is unavailable).
-    const CachedGpuMesh* mesh = GetOrLoadGpuMesh(device, baseDir, spec.meshKey, spec.upAxis);
+    const uint8_t alphaCutoutMask = ComputeMaterialAlphaCutoutMask(spec);
+    const CachedGpuMesh* mesh = GetOrLoadGpuMesh(device, baseDir, spec.meshKey, spec.upAxis, alphaCutoutMask);
     if (!mesh || !mesh->vb || !mesh->ib || mesh->submeshes.empty()) {
         return false;
     }
@@ -1249,6 +1336,8 @@ bool Dx7InstancedMeshPass::DrawBatchMainPass(
     context->IASetVertexBuffers(0u, 2u, vbs, strides, offsets);
     context->IASetIndexBuffer(mesh.ib, DXGI_FORMAT_R32_UINT, 0u);
 
+    const bool useFrontCcw = ShouldUseFrontCounterClockwiseForGlb(baseFrameCb.viewProj);
+
     for (const GlbSubmesh& sub : mesh.submeshes) {
         if (sub.indexCount == 0u) {
             continue;
@@ -1289,7 +1378,10 @@ bool Dx7InstancedMeshPass::DrawBatchMainPass(
             context->Unmap(matCb_, 0u);
         }
 
-        context->RSSetState(matSpec.foliage ? rsFoliage_ : rsOpaque_);
+        ID3D11RasterizerState* rs = matSpec.foliage
+            ? (useFrontCcw ? rsFoliageCcw_ : rsFoliageCw_)
+            : (useFrontCcw ? rsOpaqueCcw_ : rsOpaqueCw_);
+        context->RSSetState(rs);
 
         // Bind t0 (Albedo), t3 (Normal), t4 (ORM); t2 (CSM) remains bound across submeshes.
         context->PSSetShaderResources(0u, 1u, &views.albedoSrv);
@@ -1438,7 +1530,8 @@ bool Dx7InstancedMeshPass::RenderSingleImmediate(
         return true;
     }
 
-    const CachedGpuMesh* mesh = GetOrLoadGpuMesh(device, params.baseDir, spec.meshKey, spec.upAxis);
+    const uint8_t alphaCutoutMask = ComputeMaterialAlphaCutoutMask(spec);
+    const CachedGpuMesh* mesh = GetOrLoadGpuMesh(device, params.baseDir, spec.meshKey, spec.upAxis, alphaCutoutMask);
     if (!mesh || !mesh->vb || !mesh->ib || mesh->submeshes.empty()) {
         return false;
     }

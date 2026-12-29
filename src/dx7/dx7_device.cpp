@@ -2368,11 +2368,16 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
                 if (rd.isTransformed2D) {
                     continue;
                 }
-                if (!firstSunState &&
-                    (rd.state.lightSetMask & 1u) != 0u &&
-                    (rd.state.lightEnabledMask & 1u) != 0u &&
-                    rd.state.lights[0].dltType == kD3DLIGHT_DIRECTIONAL) {
-                    firstSunState = &rd.state;
+                if (!firstSunState) {
+                    for (uint32_t li = 0u; li < kMaxLights; ++li) {
+                        const uint8_t bit = static_cast<uint8_t>(1u << li);
+                        if ((rd.state.lightSetMask & bit) != 0u &&
+                            (rd.state.lightEnabledMask & bit) != 0u &&
+                            rd.state.lights[li].dltType == kD3DLIGHT_DIRECTIONAL) {
+                            firstSunState = &rd.state;
+                            break;
+                        }
+                    }
                 }
                 if (!firstFogState && rd.state.renderStates[kD3DRENDERSTATE_FOGENABLE] != 0u) {
                     firstFogState = &rd.state;

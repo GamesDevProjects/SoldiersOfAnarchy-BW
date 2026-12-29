@@ -1123,6 +1123,9 @@ bool LoadGlbFromMemory(
                     if (!TryGetU32(&childVal, childIdx) || childIdx >= nodes.size()) {
                         return Fail(outError, "GLB: node.children index out of range");
                     }
+                    if (nodeInDegree[childIdx] >= 1u) {
+                        return Fail(outError, "GLB: non-tree node hierarchy (node has multiple parents)");
+                    }
                     n.children.push_back(childIdx);
                     ++nodeInDegree[childIdx];
                 }
@@ -1513,9 +1516,13 @@ bool LoadGlbFromMemory(
         return true;
     };
 
+    size_t visitedNodeCount = 0u;
     auto walkNode = [&](auto& self, uint32_t nodeIdx, const Mat4Col& parentMat, uint32_t depth) -> bool {
         if (depth > kMaxNodeDepth) {
             return Fail(outError, "GLB: node traversal depth limit exceeded");
+        }
+        if (++visitedNodeCount > nodes.size()) {
+            return Fail(outError, "GLB: node traversal exceeded total node count");
         }
         const GltfNode& n = nodes[nodeIdx];
         const Mat4Col worldMat = MulMat4(parentMat, n.localMatrix);
@@ -1551,11 +1558,19 @@ bool LoadGlbFromMemory(
             if (sceneNodes->type != JsonValue::Type::Array) {
                 return Fail(outError, "GLB: scene.nodes must be an array");
             }
+            std::vector<uint8_t> seenSceneRoot(nodes.size(), 0u);
             for (const JsonValue& nIdxVal : sceneNodes->arrVal) {
                 uint32_t nIdx = 0u;
                 if (!TryGetU32(&nIdxVal, nIdx) || nIdx >= nodes.size()) {
                     return Fail(outError, "GLB: scene.nodes index out of range");
                 }
+                if (seenSceneRoot[nIdx] != 0u) {
+                    return Fail(outError, "GLB: duplicate root node index in scene.nodes");
+                }
+                if (nodeInDegree[nIdx] != 0u) {
+                    return Fail(outError, "GLB: scene.nodes entry is not a root node");
+                }
+                seenSceneRoot[nIdx] = 1u;
                 if (!walkNode(walkNode, nIdx, identity, 0u)) {
                     return false;
                 }

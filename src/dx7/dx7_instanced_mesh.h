@@ -24,6 +24,11 @@ namespace bw::dx7 {
 inline constexpr uint32_t kInstancedMeshInitialInstanceCapacity = 256u;
 inline constexpr float kInstancedMeshAlphaCutoutRef = 0.45f;
 
+// Returns true when standard right-handed glTF 2.0 CCW front faces map to CCW on screen
+// under the given row-vector viewProj transform (det4x4(viewProj) < 0), requiring
+// D3D11_RASTERIZER_DESC::FrontCounterClockwise = TRUE for correct culling and SV_IsFrontFace.
+bool ShouldUseFrontCounterClockwiseForGlb(const D3DMATRIX& viewProj) noexcept;
+
 struct InstancedMeshMainFrameParams {
     ID3D11RenderTargetView* targetRtv = nullptr;
     ID3D11DepthStencilView* targetDsv = nullptr;
@@ -88,7 +93,8 @@ public:
                mainInputLayout_ != nullptr && csmInputLayout_ != nullptr &&
                frameCb_ != nullptr && csmCb_ != nullptr && matCb_ != nullptr &&
                bendersCb_ != nullptr && instanceVb_ != nullptr &&
-               rsOpaque_ != nullptr && rsFoliage_ != nullptr &&
+               rsOpaqueCw_ != nullptr && rsOpaqueCcw_ != nullptr &&
+               rsFoliageCw_ != nullptr && rsFoliageCcw_ != nullptr &&
                dss_ != nullptr && opaqueBs_ != nullptr && fadeBs_ != nullptr &&
                anisoSampler_ != nullptr;
     }
@@ -180,10 +186,14 @@ private:
     struct MeshCacheKey {
         std::wstring resolvedPath;
         GlbUpAxis upAxis = GlbUpAxis::GltfY;
+        uint8_t alphaCutoutMask = 0u;
 
         bool operator<(const MeshCacheKey& rhs) const noexcept {
             if (resolvedPath != rhs.resolvedPath) return resolvedPath < rhs.resolvedPath;
-            return static_cast<uint8_t>(upAxis) < static_cast<uint8_t>(rhs.upAxis);
+            if (upAxis != rhs.upAxis) {
+                return static_cast<uint8_t>(upAxis) < static_cast<uint8_t>(rhs.upAxis);
+            }
+            return alphaCutoutMask < rhs.alphaCutoutMask;
         }
     };
 
@@ -225,7 +235,8 @@ private:
         ID3D11Device* device,
         const std::wstring& baseDir,
         const std::string& meshKey,
-        GlbUpAxis upAxis
+        GlbUpAxis upAxis,
+        uint8_t alphaCutoutMask
     );
     void ReleaseMeshCache() noexcept;
 
@@ -289,8 +300,10 @@ private:
     ID3D11Buffer* instanceVb_ = nullptr;
     uint32_t instanceCapacity_ = 0u;
 
-    ID3D11RasterizerState* rsOpaque_ = nullptr;
-    ID3D11RasterizerState* rsFoliage_ = nullptr;
+    ID3D11RasterizerState* rsOpaqueCw_ = nullptr;
+    ID3D11RasterizerState* rsOpaqueCcw_ = nullptr;
+    ID3D11RasterizerState* rsFoliageCw_ = nullptr;
+    ID3D11RasterizerState* rsFoliageCcw_ = nullptr;
     ID3D11DepthStencilState* dss_ = nullptr;
     ID3D11BlendState* opaqueBs_ = nullptr;
     ID3D11BlendState* fadeBs_ = nullptr;

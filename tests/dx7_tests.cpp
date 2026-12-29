@@ -18494,6 +18494,123 @@ void TestStage7GlbLoaderAndMeshOverrides() {
             const auto bad = BuildSyntheticGlbForTest(cycJs.str(), bin);
             EXPECT(!LoadGlbFromMemory(bad.data(), bad.size(), GlbUpAxis::GltfY, mesh, &err));
         }
+        // S7-04A (f2): Diamond DAG (0 -> [1, 2], 1 -> [3], 2 -> [3]) violates glTF 2.0 strict tree rule.
+        {
+            std::ostringstream dagJs;
+            dagJs << "{\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+                  << "\"nodes\":["
+                  << "{\"children\":[1,2]},"
+                  << "{\"children\":[3]},"
+                  << "{\"children\":[3]},"
+                  << "{\"mesh\":0}"
+                  << "],"
+                  << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],"
+                  << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+                  << "\"bufferViews\":["
+                  << "{\"buffer\":0,\"byteOffset\":" << posOff << ",\"byteLength\":36},"
+                  << "{\"buffer\":0,\"byteOffset\":" << idxOff << ",\"byteLength\":6}"
+                  << "],\"accessors\":["
+                  << "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+                  << "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+                  << "]}";
+            const auto bad = BuildSyntheticGlbForTest(dagJs.str(), bin);
+            EXPECT(!LoadGlbFromMemory(bad.data(), bad.size(), GlbUpAxis::GltfY, mesh, &err));
+            EXPECT(!err.empty());
+        }
+        // S7-04A (f2): Duplicate root in scene.nodes ([0, 0]) and non-root in scene.nodes ([0, 1]).
+        {
+            std::ostringstream dupRootJs;
+            dupRootJs << "{\"scene\":0,\"scenes\":[{\"nodes\":[0,0]}],"
+                      << "\"nodes\":[{\"mesh\":0}],"
+                      << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],"
+                      << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+                      << "\"bufferViews\":["
+                      << "{\"buffer\":0,\"byteOffset\":" << posOff << ",\"byteLength\":36},"
+                      << "{\"buffer\":0,\"byteOffset\":" << idxOff << ",\"byteLength\":6}"
+                      << "],\"accessors\":["
+                      << "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+                      << "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+                      << "]}";
+            const auto badDup = BuildSyntheticGlbForTest(dupRootJs.str(), bin);
+            EXPECT(!LoadGlbFromMemory(badDup.data(), badDup.size(), GlbUpAxis::GltfY, mesh, &err));
+
+            std::ostringstream nonRootJs;
+            nonRootJs << "{\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],"
+                      << "\"nodes\":[{\"children\":[1]},{\"mesh\":0}],"
+                      << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],"
+                      << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+                      << "\"bufferViews\":["
+                      << "{\"buffer\":0,\"byteOffset\":" << posOff << ",\"byteLength\":36},"
+                      << "{\"buffer\":0,\"byteOffset\":" << idxOff << ",\"byteLength\":6}"
+                      << "],\"accessors\":["
+                      << "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+                      << "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+                      << "]}";
+            const auto badNonRoot = BuildSyntheticGlbForTest(nonRootJs.str(), bin);
+            EXPECT(!LoadGlbFromMemory(badNonRoot.data(), badNonRoot.size(), GlbUpAxis::GltfY, mesh, &err));
+        }
+        // S7-04A (P1): ShouldUseFrontCounterClockwiseForGlb exact handedness & projected CCW verification.
+        {
+            auto projectNdc2D = [](const bw::dx7::D3DMATRIX& vp, const float p[3], float outNdc[2]) {
+                const float x = p[0] * vp.m[0][0] + p[1] * vp.m[1][0] + p[2] * vp.m[2][0] + vp.m[3][0];
+                const float y = p[0] * vp.m[0][1] + p[1] * vp.m[1][1] + p[2] * vp.m[2][1] + vp.m[3][1];
+                const float w = p[0] * vp.m[0][3] + p[1] * vp.m[1][3] + p[2] * vp.m[2][3] + vp.m[3][3];
+                outNdc[0] = x / w;
+                outNdc[1] = y / w;
+            };
+            auto ndcTriSignedArea = [&](const bw::dx7::D3DMATRIX& vp) -> float {
+                // Standard RH Z-up glTF CCW triangle facing -Y toward camera at (0, -4, 3).
+                const float p0[3] = {-1.0f, 0.0f, 0.0f};
+                const float p1[3] = { 1.0f, 0.0f, 0.0f};
+                const float p2[3] = { 1.0f, 0.0f, 2.0f};
+                float q0[2]{}, q1[2]{}, q2[2]{};
+                projectNdc2D(vp, p0, q0);
+                projectNdc2D(vp, p1, q1);
+                projectNdc2D(vp, p2, q2);
+                return (q1[0] - q0[0]) * (q2[1] - q0[1]) - (q1[1] - q0[1]) * (q2[0] - q0[0]);
+            };
+
+            // Live SoA RH-Z-up camera (det(view_3x3) = -1, matching lCornerView) + LH perspective proj.
+            bw::dx7::D3DMATRIX lCornerView = MakeIdentityD3DMatrix();
+            lCornerView.m[0][0] = 1.0f; lCornerView.m[0][1] = 0.0f;  lCornerView.m[0][2] =  0.0f;
+            lCornerView.m[1][0] = 0.0f; lCornerView.m[1][1] = 0.6f;  lCornerView.m[1][2] =  0.8f;
+            lCornerView.m[2][0] = 0.0f; lCornerView.m[2][1] = 0.8f;  lCornerView.m[2][2] = -0.6f;
+            lCornerView.m[3][0] = 0.0f; lCornerView.m[3][1] = 0.0f;  lCornerView.m[3][2] =  5.0f;
+
+            bw::dx7::D3DMATRIX lhProj{};
+            const float cotHalf = 1.7320508f;
+            lhProj.m[0][0] = cotHalf;
+            lhProj.m[1][1] = cotHalf;
+            lhProj.m[2][2] = 50.0f / (50.0f - 0.5f);
+            lhProj.m[2][3] = 1.0f;
+            lhProj.m[3][2] = (-0.5f * 50.0f) / (50.0f - 0.5f);
+
+            const bw::dx7::D3DMATRIX rhVp = MultiplyD3DMatrix(lCornerView, lhProj);
+            EXPECT(ShouldUseFrontCounterClockwiseForGlb(rhVp));
+            EXPECT(ndcTriSignedArea(rhVp) > 0.0f); // CCW in D3D NDC (+X right, +Y up)
+
+            // Mirrored X view (det(view_3x3) = +1, matching makeLookAtZUp) + LH perspective proj.
+            bw::dx7::D3DMATRIX lhView = lCornerView;
+            lhView.m[0][0] = -1.0f;
+            const bw::dx7::D3DMATRIX lhVp = MultiplyD3DMatrix(lhView, lhProj);
+            EXPECT(!ShouldUseFrontCounterClockwiseForGlb(lhVp));
+            EXPECT(ndcTriSignedArea(lhVp) < 0.0f); // CW in D3D NDC (+X right, +Y up)
+
+            // Orthographic LH (det > 0 -> CW / false) vs RH (det < 0 -> CCW / true).
+            bw::dx7::D3DMATRIX orthoLh = MakeIdentityD3DMatrix();
+            orthoLh.m[0][0] = 0.1f;
+            orthoLh.m[1][1] = 0.1f;
+            orthoLh.m[2][2] = 0.01f;
+            EXPECT(!ShouldUseFrontCounterClockwiseForGlb(orthoLh));
+
+            bw::dx7::D3DMATRIX orthoRh = orthoLh;
+            orthoRh.m[2][2] = -0.01f;
+            EXPECT(ShouldUseFrontCounterClockwiseForGlb(orthoRh));
+
+            // Degenerate zero matrix -> safe false fallback.
+            bw::dx7::D3DMATRIX zeroMat{};
+            EXPECT(!ShouldUseFrontCounterClockwiseForGlb(zeroMat));
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -19762,6 +19879,526 @@ void TestStage7InstancedMeshRendererWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// S7-04A: Live SoA RH-Z-up Winding, Non-Slot-0 Sun & Embedded Alpha-Cutout Mips WARP
+// ---------------------------------------------------------------------------
+
+void TestStage7WindingAndHardeningWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    const auto tempDir = MakeUniqueTempDir(L"s7_winding_hardening");
+    const auto modelsDir = tempDir / L"bw_assets" / L"models";
+    std::error_code ec;
+    std::filesystem::create_directories(modelsDir, ec);
+
+    auto writeFileBytes = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    };
+
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    // Build a 16x16 foliage cutout PNG with 32.8% mip-0 alpha coverage:
+    // - Top-left 8x8 quadrant: 6/16 opaque per 4x4 block -> raw mip-2 alpha = 96 (0.376 < 0.45)
+    // - Remaining 3 quadrants: 5/16 opaque per 4x4 block -> raw mip-2 alpha = 80 (0.314 < 0.45)
+    // Without preserveAlphaCoverage, every mip-2/3 texel is < 0.45 and gets 100% discarded.
+    // With preserveAlphaCoverage (ref=0.45), mip-2/3 scales top-left above 0.52 so foliage survives!
+    std::vector<uint8_t> sparseCutoutRgba(16u * 16u * 4u, 0u);
+    for (uint32_t y = 0u; y < 16u; ++y) {
+        for (uint32_t x = 0u; x < 16u; ++x) {
+            const bool topLeftQuad = (x < 8u && y < 8u);
+            const bool opaque = ((x & 1u) == 0u && (y & 1u) == 0u) ||
+                                ((x & 3u) == 1u && (y & 3u) == 1u) ||
+                                (topLeftQuad && (x & 3u) == 3u && (y & 3u) == 3u);
+            const size_t off = (static_cast<size_t>(y) * 16u + x) * 4u;
+            if (opaque) {
+                sparseCutoutRgba[off + 0u] = 40u;
+                sparseCutoutRgba[off + 1u] = 210u;
+                sparseCutoutRgba[off + 2u] = 50u;
+                sparseCutoutRgba[off + 3u] = 255u;
+            }
+        }
+    }
+    const std::vector<uint8_t> embeddedCutoutPng = EncodeTestRgbaPng(16u, 16u, sparseCutoutRgba);
+
+    // Direct DecodeImageFromMemory proof of mip-2 alpha preservation vs raw collapse.
+    {
+        TextureLoadOptions rawOpts{};
+        rawOpts.srgb = true;
+        rawOpts.generateMips = true;
+        rawOpts.preserveAlphaCoverage = false;
+        DecodedTexture2D rawDec{};
+        EXPECT(DecodeImageFromMemory(embeddedCutoutPng.data(), embeddedCutoutPng.size(), rawOpts, rawDec));
+        EXPECT(rawDec.mipCount >= 3u);
+
+        TextureLoadOptions covOpts = rawOpts;
+        covOpts.preserveAlphaCoverage = true;
+        covOpts.alphaCoverageRef = kInstancedMeshAlphaCutoutRef;
+        DecodedTexture2D covDec{};
+        EXPECT(DecodeImageFromMemory(embeddedCutoutPng.data(), embeddedCutoutPng.size(), covOpts, covDec));
+        EXPECT(covDec.mipCount >= 3u);
+
+        auto maxMipAlpha = [](const DecodedTexture2D::MipSlice& mip) -> uint8_t {
+            uint8_t best = 0u;
+            const size_t px = static_cast<size_t>(mip.width) * static_cast<size_t>(mip.height);
+            for (size_t i = 0u; i < px; ++i) {
+                best = std::max(best, mip.data[i * 4u + 3u]);
+            }
+            return best;
+        };
+        if (rawDec.mipCount >= 3u && covDec.mipCount >= 3u) {
+            EXPECT(maxMipAlpha(rawDec.mips[2]) < 105u);  // < 0.45 * 255 -> would vanish
+            EXPECT(maxMipAlpha(covDec.mips[2]) >= 130u); // > 0.50 * 255 -> preserved!
+        }
+    }
+
+    // Helper: build a single-sided glTF 2.0 CCW vertical quad in glTF Y-up (+Z normal -> SoA -Y normal).
+    auto buildSingleQuadGlb = [&](const std::vector<uint8_t>& pngBytes, float uvRepeat) -> std::vector<uint8_t> {
+        const float pos[4][3] = {
+            {-1.2f, 0.0f, 0.0f},
+            { 1.2f, 0.0f, 0.0f},
+            { 1.2f, 2.2f, 0.0f},
+            {-1.2f, 2.2f, 0.0f},
+        };
+        const float norm[4][3] = {
+            {0.0f, 0.0f, 1.0f},
+            {0.0f, 0.0f, 1.0f},
+            {0.0f, 0.0f, 1.0f},
+            {0.0f, 0.0f, 1.0f},
+        };
+        const float uv[4][2] = {
+            {0.0f, 0.0f},
+            {uvRepeat, 0.0f},
+            {uvRepeat, uvRepeat},
+            {0.0f, uvRepeat},
+        };
+        const uint16_t idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+
+        std::vector<uint8_t> bin;
+        const uint32_t pOff = AppendBytesAligned4(bin, &pos[0][0], 12u);
+        const uint32_t nOff = AppendBytesAligned4(bin, &norm[0][0], 12u);
+        const uint32_t uOff = AppendBytesAligned4(bin, &uv[0][0], 8u);
+        const uint32_t iOff = AppendBytesAligned4(bin, idx, 6u);
+        const uint32_t imgOff = AppendBytesAligned4(bin, pngBytes.data(), pngBytes.size());
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],"
+           << "\"materials\":[{\"name\":\"mat0\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],"
+           << "\"textures\":[{\"source\":0}],"
+           << "\"images\":[{\"bufferView\":4,\"mimeType\":\"image/png\"}],"
+           << "\"meshes\":[{\"primitives\":[{\"material\":0,"
+           << "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << pOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << nOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << uOff << ",\"byteLength\":32},"
+           << "{\"buffer\":0,\"byteOffset\":" << iOff << ",\"byteLength\":12},"
+           << "{\"buffer\":0,\"byteOffset\":" << imgOff << ",\"byteLength\":" << pngBytes.size() << "}"
+           << "],\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}"
+           << "]}";
+        return BuildSyntheticGlbForTest(js.str(), bin);
+    };
+
+    writeFileBytes(modelsDir / L"quad_opaque.glb", buildSingleQuadGlb(makeSolidPng(8u, 8u, 32u, 210u, 48u, 255u), 1.0f));
+    writeFileBytes(modelsDir / L"quad_foliage.glb", buildSingleQuadGlb(makeSolidPng(8u, 8u, 235u, 235u, 235u, 255u), 1.0f));
+    // UV repeat 6.0 on a 16x16 embedded texture over ~36px quad -> samples mip 2/3 cleanly.
+    writeFileBytes(modelsDir / L"quad_cutout.glb", buildSingleQuadGlb(embeddedCutoutPng, 6.0f));
+
+    {
+        std::ofstream ofs(modelsDir / L"overrides.ini", std::ios::binary);
+        ofs << "[override.rh_opaque]\n"
+            << "Model = rh_opaque\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/quad_opaque.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 0\n"
+            << "\n"
+            << "[override.rh_foliage]\n"
+            << "Model = rh_foliage\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/quad_foliage.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 1\n"
+            << "Material0.SssStrength = 0.0\n"
+            << "\n"
+            << "[override.emb_cutout_on]\n"
+            << "Model = emb_cutout_on\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/quad_cutout.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 1\n"
+            << "Material0.AlphaCutout = 1\n"
+            << "\n"
+            << "[override.emb_cutout_off]\n"
+            << "Model = emb_cutout_off\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/quad_cutout.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 1\n"
+            << "Material0.AlphaCutout = 0\n";
+    }
+
+    using BwDD7 = bw::dx7::IDirectDraw7;
+    using BwD3D7 = bw::dx7::IDirect3D7;
+    using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+    using BwDev7 = bw::dx7::IDirect3DDevice7;
+    using BwSDesc2 = bw::dx7::DDSURFACEDESC2;
+    using BwMat4 = bw::dx7::D3DMATRIX;
+    using BwVp7 = bw::dx7::D3DVIEWPORT7;
+    using BwLight7 = bw::dx7::D3DLIGHT7;
+    using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+    BwDD7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    if (!ddImpl) {
+        if (dd) dd->Release();
+        std::filesystem::remove_all(tempDir, ec);
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    EXPECT(backend != nullptr && backend->AreInstancedMeshShadersReady());
+
+    constexpr uint32_t kW = 128u;
+    constexpr uint32_t kH = 128u;
+
+    BwD3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    BwSurf7* rtIface = nullptr;
+    BwSurf7* zIface = nullptr;
+    {
+        BwSDesc2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+        rtDesc.dwWidth = kW;
+        rtDesc.dwHeight = kH;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        EXPECT(dd->CreateSurface(&rtDesc, &rtIface, nullptr) == kDD_OK && rtIface != nullptr);
+
+        BwSDesc2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        zDesc.dwWidth = kW;
+        zDesc.dwHeight = kH;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+        EXPECT(dd->CreateSurface(&zDesc, &zIface, nullptr) == kDD_OK && zIface != nullptr);
+        if (rtIface && zIface) {
+            EXPECT(rtIface->AddAttachedSurface(zIface) == kDD_OK);
+        }
+    }
+
+    BwDev7* devIface = nullptr;
+    EXPECT(d3d && rtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, rtIface, &devIface) == kD3D_OK);
+
+    if (backend && devIface && rtIface) {
+        backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+        // Live SoA RH-Z-up camera (det(view_3x3) = -1, identical to lCornerView).
+        BwMat4 lCornerView = MakeIdentityD3DMatrix();
+        lCornerView.m[0][0] = 1.0f; lCornerView.m[0][1] = 0.0f;  lCornerView.m[0][2] =  0.0f;
+        lCornerView.m[1][0] = 0.0f; lCornerView.m[1][1] = 0.6f;  lCornerView.m[1][2] =  0.8f;
+        lCornerView.m[2][0] = 0.0f; lCornerView.m[2][1] = 0.8f;  lCornerView.m[2][2] = -0.6f;
+        lCornerView.m[3][0] = 0.0f; lCornerView.m[3][1] = 0.0f;  lCornerView.m[3][2] =  5.0f;
+
+        BwMat4 perspProj{};
+        const float cotHalfFov = 1.7320508f;
+        const float zNear = 0.5f;
+        const float zFar = 50.0f;
+        perspProj.m[0][0] = cotHalfFov;
+        perspProj.m[1][1] = cotHalfFov;
+        perspProj.m[2][2] = zFar / (zFar - zNear);
+        perspProj.m[2][3] = 1.0f;
+        perspProj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+
+        EXPECT(ShouldUseFrontCounterClockwiseForGlb(MultiplyD3DMatrix(lCornerView, perspProj)));
+        const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        struct ObjV112 {
+            float x, y, z;
+            float nx, ny, nz;
+            float u, v;
+        };
+        const ObjV112 dummyQuad[6] = {
+            {-50.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 50.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 1.0f},
+            { 50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-50.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-50.0f, 0.0f, 50.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f},
+        };
+
+        struct RhFrameOpts {
+            const char* modelName = "rh_opaque";
+            bool shadows = true;
+            bool rotate180Z = false;
+            float worldY = 0.0f;
+            uint32_t lightSlot = 0u;
+            float sunDir[3]{0.0f, 1.0f, 0.0f};
+            bool disableLightAfterDraw = false;
+        };
+
+        auto renderRhFrame = [&](const RhFrameOpts& ro, std::vector<uint8_t>& outRgba) {
+            ShadowsConfig sc{};
+            sc.enabled = ro.shadows;
+            sc.resolution = 512u;
+            sc.strength = 0.0f; // no shadow darkening so directional NdotL is isolated cleanly
+            GraphicsConfig gc{};
+            gc.hdContent = true;
+            gc.ssao = false;
+            gc.fxaa = false;
+            gc.dynamicLights = false;
+            gc.adaptiveFog = false;
+            TerrainConfig tc{};
+            tc.microDetail = false;
+            tc.grassQuality = 0u;
+            tc.grassWind = 0.0f;
+            tc.grassInteractive = false;
+
+            backend->SetShadowsConfigOverride(true, sc);
+            backend->SetGraphicsConfigOverride(true, gc);
+            backend->SetTerrainConfigOverride(true, tc);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            SetBridgeSimTime(0.0f);
+
+            EXPECT(devIface->SetRenderTarget(rtIface, 0u) == kD3D_OK);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &lCornerView);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &perspProj);
+            devIface->SetViewport(const_cast<BwVp7*>(&vp));
+            devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF141414u);
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
+
+            for (uint32_t s = 0u; s < kMaxLights; ++s) {
+                devIface->LightEnable(s, FALSE);
+            }
+            BwLight7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            sun.dcvAmbient = {0.05f, 0.05f, 0.05f, 1.0f};
+            sun.dvDirection = {ro.sunDir[0], ro.sunDir[1], ro.sunDir[2]};
+            devIface->SetLight(ro.lightSlot, &sun);
+            devIface->LightEnable(ro.lightSlot, TRUE);
+
+            BwMaterial7 mat{};
+            mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+            devIface->SetMaterial(&mat);
+            devIface->SetTexture(0u, nullptr);
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+
+            // Retail cm->m world matrix (det > 0 even when rotated 180 deg around Z).
+            BwMat4 world = MakeIdentityD3DMatrix();
+            const float xySign = ro.rotate180Z ? -1.0f : 1.0f;
+            world.m[0][0] = 0.01f * xySign;
+            world.m[1][1] = 0.01f * xySign;
+            world.m[2][2] = 0.01f;
+            world.m[3][1] = ro.worldY;
+            devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &world);
+
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            SetBridgeModelTag(HashModelTagAscii(ro.modelName, std::strlen(ro.modelName)));
+            EXPECT(devIface->DrawPrimitive(
+                kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(dummyQuad), 6u, 0u
+            ) == kD3D_OK);
+            SetBridgeModelTag(0u);
+
+            if (ro.disableLightAfterDraw) {
+                // Disable light in liveState_ before flush so flushInstancedMeshes MUST find it in recordedDraws_.
+                devIface->LightEnable(ro.lightSlot, FALSE);
+            }
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtIface)->GetGpuTexture(), 0u, outRgba, rw, rh));
+            EXPECT(rw == kW && rh == kH);
+        };
+
+        auto countGreenPixels = [](const std::vector<uint8_t>& rgba) -> uint32_t {
+            uint32_t count = 0u;
+            for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+                if (rgba[i + 1u] > 40u && rgba[i + 1u] > rgba[i + 0u] + 20u && rgba[i + 1u] > rgba[i + 2u] + 15u) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        // --- (a) Opaque glTF CCW front face is rendered (NOT back-face culled), back face IS culled ---
+        {
+            RhFrameOpts frontOpt{};
+            frontOpt.modelName = "rh_opaque";
+            frontOpt.shadows = true;
+            frontOpt.rotate180Z = false;
+            std::vector<uint8_t> imgFront;
+            renderRhFrame(frontOpt, imgFront);
+            EXPECT(countGreenPixels(imgFront) > 600u);
+
+            RhFrameOpts backOpt = frontOpt;
+            backOpt.rotate180Z = true;
+            std::vector<uint8_t> imgBack;
+            renderRhFrame(backOpt, imgBack);
+            EXPECT(countGreenPixels(imgBack) == 0u);
+
+            // Immediate-mode path (Shadows=0, RenderSingleImmediate) must also match RH winding!
+            RhFrameOpts immFrontOpt = frontOpt;
+            immFrontOpt.shadows = false;
+            std::vector<uint8_t> imgImmFront;
+            renderRhFrame(immFrontOpt, imgImmFront);
+            EXPECT(countGreenPixels(imgImmFront) > 600u);
+
+            RhFrameOpts immBackOpt = backOpt;
+            immBackOpt.shadows = false;
+            std::vector<uint8_t> imgImmBack;
+            renderRhFrame(immBackOpt, imgImmBack);
+            EXPECT(countGreenPixels(imgImmBack) == 0u);
+        }
+
+        // --- (b) Foliage=1 front face receives front-side lighting (SV_IsFrontFace NOT inverted) ---
+        // Also places the directional sun on light slot 3 (disabling it before EndScene) to verify
+        // f5 full kMaxLights scan in ReplayRecordedRange::flushInstancedMeshes.
+        {
+            RhFrameOpts litFront{};
+            litFront.modelName = "rh_foliage";
+            litFront.shadows = true;
+            litFront.lightSlot = 3u;
+            litFront.sunDir[0] = 0.0f;
+            litFront.sunDir[1] = 1.0f; // Lsun = (0, -1, 0) == front normal N
+            litFront.sunDir[2] = 0.0f;
+            litFront.disableLightAfterDraw = true;
+
+            RhFrameOpts litBack = litFront;
+            litBack.sunDir[1] = -1.0f; // Lsun = (0, +1, 0) == -N (back-lit)
+
+            std::vector<uint8_t> imgLitFront, imgLitBack;
+            renderRhFrame(litFront, imgLitFront);
+            renderRhFrame(litBack, imgLitBack);
+
+            double sumFront = 0.0;
+            double sumBack = 0.0;
+            uint32_t quadPx = 0u;
+            for (size_t i = 0u; i + 3u < imgLitFront.size(); i += 4u) {
+                const double lumF = 0.299 * imgLitFront[i + 0u] + 0.587 * imgLitFront[i + 1u] + 0.114 * imgLitFront[i + 2u];
+                const double lumB = 0.299 * imgLitBack[i + 0u] + 0.587 * imgLitBack[i + 1u] + 0.114 * imgLitBack[i + 2u];
+                if (lumF > 5.0 || lumB > 5.0) {
+                    sumFront += lumF;
+                    sumBack += lumB;
+                    ++quadPx;
+                }
+            }
+            EXPECT(quadPx > 600u);
+            if (quadPx > 0u) {
+                const double meanFront = sumFront / static_cast<double>(quadPx);
+                const double meanBack = sumBack / static_cast<double>(quadPx);
+                EXPECT(meanFront > meanBack + 45.0);
+            }
+        }
+
+        // --- (c) Embedded .glb alpha-cutout mip coverage & MeshCacheKey alphaCutoutMask keying ---
+        {
+            RhFrameOpts cutoutOn{};
+            cutoutOn.modelName = "emb_cutout_on";
+            cutoutOn.shadows = true;
+            cutoutOn.worldY = 4.5f; // far enough that UV repeat 6.0 on 16x16 samples mip 2/3
+            std::vector<uint8_t> imgCutoutOn;
+            renderRhFrame(cutoutOn, imgCutoutOn);
+
+            // With preserveAlphaCoverage=true on embedded image, mip 2/3 retains green foliage pixels.
+            EXPECT(countGreenPixels(imgCutoutOn) > 100u);
+
+            const size_t cacheCountAfterCutoutOn = backend->GetInstancedMeshPass().GetCachedMeshCount();
+
+            // Same .glb file with Material0.AlphaCutout=0 must create a distinct cache entry!
+            RhFrameOpts cutoutOff = cutoutOn;
+            cutoutOff.modelName = "emb_cutout_off";
+            std::vector<uint8_t> imgCutoutOff;
+            renderRhFrame(cutoutOff, imgCutoutOff);
+            EXPECT(backend->GetInstancedMeshPass().GetCachedMeshCount() == cacheCountAfterCutoutOn + 1u);
+        }
+
+        backend->SetAssetBaseDirOverride(false, L"");
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+        backend->SetTerrainConfigOverride(false, TerrainConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (zIface) zIface->Release();
+    if (rtIface) rtIface->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -19828,6 +20465,7 @@ int main() {
     TestStage7WindowParallaxManifestAndWarp();
     TestStage7GlbLoaderAndMeshOverrides();
     TestStage7InstancedMeshRendererWarp();
+    TestStage7WindingAndHardeningWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
