@@ -70,15 +70,15 @@ bool ParseBool(const std::string& v, bool fallback) {
     return fallback;
 }
 
-float ParseFloat(const std::string& v, float fallback) {
+bool TryParseFloat(const std::string& v, float& outVal) {
     std::string trimmed = Trim(v);
     if (trimmed.empty()) {
-        return fallback;
+        return false;
     }
     if (trimmed.front() == '+') {
         trimmed.erase(trimmed.begin());
         if (trimmed.empty() || trimmed.front() == '+' || trimmed.front() == '-') {
-            return fallback;
+            return false;
         }
     }
     float parsed = 0.0f;
@@ -86,9 +86,15 @@ float ParseFloat(const std::string& v, float fallback) {
     const char* const end = begin + trimmed.size();
     const auto [ptr, ec] = std::from_chars(begin, end, parsed);
     if (ec != std::errc{} || ptr != end || !std::isfinite(parsed)) {
-        return fallback;
+        return false;
     }
-    return parsed;
+    outVal = parsed;
+    return true;
+}
+
+float ParseFloat(const std::string& v, float fallback) {
+    float parsed = fallback;
+    return TryParseFloat(v, parsed) ? parsed : fallback;
 }
 
 bool SameFileTime(const FILETIME& a, const FILETIME& b) noexcept {
@@ -111,6 +117,9 @@ void FinalizeOverrideSpec(
     MeshOverrideSpec& spec,
     bool invalidAction,
     bool invalidMeshPath,
+    bool hasScaleX,
+    bool hasScaleY,
+    bool hasScaleZ,
     std::vector<MeshOverrideSpec>& out
 ) {
     if (invalidAction || spec.id.empty() || spec.modelStem.empty()) {
@@ -128,6 +137,15 @@ void FinalizeOverrideSpec(
 
     spec.baseZCm = std::isfinite(spec.baseZCm) ? spec.baseZCm : 0.0f;
     spec.scale = std::clamp(std::isfinite(spec.scale) ? spec.scale : 1.0f, 0.05f, 10.0f);
+    spec.scaleX = hasScaleX
+        ? std::clamp(std::isfinite(spec.scaleX) ? spec.scaleX : spec.scale, 0.05f, 10.0f)
+        : spec.scale;
+    spec.scaleY = hasScaleY
+        ? std::clamp(std::isfinite(spec.scaleY) ? spec.scaleY : spec.scale, 0.05f, 10.0f)
+        : spec.scale;
+    spec.scaleZ = hasScaleZ
+        ? std::clamp(std::isfinite(spec.scaleZ) ? spec.scaleZ : spec.scale, 0.05f, 10.0f)
+        : spec.scale;
     spec.swayAmplitude = std::clamp(std::isfinite(spec.swayAmplitude) ? spec.swayAmplitude : 0.05f, 0.0f, 0.50f);
     spec.leafFlutter = std::clamp(std::isfinite(spec.leafFlutter) ? spec.leafFlutter : 0.015f, 0.0f, 0.15f);
     spec.snowAmount = std::clamp(std::isfinite(spec.snowAmount) ? spec.snowAmount : 0.0f, 0.0f, 1.0f);
@@ -211,6 +229,9 @@ std::vector<MeshOverrideSpec> ParseMeshOverrideManifestText(const std::string& t
     bool inOverride = false;
     bool invalidAction = false;
     bool invalidMeshPath = false;
+    bool hasScaleX = false;
+    bool hasScaleY = false;
+    bool hasScaleZ = false;
     MeshOverrideSpec cur{};
 
     while (std::getline(iss, line)) {
@@ -235,12 +256,15 @@ std::vector<MeshOverrideSpec> ParseMeshOverrideManifestText(const std::string& t
 
         if (line.front() == '[' && line.back() == ']') {
             if (inOverride) {
-                FinalizeOverrideSpec(cur, invalidAction, invalidMeshPath, specs);
+                FinalizeOverrideSpec(cur, invalidAction, invalidMeshPath, hasScaleX, hasScaleY, hasScaleZ, specs);
             }
             cur = MeshOverrideSpec{};
             inOverride = false;
             invalidAction = false;
             invalidMeshPath = false;
+            hasScaleX = false;
+            hasScaleY = false;
+            hasScaleZ = false;
 
             const std::string sec = Trim(line.substr(1u, line.size() - 2u));
             const std::string secLow = ToLower(sec);
@@ -313,6 +337,24 @@ std::vector<MeshOverrideSpec> ParseMeshOverrideManifestText(const std::string& t
             cur.baseZCm = ParseFloat(val, cur.baseZCm);
         } else if (key == "scale") {
             cur.scale = ParseFloat(val, cur.scale);
+        } else if (key == "scalex") {
+            float parsed = cur.scaleX;
+            if (TryParseFloat(val, parsed)) {
+                cur.scaleX = parsed;
+                hasScaleX = true;
+            }
+        } else if (key == "scaley") {
+            float parsed = cur.scaleY;
+            if (TryParseFloat(val, parsed)) {
+                cur.scaleY = parsed;
+                hasScaleY = true;
+            }
+        } else if (key == "scalez") {
+            float parsed = cur.scaleZ;
+            if (TryParseFloat(val, parsed)) {
+                cur.scaleZ = parsed;
+                hasScaleZ = true;
+            }
         } else if (key == "fallfromvertices") {
             cur.fallFromVertices = ParseBool(val, cur.fallFromVertices);
         } else if (key == "swayamplitude") {
@@ -370,7 +412,7 @@ std::vector<MeshOverrideSpec> ParseMeshOverrideManifestText(const std::string& t
     }
 
     if (inOverride) {
-        FinalizeOverrideSpec(cur, invalidAction, invalidMeshPath, specs);
+        FinalizeOverrideSpec(cur, invalidAction, invalidMeshPath, hasScaleX, hasScaleY, hasScaleZ, specs);
     }
     return specs;
 }
@@ -439,23 +481,34 @@ float ComputeMinVertexZ(
 
 D3DMATRIX ComputeOverrideLocalToDiff3dMatrix(
     float baseZCm,
-    float scale,
+    float scaleX,
+    float scaleY,
+    float scaleZ,
     const D3DMATRIX* optionalFallRot
 ) noexcept {
-    const float safeScale = std::isfinite(scale) ? std::clamp(scale, 0.05f, 10.0f) : 1.0f;
+    const float safeScaleX = std::isfinite(scaleX) ? std::clamp(scaleX, 0.05f, 10.0f) : 1.0f;
+    const float safeScaleY = std::isfinite(scaleY) ? std::clamp(scaleY, 0.05f, 10.0f) : 1.0f;
+    const float safeScaleZ = std::isfinite(scaleZ) ? std::clamp(scaleZ, 0.05f, 10.0f) : 1.0f;
     const float safeBaseZ = std::isfinite(baseZCm) ? baseZCm : 0.0f;
-    const float cmScale = 100.0f * safeScale;
 
     D3DMATRIX scaleMat = MakeIdentityD3DMatrix();
-    scaleMat.m[0][0] = cmScale;
-    scaleMat.m[1][1] = cmScale;
-    scaleMat.m[2][2] = cmScale;
+    scaleMat.m[0][0] = 100.0f * safeScaleX;
+    scaleMat.m[1][1] = 100.0f * safeScaleY;
+    scaleMat.m[2][2] = 100.0f * safeScaleZ;
 
     D3DMATRIX transMat = MakeIdentityD3DMatrix();
     transMat.m[3][2] = safeBaseZ;
 
     const D3DMATRIX rotMat = optionalFallRot ? *optionalFallRot : MakeIdentityD3DMatrix();
     return MultiplyD3DMatrix(MultiplyD3DMatrix(rotMat, scaleMat), transMat);
+}
+
+D3DMATRIX ComputeOverrideLocalToDiff3dMatrix(
+    float baseZCm,
+    float scale,
+    const D3DMATRIX* optionalFallRot
+) noexcept {
+    return ComputeOverrideLocalToDiff3dMatrix(baseZCm, scale, scale, scale, optionalFallRot);
 }
 
 bool ComputeFallRotationFromVertices(

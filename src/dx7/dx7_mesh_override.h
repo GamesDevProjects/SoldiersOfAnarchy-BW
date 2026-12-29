@@ -56,6 +56,9 @@ struct MeshOverrideSpec {
     MeshBaseZMode baseZMode = MeshBaseZMode::AutoMinZ;
     float baseZCm = 0.0f;
     float scale = 1.0f;          // clamped [0.05, 10.0]
+    float scaleX = 1.0f;         // clamped [0.05, 10.0]; defaults to scale when ScaleX omitted
+    float scaleY = 1.0f;         // clamped [0.05, 10.0]; defaults to scale when ScaleY omitted
+    float scaleZ = 1.0f;         // clamped [0.05, 10.0]; defaults to scale when ScaleZ omitted
 
     bool fallFromVertices = false;
     float swayAmplitude = 0.05f; // clamped [0.0, 0.50]
@@ -91,8 +94,17 @@ float ComputeMinVertexZ(
     float fallbackZ = 0.0f
 ) noexcept;
 
-// Builds row-vector D3D matrix M = (optionalFallRot ? *optionalFallRot : I) * S(100*scale) * T(0, 0, baseZCm)
+// Builds row-vector D3D matrix
+// M = (optionalFallRot ? *optionalFallRot : I) * S(100*scaleX, 100*scaleY, 100*scaleZ) * T(0, 0, baseZCm)
 // mapping .glb meter coordinates (trunk base at (0,0,0)) into retail .diff3D centimeter space.
+D3DMATRIX ComputeOverrideLocalToDiff3dMatrix(
+    float baseZCm,
+    float scaleX,
+    float scaleY,
+    float scaleZ,
+    const D3DMATRIX* optionalFallRot = nullptr
+) noexcept;
+
 D3DMATRIX ComputeOverrideLocalToDiff3dMatrix(
     float baseZCm,
     float scale,

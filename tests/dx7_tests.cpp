@@ -20399,6 +20399,626 @@ void TestStage7WindingAndHardeningWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// S7-05A: Per-Axis ScaleX/Y/Z & Multi-Submesh XY Deduplication Unit + WARP
+// ---------------------------------------------------------------------------
+
+void TestStage7PerAxisScaleAndDedupWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // --- (a) Manifest parsing: ScaleX/ScaleY/ScaleZ defaults, key order, and clamping ---
+    {
+        const std::string ini =
+            "[override.default_scale]\n"
+            "Model = birke1\n"
+            "Action = replace\n"
+            "Mesh = models/tree.glb\n"
+            "\n"
+            "[override.uniform_scale]\n"
+            "Model = birke2\n"
+            "Action = replace\n"
+            "Mesh = models/tree.glb\n"
+            "Scale = 1.75\n"
+            "\n"
+            "[override.partial_after_scale]\n"
+            "Model = linde2\n"
+            "Action = replace\n"
+            "Mesh = models/tree.glb\n"
+            "Scale = 1.5\n"
+            "ScaleX = 0.6301\n"
+            "\n"
+            "[override.axes_before_scale]\n"
+            "Model = hecke\n"
+            "Action = replace\n"
+            "Mesh = models/tree.glb\n"
+            "ScaleY = 1.3669\n"
+            "ScaleZ = 1.0290\n"
+            "Scale = 0.6301\n"
+            "\n"
+            "[override.clamped_and_invalid]\n"
+            "Model = eiche3\n"
+            "Action = replace\n"
+            "Mesh = models/tree.glb\n"
+            "Scale = 0.01\n"
+            "ScaleX = 0.001\n"
+            "ScaleY = 50.0\n"
+            "ScaleZ = not_a_number\n";
+
+        const std::vector<MeshOverrideSpec> specs = ParseMeshOverrideManifestText(ini);
+        EXPECT(specs.size() == 5u);
+        if (specs.size() == 5u) {
+            // default_scale
+            EXPECT(std::fabs(specs[0].scale - 1.0f) < 1e-5f);
+            EXPECT(std::fabs(specs[0].scaleX - 1.0f) < 1e-5f);
+            EXPECT(std::fabs(specs[0].scaleY - 1.0f) < 1e-5f);
+            EXPECT(std::fabs(specs[0].scaleZ - 1.0f) < 1e-5f);
+
+            // uniform_scale
+            EXPECT(std::fabs(specs[1].scale - 1.75f) < 1e-5f);
+            EXPECT(std::fabs(specs[1].scaleX - 1.75f) < 1e-5f);
+            EXPECT(std::fabs(specs[1].scaleY - 1.75f) < 1e-5f);
+            EXPECT(std::fabs(specs[1].scaleZ - 1.75f) < 1e-5f);
+
+            // partial_after_scale
+            EXPECT(std::fabs(specs[2].scale - 1.5f) < 1e-5f);
+            EXPECT(std::fabs(specs[2].scaleX - 0.6301f) < 1e-5f);
+            EXPECT(std::fabs(specs[2].scaleY - 1.5f) < 1e-5f);
+            EXPECT(std::fabs(specs[2].scaleZ - 1.5f) < 1e-5f);
+
+            // axes_before_scale (key order independent)
+            EXPECT(std::fabs(specs[3].scale - 0.6301f) < 1e-5f);
+            EXPECT(std::fabs(specs[3].scaleX - 0.6301f) < 1e-5f);
+            EXPECT(std::fabs(specs[3].scaleY - 1.3669f) < 1e-5f);
+            EXPECT(std::fabs(specs[3].scaleZ - 1.0290f) < 1e-5f);
+
+            // clamped_and_invalid
+            EXPECT(std::fabs(specs[4].scale - 0.05f) < 1e-5f);
+            EXPECT(std::fabs(specs[4].scaleX - 0.05f) < 1e-5f);
+            EXPECT(std::fabs(specs[4].scaleY - 10.0f) < 1e-5f);
+            EXPECT(std::fabs(specs[4].scaleZ - 0.05f) < 1e-5f);
+        }
+    }
+
+    // --- (b) Non-uniform .diff3D node scale cancellation (hecke_h) & _h_s2 parity ---
+    {
+        const float nodeSx = 1.5870f;
+        const float nodeSy = 0.7316f;
+        const float nodeSz = 0.9718f;
+        const float invSx = 1.0f / nodeSx;
+        const float invSy = 1.0f / nodeSy;
+        const float invSz = 1.0f / nodeSz;
+
+        // 3-arg uniform overload must match 5-arg (s, s, s) exactly.
+        const bw::dx7::D3DMATRIX m3 = ComputeOverrideLocalToDiff3dMatrix(-118.0f, 1.25f, nullptr);
+        const bw::dx7::D3DMATRIX m5 = ComputeOverrideLocalToDiff3dMatrix(-118.0f, 1.25f, 1.25f, 1.25f, nullptr);
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                EXPECT(std::fabs(m3.m[r][c] - m5.m[r][c]) < 1e-6f);
+            }
+        }
+
+        // Compose retail hecke_h world matrix:
+        // stateWorld = S(nodeSx, nodeSy, nodeSz) * S(0.01) * S(instScale) * Rz(35 deg) * T(10, 20, 1.146724)
+        const float instScale = 1.25f;
+        const float yawRad = 35.0f * (3.14159265358979323846f / 180.0f);
+        const float cy = std::cos(yawRad);
+        const float sy = std::sin(yawRad);
+
+        bw::dx7::D3DMATRIX nodeScaleMat = MakeIdentityD3DMatrix();
+        nodeScaleMat.m[0][0] = nodeSx * 0.01f;
+        nodeScaleMat.m[1][1] = nodeSy * 0.01f;
+        nodeScaleMat.m[2][2] = nodeSz * 0.01f;
+
+        bw::dx7::D3DMATRIX instMat = MakeIdentityD3DMatrix();
+        instMat.m[0][0] = instScale * cy;
+        instMat.m[0][1] = instScale * sy;
+        instMat.m[1][0] = -instScale * sy;
+        instMat.m[1][1] = instScale * cy;
+        instMat.m[2][2] = instScale;
+        instMat.m[3][0] = 10.0f;
+        instMat.m[3][1] = 20.0f;
+        instMat.m[3][2] = 118.0f * nodeSz * 0.01f * instScale;
+
+        const bw::dx7::D3DMATRIX stateWorld = MultiplyD3DMatrix(nodeScaleMat, instMat);
+        const bw::dx7::D3DMATRIX localToDiff3d =
+            ComputeOverrideLocalToDiff3dMatrix(-118.0f, invSx, invSy, invSz, nullptr);
+        const bw::dx7::D3DMATRIX fullWorld = MultiplyD3DMatrix(localToDiff3d, stateWorld);
+
+        const float p0[3] = {0.0f, 0.0f, 0.0f};
+        const float px[3] = {1.0f, 0.0f, 0.0f};
+        const float py[3] = {0.0f, 1.0f, 0.0f};
+        const float pz[3] = {0.0f, 0.0f, 1.0f};
+        float o0[3]{}, ox[3]{}, oy[3]{}, oz[3]{};
+        TransformRowVec3(fullWorld, p0, o0);
+        TransformRowVec3(fullWorld, px, ox);
+        TransformRowVec3(fullWorld, py, oy);
+        TransformRowVec3(fullWorld, pz, oz);
+
+        auto vecLen = [](const float a[3], const float b[3]) -> float {
+            const float dx = a[0] - b[0];
+            const float dy = a[1] - b[1];
+            const float dz = a[2] - b[2];
+            return std::sqrt(dx * dx + dy * dy + dz * dz);
+        };
+
+        // Base sits cleanly at ground (10, 20, 0); all 3 axes have exact per-instance scale 1.25m
+        // matching a _h_s2 transition (nodeScale 1,1,1 with scaleX=scaleY=scaleZ=1.0).
+        EXPECT(std::fabs(o0[0] - 10.0f) < 1e-4f);
+        EXPECT(std::fabs(o0[1] - 20.0f) < 1e-4f);
+        EXPECT(std::fabs(o0[2] - 0.0f) < 1e-4f);
+        EXPECT(std::fabs(vecLen(ox, o0) - instScale) < 1e-4f);
+        EXPECT(std::fabs(vecLen(oy, o0) - instScale) < 1e-4f);
+        EXPECT(std::fabs(vecLen(oz, o0) - instScale) < 1e-4f);
+    }
+
+    // --- (c) Direct Dx7InstancedMeshPass dedup + Full FlushRecordedFrame WARP verification ---
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    const auto tempDir = MakeUniqueTempDir(L"s7_dedup_scale");
+    const auto modelsDir = tempDir / L"bw_assets" / L"models";
+    std::error_code ec;
+    std::filesystem::create_directories(modelsDir, ec);
+
+    auto writeFileBytes = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    };
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    // Build a simple 1.2m tall bright green glTF Y-up cube mesh.
+    {
+        const std::vector<uint8_t> greenPng = makeSolidPng(8u, 8u, 32u, 215u, 44u, 255u);
+        const float pos[4][3] = {
+            {-0.6f, 0.0f, 0.0f},
+            { 0.6f, 0.0f, 0.0f},
+            { 0.6f, 1.2f, 0.0f},
+            {-0.6f, 1.2f, 0.0f},
+        };
+        const float norm[4][3] = {
+            {0.0f, 0.0f, 1.0f},
+            {0.0f, 0.0f, 1.0f},
+            {0.0f, 0.0f, 1.0f},
+            {0.0f, 0.0f, 1.0f},
+        };
+        const float uv[4][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+        const uint16_t idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+
+        std::vector<uint8_t> bin;
+        const uint32_t pOff = AppendBytesAligned4(bin, &pos[0][0], 12u);
+        const uint32_t nOff = AppendBytesAligned4(bin, &norm[0][0], 12u);
+        const uint32_t uOff = AppendBytesAligned4(bin, &uv[0][0], 8u);
+        const uint32_t iOff = AppendBytesAligned4(bin, idx, 6u);
+        const uint32_t imgOff = AppendBytesAligned4(bin, greenPng.data(), greenPng.size());
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],"
+           << "\"materials\":[{\"name\":\"mat0\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],"
+           << "\"textures\":[{\"source\":0}],"
+           << "\"images\":[{\"bufferView\":4,\"mimeType\":\"image/png\"}],"
+           << "\"meshes\":[{\"primitives\":[{\"material\":0,"
+           << "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << pOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << nOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << uOff << ",\"byteLength\":32},"
+           << "{\"buffer\":0,\"byteOffset\":" << iOff << ",\"byteLength\":12},"
+           << "{\"buffer\":0,\"byteOffset\":" << imgOff << ",\"byteLength\":" << greenPng.size() << "}"
+           << "],\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}"
+           << "]}";
+        writeFileBytes(modelsDir / L"dedup_bush.glb", BuildSyntheticGlbForTest(js.str(), bin));
+    }
+
+    {
+        std::ofstream ofs(modelsDir / L"overrides.ini", std::ios::binary);
+        ofs << "[override.hecke_dedup]\n"
+            << "Model = hecke\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/dedup_bush.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = auto_min_z\n"
+            << "ScaleX = 0.63012\n"
+            << "ScaleY = 1.36687\n"
+            << "ScaleZ = 1.02902\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 1\n";
+    }
+
+    using BwDD7 = bw::dx7::IDirectDraw7;
+    using BwD3D7 = bw::dx7::IDirect3D7;
+    using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+    using BwDev7 = bw::dx7::IDirect3DDevice7;
+    using BwSDesc2 = bw::dx7::DDSURFACEDESC2;
+    using BwMat4 = bw::dx7::D3DMATRIX;
+    using BwVp7 = bw::dx7::D3DVIEWPORT7;
+    using BwLight7 = bw::dx7::D3DLIGHT7;
+    using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+    BwDD7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    if (!ddImpl) {
+        if (dd) dd->Release();
+        std::filesystem::remove_all(tempDir, ec);
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    EXPECT(backend != nullptr && backend->AreInstancedMeshShadersReady());
+
+    if (backend && backend->IsInitialized()) {
+        const std::wstring baseDirW = tempDir.wstring();
+        Dx7InstancedMeshPass& pass = backend->GetInstancedMeshPass();
+        Dx7AssetManager assetMgr;
+        const uint32_t heckeHash = HashModelTagAscii("hecke", 5u);
+        const float fowOne[3] = {1.0f, 1.0f, 1.0f};
+
+        auto makeHeckeWorld = [](float wx, float wy, float wz) -> BwMat4 {
+            BwMat4 m = MakeIdentityD3DMatrix();
+            m.m[0][0] = 0.01f * 1.5870f;
+            m.m[1][1] = 0.01f * 0.7316f;
+            m.m[2][2] = 0.01f * 0.9718f;
+            m.m[3][0] = wx;
+            m.m[3][1] = wy;
+            m.m[3][2] = wz;
+            return m;
+        };
+
+        NormalizedFfpVertex sort0Verts[2]{};
+        sort0Verts[0].pos[2] = 82.4f;
+        sort0Verts[1].pos[2] = 120.0f;
+
+        NormalizedFfpVertex sort1Verts[2]{};
+        sort1Verts[0].pos[2] = -118.0f;
+        sort1Verts[1].pos[2] = 82.4f;
+
+        const float worldZCenter = 118.0f * 0.01f * 0.9718f; // so sort1 base lands at Z = 0.0 m
+
+        // (1) Order A: sort0 (minZ=+82.4 cm) emitted BEFORE sort1 (minZ=-118.0 cm) at identical XY (10.0, 20.0).
+        {
+            pass.BeginFrameBatches(4u);
+            const BwMat4 w = makeHeckeWorld(10.0f, 20.0f, worldZCenter);
+            bool skip0 = false;
+            bool skip1 = false;
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 0u, heckeHash, "", "",
+                w, fowOne, 1.0f, sort0Verts, 2u, skip0
+            ));
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 1u, heckeHash, "", "",
+                w, fowOne, 1.0f, sort1Verts, 2u, skip1
+            ));
+            EXPECT(skip0 && skip1);
+            EXPECT(pass.IsDrawSkipped(0u) && pass.IsDrawSkipped(1u));
+            EXPECT(pass.GetQueuedInstanceCount() == 1u);
+            InstancedMeshInstance kept{};
+            EXPECT(pass.TryGetQueuedInstance(0u, 0u, kept));
+            EXPECT(std::fabs(kept.worldMatrix.m[3][0] - 10.0f) < 1e-4f);
+            EXPECT(std::fabs(kept.worldMatrix.m[3][1] - 20.0f) < 1e-4f);
+            EXPECT(std::fabs(kept.worldMatrix.m[3][2] - 0.0f) < 1e-3f);
+            // Also verify ScaleX/Y/Z canceled hecke_h node scale cleanly in worldMatrix diagonal.
+            EXPECT(std::fabs(kept.worldMatrix.m[0][0] - 1.0f) < 1e-3f);
+            EXPECT(std::fabs(kept.worldMatrix.m[1][1] - 1.0f) < 1e-3f);
+            EXPECT(std::fabs(kept.worldMatrix.m[2][2] - 1.0f) < 1e-3f);
+        }
+
+        // (2) Order B: sort1 (minZ=-118.0 cm) emitted BEFORE sort0 (minZ=+82.4 cm) at identical XY (10.0, 20.0).
+        {
+            pass.BeginFrameBatches(4u);
+            const BwMat4 w = makeHeckeWorld(10.0f, 20.0f, worldZCenter);
+            bool skip0 = false;
+            bool skip1 = false;
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 0u, heckeHash, "", "",
+                w, fowOne, 1.0f, sort1Verts, 2u, skip0
+            ));
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 1u, heckeHash, "", "",
+                w, fowOne, 1.0f, sort0Verts, 2u, skip1
+            ));
+            EXPECT(skip0 && skip1);
+            EXPECT(pass.IsDrawSkipped(0u) && pass.IsDrawSkipped(1u));
+            EXPECT(pass.GetQueuedInstanceCount() == 1u);
+            InstancedMeshInstance kept{};
+            EXPECT(pass.TryGetQueuedInstance(0u, 0u, kept));
+            EXPECT(std::fabs(kept.worldMatrix.m[3][2] - 0.0f) < 1e-3f);
+        }
+
+        // (3) Cell-boundary seam check: two submeshes 0.04m apart across cell boundary x=0.15m merge cleanly.
+        {
+            pass.BeginFrameBatches(4u);
+            bool skip0 = false, skip1 = false, skip2 = false;
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 0u, heckeHash, "", "",
+                makeHeckeWorld(0.13f, 0.0f, worldZCenter), fowOne, 1.0f, sort0Verts, 2u, skip0
+            ));
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 1u, heckeHash, "", "",
+                makeHeckeWorld(0.17f, 0.0f, worldZCenter), fowOne, 1.0f, sort1Verts, 2u, skip1
+            ));
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 2u, heckeHash, "", "",
+                makeHeckeWorld(0.28f, 0.0f, worldZCenter), fowOne, 1.0f, sort0Verts, 2u, skip2
+            ));
+            EXPECT(skip0 && skip1 && skip2);
+            EXPECT(pass.GetQueuedInstanceCount() == 1u);
+            InstancedMeshInstance kept{};
+            EXPECT(pass.TryGetQueuedInstance(0u, 0u, kept));
+            EXPECT(std::fabs(kept.worldMatrix.m[3][0] - 0.17f) < 1e-4f);
+            EXPECT(std::fabs(kept.worldMatrix.m[3][2] - 0.0f) < 1e-3f);
+        }
+
+        // (4) Distinct nearby trees at 0.5m and 0.25m apart NEVER merge.
+        {
+            pass.BeginFrameBatches(4u);
+            bool skip0 = false, skip1 = false, skip2 = false;
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 0u, heckeHash, "", "",
+                makeHeckeWorld(10.0f, 20.0f, worldZCenter), fowOne, 1.0f, sort1Verts, 2u, skip0
+            ));
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 1u, heckeHash, "", "",
+                makeHeckeWorld(10.5f, 20.0f, worldZCenter), fowOne, 1.0f, sort1Verts, 2u, skip1
+            ));
+            EXPECT(skip0 && skip1);
+            EXPECT(pass.GetQueuedInstanceCount() == 2u);
+
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 2u, heckeHash, "", "",
+                makeHeckeWorld(10.25f, 20.0f, worldZCenter), fowOne, 1.0f, sort1Verts, 2u, skip2
+            ));
+            EXPECT(skip2);
+            EXPECT(pass.GetQueuedInstanceCount() == 3u);
+        }
+
+        pass.ClearFrameBatches();
+        assetMgr.ReleaseAll();
+    }
+
+    // --- (d) End-to-End WARP FlushRecordedFrame: 1 rendered instance for dedup (both orders), 2 for 0.5m apart ---
+    constexpr uint32_t kW = 128u;
+    constexpr uint32_t kH = 128u;
+    BwD3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    BwSurf7* rtIface = nullptr;
+    BwSurf7* zIface = nullptr;
+    {
+        BwSDesc2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+        rtDesc.dwWidth = kW;
+        rtDesc.dwHeight = kH;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        EXPECT(dd->CreateSurface(&rtDesc, &rtIface, nullptr) == kDD_OK && rtIface != nullptr);
+
+        BwSDesc2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        zDesc.dwWidth = kW;
+        zDesc.dwHeight = kH;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+        EXPECT(dd->CreateSurface(&zDesc, &zIface, nullptr) == kDD_OK && zIface != nullptr);
+        if (rtIface && zIface) {
+            EXPECT(rtIface->AddAttachedSurface(zIface) == kDD_OK);
+        }
+    }
+
+    BwDev7* devIface = nullptr;
+    EXPECT(d3d && rtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, rtIface, &devIface) == kD3D_OK);
+
+    if (backend && devIface && rtIface) {
+        backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+        BwMat4 view = MakeIdentityD3DMatrix();
+        view.m[0][0] = 1.0f; view.m[0][1] = 0.0f; view.m[0][2] =  0.0f;
+        view.m[1][0] = 0.0f; view.m[1][1] = 0.0f; view.m[1][2] =  1.0f;
+        view.m[2][0] = 0.0f; view.m[2][1] = 1.0f; view.m[2][2] =  0.0f;
+        view.m[3][0] = 0.0f; view.m[3][1] = -0.6f; view.m[3][2] = 5.0f;
+
+        BwMat4 proj{};
+        const float cotHalfFov = 1.7320508f;
+        const float zNear = 0.5f;
+        const float zFar = 50.0f;
+        proj.m[0][0] = cotHalfFov;
+        proj.m[1][1] = cotHalfFov;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+        const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        struct ObjV112 {
+            float x, y, z;
+            float nx, ny, nz;
+            float u, v;
+        };
+        const ObjV112 sort0Quad[6] = {
+            {-50.0f, 0.0f,  82.4f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 50.0f, 0.0f,  82.4f, 0.0f, -1.0f, 0.0f, 1.0f, 1.0f},
+            { 50.0f, 0.0f, 120.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-50.0f, 0.0f,  82.4f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 50.0f, 0.0f, 120.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-50.0f, 0.0f, 120.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f},
+        };
+        const ObjV112 sort1Quad[6] = {
+            {-50.0f, 0.0f, -118.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 50.0f, 0.0f, -118.0f, 0.0f, -1.0f, 0.0f, 1.0f, 1.0f},
+            { 50.0f, 0.0f,   82.4f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-50.0f, 0.0f, -118.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 50.0f, 0.0f,   82.4f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-50.0f, 0.0f,   82.4f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f},
+        };
+
+        auto renderDedupFrame = [&](
+            const std::vector<std::pair<float, const ObjV112*>>& draws,
+            std::vector<uint8_t>& outRgba,
+            uint64_t& outInstDelta
+        ) {
+            ShadowsConfig sc{};
+            sc.enabled = true;
+            sc.resolution = 512u;
+            sc.strength = 0.0f;
+            GraphicsConfig gc{};
+            gc.hdContent = true;
+            gc.ssao = false;
+            gc.fxaa = false;
+            gc.dynamicLights = false;
+            gc.adaptiveFog = false;
+            TerrainConfig tc{};
+            tc.microDetail = false;
+            tc.grassQuality = 0u;
+            tc.grassWind = 0.0f;
+            tc.grassInteractive = false;
+
+            backend->SetShadowsConfigOverride(true, sc);
+            backend->SetGraphicsConfigOverride(true, gc);
+            backend->SetTerrainConfigOverride(true, tc);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            SetBridgeSimTime(0.0f);
+
+            const uint64_t instBefore = backend->GetStats().instancedMeshInstances;
+
+            EXPECT(devIface->SetRenderTarget(rtIface, 0u) == kD3D_OK);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+            devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+            devIface->SetViewport(const_cast<BwVp7*>(&vp));
+            devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+            devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF404040u);
+            devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
+
+            for (uint32_t s = 0u; s < kMaxLights; ++s) {
+                devIface->LightEnable(s, FALSE);
+            }
+            BwLight7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.9f, 0.9f, 0.9f, 1.0f};
+            sun.dcvAmbient = {0.2f, 0.2f, 0.2f, 1.0f};
+            sun.dvDirection = {0.0f, 1.0f, -0.3f};
+            devIface->SetLight(0u, &sun);
+            devIface->LightEnable(0u, TRUE);
+
+            BwMaterial7 mat{};
+            mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+            devIface->SetMaterial(&mat);
+            devIface->SetTexture(0u, nullptr);
+
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+
+            const float zCenter = 118.0f * 0.01f * 0.9718f;
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            SetBridgeModelTag(HashModelTagAscii("hecke", 5u));
+            for (const auto& [wx, quadVerts] : draws) {
+                BwMat4 world = MakeIdentityD3DMatrix();
+                world.m[0][0] = 0.01f * 1.5870f;
+                world.m[1][1] = 0.01f * 0.7316f;
+                world.m[2][2] = 0.01f * 0.9718f;
+                world.m[3][0] = wx;
+                world.m[3][1] = 0.0f;
+                world.m[3][2] = zCenter;
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &world);
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(quadVerts), 6u, 0u
+                ) == kD3D_OK);
+            }
+            SetBridgeModelTag(0u);
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+
+            outInstDelta = backend->GetStats().instancedMeshInstances - instBefore;
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtIface)->GetGpuTexture(), 0u, outRgba, rw, rh));
+            EXPECT(rw == kW && rh == kH);
+        };
+
+        auto countGreenPx = [](const std::vector<uint8_t>& rgba) -> uint32_t {
+            uint32_t count = 0u;
+            for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+                if (rgba[i + 1u] > 40u && rgba[i + 1u] > rgba[i + 0u] + 20u && rgba[i + 1u] > rgba[i + 2u] + 15u) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        std::vector<uint8_t> imgSort0Then1, imgSort1Then0, imgTwoTrees;
+        uint64_t delta01 = 0u, delta10 = 0u, deltaTwo = 0u;
+
+        renderDedupFrame({{0.0f, sort0Quad}, {0.0f, sort1Quad}}, imgSort0Then1, delta01);
+        renderDedupFrame({{0.0f, sort1Quad}, {0.0f, sort0Quad}}, imgSort1Then0, delta10);
+        renderDedupFrame({{-0.25f, sort1Quad}, {0.25f, sort1Quad}}, imgTwoTrees, deltaTwo);
+
+        EXPECT(delta01 == 1u);
+        EXPECT(delta10 == 1u);
+        EXPECT(deltaTwo == 2u);
+
+        const uint32_t green01 = countGreenPx(imgSort0Then1);
+        const uint32_t green10 = countGreenPx(imgSort1Then0);
+        const uint32_t greenTwo = countGreenPx(imgTwoTrees);
+        EXPECT(green01 > 300u);
+        EXPECT(green01 == green10);
+        EXPECT(imgSort0Then1 == imgSort1Then0);
+        EXPECT(greenTwo > green01 + 80u);
+
+        backend->SetAssetBaseDirOverride(false, L"");
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+        backend->SetTerrainConfigOverride(false, TerrainConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (zIface) zIface->Release();
+    if (rtIface) rtIface->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -20466,6 +21086,7 @@ int main() {
     TestStage7GlbLoaderAndMeshOverrides();
     TestStage7InstancedMeshRendererWarp();
     TestStage7WindingAndHardeningWarp();
+    TestStage7PerAxisScaleAndDedupWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

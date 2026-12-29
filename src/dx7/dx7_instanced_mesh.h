@@ -23,6 +23,7 @@ namespace bw::dx7 {
 
 inline constexpr uint32_t kInstancedMeshInitialInstanceCapacity = 256u;
 inline constexpr float kInstancedMeshAlphaCutoutRef = 0.45f;
+inline constexpr float kInstancedMeshDedupRadiusM = 0.15f;
 
 // Returns true when standard right-handed glTF 2.0 CCW front faces map to CCW on screen
 // under the given row-vector viewProj transform (det4x4(viewProj) < 0), requiring
@@ -109,6 +110,19 @@ public:
     }
     bool HasQueuedInstances() const noexcept { return totalQueuedInstances_ > 0u; }
     uint32_t GetQueuedInstanceCount() const noexcept { return totalQueuedInstances_; }
+    size_t GetQueuedBatchCount() const noexcept { return queuedBatches_.size(); }
+    bool TryGetQueuedInstance(
+        size_t batchIndex,
+        size_t instanceIndex,
+        InstancedMeshInstance& outInstance
+    ) const noexcept {
+        if (batchIndex >= queuedBatches_.size() ||
+            instanceIndex >= queuedBatches_[batchIndex].instances.size()) {
+            return false;
+        }
+        outInstance = queuedBatches_[batchIndex].instances[instanceIndex];
+        return true;
+    }
     size_t GetCachedMeshCount() const noexcept { return meshCache_.size(); }
 
     // Matches (modelTagHash, textureKey, biome) against overrides.ini.
@@ -220,6 +234,7 @@ private:
         MeshOverrideSpec spec;
         const CachedGpuMesh* mesh = nullptr;
         std::vector<InstancedMeshInstance> instances;
+        std::unordered_map<uint64_t, std::vector<size_t>> xySpatialBuckets;
         uint32_t flatStartInstance = 0u;
         bool hasFadedInstance = false;
     };

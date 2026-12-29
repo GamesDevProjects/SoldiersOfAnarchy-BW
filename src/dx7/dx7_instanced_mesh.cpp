@@ -283,6 +283,32 @@ uint8_t ComputeMaterialAlphaCutoutMask(const MeshOverrideSpec& spec) noexcept {
     return mask;
 }
 
+constexpr double kDedupRadiusSqM =
+    static_cast<double>(kInstancedMeshDedupRadiusM) * static_cast<double>(kInstancedMeshDedupRadiusM);
+constexpr double kInvDedupCellSizeM = 1.0 / static_cast<double>(kInstancedMeshDedupRadiusM);
+constexpr double kMaxSafeDedupCellCoord = 2.0e9;
+
+uint64_t PackDedupCellKey(int32_t cx, int32_t cy) noexcept {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(cx)) << 32u) |
+           static_cast<uint64_t>(static_cast<uint32_t>(cy));
+}
+
+bool ComputeDedupCellCoords(float x, float y, int32_t& outCx, int32_t& outCy) noexcept {
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+        return false;
+    }
+    const double sx = static_cast<double>(x) * kInvDedupCellSizeM;
+    const double sy = static_cast<double>(y) * kInvDedupCellSizeM;
+    if (!std::isfinite(sx) || !std::isfinite(sy) ||
+        std::fabs(sx) >= kMaxSafeDedupCellCoord ||
+        std::fabs(sy) >= kMaxSafeDedupCellCoord) {
+        return false;
+    }
+    outCx = static_cast<int32_t>(std::floor(sx));
+    outCy = static_cast<int32_t>(std::floor(sy));
+    return true;
+}
+
 } // namespace
 
 bool ShouldUseFrontCounterClockwiseForGlb(const D3DMATRIX& viewProj) noexcept {
@@ -958,7 +984,9 @@ InstancedMeshInstance Dx7InstancedMeshPass::BuildInstanceData(
 
     const D3DMATRIX localToDiff3d = ComputeOverrideLocalToDiff3dMatrix(
         baseZCm,
-        spec.scale,
+        spec.scaleX,
+        spec.scaleY,
+        spec.scaleZ,
         hasFallRot ? &fallRot : nullptr
     );
 
@@ -1019,6 +1047,13 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
         spec, stateWorld, fowRgb, fadeAlpha, recordedVerts, recordedVertCount
     );
 
+    const float wx = inst.worldMatrix.m[3][0];
+    const float wy = inst.worldMatrix.m[3][1];
+    const float wz = inst.worldMatrix.m[3][2];
+    int32_t cx = 0;
+    int32_t cy = 0;
+    const bool hasCell = ComputeDedupCellCoords(wx, wy, cx, cy);
+
     auto it = batchIndexByOverrideId_.find(spec.id);
     if (it == batchIndexByOverrideId_.end()) {
         const size_t newIdx = queuedBatches_.size();
@@ -1028,17 +1063,84 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
         batch.mesh = mesh;
         batch.hasFadedInstance = (inst.fowFadeParams[3] < 0.99f);
         batch.instances.push_back(inst);
+        if (hasCell) {
+            batch.xySpatialBuckets[PackDedupCellKey(cx, cy)].push_back(0u);
+        }
         queuedBatches_.push_back(std::move(batch));
+        ++totalQueuedInstances_;
+        instancesUploaded_ = false;
     } else {
         QueuedBatch& batch = queuedBatches_[it->second];
-        if (inst.fowFadeParams[3] < 0.99f) {
-            batch.hasFadedInstance = true;
+
+        bool foundDuplicate = false;
+        size_t matchIdx = 0u;
+        double bestDistSq = kDedupRadiusSqM + 1.0;
+
+        if (hasCell) {
+            for (int32_t dyCell = -1; dyCell <= 1; ++dyCell) {
+                for (int32_t dxCell = -1; dxCell <= 1; ++dxCell) {
+                    const auto bucketIt = batch.xySpatialBuckets.find(PackDedupCellKey(cx + dxCell, cy + dyCell));
+                    if (bucketIt == batch.xySpatialBuckets.end()) {
+                        continue;
+                    }
+                    for (const size_t idx : bucketIt->second) {
+                        if (idx >= batch.instances.size()) {
+                            continue;
+                        }
+                        const InstancedMeshInstance& existing = batch.instances[idx];
+                        const double dx = static_cast<double>(wx) - static_cast<double>(existing.worldMatrix.m[3][0]);
+                        const double dy = static_cast<double>(wy) - static_cast<double>(existing.worldMatrix.m[3][1]);
+                        const double distSq = dx * dx + dy * dy;
+                        if (distSq <= kDedupRadiusSqM && (!foundDuplicate || distSq < bestDistSq)) {
+                            foundDuplicate = true;
+                            matchIdx = idx;
+                            bestDistSq = distSq;
+                        }
+                    }
+                }
+            }
         }
-        batch.instances.push_back(inst);
+
+        if (foundDuplicate) {
+            InstancedMeshInstance& existing = batch.instances[matchIdx];
+            const float existingZ = existing.worldMatrix.m[3][2];
+            if (std::isfinite(wz) && (!std::isfinite(existingZ) || wz < existingZ)) {
+                int32_t oldCx = 0;
+                int32_t oldCy = 0;
+                const bool hadOldCell = ComputeDedupCellCoords(
+                    existing.worldMatrix.m[3][0],
+                    existing.worldMatrix.m[3][1],
+                    oldCx,
+                    oldCy
+                );
+                existing = inst;
+                if (inst.fowFadeParams[3] < 0.99f) {
+                    batch.hasFadedInstance = true;
+                }
+                if (hadOldCell && (oldCx != cx || oldCy != cy)) {
+                    const auto oldIt = batch.xySpatialBuckets.find(PackDedupCellKey(oldCx, oldCy));
+                    if (oldIt != batch.xySpatialBuckets.end()) {
+                        auto& vec = oldIt->second;
+                        vec.erase(std::remove(vec.begin(), vec.end(), matchIdx), vec.end());
+                    }
+                    batch.xySpatialBuckets[PackDedupCellKey(cx, cy)].push_back(matchIdx);
+                }
+                instancesUploaded_ = false;
+            }
+        } else {
+            const size_t newInstIdx = batch.instances.size();
+            if (inst.fowFadeParams[3] < 0.99f) {
+                batch.hasFadedInstance = true;
+            }
+            batch.instances.push_back(inst);
+            if (hasCell) {
+                batch.xySpatialBuckets[PackDedupCellKey(cx, cy)].push_back(newInstIdx);
+            }
+            ++totalQueuedInstances_;
+            instancesUploaded_ = false;
+        }
     }
 
-    ++totalQueuedInstances_;
-    instancesUploaded_ = false;
     outShouldSkip = true;
     if (drawIndex < skipDrawMask_.size()) {
         skipDrawMask_[drawIndex] = 1u;
