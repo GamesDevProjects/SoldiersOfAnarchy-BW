@@ -38,17 +38,20 @@ using WorldPickR1Fn = HRESULT(__thiscall*)(void* world, float designX, float des
 using ObjInitFn = HRESULT(__thiscall*)(void* obj);
 using ObjPlaceOnMapFn = void(__thiscall*)(void* obj, float x, float y);
 using ObjSetPosFn = void(__thiscall*)(void* obj, float x, float y);
+using ObjPostInitFn = HRESULT(__thiscall*)(void* obj);
 using ObjFindFreePosFn = uint8_t(__thiscall*)(void* obj, float x, float y, float* outX, float* outY);
 using ObjSetPlayerFn = void(__thiscall*)(void* obj, void* player);
 
 // Verified retail struct & vtable offsets (identical in RU & EN v1.1.2.178).
 constexpr size_t kObjPosXOffset = 0x54u;
 constexpr size_t kObjPosYOffset = 0x58u;
+constexpr size_t kObjPosZOffset = 0x5Cu;
 constexpr size_t kMissionMinimapMgrOffset = 0x240u;
 
 constexpr size_t kVtblInitOffset = 0x2Cu;
 constexpr size_t kVtblPlaceOnMapOffset = 0x64u;
 constexpr size_t kVtblSetPosOffset = 0x68u;
+constexpr size_t kVtblPostInitOffset = 0x120u; // RU 0x007176B0 / EN 0x007176F0 across all 26 vehicle classes.
 constexpr size_t kVtblFindFreePosOffset = 0x194u;
 constexpr size_t kVtblSetPlayerOffset = 0x27Cu;
 
@@ -214,10 +217,12 @@ SpawnOutcome SafeSpawnVehicleAt(
     float x,
     float y,
     float& outFinalX,
-    float& outFinalY
+    float& outFinalY,
+    float& outFinalZ
 ) noexcept {
     outFinalX = x;
     outFinalY = y;
+    outFinalZ = 0.0f;
     if (!b.IsResolved() || !mission || !std::isfinite(x) || !std::isfinite(y)) {
         return SpawnOutcome::MissingGlobals;
     }
@@ -254,7 +259,8 @@ SpawnOutcome SafeSpawnVehicleAt(
         const auto findFreePosFn = reinterpret_cast<ObjFindFreePosFn>(vtbl[kVtblFindFreePosOffset / sizeof(void*)]);
         const auto setPosFn = reinterpret_cast<ObjSetPosFn>(vtbl[kVtblSetPosOffset / sizeof(void*)]);
         const auto placeOnMapFn = reinterpret_cast<ObjPlaceOnMapFn>(vtbl[kVtblPlaceOnMapOffset / sizeof(void*)]);
-        if (!setPlayerFn || !initFn || !findFreePosFn || !setPosFn || !placeOnMapFn) {
+        const auto postInitFn = reinterpret_cast<ObjPostInitFn>(vtbl[kVtblPostInitOffset / sizeof(void*)]);
+        if (!setPlayerFn || !initFn || !findFreePosFn || !setPosFn || !placeOnMapFn || !postInitFn) {
             b.removeObjectFn(objLib, obj, 1u);
             return SpawnOutcome::InitFailed;
         }
@@ -303,8 +309,13 @@ SpawnOutcome SafeSpawnVehicleAt(
         }
 
         b.setFlagF0Fn(obj, 1u);
+        // Finalize terrain alignment (Z + render matrix), world spatial bounds,
+        // visibility flag, child subobjects, and multi-turret state (matches Editor 0x565817).
+        (void)postInitFn(obj);
+
         outFinalX = fx;
         outFinalY = fy;
+        outFinalZ = *reinterpret_cast<const float*>(static_cast<const uint8_t*>(obj) + kObjPosZOffset);
         return SpawnOutcome::Success;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return SpawnOutcome::SehException;
@@ -720,6 +731,7 @@ void TickCaptureDev(void* mission) {
 
     float finalX = worldX;
     float finalY = worldY;
+    float finalZ = 0.0f;
     const SpawnOutcome outcome = SafeSpawnVehicleAt(
         g_bindings,
         mission,
@@ -727,7 +739,8 @@ void TickCaptureDev(void* mission) {
         worldX,
         worldY,
         finalX,
-        finalY
+        finalY,
+        finalZ
     );
 
     if (outcome == SpawnOutcome::Success) {
@@ -736,13 +749,14 @@ void TickCaptureDev(void* mission) {
             g_vehicleCycle.RecordSpawnResult(true);
         }
         BW_LOG_INFO(
-            "CaptureDev: spawned vehicle [%zu/%zu] %s (templateId=%u) at (%.2f, %.2f).",
+            "CaptureDev: spawned vehicle [%zu/%zu] %s (templateId=%u) at (%.2f, %.2f, z=%.2f).",
             currentIdx + 1u,
             kCaptureVehicleCount,
             entry.name,
             static_cast<unsigned>(entry.templateId),
             static_cast<double>(finalX),
-            static_cast<double>(finalY)
+            static_cast<double>(finalY),
+            static_cast<double>(finalZ)
         );
     } else {
         BW_LOG_WARN(

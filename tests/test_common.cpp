@@ -5420,6 +5420,73 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                 EXPECT(!bw::sig::DecodeWorldPickR1Va(badPick, sizeof(badPick), *pickSiteVa).has_value());
             }
         }
+
+        // Verify CAP-7 step 8 PostInit vtable slot (+0x120):
+        // 1) Retail Editor placement call site at 0x00565813..0x0056581C invokes
+        //    vfunc[+0x120] with zero stack args (mov eax,[esi]; mov ecx,esi; call [eax+0x120]).
+        {
+            const uint32_t editorPostInitCallVa = 0x00565813u;
+            const uint8_t expectedCallBytes[10] = {
+                0x8Bu, 0x06u, 0x8Bu, 0xCEu, 0xFFu, 0x90u, 0x20u, 0x01u, 0x00u, 0x00u
+            };
+            EXPECT(editorPostInitCallVa >= textBaseVa);
+            const size_t callIdx = static_cast<size_t>(editorPostInitCallVa - textBaseVa);
+            EXPECT(callIdx + sizeof(expectedCallBytes) <= textSec->bytes.size());
+            if (callIdx + sizeof(expectedCallBytes) <= textSec->bytes.size()) {
+                EXPECT(std::memcmp(
+                    textSec->bytes.data() + callIdx, expectedCallBytes, sizeof(expectedCallBytes)) == 0);
+            }
+        }
+
+        // 2) Vehicle PostInit (RU 0x007176B0 / EN 0x007176F0) calls base PostInit (0x0057F1A0)
+        //    and returns via plain 'ret' (zero-argument __thiscall returning HRESULT in EAX),
+        //    and all 26 vehicle vtables in .rdata reference it at slot +0x120 alongside valid
+        //    .text entries for every CAP-7 vtable slot (+0x2C, +0x64, +0x68, +0x120, +0x194, +0x27C).
+        {
+            const uint32_t expectedPostInitVa = expectSimonSchusterLogo ? 0x007176F0u : 0x007176B0u;
+            EXPECT(expectedPostInitVa >= textBaseVa);
+            const size_t postIdx = static_cast<size_t>(expectedPostInitVa - textBaseVa);
+            EXPECT(postIdx + 28u <= textSec->bytes.size());
+            if (postIdx + 28u <= textSec->bytes.size()) {
+                const uint8_t* fn = textSec->bytes.data() + postIdx;
+                EXPECT(fn[0] == 0x56u && fn[1] == 0x57u && fn[2] == 0x8Bu && fn[3] == 0xF1u && fn[4] == 0xE8u);
+                int32_t relBasePostInit = 0;
+                std::memcpy(&relBasePostInit, fn + 5u, sizeof(relBasePostInit));
+                const uint32_t basePostInitVa =
+                    static_cast<uint32_t>(static_cast<int64_t>(expectedPostInitVa + 9u) + relBasePostInit);
+                EXPECT(basePostInitVa == 0x0057F1A0u);
+                // Ends with mov eax, edi; pop edi; pop esi; ret (8B C7 5F 5E C3).
+                EXPECT(fn[23] == 0x8Bu && fn[24] == 0xC7u && fn[25] == 0x5Fu && fn[26] == 0x5Eu && fn[27] == 0xC3u);
+            }
+
+            const uint64_t textEndVa = textBaseVa + textSec->bytes.size();
+            const size_t kCap7VtblSlots[6] = {0x2Cu, 0x64u, 0x68u, 0x120u, 0x194u, 0x27Cu};
+            size_t validVehicleVtableCount = 0u;
+            for (size_t off = 0x120u; off + sizeof(uint32_t) <= rdataSec->bytes.size(); off += 4u) {
+                uint32_t slotVal = 0u;
+                std::memcpy(&slotVal, rdataSec->bytes.data() + off, sizeof(slotVal));
+                if (slotVal != expectedPostInitVa) {
+                    continue;
+                }
+                const size_t vtblStart = off - 0x120u;
+                if (vtblStart + 0x280u > rdataSec->bytes.size()) {
+                    continue;
+                }
+                bool allSlotsInText = true;
+                for (size_t slotOff : kCap7VtblSlots) {
+                    uint32_t fnVa = 0u;
+                    std::memcpy(&fnVa, rdataSec->bytes.data() + vtblStart + slotOff, sizeof(fnVa));
+                    if (fnVa < textBaseVa || fnVa >= textEndVa) {
+                        allSlotsInText = false;
+                        break;
+                    }
+                }
+                if (allSlotsInText) {
+                    ++validVehicleVtableCount;
+                }
+            }
+            EXPECT(validVehicleVtableCount == 26u);
+        }
     }
 
     // Sanity-check .data section scanning on real retail builds.
