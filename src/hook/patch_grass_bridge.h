@@ -70,7 +70,7 @@ inline constexpr uint32_t kGrassVehClassEagleJet         = 22u;
 
 inline constexpr float kGrassBenderInfantryRadius        = 1.00f;
 inline constexpr float kGrassBenderInfantryStrength      = 0.90f;
-inline constexpr float kGrassBenderVehicleStrength       = 1.00f;
+inline constexpr float kGrassBenderVehicleStrength       = 2.25f;
 
 // Helicopter 4-phase rotor downwash tuning constants (meters / normalized strength).
 inline constexpr float kGrassHeliHullFadeEndAlt          = 1.50f;

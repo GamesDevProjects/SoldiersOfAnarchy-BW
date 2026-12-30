@@ -43,8 +43,8 @@ T ReadPodField(const uint8_t* base, size_t offset) noexcept {
 }
 
 struct VehicleGrassFootprint {
-    float hullRadius = 1.75f;
-    float halfOffset = 1.50f;
+    float hullRadius = 2.25f;
+    float halfOffset = 1.25f;
     float rotorRadius = 0.0f;
     bool isJet = false;
     bool isHeli = false;
@@ -59,28 +59,30 @@ constexpr VehicleGrassFootprint ClassifyVehicleClassId(uint32_t classId) noexcep
             return VehicleGrassFootprint{0.0f, 0.0f, 0.0f, true, false};
 
         // Helicopters (Y2KKIUnitHeli 0x744C10 RU / 0x744C50 EN, mainRotor at +0x46C).
+        // Calibrated with halfOffset ~= 0.55..0.60 * hullRadius to eliminate mid-fuselage gaps.
         case kGrassVehClassHindHeli:
-            return VehicleGrassFootprint{2.00f, 2.10f, 8.00f, false, true};
+            return VehicleGrassFootprint{2.40f, 1.40f, 8.00f, false, true};
         case kGrassVehClassHipHeli:
-            return VehicleGrassFootprint{2.20f, 2.40f, 9.00f, false, true};
+            return VehicleGrassFootprint{2.65f, 1.55f, 9.00f, false, true};
         case kGrassVehClassMd500Heli:
-            return VehicleGrassFootprint{1.40f, 1.00f, 5.00f, false, true};
+            return VehicleGrassFootprint{1.65f, 0.90f, 5.00f, false, true};
         case kGrassVehClassOh58Heli:
-            return VehicleGrassFootprint{1.50f, 1.20f, 6.00f, false, true};
+            return VehicleGrassFootprint{1.80f, 1.00f, 6.00f, false, true};
 
-        // Ground vehicles calibrated to retail .diff3D world dimensions (0.005f scale).
+        // Ground vehicles calibrated to retail .diff3D world dimensions (0.005f scale)
+        // with halfOffset ~= 0.55..0.60 * hullRadius so mid-hull and side doors stay bent.
         case kGrassVehClassBull:
-            return VehicleGrassFootprint{1.10f, 0.65f, 0.0f, false, false};
+            return VehicleGrassFootprint{1.25f, 0.65f, 0.0f, false, false};
         case kGrassVehClassGaz:
         case kGrassVehClassGaz2:
         case kGrassVehClassRager:
-            return VehicleGrassFootprint{1.35f, 1.10f, 0.0f, false, false};
+            return VehicleGrassFootprint{1.75f, 1.00f, 0.0f, false, false};
         case kGrassVehClassHummer:
         case kGrassVehClassWolf:
-            return VehicleGrassFootprint{1.65f, 1.45f, 0.0f, false, false};
+            return VehicleGrassFootprint{2.25f, 1.25f, 0.0f, false, false};
         case kGrassVehClassUral:
         case kGrassVehClassVulcan:
-            return VehicleGrassFootprint{1.80f, 1.70f, 0.0f, false, false};
+            return VehicleGrassFootprint{2.45f, 1.45f, 0.0f, false, false};
         case kGrassVehClass2S3:
         case kGrassVehClassBtr80:
         case kGrassVehClassBm21:
@@ -89,10 +91,10 @@ constexpr VehicleGrassFootprint ClassifyVehicleClassId(uint32_t classId) noexcep
         case kGrassVehClassT55:
         case kGrassVehClassShilka:
         case kGrassVehClassM1A1:
-            return VehicleGrassFootprint{2.00f, 1.85f, 0.0f, false, false};
+            return VehicleGrassFootprint{2.70f, 1.60f, 0.0f, false, false};
 
         default:
-            return VehicleGrassFootprint{1.75f, 1.50f, 0.0f, false, false};
+            return VehicleGrassFootprint{2.25f, 1.25f, 0.0f, false, false};
     }
 }
 
@@ -265,7 +267,7 @@ void CollectVehicleVectorBenders(
             if (hullFade > 0.01f) {
                 EmitTwoHullPoints(
                     outBenders, outCount, cap,
-                    x, y, groundZ, yawRad, hullRad, halfOff, hullFade
+                    x, y, groundZ, yawRad, hullRad, halfOff, hullFade * kGrassBenderVehicleStrength
                 );
             }
         }
@@ -372,25 +374,44 @@ void CollectInfantryListBenders(
     }
 }
 
-uint32_t CollectGrassBendersUnchecked(
-    const void* objectLibrary,
+void SafeCollectVehicleVectorBenders(
+    const uint8_t* libBytes,
+    const void* landscapeWorld,
     BwDx7GrassBender* outBenders,
-    uint32_t maxBenders,
-    const void* landscapeWorld
+    uint32_t& outCount,
+    uint32_t cap
 ) noexcept {
-    if (!objectLibrary || !outBenders || maxBenders == 0u) {
-        return 0u;
+    const uint32_t savedCount = outCount;
+    __try {
+        CollectVehicleVectorBenders(libBytes, landscapeWorld, outBenders, outCount, cap);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outCount = savedCount;
     }
+}
 
-    const uint32_t cap = std::min(maxBenders, dx7_bridge::kMaxSubmittedGrassBenders);
-    const auto* const libBytes = static_cast<const uint8_t*>(objectLibrary);
-    uint32_t outCount = 0u;
-
-    CollectVehicleVectorBenders(libBytes, landscapeWorld, outBenders, outCount, cap);
-    if (outCount < cap) {
+void SafeCollectInfantryListBenders(
+    const uint8_t* libBytes,
+    BwDx7GrassBender* outBenders,
+    uint32_t& outCount,
+    uint32_t cap
+) noexcept {
+    const uint32_t savedCount = outCount;
+    __try {
         CollectInfantryListBenders(libBytes, outBenders, outCount, cap);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outCount = savedCount;
     }
-    return outCount;
+}
+
+const void* SafeReadPointerSlot(uintptr_t slotAddr) noexcept {
+    if (slotAddr == 0u) {
+        return nullptr;
+    }
+    __try {
+        return *reinterpret_cast<const void* const*>(slotAddr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
 }
 
 uint32_t SafeCollectGrassBendersFromSlot(
@@ -402,16 +423,11 @@ uint32_t SafeCollectGrassBendersFromSlot(
     if (objectLibrarySlotAddr == 0u || !outBenders || maxBenders == 0u) {
         return 0u;
     }
-    __try {
-        const void* const objectLibrary =
-            *reinterpret_cast<const void* const*>(objectLibrarySlotAddr);
-        if (!objectLibrary) {
-            return 0u;
-        }
-        return CollectGrassBendersUnchecked(objectLibrary, outBenders, maxBenders, landscapeWorld);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    const void* const objectLibrary = SafeReadPointerSlot(objectLibrarySlotAddr);
+    if (!objectLibrary) {
         return 0u;
     }
+    return CollectGrassBenders(objectLibrary, outBenders, maxBenders, landscapeWorld);
 }
 
 void __fastcall HookedLandscapeTick(void* landscape, void* /*edx*/, uint32_t dt) {
@@ -520,11 +536,19 @@ uint32_t CollectGrassBenders(
     uint32_t maxBenders,
     const void* landscapeWorld
 ) noexcept {
-    __try {
-        return CollectGrassBendersUnchecked(objectLibrary, outBenders, maxBenders, landscapeWorld);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    if (!objectLibrary || !outBenders || maxBenders == 0u) {
         return 0u;
     }
+
+    const uint32_t cap = std::min(maxBenders, dx7_bridge::kMaxSubmittedGrassBenders);
+    const auto* const libBytes = static_cast<const uint8_t*>(objectLibrary);
+    uint32_t outCount = 0u;
+
+    SafeCollectVehicleVectorBenders(libBytes, landscapeWorld, outBenders, outCount, cap);
+    if (outCount < cap) {
+        SafeCollectInfantryListBenders(libBytes, outBenders, outCount, cap);
+    }
+    return outCount;
 }
 
 float GetMissionSimTimeSec() noexcept {
