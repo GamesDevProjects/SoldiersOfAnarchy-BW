@@ -413,6 +413,8 @@ std::vector<MeshOverrideSpec> ParseMeshOverrideManifestText(const std::string& t
             cur.randomYaw = ParseBool(val, cur.randomYaw);
         } else if (key == "randomscale") {
             cur.randomScale = ParseFloat(val, cur.randomScale);
+        } else if (key == "dedup") {
+            cur.dedup = ParseBool(val, cur.dedup);
         } else if (key == "fallfromvertices") {
             cur.fallFromVertices = ParseBool(val, cur.fallFromVertices);
         } else if (key == "swayamplitude") {

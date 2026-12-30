@@ -2556,7 +2556,7 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
             vanillaOverride ||
             !mutateSceneState ||
             bwReplayCtx == nullptr ||
-            !bwReplayCtx->isMissionFlush ||
+            !bwReplayCtx->isWorldFlush ||
             !bwReplayCtx->graphicsCfg.hdContent ||
             colorTargetSurface == nullptr ||
             colorTargetSurface != mainBackbuffer_ ||
@@ -3014,11 +3014,11 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
 
     // Stage 7 single pre-scan of recordedDraws_ before CSM Pass 1: match .glb mesh overrides
     // and Action=hide rules once per flush. Strictly bypassed on vanillaOverride (Pass A / F9),
-    // HdContent=0, non-Mission scenes, and off-screen RTT targets.
+    // HdContent=0, non-world scenes (SceneMode::Start), and off-screen RTT targets.
     const bool allowInstancedMeshes =
         !vanillaOverride &&
         graphicsCfg.hdContent &&
-        isMissionFlush &&
+        isWorldFlush &&
         (renderTarget_ == mainBackbuffer_) &&
         backend->AreInstancedMeshShadersReady();
     bool instancedPreScanned = false;
@@ -3646,6 +3646,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     const uint32_t immModelTagHash = GetBridgeModelTag();
     if (allowPbrImmediate &&
         immModelTagHash != 0u &&
+        GetBridgeSceneMode() != dx7_bridge::SceneMode::Start &&
         backend->AreInstancedMeshShadersReady()) {
         std::string immTexKey;
         std::string immBiome;

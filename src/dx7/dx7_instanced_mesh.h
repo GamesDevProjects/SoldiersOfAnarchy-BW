@@ -30,6 +30,10 @@ inline constexpr float kInstancedMeshDedupRadiusM = 0.15f;
 // D3D11_RASTERIZER_DESC::FrontCounterClockwise = TRUE for correct culling and SV_IsFrontFace.
 bool ShouldUseFrontCounterClockwiseForGlb(const D3DMATRIX& viewProj) noexcept;
 
+// Returns true when the upper-3x3 linear block of the row-vector world matrix has a finite
+// negative determinant (mirrored / reflection transform, e.g. CY2KKIChar weapon sockets).
+bool IsMirroredWorldMatrix(const D3DMATRIX& world) noexcept;
+
 enum class InstancedMeshSubmeshFilter : uint8_t {
     All = 0u,
     OpaqueOnly = 1u,
@@ -131,6 +135,13 @@ public:
             return false;
         }
         outMeshKey = queuedBatches_[batchIndex].meshKey;
+        return true;
+    }
+    bool TryGetQueuedBatchMirrored(size_t batchIndex, bool& outMirrored) const noexcept {
+        if (batchIndex >= queuedBatches_.size()) {
+            return false;
+        }
+        outMirrored = queuedBatches_[batchIndex].mirrored;
         return true;
     }
     bool TryGetQueuedInstance(
@@ -278,12 +289,25 @@ private:
         void ReleaseGpu() noexcept;
     };
 
+    struct QueuedBatchKey {
+        std::string specId;
+        std::string meshKey;
+        bool mirrored = false;
+
+        bool operator<(const QueuedBatchKey& rhs) const noexcept {
+            if (specId != rhs.specId) return specId < rhs.specId;
+            if (meshKey != rhs.meshKey) return meshKey < rhs.meshKey;
+            return mirrored < rhs.mirrored;
+        }
+    };
+
     struct QueuedBatch {
         MeshOverrideSpec spec;
         std::string meshKey; // resolved logical mesh key (primary or variant)
+        bool mirrored = false; // true when det3x3(inst.worldMatrix) < 0
         const CachedGpuMesh* mesh = nullptr;
         std::vector<InstancedMeshInstance> instances;
-        std::vector<size_t> dedupEntryIds; // parallel to instances -> SpecDedupTable::entries
+        std::vector<size_t> dedupEntryIds; // parallel to instances when spec.dedup is true; empty when dedup is false
         uint32_t flatStartInstance = 0u;
         bool hasFadedInstance = false;
         bool mainStatsCounted = false;
@@ -361,6 +385,7 @@ private:
         uint32_t startInstance,
         uint32_t instanceCount,
         bool hasFadedInstance,
+        bool mirrored,
         const InstMeshFrameConstants& baseFrameCb,
         InstancedMeshSubmeshFilter filter = InstancedMeshSubmeshFilter::All
     );
@@ -401,7 +426,7 @@ private:
     // Active recorded-frame state (cleared cleanly at end of FlushRecordedFrame).
     std::vector<uint8_t> skipDrawMask_;
     std::vector<QueuedBatch> queuedBatches_;
-    std::map<std::pair<std::string, std::string>, size_t> batchIndexByKey_;
+    std::map<QueuedBatchKey, size_t> batchIndexByKey_;
     std::unordered_map<std::string, SpecDedupTable> dedupBySpecId_;
     std::vector<InstancedMeshInstance> flatInstances_;
     uint32_t totalQueuedInstances_ = 0u;

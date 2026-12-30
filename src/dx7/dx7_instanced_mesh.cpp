@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <mutex>
 
 namespace bw::dx7 {
@@ -315,6 +316,7 @@ constexpr double kDedupRadiusSqM =
     static_cast<double>(kInstancedMeshDedupRadiusM) * static_cast<double>(kInstancedMeshDedupRadiusM);
 constexpr double kInvDedupCellSizeM = 1.0 / static_cast<double>(kInstancedMeshDedupRadiusM);
 constexpr double kMaxSafeDedupCellCoord = 2.0e9;
+constexpr size_t kNoDedupEntryId = std::numeric_limits<size_t>::max();
 
 uint64_t PackDedupCellKey(int32_t cx, int32_t cy) noexcept {
     return (static_cast<uint64_t>(static_cast<uint32_t>(cx)) << 32u) |
@@ -412,6 +414,26 @@ bool ShouldUseFrontCounterClockwiseForGlb(const D3DMATRIX& viewProj) noexcept {
         return false;
     }
     return det < 0.0;
+}
+
+bool IsMirroredWorldMatrix(const D3DMATRIX& world) noexcept {
+    const double a00 = static_cast<double>(world.m[0][0]);
+    const double a01 = static_cast<double>(world.m[0][1]);
+    const double a02 = static_cast<double>(world.m[0][2]);
+
+    const double a10 = static_cast<double>(world.m[1][0]);
+    const double a11 = static_cast<double>(world.m[1][1]);
+    const double a12 = static_cast<double>(world.m[1][2]);
+
+    const double a20 = static_cast<double>(world.m[2][0]);
+    const double a21 = static_cast<double>(world.m[2][1]);
+    const double a22 = static_cast<double>(world.m[2][2]);
+
+    const double det =
+        a00 * (a11 * a22 - a12 * a21) -
+        a01 * (a10 * a22 - a12 * a20) +
+        a02 * (a10 * a21 - a11 * a20);
+    return std::isfinite(det) && (det < 0.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1170,6 +1192,42 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
     const InstancedMeshInstance inst = BuildInstanceData(
         spec, stateWorld, fowRgb, fadeAlpha, recordedVerts, recordedVertCount, baseZCm, variation
     );
+    const bool mirrored = IsMirroredWorldMatrix(inst.worldMatrix);
+
+    if (!spec.dedup) {
+        const QueuedBatchKey targetKey{spec.id, resolvedMeshKey, mirrored};
+        const auto batchIt = batchIndexByKey_.find(targetKey);
+        size_t targetBatchIdx = 0u;
+        if (batchIt == batchIndexByKey_.end()) {
+            targetBatchIdx = queuedBatches_.size();
+            batchIndexByKey_.emplace(targetKey, targetBatchIdx);
+            QueuedBatch batch{};
+            batch.spec = std::move(spec);
+            batch.meshKey = std::move(resolvedMeshKey);
+            batch.mirrored = mirrored;
+            batch.mesh = mesh;
+            queuedBatches_.push_back(std::move(batch));
+        } else {
+            targetBatchIdx = batchIt->second;
+        }
+
+        QueuedBatch& batch = queuedBatches_[targetBatchIdx];
+        batch.instances.push_back(inst);
+        if (!batch.dedupEntryIds.empty()) {
+            batch.dedupEntryIds.push_back(kNoDedupEntryId);
+        }
+        if (inst.fowFadeParams[3] < 0.99f) {
+            batch.hasFadedInstance = true;
+        }
+        ++totalQueuedInstances_;
+        instancesUploaded_ = false;
+
+        outShouldSkip = true;
+        if (drawIndex < skipDrawMask_.size()) {
+            skipDrawMask_[drawIndex] = 1u;
+        }
+        return true;
+    }
 
     const float wx = inst.worldMatrix.m[3][0];
     const float wy = inst.worldMatrix.m[3][1];
@@ -1178,8 +1236,8 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
     int32_t cy = 0;
     const bool hasCell = ComputeDedupCellCoords(wx, wy, cx, cy);
 
-    // O(1) XY deduplication scoped per spec.id across ALL variant batches so multi-submesh draws
-    // straddling a 0.25m quantization boundary still collapse cleanly to one lower-Z instance.
+    // O(1) XY deduplication scoped per spec.id across ALL variant/mirrored batches so multi-submesh
+    // draws straddling a 0.25m quantization boundary still collapse cleanly to one lower-Z instance.
     SpecDedupTable& dedup = dedupBySpecId_[spec.id];
 
     bool foundDuplicate = false;
@@ -1243,7 +1301,7 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
         const float existingZ = oldInst.worldMatrix.m[3][2];
 
         if (std::isfinite(wz) && (!std::isfinite(existingZ) || wz < existingZ)) {
-            const auto targetKey = std::make_pair(spec.id, resolvedMeshKey);
+            const QueuedBatchKey targetKey{spec.id, resolvedMeshKey, mirrored};
             const auto targetBatchIt = batchIndexByKey_.find(targetKey);
             const bool sameBatch = (targetBatchIt != batchIndexByKey_.end() && targetBatchIt->second == oldBatchIdx);
 
@@ -1260,20 +1318,29 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
                 const size_t lastInstIdx = oldBatch.instances.size() - 1u;
                 if (oldInstIdx != lastInstIdx) {
                     oldBatch.instances[oldInstIdx] = oldBatch.instances[lastInstIdx];
-                    const size_t movedEntryId = oldBatch.dedupEntryIds[lastInstIdx];
-                    oldBatch.dedupEntryIds[oldInstIdx] = movedEntryId;
-                    dedup.entries[movedEntryId].instIdx = oldInstIdx;
+                    if (lastInstIdx < oldBatch.dedupEntryIds.size() &&
+                        oldInstIdx < oldBatch.dedupEntryIds.size()) {
+                        const size_t movedEntryId = oldBatch.dedupEntryIds[lastInstIdx];
+                        oldBatch.dedupEntryIds[oldInstIdx] = movedEntryId;
+                        if (movedEntryId != kNoDedupEntryId && movedEntryId < dedup.entries.size()) {
+                            dedup.entries[movedEntryId].instIdx = oldInstIdx;
+                        }
+                    }
                 }
                 oldBatch.instances.pop_back();
-                oldBatch.dedupEntryIds.pop_back();
+                if (!oldBatch.dedupEntryIds.empty()) {
+                    oldBatch.dedupEntryIds.pop_back();
+                }
 
                 if (oldBatch.instances.empty() && targetBatchIt == batchIndexByKey_.end()) {
-                    // Repurpose oldBatch in place for the winning variant mesh.
-                    batchIndexByKey_.erase(std::make_pair(oldBatch.spec.id, oldBatch.meshKey));
+                    // Repurpose oldBatch in place for the winning variant/mirrored batch.
+                    batchIndexByKey_.erase(QueuedBatchKey{oldBatch.spec.id, oldBatch.meshKey, oldBatch.mirrored});
                     oldBatch.meshKey = std::move(resolvedMeshKey);
+                    oldBatch.mirrored = mirrored;
                     oldBatch.mesh = mesh;
                     oldBatch.hasFadedInstance = (inst.fowFadeParams[3] < 0.99f);
                     oldBatch.instances.push_back(inst);
+                    oldBatch.dedupEntryIds.clear();
                     oldBatch.dedupEntryIds.push_back(matchEntryId);
                     batchIndexByKey_.emplace(targetKey, oldBatchIdx);
                     ref.batchIdx = oldBatchIdx;
@@ -1288,24 +1355,34 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
                         QueuedBatch newBatch{};
                         newBatch.spec = spec;
                         newBatch.meshKey = std::move(resolvedMeshKey);
+                        newBatch.mirrored = mirrored;
                         newBatch.mesh = mesh;
                         queuedBatches_.push_back(std::move(newBatch));
                     }
 
                     // Keep queuedBatches_ compact by removing oldBatch if it became empty.
                     if (queuedBatches_[oldBatchIdx].instances.empty()) {
-                        batchIndexByKey_.erase(
-                            std::make_pair(queuedBatches_[oldBatchIdx].spec.id, queuedBatches_[oldBatchIdx].meshKey)
-                        );
+                        batchIndexByKey_.erase(QueuedBatchKey{
+                            queuedBatches_[oldBatchIdx].spec.id,
+                            queuedBatches_[oldBatchIdx].meshKey,
+                            queuedBatches_[oldBatchIdx].mirrored
+                        });
                         const size_t lastBatchIdx = queuedBatches_.size() - 1u;
                         if (oldBatchIdx != lastBatchIdx) {
                             queuedBatches_[oldBatchIdx] = std::move(queuedBatches_[lastBatchIdx]);
                             QueuedBatch& movedBatch = queuedBatches_[oldBatchIdx];
-                            batchIndexByKey_[std::make_pair(movedBatch.spec.id, movedBatch.meshKey)] = oldBatchIdx;
-                            const auto movedDedupIt = dedupBySpecId_.find(movedBatch.spec.id);
-                            if (movedDedupIt != dedupBySpecId_.end()) {
-                                for (const size_t movedEid : movedBatch.dedupEntryIds) {
-                                    movedDedupIt->second.entries[movedEid].batchIdx = oldBatchIdx;
+                            batchIndexByKey_[QueuedBatchKey{
+                                movedBatch.spec.id, movedBatch.meshKey, movedBatch.mirrored
+                            }] = oldBatchIdx;
+                            if (!movedBatch.dedupEntryIds.empty()) {
+                                const auto movedDedupIt = dedupBySpecId_.find(movedBatch.spec.id);
+                                if (movedDedupIt != dedupBySpecId_.end()) {
+                                    for (const size_t movedEid : movedBatch.dedupEntryIds) {
+                                        if (movedEid != kNoDedupEntryId &&
+                                            movedEid < movedDedupIt->second.entries.size()) {
+                                            movedDedupIt->second.entries[movedEid].batchIdx = oldBatchIdx;
+                                        }
+                                    }
                                 }
                             }
                             if (targetBatchIdx == lastBatchIdx) {
@@ -1317,6 +1394,9 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
 
                     QueuedBatch& targetBatch = queuedBatches_[targetBatchIdx];
                     const size_t newInstIdx = targetBatch.instances.size();
+                    if (targetBatch.dedupEntryIds.size() < newInstIdx) {
+                        targetBatch.dedupEntryIds.resize(newInstIdx, kNoDedupEntryId);
+                    }
                     targetBatch.instances.push_back(inst);
                     targetBatch.dedupEntryIds.push_back(matchEntryId);
                     if (inst.fowFadeParams[3] < 0.99f) {
@@ -1331,7 +1411,7 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
             instancesUploaded_ = false;
         }
     } else {
-        const auto targetKey = std::make_pair(spec.id, resolvedMeshKey);
+        const QueuedBatchKey targetKey{spec.id, resolvedMeshKey, mirrored};
         const auto batchIt = batchIndexByKey_.find(targetKey);
         size_t targetBatchIdx = 0u;
         if (batchIt == batchIndexByKey_.end()) {
@@ -1340,6 +1420,7 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
             QueuedBatch batch{};
             batch.spec = std::move(spec);
             batch.meshKey = std::move(resolvedMeshKey);
+            batch.mirrored = mirrored;
             batch.mesh = mesh;
             queuedBatches_.push_back(std::move(batch));
         } else {
@@ -1350,6 +1431,9 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
         const size_t newInstIdx = batch.instances.size();
         const size_t newEntryId = dedup.entries.size();
         dedup.entries.push_back(DedupEntryRef{targetBatchIdx, newInstIdx});
+        if (batch.dedupEntryIds.size() < newInstIdx) {
+            batch.dedupEntryIds.resize(newInstIdx, kNoDedupEntryId);
+        }
         batch.instances.push_back(inst);
         batch.dedupEntryIds.push_back(newEntryId);
         if (inst.fowFadeParams[3] < 0.99f) {
@@ -1482,6 +1566,9 @@ bool Dx7InstancedMeshPass::RenderCsmPass(
     const float clampedWind = std::clamp(std::isfinite(windScale) ? windScale : 1.0f, 0.0f, 3.0f);
     const float safeSimTime = std::isfinite(simTimeSec) ? simTimeSec : 0.0f;
 
+    // Note: D3D11Backend::BeginCsmCascadePass binds shadowRs_ with D3D11_CULL_NONE and CSM
+    // depth bias, so both det(world) > 0 and mirrored det(world) < 0 batches cast shadows
+    // without backface culling or losing shadow bias.
     context->IASetInputLayout(csmInputLayout_);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetShader(csmVs_, nullptr, 0u);
@@ -1619,6 +1706,7 @@ bool Dx7InstancedMeshPass::DrawBatchMainPass(
     uint32_t startInstance,
     uint32_t instanceCount,
     bool hasFadedInstance,
+    bool mirrored,
     const InstMeshFrameConstants& baseFrameCb,
     InstancedMeshSubmeshFilter filter
 ) {
@@ -1663,7 +1751,8 @@ bool Dx7InstancedMeshPass::DrawBatchMainPass(
     context->IASetVertexBuffers(0u, 2u, vbs, strides, offsets);
     context->IASetIndexBuffer(mesh.ib, DXGI_FORMAT_R32_UINT, 0u);
 
-    const bool useFrontCcw = ShouldUseFrontCounterClockwiseForGlb(baseFrameCb.viewProj);
+    const bool baseFrontCcw = ShouldUseFrontCounterClockwiseForGlb(baseFrameCb.viewProj);
+    const bool useFrontCcw = mirrored ? !baseFrontCcw : baseFrontCcw;
 
     for (const GlbSubmesh& sub : mesh.submeshes) {
         if (sub.indexCount == 0u) {
@@ -1836,6 +1925,7 @@ bool Dx7InstancedMeshPass::RenderMainPass(
                 batch.flatStartInstance,
                 instCount,
                 batch.hasFadedInstance,
+                batch.mirrored,
                 baseFrameCb,
                 filter)) {
             UnbindMainPass(context);
@@ -1915,6 +2005,7 @@ bool Dx7InstancedMeshPass::RenderSingleImmediate(
     const InstancedMeshInstance inst = BuildInstanceData(
         spec, stateWorld, fowRgb, fadeAlpha, recordedVerts, recordedVertCount, baseZCm, variation
     );
+    const bool mirrored = IsMirroredWorldMatrix(inst.worldMatrix);
 
     {
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1976,6 +2067,7 @@ bool Dx7InstancedMeshPass::RenderSingleImmediate(
         0u,
         1u,
         inst.fowFadeParams[3] < 0.99f,
+        mirrored,
         baseFrameCb
     );
 

@@ -66,6 +66,7 @@ struct MeshOverrideSpec {
 
     bool randomYaw = false;      // optional RandomYaw (default 0)
     float randomScale = 0.0f;    // optional RandomScale (default 0.0, clamped [0.0, 0.35])
+    bool dedup = true;           // optional Dedup (default 1 = 15cm XY deduplication)
 
     bool fallFromVertices = false;
     float swayAmplitude = 0.05f; // clamped [0.0, 0.50]

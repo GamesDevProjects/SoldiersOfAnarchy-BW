@@ -27355,6 +27355,842 @@ void TestStage8NegativeDetWindingAndBitangentWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// S8-07: Mirrored-World Winding, Dedup=0/1, Mixed Batches & 3D Bunker WARP
+// ---------------------------------------------------------------------------
+
+void TestStage8InstancedWeaponMirroredDedupAndBunkerWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineDev = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    // 1. overrides.ini Dedup = 0/1/true/false/default parsing.
+    {
+        const std::string manifest =
+            "[override.dedup_default]\n"
+            "Model = weap_def\n"
+            "Action = replace\n"
+            "Mesh = models/weapons/a.glb\n"
+            "\n"
+            "[override.dedup_zero]\n"
+            "Model = weap_zero\n"
+            "Action = replace\n"
+            "Mesh = models/weapons/a.glb\n"
+            "Dedup = 0\n"
+            "\n"
+            "[override.dedup_false]\n"
+            "Model = weap_false\n"
+            "Action = replace\n"
+            "Mesh = models/weapons/a.glb\n"
+            "Dedup = FALSE\n"
+            "\n"
+            "[override.dedup_one]\n"
+            "Model = weap_one\n"
+            "Action = replace\n"
+            "Mesh = models/weapons/a.glb\n"
+            "Dedup = 1\n"
+            "\n"
+            "[override.dedup_true]\n"
+            "Model = weap_true\n"
+            "Action = replace\n"
+            "Mesh = models/weapons/a.glb\n"
+            "Dedup = true\n"
+            "\n"
+            "[override.dedup_invalid]\n"
+            "Model = weap_inv\n"
+            "Action = replace\n"
+            "Mesh = models/weapons/a.glb\n"
+            "Dedup = maybe\n";
+
+        const std::vector<MeshOverrideSpec> specs = ParseMeshOverrideManifestText(manifest);
+        EXPECT(specs.size() == 6u);
+        auto findByModel = [&](const char* stem) -> const MeshOverrideSpec* {
+            const uint32_t h = HashModelTagAscii(stem, std::strlen(stem));
+            return MatchMeshOverrideSpec(specs, "", "", h);
+        };
+        const MeshOverrideSpec* sDef = findByModel("weap_def");
+        const MeshOverrideSpec* sZero = findByModel("weap_zero");
+        const MeshOverrideSpec* sFalse = findByModel("weap_false");
+        const MeshOverrideSpec* sOne = findByModel("weap_one");
+        const MeshOverrideSpec* sTrue = findByModel("weap_true");
+        const MeshOverrideSpec* sInv = findByModel("weap_inv");
+        EXPECT(sDef != nullptr && sDef->dedup);
+        EXPECT(sZero != nullptr && !sZero->dedup);
+        EXPECT(sFalse != nullptr && !sFalse->dedup);
+        EXPECT(sOne != nullptr && sOne->dedup);
+        EXPECT(sTrue != nullptr && sTrue->dedup);
+        EXPECT(sInv != nullptr && sInv->dedup);
+    }
+
+    // 2. IsMirroredWorldMatrix determinant checks (including retail 0.005 scale and NaN safety).
+    {
+        using BwMat4 = bw::dx7::D3DMATRIX;
+        const BwMat4 id = MakeIdentityD3DMatrix();
+        EXPECT(!IsMirroredWorldMatrix(id));
+
+        BwMat4 posRetail = MakeIdentityD3DMatrix();
+        posRetail.m[0][0] = -0.005f;
+        posRetail.m[1][1] = -0.005f;
+        posRetail.m[2][2] =  0.005f;
+        EXPECT(!IsMirroredWorldMatrix(posRetail));
+
+        BwMat4 negSocket = MakeIdentityD3DMatrix();
+        negSocket.m[0][0] = -0.005f;
+        negSocket.m[1][1] =  0.005f;
+        negSocket.m[2][2] =  0.005f;
+        EXPECT(IsMirroredWorldMatrix(negSocket));
+
+        BwMat4 negUniform = MakeIdentityD3DMatrix();
+        negUniform.m[0][0] = -0.005f;
+        negUniform.m[1][1] = -0.005f;
+        negUniform.m[2][2] = -0.005f;
+        EXPECT(IsMirroredWorldMatrix(negUniform));
+
+        BwMat4 nanMat = negSocket;
+        nanMat.m[0][0] = std::numeric_limits<float>::quiet_NaN();
+        EXPECT(!IsMirroredWorldMatrix(nanMat));
+    }
+
+    // 3. Synthetic single-sided opaque .glb meshes (front-facing and back-facing) + overrides.ini.
+    const auto tempDir = MakeUniqueTempDir(L"s8_07_inst_weapon");
+    const auto modelsDir = tempDir / L"bw_assets" / L"models";
+    std::error_code ec;
+    std::filesystem::create_directories(modelsDir, ec);
+
+    auto writeBytes = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    };
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    // Single-sided outward RH CCW quad in glTF Y-up:
+    // After GltfY->SoaZ (x, -z, y): x in [-0.65, +0.65], y = 0, z in [0, 1.3].
+    // Front quad: normal +Z_g -> -Y_soa (toward camera at y=-5), CCW winding {0,1,2, 0,2,3}.
+    // Back quad: normal -Z_g -> +Y_soa (away from camera), reversed winding {0,2,1, 0,3,2}.
+    auto buildSingleSidedQuadGlb = [&](bool frontFacing, uint8_t r, uint8_t g, uint8_t b) -> std::vector<uint8_t> {
+        const std::vector<uint8_t> png = makeSolidPng(8u, 8u, r, g, b, 255u);
+        const float pos[4][3] = {
+            {-0.65f, 0.0f, 0.0f},
+            { 0.65f, 0.0f, 0.0f},
+            { 0.65f, 1.3f, 0.0f},
+            {-0.65f, 1.3f, 0.0f},
+        };
+        const float nz = frontFacing ? 1.0f : -1.0f;
+        const float norm[4][3] = {
+            {0.0f, 0.0f, nz}, {0.0f, 0.0f, nz}, {0.0f, 0.0f, nz}, {0.0f, 0.0f, nz},
+        };
+        const float uv[4][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+        const uint16_t idxFront[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+        const uint16_t idxBack[6] = {0u, 2u, 1u, 0u, 3u, 2u};
+
+        std::vector<uint8_t> bin;
+        const uint32_t pOff = AppendBytesAligned4(bin, &pos[0][0], 12u);
+        const uint32_t nOff = AppendBytesAligned4(bin, &norm[0][0], 12u);
+        const uint32_t uOff = AppendBytesAligned4(bin, &uv[0][0], 8u);
+        const uint32_t iOff = AppendBytesAligned4(bin, frontFacing ? idxFront : idxBack, 6u);
+        const uint32_t imgOff = AppendBytesAligned4(bin, png.data(), png.size());
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],"
+           << "\"materials\":[{\"name\":\"mat0\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],"
+           << "\"textures\":[{\"source\":0}],"
+           << "\"images\":[{\"bufferView\":4,\"mimeType\":\"image/png\"}],"
+           << "\"meshes\":[{\"primitives\":[{\"material\":0,"
+           << "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << pOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << nOff << ",\"byteLength\":48},"
+           << "{\"buffer\":0,\"byteOffset\":" << uOff << ",\"byteLength\":32},"
+           << "{\"buffer\":0,\"byteOffset\":" << iOff << ",\"byteLength\":12},"
+           << "{\"buffer\":0,\"byteOffset\":" << imgOff << ",\"byteLength\":" << png.size() << "}"
+           << "],\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}"
+           << "]}";
+        return BuildSyntheticGlbForTest(js.str(), bin);
+    };
+
+    writeBytes(modelsDir / L"weapon_front.glb", buildSingleSidedQuadGlb(true, 40u, 220u, 60u));
+    writeBytes(modelsDir / L"weapon_back.glb", buildSingleSidedQuadGlb(false, 40u, 220u, 60u));
+
+    {
+        std::ofstream ofs(modelsDir / L"overrides.ini", std::ios::binary | std::ios::trunc);
+        ofs << "[override.weapon_nodedup]\n"
+            << "Model = m16_nodedup\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/weapon_front.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "Dedup = 0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 0\n"
+            << "\n"
+            << "[override.weapon_dedup]\n"
+            << "Model = m16_dedup\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/weapon_front.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "Dedup = 1\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 0\n"
+            << "\n"
+            << "[override.weapon_backface]\n"
+            << "Model = m16_back\n"
+            << "Texture = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/weapon_back.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "Dedup = 0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Foliage = 0\n";
+    }
+
+    using BwDD7 = bw::dx7::IDirectDraw7;
+    using BwD3D7 = bw::dx7::IDirect3D7;
+    using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+    using BwDev7 = bw::dx7::IDirect3DDevice7;
+    using BwSDesc2 = bw::dx7::DDSURFACEDESC2;
+    using BwMat4 = bw::dx7::D3DMATRIX;
+    using BwVp7 = bw::dx7::D3DVIEWPORT7;
+    using BwLight7 = bw::dx7::D3DLIGHT7;
+    using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+    constexpr uint32_t kW = 160u;
+    constexpr uint32_t kH = 128u;
+
+    BwDD7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    EXPECT(ddImpl != nullptr);
+
+    D3D11BackendOptions bopts{};
+    bopts.forceWarp = true;
+    bopts.overrideVSync = true;
+    bopts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(bopts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    EXPECT(backend != nullptr && backend->AreInstancedMeshShadersReady());
+
+    BwD3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    BwSurf7* rtIface = nullptr;
+    BwSurf7* zIface = nullptr;
+    {
+        BwSDesc2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+        rtDesc.dwWidth = kW;
+        rtDesc.dwHeight = kH;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        EXPECT(dd->CreateSurface(&rtDesc, &rtIface, nullptr) == kDD_OK && rtIface != nullptr);
+
+        BwSDesc2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        zDesc.dwWidth = kW;
+        zDesc.dwHeight = kH;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+        EXPECT(dd->CreateSurface(&zDesc, &zIface, nullptr) == kDD_OK && zIface != nullptr);
+        if (rtIface && zIface) {
+            EXPECT(rtIface->AddAttachedSurface(zIface) == kDD_OK);
+        }
+    }
+
+    BwDev7* devIface = nullptr;
+    EXPECT(d3d && rtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, rtIface, &devIface) == kD3D_OK);
+
+    if (backend && devIface && rtIface && zIface) {
+        const std::wstring baseDirW = tempDir.wstring();
+        backend->SetAssetBaseDirOverride(true, baseDirW);
+
+        // LH RTS camera at (0, -5, 0.65) looking along +Y with +Z up (det(viewProj) < 0).
+        BwMat4 view = MakeIdentityD3DMatrix();
+        view.m[0][0] = 1.0f; view.m[0][1] = 0.0f; view.m[0][2] = 0.0f;
+        view.m[1][0] = 0.0f; view.m[1][1] = 0.0f; view.m[1][2] = 1.0f;
+        view.m[2][0] = 0.0f; view.m[2][1] = 1.0f; view.m[2][2] = 0.0f;
+        view.m[3][0] = 0.0f; view.m[3][1] = -0.65f; view.m[3][2] = 5.0f;
+
+        BwMat4 proj{};
+        const float cotHalfFov = 1.7320508f;
+        const float zNear = 0.5f;
+        const float zFar = 50.0f;
+        proj.m[0][0] = cotHalfFov * (static_cast<float>(kH) / static_cast<float>(kW));
+        proj.m[1][1] = cotHalfFov;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+        EXPECT(ShouldUseFrontCounterClockwiseForGlb(MultiplyD3DMatrix(view, proj)));
+
+        const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+        const float fowOne[3] = {1.0f, 1.0f, 1.0f};
+
+        auto makeWorld = [](float wx, float wy, float wz, bool mirrored) -> BwMat4 {
+            BwMat4 m = MakeIdentityD3DMatrix();
+            m.m[0][0] = mirrored ? -0.01f : 0.01f;
+            m.m[1][1] = 0.01f;
+            m.m[2][2] = 0.01f;
+            m.m[3][0] = wx;
+            m.m[3][1] = wy;
+            m.m[3][2] = wz;
+            return m;
+        };
+
+        const uint32_t hNoDedup = HashModelTagAscii("m16_nodedup", 11u);
+        const uint32_t hDedup = HashModelTagAscii("m16_dedup", 9u);
+        const uint32_t hBack = HashModelTagAscii("m16_back", 8u);
+
+        auto countGreenRegion = [&](const std::vector<uint8_t>& rgba, uint32_t x0, uint32_t x1) -> uint32_t {
+            uint32_t n = 0u;
+            for (uint32_t y = 0u; y < kH; ++y) {
+                for (uint32_t x = x0; x < x1 && x < kW; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                    const int r = rgba[idx + 0u];
+                    const int g = rgba[idx + 1u];
+                    const int b = rgba[idx + 2u];
+                    if (g > 45 && g > r + 25 && g > b + 20) {
+                        ++n;
+                    }
+                }
+            }
+            return n;
+        };
+        auto countMagenta = [&](const std::vector<uint8_t>& rgba) -> uint32_t {
+            uint32_t n = 0u;
+            for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+                const int r = rgba[i + 0u];
+                const int g = rgba[i + 1u];
+                const int b = rgba[i + 2u];
+                if (r > 100 && b > 100 && r > g + 50 && b > g + 50) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+
+        // -------------------------------------------------------------------
+        // 3a. Direct Dx7InstancedMeshPass: Dedup=0 vs Dedup=1 & mirrored batching
+        // -------------------------------------------------------------------
+        {
+            Dx7InstancedMeshPass& pass = backend->GetInstancedMeshPass();
+            Dx7AssetManager assetMgr;
+
+            // (i) Two co-located (< 15 cm XY) draws with Dedup=0 -> both queue (count == 2).
+            pass.BeginFrameBatches(2u);
+            bool s0 = false, s1 = false;
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 0u, hNoDedup, "", "",
+                makeWorld(0.00f, 0.0f, 0.0f, true), fowOne, 1.0f, nullptr, 0u, s0
+            ));
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 1u, hNoDedup, "", "",
+                makeWorld(0.05f, 0.0f, 0.0f, true), fowOne, 1.0f, nullptr, 0u, s1
+            ));
+            EXPECT(s0 && s1);
+            EXPECT(pass.IsDrawSkipped(0u) && pass.IsDrawSkipped(1u));
+            EXPECT(pass.GetQueuedInstanceCount() == 2u);
+            EXPECT(pass.GetQueuedBatchCount() == 1u);
+            bool bMirrored = false;
+            EXPECT(pass.TryGetQueuedBatchMirrored(0u, bMirrored) && bMirrored);
+
+            // (ii) Two co-located (< 15 cm XY) draws with Dedup=1 -> collapse to 1 (lower-Z kept).
+            pass.BeginFrameBatches(2u);
+            s0 = false;
+            s1 = false;
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 0u, hDedup, "", "",
+                makeWorld(0.00f, 0.0f, 0.5f, false), fowOne, 1.0f, nullptr, 0u, s0
+            ));
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 1u, hDedup, "", "",
+                makeWorld(0.05f, 0.0f, 0.0f, false), fowOne, 1.0f, nullptr, 0u, s1
+            ));
+            EXPECT(s0 && s1);
+            EXPECT(pass.GetQueuedInstanceCount() == 1u);
+            InstancedMeshInstance kept{};
+            EXPECT(pass.TryGetQueuedInstance(0u, 0u, kept));
+            EXPECT(std::fabs(kept.worldMatrix.m[3][2] - 0.0f) < 1e-4f);
+
+            // (iii) Cross-mirrored dedup replacement alongside a Dedup=0 batch exercises
+            //       batch repurpose / compaction safely without invalid dedupEntryIds access.
+            pass.BeginFrameBatches(5u);
+            bool sk = false;
+            // Batch 0: Dedup=1 det>0 at (0, 0, 0.6)
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 0u, hDedup, "", "",
+                makeWorld(0.00f, 0.0f, 0.6f, false), fowOne, 1.0f, nullptr, 0u, sk
+            ));
+            // Batch 1: Dedup=1 det<0 at (4, 0, 0.0) so target mirrored batch ALREADY exists
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 1u, hDedup, "", "",
+                makeWorld(4.00f, 0.0f, 0.0f, true), fowOne, 1.0f, nullptr, 0u, sk
+            ));
+            // Batch 2 (last): Dedup=0 det<0 at (2, 0, 0.0) with empty dedupEntryIds
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 2u, hNoDedup, "", "",
+                makeWorld(2.00f, 0.0f, 0.0f, true), fowOne, 1.0f, nullptr, 0u, sk
+            ));
+            // Replace Batch 0's sole entry with lower-Z det<0 -> Batch 0 becomes empty and
+            // compacts by moving Batch 2 (Dedup=0, empty dedupEntryIds) into slot 0!
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 3u, hDedup, "", "",
+                makeWorld(0.02f, 0.0f, 0.0f, true), fowOne, 1.0f, nullptr, 0u, sk
+            ));
+            // Append another Dedup=0 draw at (2.04, 0, 0.0) -> must find moved Dedup=0 batch cleanly.
+            EXPECT(pass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDirW, 4u, hNoDedup, "", "",
+                makeWorld(2.04f, 0.0f, 0.0f, true), fowOne, 1.0f, nullptr, 0u, sk
+            ));
+            EXPECT(pass.GetQueuedInstanceCount() == 4u); // 2 Dedup=1 (at x=4 and x=0.02) + 2 Dedup=0
+            EXPECT(pass.GetQueuedBatchCount() == 2u);    // 1 mirrored Dedup=1 + 1 mirrored Dedup=0
+
+            // -------------------------------------------------------------------
+            // 3b. WARP D3D11 Direct Rendering: Mirrored Batched, Immediate & Mixed
+            // -------------------------------------------------------------------
+            auto* rtSurf = Dx7Surface::FromInterface(rtIface);
+            auto* zSurf = Dx7Surface::FromInterface(zIface);
+            ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(rtSurf);
+            ID3D11DepthStencilView* dsv = backend->EnsureSurfaceDsv(zSurf, /*shaderReadable=*/false);
+            EXPECT(rtv != nullptr && dsv != nullptr);
+
+            InstancedMeshMainFrameParams mp{};
+            mp.targetRtv = rtv;
+            mp.targetDsv = dsv;
+            mp.viewport = vp;
+            mp.view = view;
+            mp.proj = proj;
+            mp.cameraWorldPos[0] = 0.0f;
+            mp.cameraWorldPos[1] = -5.0f;
+            mp.cameraWorldPos[2] = 0.65f;
+            mp.sunDir[0] = 0.0f;
+            mp.sunDir[1] = 0.9f;
+            mp.sunDir[2] = -0.4f;
+            mp.sunDiffuse[0] = 0.95f;
+            mp.sunDiffuse[1] = 0.95f;
+            mp.sunDiffuse[2] = 0.95f;
+            mp.hasDirSun = true;
+            mp.sunAmbient[0] = 0.35f;
+            mp.sunAmbient[1] = 0.35f;
+            mp.sunAmbient[2] = 0.35f;
+            mp.windScale = 0.0f;
+            mp.assetManager = &assetMgr;
+            mp.baseDir = baseDirW;
+
+            auto clearAndReadback = [&](std::vector<uint8_t>& outRgba) {
+                uint32_t rw = 0u, rh = 0u;
+                EXPECT(backend->ReadbackTexture2D(rtSurf->GetGpuTexture(), 0u, outRgba, rw, rh));
+                EXPECT(rw == kW && rh == kH);
+            };
+            auto clearTargets = [&]() {
+                const float bg[4] = {0.02f, 0.02f, 0.04f, 1.0f};
+                backend->GetContext()->ClearRenderTargetView(rtv, bg);
+                backend->GetContext()->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
+            };
+
+            // (i) Batched det < 0 front quad -> visible; back-facing quad -> culled to 0.
+            {
+                clearTargets();
+                pass.BeginFrameBatches(1u);
+                bool shouldSkip = false;
+                EXPECT(pass.TryInterceptDraw(
+                    backend->GetDevice(), assetMgr, baseDirW, 0u, hNoDedup, "", "",
+                    makeWorld(0.0f, 0.0f, 0.0f, true), fowOne, 1.0f, nullptr, 0u, shouldSkip
+                ));
+                EXPECT(shouldSkip);
+                InstancedMeshStats st{};
+                EXPECT(pass.RenderMainPass(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    nullptr, nullptr, nullptr, nullptr, &st
+                ));
+                EXPECT(st.mainBatchesRendered == 1u && st.instancesRendered == 1u);
+                std::vector<uint8_t> rgba;
+                clearAndReadback(rgba);
+                EXPECT(countGreenRegion(rgba, 0u, kW) > 150u);
+
+                clearTargets();
+                pass.BeginFrameBatches(1u);
+                shouldSkip = false;
+                EXPECT(pass.TryInterceptDraw(
+                    backend->GetDevice(), assetMgr, baseDirW, 0u, hBack, "", "",
+                    makeWorld(0.0f, 0.0f, 0.0f, true), fowOne, 1.0f, nullptr, 0u, shouldSkip
+                ));
+                EXPECT(shouldSkip);
+                EXPECT(pass.RenderMainPass(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    nullptr, nullptr, nullptr, nullptr, nullptr
+                ));
+                clearAndReadback(rgba);
+                EXPECT(countGreenRegion(rgba, 0u, kW) == 0u);
+            }
+
+            // (ii) Immediate (RenderSingleImmediate) det < 0 front quad -> visible; back quad -> culled to 0.
+            {
+                clearTargets();
+                bool shouldSkip = false;
+                InstancedMeshStats st{};
+                EXPECT(pass.RenderSingleImmediate(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    hNoDedup, "", "", makeWorld(0.0f, 0.0f, 0.0f, true),
+                    fowOne, 1.0f, nullptr, 0u,
+                    nullptr, nullptr, nullptr, nullptr, shouldSkip, &st
+                ));
+                EXPECT(shouldSkip && st.mainBatchesRendered == 1u && st.instancesRendered == 1u);
+                std::vector<uint8_t> rgba;
+                clearAndReadback(rgba);
+                EXPECT(countGreenRegion(rgba, 0u, kW) > 150u);
+
+                clearTargets();
+                shouldSkip = false;
+                EXPECT(pass.RenderSingleImmediate(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    hBack, "", "", makeWorld(0.0f, 0.0f, 0.0f, true),
+                    fowOne, 1.0f, nullptr, 0u,
+                    nullptr, nullptr, nullptr, nullptr, shouldSkip, nullptr
+                ));
+                EXPECT(shouldSkip);
+                clearAndReadback(rgba);
+                EXPECT(countGreenRegion(rgba, 0u, kW) == 0u);
+            }
+
+            // (iii) Mixed frame with BOTH det > 0 (left, x=-1.1) and det < 0 (right, x=+1.1)
+            //       of the SAME override spec -> splits into 2 batches and BOTH render front-facing pixels!
+            {
+                clearTargets();
+                pass.BeginFrameBatches(2u);
+                bool sk0 = false, sk1 = false;
+                EXPECT(pass.TryInterceptDraw(
+                    backend->GetDevice(), assetMgr, baseDirW, 0u, hNoDedup, "", "",
+                    makeWorld(-1.1f, 0.0f, 0.0f, false), fowOne, 1.0f, nullptr, 0u, sk0
+                ));
+                EXPECT(pass.TryInterceptDraw(
+                    backend->GetDevice(), assetMgr, baseDirW, 1u, hNoDedup, "", "",
+                    makeWorld( 1.1f, 0.0f, 0.0f, true), fowOne, 1.0f, nullptr, 0u, sk1
+                ));
+                EXPECT(sk0 && sk1);
+                EXPECT(pass.GetQueuedBatchCount() == 2u);
+                EXPECT(pass.GetQueuedInstanceCount() == 2u);
+                bool m0 = false, m1 = false;
+                EXPECT(pass.TryGetQueuedBatchMirrored(0u, m0));
+                EXPECT(pass.TryGetQueuedBatchMirrored(1u, m1));
+                EXPECT(m0 != m1);
+
+                InstancedMeshStats st{};
+                EXPECT(pass.RenderMainPass(
+                    backend->GetDevice(), backend->GetContext(), mp,
+                    nullptr, nullptr, nullptr, nullptr, &st
+                ));
+                EXPECT(st.mainBatchesRendered == 2u && st.instancesRendered == 2u);
+                std::vector<uint8_t> rgba;
+                clearAndReadback(rgba);
+                EXPECT(countGreenRegion(rgba, 0u, kW / 2u) > 150u);
+                EXPECT(countGreenRegion(rgba, kW / 2u, kW) > 150u);
+            }
+
+            pass.ClearFrameBatches();
+            assetMgr.ReleaseAll();
+        }
+
+        // -------------------------------------------------------------------
+        // 3c. End-to-End Dx7Direct3DDevice WARP: CSM Shadow for det<0, Bunker,
+        //     Start, HdContent=0, F9 Live Vanilla, and F10 Dual-Pass Pass A
+        // -------------------------------------------------------------------
+        {
+            struct LitV152 {
+                float x, y, z;
+                float nx, ny, nz;
+                uint32_t diffuse;
+                float u, v;
+            };
+            const LitV152 vanillaQuad[6] = {
+                {-65.0f, 0.0f,   0.0f, 0.0f, -1.0f, 0.0f, 0xFFFF00FFu, 0.0f, 1.0f},
+                { 65.0f, 0.0f,   0.0f, 0.0f, -1.0f, 0.0f, 0xFFFF00FFu, 1.0f, 1.0f},
+                { 65.0f, 0.0f, 130.0f, 0.0f, -1.0f, 0.0f, 0xFFFF00FFu, 1.0f, 0.0f},
+                {-65.0f, 0.0f,   0.0f, 0.0f, -1.0f, 0.0f, 0xFFFF00FFu, 0.0f, 1.0f},
+                { 65.0f, 0.0f, 130.0f, 0.0f, -1.0f, 0.0f, 0xFFFF00FFu, 1.0f, 0.0f},
+                {-65.0f, 0.0f, 130.0f, 0.0f, -1.0f, 0.0f, 0xFFFF00FFu, 0.0f, 0.0f},
+            };
+            const LitV152 groundQuad[6] = {
+                {-4.0f, -2.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFD0D0D0u, 0.0f, 0.0f},
+                { 4.0f, -2.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFD0D0D0u, 1.0f, 0.0f},
+                { 4.0f,  4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFD0D0D0u, 1.0f, 1.0f},
+                {-4.0f, -2.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFD0D0D0u, 0.0f, 0.0f},
+                { 4.0f,  4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFD0D0D0u, 1.0f, 1.0f},
+                {-4.0f,  4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFD0D0D0u, 0.0f, 1.0f},
+            };
+
+            auto renderEndToEnd = [&](
+                SceneMode sceneMode,
+                bool shadowsOn,
+                bool ssaoOn,
+                bool hdContent,
+                bool drawGround,
+                bool mirroredWeapon,
+                const float sunDirIn[3],
+                std::vector<uint8_t>& outRgba,
+                uint64_t& outInstDelta,
+                uint64_t& outCsmDelta
+            ) {
+                ShadowsConfig sc{};
+                sc.enabled = shadowsOn;
+                sc.resolution = 512u;
+                sc.strength = shadowsOn ? 0.85f : 0.0f;
+                GraphicsConfig gc{};
+                gc.hdContent = hdContent;
+                gc.ssao = ssaoOn;
+                gc.fxaa = false;
+                gc.dynamicLights = false;
+                gc.adaptiveFog = false;
+                TerrainConfig tc{};
+                tc.microDetail = false;
+                tc.grassQuality = 0u;
+                tc.grassWind = 0.0f;
+                tc.grassInteractive = false;
+
+                backend->SetShadowsConfigOverride(true, sc);
+                backend->SetGraphicsConfigOverride(true, gc);
+                backend->SetTerrainConfigOverride(true, tc);
+                SetBridgeSceneMode(static_cast<uint32_t>(sceneMode));
+                SetBridgeSimTime(0.0f);
+
+                const uint64_t instBefore = backend->GetStats().instancedMeshInstances;
+                const uint64_t csmBefore = backend->GetStats().instancedMeshCsmBatches;
+
+                EXPECT(devIface->SetRenderTarget(rtIface, 0u) == kD3D_OK);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+                devIface->SetViewport(const_cast<BwVp7*>(&vp));
+                devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE);
+                devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF404040u);
+                devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_COLORVERTEX, TRUE);
+                devIface->SetRenderState(kD3DRENDERSTATE_NORMALIZENORMALS, TRUE);
+                for (uint32_t s = 0u; s < kMaxLights; ++s) {
+                    devIface->LightEnable(s, FALSE);
+                }
+                BwLight7 sun{};
+                sun.dltType = kD3DLIGHT_DIRECTIONAL;
+                sun.dcvDiffuse = {0.95f, 0.95f, 0.95f, 1.0f};
+                sun.dcvAmbient = {0.25f, 0.25f, 0.25f, 1.0f};
+                sun.dvDirection = {sunDirIn[0], sunDirIn[1], sunDirIn[2]};
+                devIface->SetLight(0u, &sun);
+                devIface->LightEnable(0u, TRUE);
+
+                BwMaterial7 mat{};
+                mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+                devIface->SetMaterial(&mat);
+                devIface->SetTexture(0u, nullptr);
+
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF06060Cu, 1.0f, 0u) == kD3D_OK);
+
+                if (drawGround) {
+                    BwMat4 gWorld = MakeIdentityD3DMatrix();
+                    devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &gWorld);
+                    SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+                    SetBridgeModelTag(0u);
+                    EXPECT(devIface->DrawPrimitive(
+                        kD3DPT_TRIANGLELIST, 0x152u, const_cast<LitV152*>(groundQuad), 6u, 0u
+                    ) == kD3D_OK);
+                }
+
+                // Magenta vanilla draw (vertex color 0xFFFF00FF): visible ONLY when override is bypassed.
+                BwMat4 wWorld = makeWorld(0.0f, 0.0f, 0.05f, mirroredWeapon);
+                devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &wWorld);
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+                SetBridgeModelTag(hNoDedup);
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x152u, const_cast<LitV152*>(vanillaQuad), 6u, 0u
+                ) == kD3D_OK);
+                SetBridgeModelTag(0u);
+
+                if (sceneMode != SceneMode::Start) {
+                    MarkBridgeWorldGeometryEnd();
+                    MarkBridgeWorldEnd();
+                }
+                EXPECT(devIface->EndScene() == kD3D_OK);
+
+                outInstDelta = backend->GetStats().instancedMeshInstances - instBefore;
+                outCsmDelta = backend->GetStats().instancedMeshCsmBatches - csmBefore;
+                uint32_t rw = 0u, rh = 0u;
+                EXPECT(backend->ReadbackTexture2D(Dx7Surface::FromInterface(rtIface)->GetGpuTexture(), 0u, outRgba, rw, rh));
+                EXPECT(rw == kW && rh == kH);
+            };
+
+            const float frontSun[3] = {0.0f, 0.85f, -0.52f};
+            const float sideSun[3] = {0.75f, 0.25f, -0.61f};
+
+            // (i) Mirrored det < 0 weapon casts CSM shadow onto ground to its right (+X) in Mission!
+            {
+                const BwMat4 savedView = view;
+                view = MakeIdentityD3DMatrix();
+                view.m[0][0] = 1.0f; view.m[0][1] = 0.0f;   view.m[0][2] =  0.0f;
+                view.m[1][0] = 0.0f; view.m[1][1] = 0.55f;  view.m[1][2] =  0.835f;
+                view.m[2][0] = 0.0f; view.m[2][1] = 0.835f; view.m[2][2] = -0.55f;
+                view.m[3][0] = -0.5f; view.m[3][1] = 0.0f;  view.m[3][2] =  4.8f;
+
+                std::vector<uint8_t> imgShadowed, imgUnshadowed;
+                uint64_t instS = 0u, csmS = 0u, instU = 0u, csmU = 0u;
+                renderEndToEnd(SceneMode::Mission, true, false, true, true, true, sideSun, imgShadowed, instS, csmS);
+                renderEndToEnd(SceneMode::Mission, false, false, true, true, true, sideSun, imgUnshadowed, instU, csmU);
+                view = savedView;
+
+                EXPECT(instS == 1u && csmS == kCsmCascadeCount);
+                EXPECT(instU == 1u && csmU == 0u);
+                EXPECT(countGreenRegion(imgShadowed, 0u, kW) > 80u);
+
+                // Count ground pixels that darkened significantly under the mirrored weapon's CSM shadow.
+                uint32_t darkenedGroundPx = 0u;
+                for (size_t i = 0u; i + 3u < imgShadowed.size(); i += 4u) {
+                    const int ur = imgUnshadowed[i + 0u];
+                    const int ug = imgUnshadowed[i + 1u];
+                    const int ub = imgUnshadowed[i + 2u];
+                    // Neutral gray ground pixel in unshadowed baseline.
+                    if (ur > 80 && std::abs(ur - ug) < 12 && std::abs(ug - ub) < 12) {
+                        const int sr = imgShadowed[i + 0u];
+                        if (ur - sr >= 20) {
+                            ++darkenedGroundPx;
+                        }
+                    }
+                }
+                EXPECT(darkenedGroundPx >= 30u);
+            }
+
+            // (ii) 3D Bunker: both recorded path (SSAO=1) and immediate path (SSAO=0) render mirrored override!
+            {
+                std::vector<uint8_t> imgBunkerRec, imgBunkerImm;
+                uint64_t instR = 0u, csmR = 0u, instI = 0u, csmI = 0u;
+                renderEndToEnd(SceneMode::Bunker, false, true, true, false, true, frontSun, imgBunkerRec, instR, csmR);
+                EXPECT(instR == 1u && csmR == 0u);
+                EXPECT(countGreenRegion(imgBunkerRec, 0u, kW) > 150u);
+                EXPECT(countMagenta(imgBunkerRec) == 0u);
+
+                renderEndToEnd(SceneMode::Bunker, false, false, true, false, true, frontSun, imgBunkerImm, instI, csmI);
+                EXPECT(instI == 1u && csmI == 0u);
+                EXPECT(countGreenRegion(imgBunkerImm, 0u, kW) > 150u);
+                EXPECT(countMagenta(imgBunkerImm) == 0u);
+            }
+
+            // (iii) SceneMode::Start & HdContent=0 stay strictly vanilla!
+            {
+                std::vector<uint8_t> imgStart, imgHdOff;
+                uint64_t instDelta = 0u, csmDelta = 0u;
+
+                renderEndToEnd(SceneMode::Start, false, true, true, false, true, frontSun, imgStart, instDelta, csmDelta);
+                EXPECT(instDelta == 0u && csmDelta == 0u);
+                EXPECT(countMagenta(imgStart) > 150u);
+                EXPECT(countGreenRegion(imgStart, 0u, kW) == 0u);
+
+                renderEndToEnd(SceneMode::Bunker, false, true, false, false, true, frontSun, imgHdOff, instDelta, csmDelta);
+                EXPECT(instDelta == 0u && csmDelta == 0u);
+                EXPECT(countMagenta(imgHdOff) > 150u);
+                EXPECT(countGreenRegion(imgHdOff, 0u, kW) == 0u);
+            }
+
+#ifdef BW_ENABLE_CAPTURE_AB
+            // (iv) F9 Live Vanilla Preview & F10 Dual-Pass Pass A in Bunker stay strictly vanilla!
+            {
+                Dx7CaptureConfig capCfg{};
+                capCfg.enabled = true;
+                capCfg.outputDir = (tempDir / L"captures").wstring();
+                backend->SetCaptureConfigOverride(true, capCfg);
+                Dx7CaptureController& capCtrl = backend->GetCaptureController();
+
+                // F9 Live Vanilla Preview
+                capCtrl.SetLiveVanillaPreview(true);
+                std::vector<uint8_t> imgF9;
+                uint64_t instDelta = 0u, csmDelta = 0u;
+                renderEndToEnd(SceneMode::Bunker, false, true, true, false, true, frontSun, imgF9, instDelta, csmDelta);
+                EXPECT(instDelta == 0u && csmDelta == 0u);
+                EXPECT(countMagenta(imgF9) > 150u);
+                EXPECT(countGreenRegion(imgF9, 0u, kW) == 0u);
+                capCtrl.SetLiveVanillaPreview(false);
+
+                // F10 Dual-Pass Capture in Bunker: Pass A scratch = vanilla magenta, Pass B backbuffer = HD green!
+                capCtrl.RequestScreenshot();
+                std::vector<uint8_t> imgPassB;
+                renderEndToEnd(SceneMode::Bunker, false, true, true, false, true, frontSun, imgPassB, instDelta, csmDelta);
+                capCtrl.WaitForPendingWrites();
+                EXPECT(instDelta == 1u);
+                EXPECT(countGreenRegion(imgPassB, 0u, kW) > 150u);
+                EXPECT(countMagenta(imgPassB) == 0u);
+
+                ID3D11Texture2D* passATex = backend->GetCaptureScratchColorTexture();
+                EXPECT(passATex != nullptr);
+                if (passATex) {
+                    std::vector<uint8_t> imgPassA;
+                    uint32_t sw = 0u, sh = 0u;
+                    EXPECT(backend->ReadbackTexture2D(passATex, 0u, imgPassA, sw, sh));
+                    EXPECT(sw == kW && sh == kH);
+                    EXPECT(countMagenta(imgPassA) > 150u);
+                    EXPECT(countGreenRegion(imgPassA, 0u, kW) == 0u);
+                }
+
+                backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+            }
+#endif
+        }
+
+        backend->SetAssetBaseDirOverride(false, L"");
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+        backend->SetTerrainConfigOverride(false, TerrainConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (zIface) zIface->Release();
+    if (rtIface) rtIface->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDev);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -27436,6 +28272,7 @@ int main() {
     TestStage8CharManifestAndPoseIntegration();
     TestStage8SkinnedCharRendererWarp();
     TestStage8NegativeDetWindingAndBitangentWarp();
+    TestStage8InstancedWeaponMirroredDedupAndBunkerWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
