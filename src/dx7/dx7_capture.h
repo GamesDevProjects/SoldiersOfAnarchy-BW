@@ -58,9 +58,23 @@ struct CaptureHelpOverlayRow {
     std::wstring description;
 };
 
+struct CaptureHelpTelemetry {
+    uint64_t vasUsedBytes = 0u;
+    uint64_t vasTotalBytes = 0u;
+    uint64_t ramWorkingSetBytes = 0u;
+    uint64_t ramPrivateBytes = 0u;
+    uint64_t vramUsedBytes = 0u;
+    uint64_t vramBudgetBytes = 0u;
+    bool vramAvailable = false;
+    size_t cachedTextures = 0u;
+    size_t cachedMeshes = 0u;
+    uint64_t cacheClears = 0u;
+};
+
 struct CaptureHelpOverlayContent {
     std::wstring title;
     std::vector<CaptureHelpOverlayRow> rows;
+    std::vector<std::wstring> telemetryLines;
     std::wstring footer;
 };
 
@@ -68,9 +82,26 @@ struct CaptureHelpOverlayContent {
 // (F1..F24, A..Z, 0..9, Insert/Home/Delete/etc., fallback VK_<n>).
 std::wstring FormatCaptureVirtualKeyLabel(int vk);
 
-// Builds the title, structured hotkey table, and footer for the Capture-mode F1-hold help plaque
-// dynamically from the active Dx7CaptureConfig key bindings (zero em dashes).
-CaptureHelpOverlayContent BuildCaptureHelpOverlayLines(const Dx7CaptureConfig& cfg);
+// Formats live RAM, 32-bit VAS, GPU VRAM, and D3D11 cache telemetry into 4 compact ASCII-safe
+// lines rounded to integer MiB (strictly zero em dashes).
+std::vector<std::wstring> FormatCaptureHelpTelemetryLines(const CaptureHelpTelemetry& t);
+
+// Builds the title, structured hotkey table, optional live telemetry section, and footer for the
+// Capture-mode F1-hold help plaque dynamically from the active Dx7CaptureConfig key bindings
+// (zero em dashes).
+CaptureHelpOverlayContent BuildCaptureHelpOverlayLines(
+    const Dx7CaptureConfig& cfg,
+    const CaptureHelpTelemetry* telemetry = nullptr
+);
+
+// Pure unsigned wrap-safe throttle predicate for F1 help overlay telemetry sampling.
+// Returns true immediately on the rising edge (!wasVisible) or once intervalMs has elapsed.
+bool ShouldRefreshCaptureTelemetry(
+    bool wasVisible,
+    uint64_t lastSampleTickMs,
+    uint64_t nowTickMs,
+    uint64_t intervalMs
+) noexcept;
 
 // Computes aspect-preserving even video capture dimensions (>= 2) required by H.264 yuv420p.
 // When srcH <= targetMaxHeight, keeps srcW x srcH rounded down to even (>= 2) without upscaling.

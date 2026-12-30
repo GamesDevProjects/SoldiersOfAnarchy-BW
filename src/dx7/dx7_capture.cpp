@@ -616,7 +616,63 @@ std::wstring FormatCaptureVirtualKeyLabel(int vk) {
     return L"VK_" + std::to_wstring(vk);
 }
 
-CaptureHelpOverlayContent BuildCaptureHelpOverlayLines(const Dx7CaptureConfig& cfg) {
+std::vector<std::wstring> FormatCaptureHelpTelemetryLines(const CaptureHelpTelemetry& t) {
+    auto bytesToMiB = [](uint64_t bytes) noexcept -> uint64_t {
+        return (bytes / 1048576ull) + (((bytes & 1048575ull) >= 524288ull) ? 1ull : 0ull);
+    };
+
+    std::vector<std::wstring> lines;
+    lines.reserve(4u);
+
+    if (t.vasTotalBytes == 0u) {
+        lines.push_back(L"VAS (32-bit): N/A");
+    } else {
+        lines.push_back(
+            L"VAS (32-bit): " +
+            std::to_wstring(bytesToMiB(t.vasUsedBytes)) +
+            L" / " +
+            std::to_wstring(bytesToMiB(t.vasTotalBytes)) +
+            L" MB"
+        );
+    }
+
+    lines.push_back(
+        L"RAM: " +
+        std::to_wstring(bytesToMiB(t.ramWorkingSetBytes)) +
+        L" MB WS | " +
+        std::to_wstring(bytesToMiB(t.ramPrivateBytes)) +
+        L" MB Commit"
+    );
+
+    if (!t.vramAvailable || t.vramBudgetBytes == 0u) {
+        lines.push_back(L"VRAM: N/A");
+    } else {
+        lines.push_back(
+            L"VRAM: " +
+            std::to_wstring(bytesToMiB(t.vramUsedBytes)) +
+            L" / " +
+            std::to_wstring(bytesToMiB(t.vramBudgetBytes)) +
+            L" MB"
+        );
+    }
+
+    lines.push_back(
+        L"Cache: " +
+        std::to_wstring(t.cachedTextures) +
+        L" tex | " +
+        std::to_wstring(t.cachedMeshes) +
+        L" mesh | " +
+        std::to_wstring(t.cacheClears) +
+        L" clears"
+    );
+
+    return lines;
+}
+
+CaptureHelpOverlayContent BuildCaptureHelpOverlayLines(
+    const Dx7CaptureConfig& cfg,
+    const CaptureHelpTelemetry* telemetry
+) {
     CaptureHelpOverlayContent content{};
     content.title = L"CAPTURE MODE HOTKEYS";
     content.rows = {
@@ -626,8 +682,23 @@ CaptureHelpOverlayContent BuildCaptureHelpOverlayLines(const Dx7CaptureConfig& c
         {FormatCaptureVirtualKeyLabel(cfg.screenshotKey), L"Capture Before / After 4K PNG pair"},
         {FormatCaptureVirtualKeyLabel(cfg.videoKey), L"Start / Stop synchronized A/B MP4 recording"},
     };
+    if (telemetry != nullptr) {
+        content.telemetryLines = FormatCaptureHelpTelemetryLines(*telemetry);
+    }
     content.footer = L"F1-F12 game actions are suppressed in Capture mode (Alt+F4 works).";
     return content;
+}
+
+bool ShouldRefreshCaptureTelemetry(
+    bool wasVisible,
+    uint64_t lastSampleTickMs,
+    uint64_t nowTickMs,
+    uint64_t intervalMs
+) noexcept {
+    if (!wasVisible) {
+        return true;
+    }
+    return (nowTickMs - lastSampleTickMs) >= intervalMs;
 }
 
 // ---------------------------------------------------------------------------

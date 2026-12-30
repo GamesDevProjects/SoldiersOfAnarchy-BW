@@ -14342,6 +14342,383 @@ void TestCaptureHelpOverlayWarp() {
     EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
+
+void TestCaptureHelpTelemetryFormattingAndThrottle() {
+    using namespace bw::dx7;
+
+    constexpr uint64_t kMiB = 1048576ull;
+
+    // 1. Exact MiB formatting + zero em dashes.
+    CaptureHelpTelemetry exact{};
+    exact.vasUsedBytes = 1024ull * kMiB;
+    exact.vasTotalBytes = 4096ull * kMiB;
+    exact.ramWorkingSetBytes = 512ull * kMiB;
+    exact.ramPrivateBytes = 768ull * kMiB;
+    exact.vramUsedBytes = 256ull * kMiB;
+    exact.vramBudgetBytes = 8192ull * kMiB;
+    exact.vramAvailable = true;
+    exact.cachedTextures = 42u;
+    exact.cachedMeshes = 17u;
+    exact.cacheClears = 3u;
+
+    const std::vector<std::wstring> exactLines = FormatCaptureHelpTelemetryLines(exact);
+    EXPECT(exactLines.size() == 4u);
+    if (exactLines.size() == 4u) {
+        EXPECT(exactLines[0] == L"VAS (32-bit): 1024 / 4096 MB");
+        EXPECT(exactLines[1] == L"RAM: 512 MB WS | 768 MB Commit");
+        EXPECT(exactLines[2] == L"VRAM: 256 / 8192 MB");
+        EXPECT(exactLines[3] == L"Cache: 42 tex | 17 mesh | 3 clears");
+        for (const auto& line : exactLines) {
+            EXPECT(line.find(L'\u2014') == std::wstring::npos);
+        }
+    }
+
+    // 2. Half-MiB rounding boundaries: (bytes + 524288) / 1048576.
+    CaptureHelpTelemetry rounding{};
+    rounding.vasUsedBytes = 524287ull;                // < 0.5 MiB -> 0 MB
+    rounding.vasTotalBytes = 524288ull;               // == 0.5 MiB -> 1 MB
+    rounding.ramWorkingSetBytes = kMiB + 524287ull;   // < 1.5 MiB -> 1 MB
+    rounding.ramPrivateBytes = kMiB + 524288ull;      // == 1.5 MiB -> 2 MB
+    rounding.vramUsedBytes = 10ull * kMiB + 524288ull; // 10.5 MiB -> 11 MB
+    rounding.vramBudgetBytes = 20ull * kMiB + 524287ull; // 20.499999 MiB -> 20 MB
+    rounding.vramAvailable = true;
+    const std::vector<std::wstring> roundedLines = FormatCaptureHelpTelemetryLines(rounding);
+    EXPECT(roundedLines.size() == 4u);
+    if (roundedLines.size() == 4u) {
+        EXPECT(roundedLines[0] == L"VAS (32-bit): 0 / 1 MB");
+        EXPECT(roundedLines[1] == L"RAM: 1 MB WS | 2 MB Commit");
+        EXPECT(roundedLines[2] == L"VRAM: 11 / 20 MB");
+    }
+
+    // 3. N/A fallbacks: vasTotalBytes == 0, !vramAvailable, and vramBudgetBytes == 0.
+    CaptureHelpTelemetry naCase{};
+    naCase.vasUsedBytes = 100ull * kMiB;
+    naCase.vasTotalBytes = 0ull;
+    naCase.ramWorkingSetBytes = 0ull;
+    naCase.ramPrivateBytes = 0ull;
+    naCase.vramUsedBytes = 128ull * kMiB;
+    naCase.vramBudgetBytes = 4096ull * kMiB;
+    naCase.vramAvailable = false;
+    const std::vector<std::wstring> naLines1 = FormatCaptureHelpTelemetryLines(naCase);
+    EXPECT(naLines1.size() == 4u);
+    if (naLines1.size() == 4u) {
+        EXPECT(naLines1[0] == L"VAS (32-bit): N/A");
+        EXPECT(naLines1[1] == L"RAM: 0 MB WS | 0 MB Commit");
+        EXPECT(naLines1[2] == L"VRAM: N/A");
+        EXPECT(naLines1[3] == L"Cache: 0 tex | 0 mesh | 0 clears");
+    }
+
+    CaptureHelpTelemetry zeroBudget{};
+    zeroBudget.vasTotalBytes = 2048ull * kMiB;
+    zeroBudget.vramAvailable = true;
+    zeroBudget.vramBudgetBytes = 0ull;
+    const std::vector<std::wstring> naLines2 = FormatCaptureHelpTelemetryLines(zeroBudget);
+    EXPECT(naLines2.size() == 4u);
+    if (naLines2.size() == 4u) {
+        EXPECT(naLines2[2] == L"VRAM: N/A");
+    }
+
+    // 4. BuildCaptureHelpOverlayLines backward compatibility (nullptr vs non-null telemetry).
+    Dx7CaptureConfig cfg{};
+    const CaptureHelpOverlayContent withoutTel = BuildCaptureHelpOverlayLines(cfg);
+    EXPECT(withoutTel.rows.size() == 5u);
+    EXPECT(withoutTel.telemetryLines.empty());
+
+    const CaptureHelpOverlayContent withTel = BuildCaptureHelpOverlayLines(cfg, &exact);
+    EXPECT(withTel.rows.size() == 5u);
+    EXPECT(withTel.telemetryLines.size() == 4u);
+    if (withTel.telemetryLines.size() == 4u) {
+        EXPECT(withTel.telemetryLines == exactLines);
+    }
+
+    // 5. ShouldRefreshCaptureTelemetry throttle state machine & unsigned wrap safety.
+    EXPECT(ShouldRefreshCaptureTelemetry(/*wasVisible=*/false, 1000ull, 1000ull, 500ull));
+    EXPECT(ShouldRefreshCaptureTelemetry(/*wasVisible=*/false, 1000ull, 1050ull, 500ull));
+    EXPECT(!ShouldRefreshCaptureTelemetry(/*wasVisible=*/true, 1000ull, 1000ull, 500ull));
+    EXPECT(!ShouldRefreshCaptureTelemetry(/*wasVisible=*/true, 1000ull, 1499ull, 500ull));
+    EXPECT(ShouldRefreshCaptureTelemetry(/*wasVisible=*/true, 1000ull, 1500ull, 500ull));
+    EXPECT(ShouldRefreshCaptureTelemetry(/*wasVisible=*/true, 1000ull, 2500ull, 500ull));
+
+    // Unsigned 64-bit wraparound boundary.
+    const uint64_t nearMax = (~uint64_t{0u}) - 100ull;
+    EXPECT(!ShouldRefreshCaptureTelemetry(/*wasVisible=*/true, nearMax, 398ull, 500ull));
+    EXPECT(ShouldRefreshCaptureTelemetry(/*wasVisible=*/true, nearMax, 399ull, 500ull));
+}
+
+void TestCaptureHelpOverlayTelemetryWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    const std::filesystem::path tempDir = MakeUniqueTempDir(L"help_overlay_telemetry_warp");
+
+    ResetBridgeState();
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"BwDx7CaptureHelpTelemetryTestWnd";
+    RegisterClassW(&wc);
+    constexpr uint32_t kW = 640u;
+    constexpr uint32_t kH = 400u;
+    HWND hwnd = CreateWindowExW(
+        0u,
+        wc.lpszClassName,
+        L"CaptureHelpTelemetryTest",
+        WS_POPUP,
+        0, 0, static_cast<int>(kW), static_cast<int>(kH),
+        nullptr, nullptr, wc.hInstance, nullptr
+    );
+    EXPECT(hwnd != nullptr);
+
+    IDirectDraw7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    if (!ddImpl || !hwnd) {
+        if (dd) dd->Release();
+        if (hwnd) DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        std::error_code ec;
+        std::filesystem::remove_all(tempDir, ec);
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    if (backend) {
+        EXPECT(backend->EnsureSwapChain(hwnd, kW, kH, false));
+    }
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    DDSURFACEDESC2 rtDesc{};
+    rtDesc.dwSize = sizeof(rtDesc);
+    rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+    rtDesc.dwWidth = kW;
+    rtDesc.dwHeight = kH;
+    rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+
+    IDirectDrawSurface7* mainRtIface = nullptr;
+    EXPECT(dd->CreateSurface(&rtDesc, &mainRtIface, nullptr) == kDD_OK);
+    auto* mainRt = Dx7Surface::FromInterface(mainRtIface);
+
+    DDSURFACEDESC2 zDesc{};
+    zDesc.dwSize = sizeof(zDesc);
+    zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+    zDesc.dwWidth = kW;
+    zDesc.dwHeight = kH;
+    zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+
+    IDirectDrawSurface7* mainZIface = nullptr;
+    EXPECT(dd->CreateSurface(&zDesc, &mainZIface, nullptr) == kDD_OK);
+    EXPECT(mainRtIface && mainZIface && mainRtIface->AddAttachedSurface(mainZIface) == kDD_OK);
+
+    IDirect3DDevice7* devIface = nullptr;
+    EXPECT(d3d && mainRtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRtIface, &devIface) == kD3D_OK);
+
+    if (backend && devIface && mainRt) {
+        // 1. Live WARP telemetry sampler sanity (VAS, RAM, graceful VRAM, cache counts).
+        CaptureHelpTelemetry tel0{};
+        backend->SampleCaptureHelpTelemetry(tel0);
+        EXPECT(tel0.vasTotalBytes > 0u);
+        EXPECT(tel0.vasUsedBytes > 0u && tel0.vasUsedBytes <= tel0.vasTotalBytes);
+        EXPECT(tel0.ramWorkingSetBytes > 0u);
+        EXPECT(tel0.ramPrivateBytes > 0u);
+        EXPECT(tel0.cachedTextures == 0u);
+        EXPECT(tel0.cachedMeshes == 0u);
+        EXPECT(tel0.cacheClears == 0u);
+
+        const std::vector<std::wstring> liveLines = FormatCaptureHelpTelemetryLines(tel0);
+        EXPECT(liveLines.size() == 4u);
+        if (liveLines.size() == 4u) {
+            for (const auto& line : liveLines) {
+                EXPECT(!line.empty());
+                EXPECT(line.find(L'\u2014') == std::wstring::npos);
+            }
+            if (!tel0.vramAvailable || tel0.vramBudgetBytes == 0u) {
+                EXPECT(liveLines[2] == L"VRAM: N/A");
+            } else {
+                EXPECT(liveLines[2].find(L"VRAM: ") == 0u);
+                EXPECT(liveLines[2].find(L" MB") != std::wstring::npos);
+            }
+        }
+
+        // Load 1 external PNG into assetManager_ so cachedTextures == 1 and ClearAssetCaches increments cacheClears.
+        const std::filesystem::path assetDir = tempDir / L"bw_assets";
+        const std::vector<uint8_t> texRgba(4u * 4u * 4u, 0xCCu);
+        EXPECT(WriteRgba8PngWic((assetDir / L"tel_probe.png").wstring(), texRgba.data(), 4u, 4u));
+        ID3D11ShaderResourceView* probeSrv = backend->GetAssetManager().GetOrLoadTextureAt(
+            backend->GetDevice(),
+            tempDir.wstring(),
+            "tel_probe",
+            TextureLoadOptions{},
+            1000u
+        );
+        EXPECT(probeSrv != nullptr);
+
+        CaptureHelpTelemetry tel1{};
+        backend->SampleCaptureHelpTelemetry(tel1);
+        EXPECT(tel1.cachedTextures == 1u);
+        EXPECT(tel1.cacheClears == 0u);
+
+        constexpr DWORD kBgArgb = 0xFF205080u;
+        constexpr uint8_t kBgR = 0x20u;
+        constexpr uint8_t kBgG = 0x50u;
+        constexpr uint8_t kBgB = 0x80u;
+
+        auto countNonBackgroundPixels = [&](const std::vector<uint8_t>& img) -> uint32_t {
+            uint32_t count = 0u;
+            const size_t n = img.size() / 4u;
+            for (size_t i = 0u; i < n; ++i) {
+                const uint8_t r = img[i * 4u + 0u];
+                const uint8_t g = img[i * 4u + 1u];
+                const uint8_t b = img[i * 4u + 2u];
+                if (std::abs(static_cast<int>(r) - static_cast<int>(kBgR)) > 8 ||
+                    std::abs(static_cast<int>(g) - static_cast<int>(kBgG)) > 8 ||
+                    std::abs(static_cast<int>(b) - static_cast<int>(kBgB)) > 8) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        auto countBrightGlyphPixels = [&](const std::vector<uint8_t>& img) -> uint32_t {
+            uint32_t count = 0u;
+            const size_t n = img.size() / 4u;
+            for (size_t i = 0u; i < n; ++i) {
+                const uint8_t r = img[i * 4u + 0u];
+                const uint8_t g = img[i * 4u + 1u];
+                if (r > 140u && g > 140u) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        Dx7CaptureConfig capCfg{};
+        capCfg.enabled = true;
+        capCfg.outputDir = (tempDir / L"shots").wstring();
+        backend->SetCaptureConfigOverride(true, capCfg);
+
+        const D3DVIEWPORT7 mainVp{0u, 0u, kW, kH, 0.0f, 1.0f};
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+        devIface->SetViewport(const_cast<D3DVIEWPORT7*>(&mainVp));
+
+        // 2. Render WorldEnd PNG pair + PresentSurface with F1 held -> telemetry overlay appears on backbuffer
+        // while mainRt and both WorldEnd Pass A/B PNGs remain 0% contaminated.
+        backend->GetCaptureController().RequestScreenshot();
+        EXPECT(devIface->BeginScene() == kD3D_OK);
+        backend->GetCaptureController().SetHelpOverlayHeld(true);
+        EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, kBgArgb, 1.0f, 0u) == kD3D_OK);
+        MarkBridgeWorldGeometryEnd();
+        MarkBridgeWorldEnd();
+        EXPECT(devIface->EndScene() == kD3D_OK);
+
+        const uint64_t tBeforeFirstPresent = GetTickCount64();
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+
+        std::vector<uint8_t> presentedInitial;
+        uint32_t pw = 0u, ph = 0u;
+        EXPECT(backend->ReadbackSwapChainBackBuffer(presentedInitial, pw, ph));
+        EXPECT(pw == kW && ph == kH);
+        if (presentedInitial.size() == kW * kH * 4u) {
+            EXPECT(countNonBackgroundPixels(presentedInitial) >= 12000u);
+            EXPECT(countBrightGlyphPixels(presentedInitial) >= 300u);
+        }
+
+        // Verify 0% contamination on mainRt and WorldEnd Pass A/B PNG captures.
+        std::vector<uint8_t> rtImg;
+        uint32_t rtw = 0u, rth = 0u;
+        EXPECT(backend->ReadbackTexture2D(mainRt->GetGpuTexture(), 0u, rtImg, rtw, rth));
+        EXPECT(rtw == kW && rth == kH);
+        if (rtImg.size() == kW * kH * 4u) {
+            EXPECT(countNonBackgroundPixels(rtImg) == 0u);
+        }
+
+        backend->GetCaptureController().WaitForPendingWrites();
+        std::wstring vanillaPngPath;
+        std::wstring bwPngPath;
+        backend->GetCaptureController().GetLastSavedScreenshotPaths(vanillaPngPath, bwPngPath);
+        EXPECT(!vanillaPngPath.empty() && std::filesystem::exists(vanillaPngPath));
+        EXPECT(!bwPngPath.empty() && std::filesystem::exists(bwPngPath));
+
+        std::vector<uint8_t> vanillaImg;
+        std::vector<uint8_t> bwImg;
+        uint32_t vw = 0u, vh = 0u, bww = 0u, bwh = 0u;
+        EXPECT(ReadPngToRgba8Wic(vanillaPngPath, vanillaImg, vw, vh));
+        EXPECT(ReadPngToRgba8Wic(bwPngPath, bwImg, bww, bwh));
+        EXPECT(vw == kW && vh == kH && bww == kW && bwh == kH);
+        if (vanillaImg.size() == kW * kH * 4u && bwImg.size() == kW * kH * 4u) {
+            EXPECT(countNonBackgroundPixels(vanillaImg) == 0u);
+            EXPECT(countNonBackgroundPixels(bwImg) == 0u);
+        }
+
+        // 3. Mutate cache stats while F1 stays held, then wait past the 500 ms throttle interval
+        // so telemetry refreshes and rebuilds the overlay texture cleanly.
+        backend->ClearAssetCaches();
+        CaptureHelpTelemetry tel2{};
+        backend->SampleCaptureHelpTelemetry(tel2);
+        EXPECT(tel2.cachedTextures == 0u);
+        EXPECT(tel2.cacheClears == 1u);
+
+        // If still well under 500 ms since first present, throttle keeps cached overlay texture steady.
+        if ((GetTickCount64() - tBeforeFirstPresent) < 400ull) {
+            EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+            std::vector<uint8_t> presentedThrottled;
+            EXPECT(backend->ReadbackSwapChainBackBuffer(presentedThrottled, pw, ph));
+            EXPECT(presentedThrottled == presentedInitial);
+        }
+
+        // Advance past 500 ms throttle while F1 stays held -> overlay refreshes & rebuilds cleanly.
+        Sleep(550u);
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+        std::vector<uint8_t> presentedRefreshed;
+        EXPECT(backend->ReadbackSwapChainBackBuffer(presentedRefreshed, pw, ph));
+        EXPECT(pw == kW && ph == kH);
+        if (presentedRefreshed.size() == kW * kH * 4u) {
+            EXPECT(countNonBackgroundPixels(presentedRefreshed) >= 12000u);
+            EXPECT(countBrightGlyphPixels(presentedRefreshed) >= 300u);
+            EXPECT(presentedRefreshed != presentedInitial);
+        }
+
+        // Release F1 -> overlay disappears on next frame.
+        backend->GetCaptureController().SetHelpOverlayHeld(false);
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+        std::vector<uint8_t> presentedHidden;
+        EXPECT(backend->ReadbackSwapChainBackBuffer(presentedHidden, pw, ph));
+        if (presentedHidden.size() == kW * kH * 4u) {
+            EXPECT(countNonBackgroundPixels(presentedHidden) == 0u);
+        }
+
+        backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (mainZIface) mainZIface->Release();
+    if (mainRtIface) mainRtIface->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    DestroyWindow(hwnd);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    ResetBridgeState();
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
 #endif // BW_ENABLE_CAPTURE_AB
 
 void TestStage5GpuGrassHelpersAndWarp() {
@@ -25239,6 +25616,8 @@ int main() {
     TestCaptureDownsampleAndAsyncStagingRingWarp();
     TestCaptureHelpOverlayHelpersAndVisibility();
     TestCaptureHelpOverlayWarp();
+    TestCaptureHelpTelemetryFormattingAndThrottle();
+    TestCaptureHelpOverlayTelemetryWarp();
 #endif
     TestPauseBannerAndTacticalOverlayWarp();
     TestStage5GpuGrassHelpersAndWarp();

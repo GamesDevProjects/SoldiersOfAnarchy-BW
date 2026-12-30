@@ -8,6 +8,10 @@
 
 #include <d3d10.h>
 #include <d3dcompiler.h>
+#ifdef BW_ENABLE_CAPTURE_AB
+#include <dxgi1_4.h>
+#include <psapi.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -1185,19 +1189,92 @@ void D3D11Backend::DrawCaptureStatusDotIfNeeded() noexcept {
     );
 }
 
+void D3D11Backend::SampleCaptureHelpTelemetry(CaptureHelpTelemetry& out) const noexcept {
+    out = CaptureHelpTelemetry{};
+
+    // 32-bit process virtual address space (VAS).
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        out.vasTotalBytes = static_cast<uint64_t>(ms.ullTotalVirtual);
+        out.vasUsedBytes = (ms.ullTotalVirtual >= ms.ullAvailVirtual)
+            ? static_cast<uint64_t>(ms.ullTotalVirtual - ms.ullAvailVirtual)
+            : 0ull;
+    }
+
+    // Process RAM Working Set & Private Commit (exported by kernel32.dll; zero psapi.lib needed).
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+            sizeof(pmc))) {
+        out.ramWorkingSetBytes = static_cast<uint64_t>(pmc.WorkingSetSize);
+        out.ramPrivateBytes = static_cast<uint64_t>(pmc.PrivateUsage);
+    }
+
+    // Transient local GPU VRAM query (immediate SafeRelease so zero COM refs stay pinned on device_)
+    // plus live D3D11 external texture & instanced mesh cache counters.
+    std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+    if (device_ != nullptr) {
+        IDXGIDevice* dxgiDevice = nullptr;
+        IDXGIAdapter* adapter = nullptr;
+        IDXGIAdapter3* adapter3 = nullptr;
+        if (SUCCEEDED(device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDevice))) &&
+            dxgiDevice != nullptr) {
+            if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter)) && adapter != nullptr) {
+                if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) &&
+                    adapter3 != nullptr) {
+                    DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+                    if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(
+                            0u,
+                            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                            &vmi))) {
+                        out.vramUsedBytes = static_cast<uint64_t>(vmi.CurrentUsage);
+                        out.vramBudgetBytes = static_cast<uint64_t>(vmi.Budget);
+                        out.vramAvailable = (vmi.Budget > 0u);
+                    }
+                }
+            }
+        }
+        SafeRelease(adapter3);
+        SafeRelease(adapter);
+        SafeRelease(dxgiDevice);
+    }
+
+    out.cachedTextures = assetManager_.GetCachedEntryCount();
+    out.cachedMeshes = instancedMeshPass_.GetCachedMeshCount();
+    out.cacheClears = stats_.assetCacheClears;
+}
+
 void D3D11Backend::ReleaseCaptureHelpOverlayTexture() noexcept {
     SafeRelease(captureHelpOverlaySrv_);
     SafeRelease(captureHelpOverlayTex_);
     captureHelpOverlayTargetHeight_ = 0u;
-    captureHelpOverlayKeysHash_ = 0u;
+    captureHelpOverlayContentHash_ = 0u;
     captureHelpOverlayTexW_ = 0u;
     captureHelpOverlayTexH_ = 0u;
+    captureHelpOverlayWasVisible_ = false;
+    captureHelpOverlayLastSampleMs_ = 0u;
+    captureHelpTelemetry_ = {};
 }
 
-bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, uint32_t targetHeight) {
+bool D3D11Backend::EnsureCaptureHelpOverlayTexture(
+    const Dx7CaptureConfig& cfg,
+    uint32_t targetHeight,
+    const CaptureHelpTelemetry* telemetry
+) {
     const uint32_t quantizedHeight = std::clamp(targetHeight, 480u, 4320u);
+    const CaptureHelpOverlayContent content = BuildCaptureHelpOverlayLines(cfg, telemetry);
 
-    uint64_t keysHash = 14695981039346656037ull;
+    uint64_t contentHash = 14695981039346656037ull;
+    auto hashBytes = [&](const void* ptr, size_t len) noexcept {
+        const auto* bytes = static_cast<const uint8_t*>(ptr);
+        for (size_t i = 0u; i < len; ++i) {
+            contentHash ^= static_cast<uint64_t>(bytes[i]);
+            contentHash *= 1099511628211ull;
+        }
+    };
     const int keys[5] = {
         cfg.helpKey,
         cfg.spawnVehicleKey,
@@ -1207,24 +1284,39 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
     };
     for (int k : keys) {
         const uint32_t u = static_cast<uint32_t>(k);
-        for (int b = 0; b < 4; ++b) {
-            keysHash ^= static_cast<uint64_t>((u >> (b * 8)) & 0xFFu);
-            keysHash *= 1099511628211ull;
+        hashBytes(&u, sizeof(u));
+    }
+    const uint32_t telemetryLineCount = static_cast<uint32_t>(content.telemetryLines.size());
+    hashBytes(&telemetryLineCount, sizeof(telemetryLineCount));
+    for (const std::wstring& line : content.telemetryLines) {
+        const uint32_t len = static_cast<uint32_t>(line.size());
+        hashBytes(&len, sizeof(len));
+        if (!line.empty()) {
+            hashBytes(line.data(), line.size() * sizeof(wchar_t));
         }
     }
 
     if (captureHelpOverlayTex_ && captureHelpOverlaySrv_ &&
         captureHelpOverlayTargetHeight_ == quantizedHeight &&
-        captureHelpOverlayKeysHash_ == keysHash) {
+        captureHelpOverlayContentHash_ == contentHash) {
         return true;
     }
 
-    ReleaseCaptureHelpOverlayTexture();
+    // Release only the cached GPU texture/SRV/metadata here so visibility and throttle timestamps
+    // remain intact across periodic telemetry rebuilds while F1 stays held.
+    auto releaseOverlayGpu = [&]() noexcept {
+        SafeRelease(captureHelpOverlaySrv_);
+        SafeRelease(captureHelpOverlayTex_);
+        captureHelpOverlayTargetHeight_ = 0u;
+        captureHelpOverlayContentHash_ = 0u;
+        captureHelpOverlayTexW_ = 0u;
+        captureHelpOverlayTexH_ = 0u;
+    };
+    releaseOverlayGpu();
     if (!device_) {
         return false;
     }
 
-    const CaptureHelpOverlayContent content = BuildCaptureHelpOverlayLines(cfg);
     const float scale = std::clamp(static_cast<float>(quantizedHeight) / 1080.0f, 0.70f, 2.25f);
     const int titleFontPx = std::clamp(static_cast<int>(std::lround(22.0f * scale)), 16, 52);
     const int keyFontPx = std::clamp(static_cast<int>(std::lround(17.0f * scale)), 13, 40);
@@ -1263,12 +1355,48 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
         return f;
     };
 
+    auto createMonoFont = [](int px, int weight) -> HFONT {
+        HFONT f = CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            weight,
+            FALSE,
+            FALSE,
+            FALSE,
+            DEFAULT_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            FIXED_PITCH | FF_MODERN,
+            L"Consolas"
+        );
+        if (!f) {
+            f = CreateFontW(
+                -px, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
+            );
+        }
+        if (!f) {
+            f = CreateFontW(
+                -px, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Arial"
+            );
+        }
+        return f;
+    };
+
     HFONT titleFont = createUiFont(titleFontPx, FW_BOLD);
     HFONT keyFont = createUiFont(keyFontPx, FW_BOLD);
     HFONT descFont = createUiFont(descFontPx, FW_SEMIBOLD);
+    HFONT telemetryFont = createMonoFont(footerFontPx, FW_NORMAL);
     HFONT footerFont = createUiFont(footerFontPx, FW_NORMAL);
-    if (!titleFont || !keyFont || !descFont || !footerFont) {
+    if (!titleFont || !keyFont || !descFont || !telemetryFont || !footerFont) {
         if (footerFont) DeleteObject(footerFont);
+        if (telemetryFont) DeleteObject(telemetryFont);
         if (descFont) DeleteObject(descFont);
         if (keyFont) DeleteObject(keyFont);
         if (titleFont) DeleteObject(titleFont);
@@ -1299,6 +1427,13 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
         maxDescW = std::max(maxDescW, static_cast<int>(dSz.cx));
         maxDescH = std::max(maxDescH, static_cast<int>(dSz.cy));
     }
+    int maxTelemetryW = 0;
+    int maxTelemetryH = 0;
+    for (const auto& line : content.telemetryLines) {
+        const SIZE tSz = measureText(telemetryFont, line);
+        maxTelemetryW = std::max(maxTelemetryW, static_cast<int>(tSz.cx));
+        maxTelemetryH = std::max(maxTelemetryH, static_cast<int>(tSz.cy));
+    }
     const SIZE footerSz = measureText(footerFont, content.footer);
 
     const int outerPadX = std::max(18, static_cast<int>(std::lround(24.0f * scale)));
@@ -1314,15 +1449,27 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
 
     const int rowCount = static_cast<int>(content.rows.size());
     const int rowsTotalH = (rowCount > 0) ? (rowCount * rowHeight + (rowCount - 1) * rowGap) : 0;
+
+    const int telemetryCount = static_cast<int>(content.telemetryLines.size());
+    const bool hasTelemetry = (telemetryCount > 0);
+    const int telemetryLineGap = std::max(3, static_cast<int>(std::lround(4.0f * scale)));
+    const int telemetryLineH = std::max(maxTelemetryH, footerFontPx);
+    const int telemetrySectionGap = hasTelemetry ? footerGap : 0;
+    const int telemetryTotalH = hasTelemetry
+        ? (telemetryCount * telemetryLineH + (telemetryCount - 1) * telemetryLineGap)
+        : 0;
+
     const int innerW = std::max({
         static_cast<int>(titleSz.cx),
         keyColW + colGap + maxDescW,
+        maxTelemetryW,
         static_cast<int>(footerSz.cx),
     });
     const int texW = std::max(200, innerW + outerPadX * 2);
     const int texH = std::max(
         120,
-        outerPadY + static_cast<int>(titleSz.cy) + headerGap + rowsTotalH + footerGap +
+        outerPadY + static_cast<int>(titleSz.cy) + headerGap + rowsTotalH +
+            telemetrySectionGap + telemetryTotalH + footerGap +
             static_cast<int>(footerSz.cy) + outerPadY
     );
 
@@ -1339,6 +1486,7 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
     if (!dib || !dibBits) {
         SelectObject(memDc, origFont);
         DeleteObject(footerFont);
+        DeleteObject(telemetryFont);
         DeleteObject(descFont);
         DeleteObject(keyFont);
         DeleteObject(titleFont);
@@ -1355,9 +1503,11 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
 
     const int titleY = outerPadY;
     const int rowsStartY = titleY + static_cast<int>(titleSz.cy) + headerGap;
-    const int footerY = rowsStartY + rowsTotalH + footerGap;
     const int topDividerY = titleY + static_cast<int>(titleSz.cy) + headerGap / 2;
-    const int bottomDividerY = rowsStartY + rowsTotalH + footerGap / 2;
+    const int telemetryDividerY = hasTelemetry ? (rowsStartY + rowsTotalH + telemetrySectionGap / 2) : -1000;
+    const int telemetryStartY = rowsStartY + rowsTotalH + telemetrySectionGap;
+    const int bottomDividerY = telemetryStartY + telemetryTotalH + footerGap / 2;
+    const int footerY = telemetryStartY + telemetryTotalH + footerGap;
 
     std::vector<RECT> badgeRects;
     badgeRects.reserve(content.rows.size());
@@ -1403,7 +1553,7 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
     std::vector<uint8_t> amberCov;
     extractCoverage(amberCov);
 
-    // Pass 2: Hotkey descriptions (crisp off-white).
+    // Pass 2: Hotkey descriptions + live monospace telemetry lines (crisp off-white).
     std::memset(dibBits, 0, dibByteSize);
     SelectObject(memDc, descFont);
     for (int i = 0; i < rowCount; ++i) {
@@ -1416,6 +1566,20 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
             &descRc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
         );
+    }
+    if (hasTelemetry) {
+        SelectObject(memDc, telemetryFont);
+        for (int i = 0; i < telemetryCount; ++i) {
+            const int ty = telemetryStartY + i * (telemetryLineH + telemetryLineGap);
+            RECT telRc{outerPadX, ty, texW - outerPadX, ty + telemetryLineH};
+            DrawTextW(
+                memDc,
+                content.telemetryLines[static_cast<size_t>(i)].c_str(),
+                static_cast<int>(content.telemetryLines[static_cast<size_t>(i)].size()),
+                &telRc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+            );
+        }
     }
     std::vector<uint8_t> whiteCov;
     extractCoverage(whiteCov);
@@ -1438,6 +1602,7 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
     SelectObject(memDc, origFont);
     DeleteObject(dib);
     DeleteObject(footerFont);
+    DeleteObject(telemetryFont);
     DeleteObject(descFont);
     DeleteObject(keyFont);
     DeleteObject(titleFont);
@@ -1486,6 +1651,7 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
         }
         const bool onDividerY =
             (std::abs(y - topDividerY) <= dividerHalfH) ||
+            (hasTelemetry && std::abs(y - telemetryDividerY) <= dividerHalfH) ||
             (std::abs(y - bottomDividerY) <= dividerHalfH);
 
         for (int x = 0; x < texW; ++x) {
@@ -1506,7 +1672,7 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
                     blendOver(out, brd);
                 }
 
-                // 2. Subtle horizontal header/footer hairline dividers.
+                // 2. Subtle horizontal header/telemetry/footer hairline dividers.
                 if (onDividerY && x >= outerPadX && x < texW - outerPadX) {
                     const float div[4] = {228.0f / 255.0f, 198.0f / 255.0f, 128.0f / 255.0f, 0.30f * plaqueCov};
                     blendOver(out, div);
@@ -1552,7 +1718,7 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
                 blendOver(out, sh);
             }
 
-            // 5. Crisp foreground glyphs (amber title/keys, off-white descriptions, muted footer).
+            // 5. Crisp foreground glyphs (amber title/keys, off-white descriptions/telemetry, muted footer).
             const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(texW) + static_cast<size_t>(x);
             if (footerCov[idx] > 0u) {
                 const float fg[4] = {184.0f / 255.0f, 194.0f / 255.0f, 206.0f / 255.0f, static_cast<float>(footerCov[idx]) / 255.0f};
@@ -1598,12 +1764,12 @@ bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, 
     hr = device_->CreateShaderResourceView(captureHelpOverlayTex_, nullptr, &captureHelpOverlaySrv_);
     if (FAILED(hr) || !captureHelpOverlaySrv_) {
         CheckDeviceRemoved(hr);
-        ReleaseCaptureHelpOverlayTexture();
+        releaseOverlayGpu();
         return false;
     }
 
     captureHelpOverlayTargetHeight_ = quantizedHeight;
-    captureHelpOverlayKeysHash_ = keysHash;
+    captureHelpOverlayContentHash_ = contentHash;
     captureHelpOverlayTexW_ = static_cast<uint32_t>(texW);
     captureHelpOverlayTexH_ = static_cast<uint32_t>(texH);
     return true;
@@ -1613,6 +1779,7 @@ void D3D11Backend::DrawCaptureHelpOverlayIfNeeded() noexcept {
     try {
         const Dx7CaptureConfig capCfg = GetEffectiveCaptureConfig();
         if (!captureController_.IsHelpOverlayVisible(capCfg)) {
+            captureHelpOverlayWasVisible_ = false;
             return;
         }
         if (!IsInitialized() || IsDeviceLost() || !backBufferRtv_ ||
@@ -1622,7 +1789,19 @@ void D3D11Backend::DrawCaptureHelpOverlayIfNeeded() noexcept {
             return;
         }
 
-        if (!EnsureCaptureHelpOverlayTexture(capCfg, swapChainHeight_) || !captureHelpOverlaySrv_) {
+        const uint64_t nowMs = GetTickCount64();
+        if (ShouldRefreshCaptureTelemetry(
+                captureHelpOverlayWasVisible_,
+                captureHelpOverlayLastSampleMs_,
+                nowMs,
+                500u)) {
+            SampleCaptureHelpTelemetry(captureHelpTelemetry_);
+            captureHelpOverlayLastSampleMs_ = nowMs;
+            captureHelpOverlayWasVisible_ = true;
+        }
+
+        if (!EnsureCaptureHelpOverlayTexture(capCfg, swapChainHeight_, &captureHelpTelemetry_) ||
+            !captureHelpOverlaySrv_) {
             return;
         }
 

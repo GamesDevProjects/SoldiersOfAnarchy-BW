@@ -399,6 +399,10 @@ public:
     void SetCaptureConfigOverride(bool enabled, const Dx7CaptureConfig& cfg) noexcept;
     Dx7CaptureConfig GetEffectiveCaptureConfig() const noexcept;
 
+    // Samples live 32-bit VAS, process RAM, local GPU VRAM (transient DXGIAdapter3 query),
+    // and D3D11 PBR/mesh cache counters for the F1-hold Capture help overlay.
+    void SampleCaptureHelpTelemetry(CaptureHelpTelemetry& out) const noexcept;
+
     // Lazily allocates (or resizes) reusable scratch R8G8B8A8_UNORM color + D32_FLOAT depth
     // targets used by Pass A (Vanilla) during dual-pass WorldEnd capture.
     bool EnsureCaptureScratchTargets(uint32_t width, uint32_t height);
@@ -648,7 +652,11 @@ private:
     void ReleaseCsmResources() noexcept;
 #ifdef BW_ENABLE_CAPTURE_AB
     void DrawCaptureStatusDotIfNeeded() noexcept;
-    bool EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, uint32_t targetHeight);
+    bool EnsureCaptureHelpOverlayTexture(
+        const Dx7CaptureConfig& cfg,
+        uint32_t targetHeight,
+        const CaptureHelpTelemetry* telemetry
+    );
     void ReleaseCaptureHelpOverlayTexture() noexcept;
     void DrawCaptureHelpOverlayIfNeeded() noexcept;
     bool DownsampleTextureToRtvLocked(
@@ -822,9 +830,12 @@ private:
     ID3D11Texture2D* captureHelpOverlayTex_ = nullptr;
     ID3D11ShaderResourceView* captureHelpOverlaySrv_ = nullptr;
     uint32_t captureHelpOverlayTargetHeight_ = 0u;
-    uint64_t captureHelpOverlayKeysHash_ = 0u;
+    uint64_t captureHelpOverlayContentHash_ = 0u;
     uint32_t captureHelpOverlayTexW_ = 0u;
     uint32_t captureHelpOverlayTexH_ = 0u;
+    bool captureHelpOverlayWasVisible_ = false;
+    uint64_t captureHelpOverlayLastSampleMs_ = 0u;
+    CaptureHelpTelemetry captureHelpTelemetry_{};
 #endif
 
     bool overrideShadowsConfig_ = false;
