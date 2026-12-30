@@ -1,4 +1,5 @@
 #include "common/bw_aob.h"
+#include "common/bw_char_pose.h"
 #include "common/bw_config.h"
 #include "common/bw_dx7_bridge_abi.h"
 #include "common/bw_memory.h"
@@ -12405,6 +12406,745 @@ void TestCaptureDevLogic() {
 }
 #endif // BW_ENABLE_CAPTURE_AB
 
+void TestStage8CharKeyHashAndBinaryLoaders() {
+    // 1. Canonical CharKeyHash & NormalizeCharKey tests.
+    {
+        const uint32_t hHead = bw::CharKeyHash("head13");
+        EXPECT(hHead != 0u);
+        EXPECT(bw::CharKeyHash("characters\\human\\head13.png") == hHead);
+        EXPECT(bw::CharKeyHash("characters/human/HEAD13.DDS") == hHead);
+        EXPECT(bw::CharKeyHash("HEAD13.diff3D") == hHead);
+        EXPECT(bw::CharKeyHash("Head13") == hHead);
+        EXPECT(bw::NormalizeCharKey("characters\\human\\Head13.PNG") == "head13");
+
+        const uint32_t hWalk = bw::CharKeyHash("GEHEN_JOGGEN");
+        EXPECT(hWalk != 0u);
+        EXPECT(bw::CharKeyHash("objects\\Characters\\Con_Mann\\GEHEN_JOGGEN.diff3D") == hWalk);
+        EXPECT(bw::CharKeyHash("gehen_joggen.bwanim") == hWalk);
+        EXPECT(hWalk != hHead);
+
+        // Multi-dot filenames strip only the final extension.
+        EXPECT(bw::NormalizeCharKey("dir/hero.v2.png") == "hero.v2");
+        EXPECT(bw::CharKeyHash("dir\\HERO.V2.dds") == bw::CharKeyHash("hero.v2.png"));
+
+        // Empty or degenerate keys return 0.
+        EXPECT(bw::CharKeyHash("") == 0u);
+        EXPECT(bw::CharKeyHash("foo/") == 0u);
+        EXPECT(bw::CharKeyHash("foo\\bar\\") == 0u);
+        EXPECT(bw::CharKeyHash(".png") == 0u);
+        EXPECT(bw::CharKeyHash("characters/human/.dds") == 0u);
+        EXPECT(bw::NormalizeCharKey(".dds").empty());
+    }
+
+    auto makeIdentityBone = [](int32_t parent, float tx, float ty, float tz, uint32_t nameHash) {
+        bw::BwSkeletonBone b{};
+        b.parentIndex = parent;
+        const bw::BwMat4 id = bw::BwMat4Identity();
+        std::memcpy(b.invBindMatrix, id.m, sizeof(b.invBindMatrix));
+        b.bindPos[0] = tx;
+        b.bindPos[1] = ty;
+        b.bindPos[2] = tz;
+        b.bindRot[3] = 1.0f;
+        b.bindScale[0] = 1.0f;
+        b.bindScale[1] = 1.0f;
+        b.bindScale[2] = 1.0f;
+        b.nameHash = nameHash;
+        return b;
+    };
+
+    auto serializeMesh = [](
+        const bw::BwSkinnedMeshHeader& hdr,
+        const std::vector<bw::BwSkinnedVertex>& verts,
+        const std::vector<uint32_t>& indices,
+        const std::vector<bw::BwSkinnedSubmesh>& subs,
+        const std::vector<bw::BwSkeletonBone>& bones,
+        const std::vector<bw::BwMeshSocket>& socks
+    ) {
+        std::vector<uint8_t> buf;
+        auto append = [&](const void* src, size_t n) {
+            if (n == 0u) return;
+            const size_t oldSize = buf.size();
+            buf.resize(oldSize + n);
+            std::memcpy(buf.data() + oldSize, src, n);
+        };
+        append(&hdr, sizeof(hdr));
+        append(verts.data(), verts.size() * sizeof(bw::BwSkinnedVertex));
+        append(indices.data(), indices.size() * sizeof(uint32_t));
+        append(subs.data(), subs.size() * sizeof(bw::BwSkinnedSubmesh));
+        append(bones.data(), bones.size() * sizeof(bw::BwSkeletonBone));
+        append(socks.data(), socks.size() * sizeof(bw::BwMeshSocket));
+        return buf;
+    };
+
+    // Build a valid 3-bone, 2-submesh, 3-socket mesh.
+    std::vector<bw::BwSkinnedVertex> verts(4);
+    for (size_t i = 0u; i < verts.size(); ++i) {
+        verts[i].pos[0] = static_cast<float>(i);
+        verts[i].normal[2] = 1.0f;
+        verts[i].tangent[0] = 1.0f;
+        verts[i].tangent[3] = 1.0f;
+        verts[i].joints[0] = static_cast<uint8_t>(i % 3u);
+        verts[i].weights[0] = 255u;
+    }
+    const std::vector<uint32_t> indices = {0u, 1u, 2u, 1u, 2u, 3u};
+    const std::vector<bw::BwSkinnedSubmesh> subs = {
+        {0u, 3u, static_cast<uint32_t>(bw::BwCharMaterialSlot::Body)},
+        {3u, 3u, static_cast<uint32_t>(bw::BwCharMaterialSlot::Head)},
+    };
+    std::vector<bw::BwSkeletonBone> bones = {
+        makeIdentityBone(-1, 0.0f, 0.0f, 0.0f, bw::CharKeyHash("pelvis")),
+        makeIdentityBone(0, 0.0f, 0.0f, 1.0f, bw::CharKeyHash("spine")),
+        makeIdentityBone(1, 0.5f, 0.0f, 0.5f, bw::CharKeyHash("hand_r")),
+    };
+    // Set inverse bind matrices matching bind translations so bind pose produces identity skin matrices.
+    bones[1].invBindMatrix[14] = -1.0f;
+    bones[2].invBindMatrix[12] = -0.5f;
+    bones[2].invBindMatrix[14] = -1.5f;
+
+    std::vector<bw::BwMeshSocket> socks(3);
+    const bw::BwMat4 idMat = bw::BwMat4Identity();
+    socks[0].socketId = static_cast<uint32_t>(bw::BwCharSocketId::WeaponRight);
+    socks[0].boneIndex = 2;
+    std::memcpy(socks[0].localOffsetMatrix, idMat.m, sizeof(idMat.m));
+    socks[0].localOffsetMatrix[12] = 0.1f;
+
+    socks[1].socketId = static_cast<uint32_t>(bw::BwCharSocketId::WeaponLeft);
+    socks[1].boneIndex = 1;
+    std::memcpy(socks[1].localOffsetMatrix, idMat.m, sizeof(idMat.m));
+    socks[1].localOffsetMatrix[13] = -0.2f;
+
+    socks[2].socketId = static_cast<uint32_t>(bw::BwCharSocketId::Middle);
+    socks[2].boneIndex = 0;
+    std::memcpy(socks[2].localOffsetMatrix, idMat.m, sizeof(idMat.m));
+    socks[2].localOffsetMatrix[14] = 0.9f;
+
+    bw::BwSkinnedMeshHeader validHdr{};
+    validHdr.magic = bw::kBwSkinnedMeshMagic;
+    validHdr.version = bw::kBwSkinnedMeshVersion;
+    validHdr.vertexCount = static_cast<uint32_t>(verts.size());
+    validHdr.indexCount = static_cast<uint32_t>(indices.size());
+    validHdr.submeshCount = static_cast<uint32_t>(subs.size());
+    validHdr.boneCount = static_cast<uint32_t>(bones.size());
+    validHdr.socketCount = static_cast<uint32_t>(socks.size());
+    validHdr.flags = 0u;
+
+    const std::vector<uint8_t> validMeshBytes =
+        serializeMesh(validHdr, verts, indices, subs, bones, socks);
+
+    // 2. Valid .bwmesh memory + file round-trip.
+    {
+        bw::BwSkinnedMesh mesh{};
+        std::string err;
+        EXPECT(bw::LoadBwSkinnedMesh(validMeshBytes.data(), validMeshBytes.size(), mesh, &err));
+        EXPECT(mesh.vertices.size() == 4u);
+        EXPECT(mesh.indices.size() == 6u);
+        EXPECT(mesh.submeshes.size() == 2u);
+        EXPECT(mesh.bones.size() == 3u);
+        EXPECT(mesh.sockets.size() == 3u);
+        EXPECT(mesh.FindSocket(static_cast<uint32_t>(bw::BwCharSocketId::WeaponRight)) != nullptr);
+        EXPECT(mesh.FindSocket(static_cast<uint32_t>(bw::BwCharSocketId::WeaponLeft)) != nullptr);
+        EXPECT(mesh.FindSocket(static_cast<uint32_t>(bw::BwCharSocketId::Middle)) != nullptr);
+        EXPECT(mesh.FindSocket(99u) == nullptr);
+
+        const auto tempDir = MakeUniqueTempDir(L"bwmesh");
+        const auto meshPath = tempDir / L"con_mann.bwmesh";
+        {
+            std::ofstream ofs(meshPath, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(validMeshBytes.data()),
+                      static_cast<std::streamsize>(validMeshBytes.size()));
+        }
+        bw::BwSkinnedMesh fromFile{};
+        EXPECT(bw::LoadBwSkinnedMeshFromFile(meshPath.wstring(), fromFile, &err));
+        EXPECT(fromFile.vertices.size() == 4u && fromFile.bones.size() == 3u && fromFile.sockets.size() == 3u);
+        EXPECT(!bw::LoadBwSkinnedMeshFromFile((tempDir / L"missing.bwmesh").wstring(), fromFile, &err));
+        EXPECT(fromFile.vertices.empty());
+
+        std::error_code ec;
+        std::filesystem::remove_all(tempDir, ec);
+    }
+
+    // 3. Malformed .bwmesh rejection tests.
+    {
+        bw::BwSkinnedMesh out{};
+        std::string err;
+
+        // Null / truncated header / truncated payload.
+        EXPECT(!bw::LoadBwSkinnedMesh(nullptr, 0u, out, &err));
+        EXPECT(!bw::LoadBwSkinnedMesh(validMeshBytes.data(), sizeof(bw::BwSkinnedMeshHeader) - 1u, out, &err));
+        EXPECT(!bw::LoadBwSkinnedMesh(validMeshBytes.data(), validMeshBytes.size() - 1u, out, &err));
+
+        // Bad magic & unsupported version.
+        {
+            auto bad = validMeshBytes;
+            bw::BwSkinnedMeshHeader h = validHdr;
+            h.magic = 0xDEADBEEFu;
+            std::memcpy(bad.data(), &h, sizeof(h));
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+
+            h = validHdr;
+            h.version = 2u;
+            std::memcpy(bad.data(), &h, sizeof(h));
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+        }
+
+        // boneCount == 0, boneCount == 65 (> 64), overflow vertexCount.
+        {
+            auto bad = validMeshBytes;
+            bw::BwSkinnedMeshHeader h = validHdr;
+            h.boneCount = 0u;
+            std::memcpy(bad.data(), &h, sizeof(h));
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+
+            h = validHdr;
+            h.boneCount = 65u;
+            std::memcpy(bad.data(), &h, sizeof(h));
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+
+            h = validHdr;
+            h.vertexCount = 0xFFFFFFFFu;
+            std::memcpy(bad.data(), &h, sizeof(h));
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+        }
+
+        // Non-triangle indexCount (4).
+        {
+            bw::BwSkinnedMeshHeader h = validHdr;
+            h.indexCount = 4u;
+            const std::vector<uint32_t> badIdx = {0u, 1u, 2u, 3u};
+            const auto bad = serializeMesh(h, verts, badIdx, subs, bones, socks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+        }
+
+        // Cyclic / non-topological / out-of-range bone parent.
+        {
+            auto badBones = bones;
+            badBones[1].parentIndex = 1; // self-cycle
+            auto bad = serializeMesh(validHdr, verts, indices, subs, badBones, socks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+
+            badBones = bones;
+            badBones[0].parentIndex = 2; // forward reference / cycle
+            bad = serializeMesh(validHdr, verts, indices, subs, badBones, socks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+
+            badBones = bones;
+            badBones[0].parentIndex = -2;
+            bad = serializeMesh(validHdr, verts, indices, subs, badBones, socks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+        }
+
+        // Vertex joint out of bone range (even with 0 weight) & zero total weights.
+        {
+            auto badVerts = verts;
+            badVerts[0].joints[3] = 3u; // boneCount == 3, max valid is 2
+            badVerts[0].weights[3] = 0u;
+            auto bad = serializeMesh(validHdr, badVerts, indices, subs, bones, socks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+
+            badVerts = verts;
+            badVerts[0].weights[0] = 0u;
+            bad = serializeMesh(validHdr, badVerts, indices, subs, bones, socks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+        }
+
+        // Out-of-range triangle index.
+        {
+            auto badIdx = indices;
+            badIdx[5] = 4u; // vertexCount == 4
+            const auto bad = serializeMesh(validHdr, verts, badIdx, subs, bones, socks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+        }
+
+        // Bad submesh range & invalid materialSlot.
+        {
+            auto badSubs = subs;
+            badSubs[1].indexOffset = 3u;
+            badSubs[1].indexCount = 6u; // exceeds indexCount (6)
+            auto bad = serializeMesh(validHdr, verts, indices, badSubs, bones, socks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+
+            badSubs = subs;
+            badSubs[0].materialSlot = bw::kBwCharMaxMaterialSlots;
+            bad = serializeMesh(validHdr, verts, indices, badSubs, bones, socks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+        }
+
+        // Out-of-range socket boneIndex & NaN matrix.
+        {
+            auto badSocks = socks;
+            badSocks[0].boneIndex = 3; // >= boneCount
+            auto bad = serializeMesh(validHdr, verts, indices, subs, bones, badSocks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+
+            badSocks = socks;
+            badSocks[0].boneIndex = -1;
+            bad = serializeMesh(validHdr, verts, indices, subs, bones, badSocks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+
+            badSocks = socks;
+            badSocks[0].localOffsetMatrix[0] = std::numeric_limits<float>::quiet_NaN();
+            bad = serializeMesh(validHdr, verts, indices, subs, bones, badSocks);
+            EXPECT(!bw::LoadBwSkinnedMesh(bad.data(), bad.size(), out, &err));
+        }
+    }
+
+    // 4. Valid & malformed .bwanim binary parsing (memory + file).
+    auto serializeAnim = [](
+        const bw::BwAnimBankHeader& hdr,
+        const std::vector<bw::BwAnimClipDesc>& clips,
+        const std::vector<bw::BwBoneTransform>& keys
+    ) {
+        std::vector<uint8_t> buf;
+        auto append = [&](const void* src, size_t n) {
+            if (n == 0u) return;
+            const size_t oldSize = buf.size();
+            buf.resize(oldSize + n);
+            std::memcpy(buf.data() + oldSize, src, n);
+        };
+        append(&hdr, sizeof(hdr));
+        append(clips.data(), clips.size() * sizeof(bw::BwAnimClipDesc));
+        append(keys.data(), keys.size() * sizeof(bw::BwBoneTransform));
+        return buf;
+    };
+
+    bw::BwBoneTransform idTr{};
+    idTr.rot[3] = 1.0f;
+    idTr.scale[0] = 1.0f;
+    idTr.scale[1] = 1.0f;
+    idTr.scale[2] = 1.0f;
+
+    const std::vector<bw::BwAnimClipDesc> validClips = {
+        {bw::CharKeyHash("idle"), 2u, 0.0f, 0u},        // fps=0 -> normalized to 10.0f
+        {bw::CharKeyHash("gehen_joggen"), 3u, 10.0f, 6u},
+    };
+    const std::vector<bw::BwBoneTransform> validKeys(15u, idTr); // (2 + 3) * 3 bones = 15 keys
+    const bw::BwAnimBankHeader validAnimHdr{
+        bw::kBwAnimBankMagic,
+        bw::kBwAnimBankVersion,
+        3u,
+        static_cast<uint32_t>(validClips.size()),
+    };
+    const auto validAnimBytes = serializeAnim(validAnimHdr, validClips, validKeys);
+
+    {
+        bw::BwAnimBank bank{};
+        std::string err;
+        EXPECT(bw::LoadBwAnimBank(validAnimBytes.data(), validAnimBytes.size(), bank, &err));
+        EXPECT(bank.boneCount == 3u);
+        EXPECT(bank.clips.size() == 2u);
+        EXPECT(bank.keys.size() == 15u);
+        const auto* idle = bank.FindClipByName("characters\\human\\IDLE.diff3D");
+        EXPECT(idle != nullptr && idle->frameCount == 2u && std::fabs(idle->fps - 10.0f) < 1e-6f);
+        const auto* walk = bank.FindClip(bw::CharKeyHash("GEHEN_JOGGEN"));
+        EXPECT(walk != nullptr && walk->frameCount == 3u && walk->firstKeyOffset == 6u);
+        EXPECT(bank.FindClip(0u) == nullptr);
+        EXPECT(bank.FindClipByName("nonexistent") == nullptr);
+
+        // File round-trip.
+        const auto tempDir = MakeUniqueTempDir(L"bwanim");
+        const auto animPath = tempDir / L"human.bwanim";
+        {
+            std::ofstream ofs(animPath, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(validAnimBytes.data()),
+                      static_cast<std::streamsize>(validAnimBytes.size()));
+        }
+        bw::BwAnimBank fromFile{};
+        EXPECT(bw::LoadBwAnimBankFromFile(animPath.wstring(), fromFile, &err));
+        EXPECT(fromFile.FindClipByName("idle") != nullptr);
+        EXPECT(!bw::LoadBwAnimBankFromFile((tempDir / L"missing.bwanim").wstring(), fromFile, &err));
+
+        std::error_code ec;
+        std::filesystem::remove_all(tempDir, ec);
+    }
+
+    // Malformed .bwanim cases.
+    {
+        bw::BwAnimBank bank{};
+        std::string err;
+
+        EXPECT(!bw::LoadBwAnimBank(nullptr, 0u, bank, &err));
+        EXPECT(!bw::LoadBwAnimBank(validAnimBytes.data(), sizeof(bw::BwAnimBankHeader) - 1u, bank, &err));
+        EXPECT(!bw::LoadBwAnimBank(validAnimBytes.data(), validAnimBytes.size() - 1u, bank, &err));
+
+        auto badMagic = validAnimBytes;
+        bw::BwAnimBankHeader h = validAnimHdr;
+        h.magic = 0x12345678u;
+        std::memcpy(badMagic.data(), &h, sizeof(h));
+        EXPECT(!bw::LoadBwAnimBank(badMagic.data(), badMagic.size(), bank, &err));
+
+        h = validAnimHdr;
+        h.version = 9u;
+        std::memcpy(badMagic.data(), &h, sizeof(h));
+        EXPECT(!bw::LoadBwAnimBank(badMagic.data(), badMagic.size(), bank, &err));
+
+        h = validAnimHdr;
+        h.boneCount = 65u;
+        std::memcpy(badMagic.data(), &h, sizeof(h));
+        EXPECT(!bw::LoadBwAnimBank(badMagic.data(), badMagic.size(), bank, &err));
+
+        h = validAnimHdr;
+        h.clipCount = 0u;
+        std::memcpy(badMagic.data(), &h, sizeof(h));
+        EXPECT(!bw::LoadBwAnimBank(badMagic.data(), badMagic.size(), bank, &err));
+
+        // Clip key range overflow / out-of-bounds.
+        {
+            auto badClips = validClips;
+            badClips[1].firstKeyOffset = 10u; // 10 + 9 = 19 > 15
+            auto bad = serializeAnim(validAnimHdr, badClips, validKeys);
+            EXPECT(!bw::LoadBwAnimBank(bad.data(), bad.size(), bank, &err));
+
+            badClips = validClips;
+            badClips[1].frameCount = 0xFFFFFFFFu;
+            bad = serializeAnim(validAnimHdr, badClips, validKeys);
+            EXPECT(!bw::LoadBwAnimBank(bad.data(), bad.size(), bank, &err));
+
+            badClips = validClips;
+            badClips[0].frameCount = 0u;
+            bad = serializeAnim(validAnimHdr, badClips, validKeys);
+            EXPECT(!bw::LoadBwAnimBank(bad.data(), bad.size(), bank, &err));
+
+            badClips = validClips;
+            badClips[0].stemHash = 0u;
+            bad = serializeAnim(validAnimHdr, badClips, validKeys);
+            EXPECT(!bw::LoadBwAnimBank(bad.data(), bad.size(), bank, &err));
+
+            badClips = validClips;
+            badClips[1].stemHash = badClips[0].stemHash; // duplicate stemHash
+            bad = serializeAnim(validAnimHdr, badClips, validKeys);
+            EXPECT(!bw::LoadBwAnimBank(bad.data(), bad.size(), bank, &err));
+
+            badClips = validClips;
+            badClips[0].fps = -1.0f;
+            bad = serializeAnim(validAnimHdr, badClips, validKeys);
+            EXPECT(!bw::LoadBwAnimBank(bad.data(), bad.size(), bank, &err));
+        }
+
+        // NaN keyframe value.
+        {
+            auto badKeys = validKeys;
+            badKeys[2].pos[1] = std::numeric_limits<float>::quiet_NaN();
+            auto bad = serializeAnim(validAnimHdr, validClips, badKeys);
+            EXPECT(!bw::LoadBwAnimBank(bad.data(), bad.size(), bank, &err));
+        }
+    }
+}
+
+void TestStage8CharPoseEvaluatorAndSockets() {
+    constexpr float kPi = 3.14159265358979323846f;
+    auto quatZ = [](float radians, float out[4]) {
+        const float half = radians * 0.5f;
+        out[0] = 0.0f;
+        out[1] = 0.0f;
+        out[2] = std::sin(half);
+        out[3] = std::cos(half);
+    };
+    auto makeTr = [](float tx, float ty, float tz, const float q[4], float s) {
+        bw::BwBoneTransform tr{};
+        tr.pos[0] = tx;
+        tr.pos[1] = ty;
+        tr.pos[2] = tz;
+        std::memcpy(tr.rot, q, sizeof(tr.rot));
+        tr.scale[0] = s;
+        tr.scale[1] = s;
+        tr.scale[2] = s;
+        return tr;
+    };
+
+    // Build a 2-bone mesh: bone 0 (root at origin), bone 1 (hand at bind offset (0, 2, 0)).
+    bw::BwSkinnedMesh mesh{};
+    const bw::BwMat4 id = bw::BwMat4Identity();
+
+    bw::BwSkeletonBone rootBone{};
+    rootBone.parentIndex = -1;
+    std::memcpy(rootBone.invBindMatrix, id.m, sizeof(id.m));
+    rootBone.bindRot[3] = 1.0f;
+    rootBone.bindScale[0] = rootBone.bindScale[1] = rootBone.bindScale[2] = 1.0f;
+    rootBone.nameHash = bw::CharKeyHash("root");
+
+    bw::BwSkeletonBone handBone{};
+    handBone.parentIndex = 0;
+    std::memcpy(handBone.invBindMatrix, id.m, sizeof(id.m));
+    handBone.invBindMatrix[13] = -2.0f; // inverse of bind translation (0, 2, 0)
+    handBone.bindPos[1] = 2.0f;
+    handBone.bindRot[3] = 1.0f;
+    handBone.bindScale[0] = handBone.bindScale[1] = handBone.bindScale[2] = 1.0f;
+    handBone.nameHash = bw::CharKeyHash("hand_r");
+
+    mesh.bones = {rootBone, handBone};
+
+    bw::BwMeshSocket sockR{};
+    sockR.socketId = static_cast<uint32_t>(bw::BwCharSocketId::WeaponRight);
+    sockR.boneIndex = 1;
+    std::memcpy(sockR.localOffsetMatrix, id.m, sizeof(id.m));
+    sockR.localOffsetMatrix[12] = 1.0f; // local +X offset of +1.0 in hand space
+
+    bw::BwMeshSocket sockL{};
+    sockL.socketId = static_cast<uint32_t>(bw::BwCharSocketId::WeaponLeft);
+    sockL.boneIndex = 0;
+    std::memcpy(sockL.localOffsetMatrix, id.m, sizeof(id.m));
+    sockL.localOffsetMatrix[14] = 0.5f;
+
+    bw::BwMeshSocket sockMid{};
+    sockMid.socketId = static_cast<uint32_t>(bw::BwCharSocketId::Middle);
+    sockMid.boneIndex = 0;
+    std::memcpy(sockMid.localOffsetMatrix, id.m, sizeof(id.m));
+    sockMid.localOffsetMatrix[14] = 1.0f;
+
+    mesh.sockets = {sockR, sockL, sockMid};
+
+    // Build an animation bank with 3 clips:
+    // - "walk": 4 frames (0..3), root translates X from 0->3->6->9, hand rotates 0 -> +90deg Z (with antipodal sign on frame 1!).
+    // - "shoot": 1 single frame, root at (10, 0, 0), hand rotated +180deg Z.
+    // - "pose_b": 2 frames, root at (20, 4, 0), scale 2.0.
+    float q0[4], q90[4], q90Neg[4], q180[4];
+    quatZ(0.0f, q0);
+    quatZ(kPi * 0.5f, q90);
+    for (int i = 0; i < 4; ++i) q90Neg[i] = -q90[i]; // same rotation as q90, opposite hemisphere (dot < 0)
+    quatZ(kPi, q180);
+
+    bw::BwAnimBank bank{};
+    bank.boneCount = 2u;
+
+    const uint32_t hWalk = bw::CharKeyHash("walk");
+    const uint32_t hShoot = bw::CharKeyHash("shoot");
+    const uint32_t hPoseB = bw::CharKeyHash("pose_b");
+
+    bank.clips = {
+        {hWalk, 4u, 10.0f, 0u},
+        {hShoot, 1u, 10.0f, 8u},
+        {hPoseB, 2u, 10.0f, 10u},
+    };
+    for (uint32_t i = 0u; i < bank.clips.size(); ++i) {
+        bank.clipIndexByStem[bank.clips[i].stemHash] = i;
+    }
+
+    bank.keys = {
+        // walk frame 0: root (0,0,0), hand (0,2,0) rot 0
+        makeTr(0.0f, 0.0f, 0.0f, q0, 1.0f),
+        makeTr(0.0f, 2.0f, 0.0f, q0, 1.0f),
+        // walk frame 1: root (3,0,0), hand (0,2,0) rot +90deg stored in opposite hemisphere (-q90)
+        makeTr(3.0f, 0.0f, 0.0f, q0, 1.0f),
+        makeTr(0.0f, 2.0f, 0.0f, q90Neg, 1.0f),
+        // walk frame 2: root (6,0,0), hand (0,2,0) rot +90deg
+        makeTr(6.0f, 0.0f, 0.0f, q0, 1.0f),
+        makeTr(0.0f, 2.0f, 0.0f, q90, 1.0f),
+        // walk frame 3: root (9,0,0), hand (0,2,0) rot 0
+        makeTr(9.0f, 0.0f, 0.0f, q0, 1.0f),
+        makeTr(0.0f, 2.0f, 0.0f, q0, 1.0f),
+
+        // shoot frame 0 (single-frame clip): root (10,0,0), hand (0,2,0) rot +180deg
+        makeTr(10.0f, 0.0f, 0.0f, q0, 1.0f),
+        makeTr(0.0f, 2.0f, 0.0f, q180, 1.0f),
+
+        // pose_b frame 0 & 1: root (20,4,0) scale 2.0, hand (0,2,0) rot +90deg
+        makeTr(20.0f, 4.0f, 0.0f, q0, 2.0f),
+        makeTr(0.0f, 2.0f, 0.0f, q90, 1.0f),
+        makeTr(20.0f, 4.0f, 0.0f, q0, 2.0f),
+        makeTr(0.0f, 2.0f, 0.0f, q90, 1.0f),
+    };
+
+    bw::BwCharPoseEvaluator eval;
+
+    // 1. Bind-pose fallback when animBank is null -> skin matrices are identity, sockets match bind pose.
+    {
+        bw::BwCharPoseRequest req{};
+        req.entityKey = 0u;
+        req.animStemHash = hWalk;
+        bw::BwCharPoseResult res{};
+        EXPECT(eval.EvaluatePose(mesh, nullptr, req, res));
+        EXPECT(res.boneCount == 2u);
+        for (uint32_t b = 0u; b < 2u; ++b) {
+            for (int i = 0; i < 16; ++i) {
+                EXPECT(std::fabs(res.skinMatrices[b].m[i] - id.m[i]) < 1e-5f);
+            }
+        }
+        EXPECT(res.hasWeaponRightSocket && res.hasWeaponLeftSocket && res.hasMiddleSocket);
+        // WeaponRight = localOffset(+1,0,0) * bindHand(0,2,0) -> (1, 2, 0).
+        EXPECT(std::fabs(res.weaponRightSocket.m[12] - 1.0f) < 1e-5f);
+        EXPECT(std::fabs(res.weaponRightSocket.m[13] - 2.0f) < 1e-5f);
+        EXPECT(std::fabs(res.weaponRightSocket.m[14] - 0.0f) < 1e-5f);
+    }
+
+    // 2. Forward interpolation + shortest-arc SLERP (dot < 0 hemisphere flip) + socket extraction.
+    {
+        bw::BwCharPoseRequest req{};
+        req.entityKey = 0u;
+        req.animStemHash = hWalk;
+        req.floatFrame = 0.5f; // midpoint between frame 0 (0 deg) and frame 1 (-q90 => +90 deg)
+        req.loop = true;
+
+        bw::BwCharPoseResult res{};
+        EXPECT(eval.EvaluatePose(mesh, &bank, req, res));
+        // Root at (1.5, 0, 0).
+        EXPECT(std::fabs(res.modelBoneMatrices[0].m[12] - 1.5f) < 1e-5f);
+        // Shortest-arc midpoint of 0 deg and +90 deg is +45 deg around Z -> local +X (1,0,0) maps to (cos45, sin45, 0).
+        const float c45 = std::cos(kPi * 0.25f);
+        const float s45 = std::sin(kPi * 0.25f);
+        // Socket localOffset is translation (1, 0, 0) in hand space -> rotated +45 deg around Z + hand pos (1.5, 2, 0).
+        EXPECT(std::fabs(res.weaponRightSocket.m[12] - (1.5f + c45)) < 1e-4f);
+        EXPECT(std::fabs(res.weaponRightSocket.m[13] - (2.0f + s45)) < 1e-4f);
+        EXPECT(std::fabs(res.weaponRightSocket.m[14] - 0.0f) < 1e-4f);
+
+        // Verify EvaluateSocket matches EvaluatePose exactly for all sockets.
+        bw::BwMat4 sockMat{};
+        EXPECT(eval.EvaluateSocket(mesh, &bank, req, static_cast<uint32_t>(bw::BwCharSocketId::WeaponRight), sockMat));
+        for (int i = 0; i < 16; ++i) {
+            EXPECT(std::fabs(sockMat.m[i] - res.weaponRightSocket.m[i]) < 1e-5f);
+        }
+        EXPECT(!eval.EvaluateSocket(mesh, &bank, req, 77u, sockMat));
+
+        // Verify skinning matrix on a bind-space point at hand origin (0, 2, 0) moves to (1.5, 2, 0),
+        // and point (1, 2, 0) moves to (1.5 + c45, 2 + s45, 0).
+        const float pHandTip[3] = {1.0f, 2.0f, 0.0f};
+        float pOut[3]{};
+        bw::BwTransformPointRowVector(pHandTip, res.skinMatrices[1], pOut);
+        EXPECT(std::fabs(pOut[0] - (1.5f + c45)) < 1e-4f);
+        EXPECT(std::fabs(pOut[1] - (2.0f + s45)) < 1e-4f);
+        EXPECT(std::fabs(pOut[2] - 0.0f) < 1e-4f);
+    }
+
+    // 3. Looping wrap-around (frame 3.5 wraps smoothly between frame 3 and frame 0) vs clamping.
+    {
+        bw::BwCharPoseRequest req{};
+        req.entityKey = 0u;
+        req.animStemHash = hWalk;
+        req.floatFrame = 3.5f;
+        req.loop = true;
+
+        bw::BwCharPoseResult res{};
+        EXPECT(eval.EvaluatePose(mesh, &bank, req, res));
+        // Frame 3 root X = 9, Frame 0 root X = 0 -> midpoint 4.5.
+        EXPECT(std::fabs(res.modelBoneMatrices[0].m[12] - 4.5f) < 1e-5f);
+
+        // Negative floatFrame loops cleanly: -0.5 -> 3.5 -> 4.5.
+        req.floatFrame = -0.5f;
+        EXPECT(eval.EvaluatePose(mesh, &bank, req, res));
+        EXPECT(std::fabs(res.modelBoneMatrices[0].m[12] - 4.5f) < 1e-5f);
+
+        // Clamping when loop == false.
+        req.loop = false;
+        req.floatFrame = 99.0f;
+        EXPECT(eval.EvaluatePose(mesh, &bank, req, res));
+        EXPECT(std::fabs(res.modelBoneMatrices[0].m[12] - 9.0f) < 1e-5f);
+
+        req.floatFrame = -5.0f;
+        EXPECT(eval.EvaluatePose(mesh, &bank, req, res));
+        EXPECT(std::fabs(res.modelBoneMatrices[0].m[12] - 0.0f) < 1e-5f);
+    }
+
+    // 4. Reverse playback (endFrame < startFrame) & single-frame clip.
+    {
+        EXPECT(std::fabs(bw::ResolveClipRangeFrame(3.0f, 0.0f, 0.0f, 10.0f, false) - 3.0f) < 1e-5f);
+        EXPECT(std::fabs(bw::ResolveClipRangeFrame(3.0f, 0.0f, 0.15f, 10.0f, false) - 1.5f) < 1e-5f);
+        EXPECT(std::fabs(bw::ResolveClipRangeFrame(3.0f, 0.0f, 0.50f, 10.0f, false) - 0.0f) < 1e-5f);
+        EXPECT(std::fabs(bw::ResolveClipRangeFrame(3.0f, 0.0f, 0.35f, 10.0f, true) - 2.5f) < 1e-5f);
+        EXPECT(std::fabs(bw::ResolveClipRangeFrame(2.0f, 2.0f, 0.75f, 10.0f, true) - 2.0f) < 1e-5f);
+
+        bw::BwCharPoseRequest req{};
+        req.entityKey = 0u;
+        req.animStemHash = hWalk;
+        req.useFrameRange = true;
+        req.startFrame = 3.0f;
+        req.endFrame = 0.0f;
+        req.clipTimeSec = 0.15f; // at 10 fps -> frame 1.5 -> root X = 4.5
+        req.loop = false;
+
+        bw::BwCharPoseResult res{};
+        EXPECT(eval.EvaluatePose(mesh, &bank, req, res));
+        EXPECT(std::fabs(res.modelBoneMatrices[0].m[12] - 4.5f) < 1e-5f);
+
+        // Single-frame clip ("shoot") at arbitrary frame time.
+        bw::BwCharPoseRequest singleReq{};
+        singleReq.animStemHash = hShoot;
+        singleReq.floatFrame = 42.5f;
+        singleReq.loop = true;
+        EXPECT(eval.EvaluatePose(mesh, &bank, singleReq, res));
+        EXPECT(std::fabs(res.modelBoneMatrices[0].m[12] - 10.0f) < 1e-5f);
+        // Hand rotated +180 deg Z -> local +X (+1) maps to (-1, 0, 0) + (10, 2, 0) = (9, 2, 0).
+        EXPECT(std::fabs(res.weaponRightSocket.m[12] - 9.0f) < 1e-4f);
+        EXPECT(std::fabs(res.weaponRightSocket.m[13] - 2.0f) < 1e-4f);
+    }
+
+    // 5. Per-entity 80-120 ms crossfade convergence, isolation, stale-entry sweep, and Reset().
+    {
+        eval.SetCrossfadeDurationSec(0.01f);
+        EXPECT(std::fabs(eval.GetCrossfadeDurationSec() - 0.08f) < 1e-6f);
+        eval.SetCrossfadeDurationSec(0.50f);
+        EXPECT(std::fabs(eval.GetCrossfadeDurationSec() - 0.12f) < 1e-6f);
+        eval.SetCrossfadeDurationSec(0.10f);
+        EXPECT(std::fabs(eval.GetCrossfadeDurationSec() - 0.10f) < 1e-6f);
+        eval.SetStaleEntryTimeoutSec(2.0);
+
+        constexpr uint64_t kEntA = 0x1001u;
+        constexpr uint64_t kEntB = 0x2002u;
+
+        // Prime Entity A on "walk" frame 0 (root X = 0, scale = 1).
+        bw::BwCharPoseRequest reqA{};
+        reqA.entityKey = kEntA;
+        reqA.animStemHash = hWalk;
+        reqA.floatFrame = 0.0f;
+        reqA.evalTimeSec = 1.00;
+        bw::BwCharPoseResult resA{};
+        EXPECT(eval.EvaluatePose(mesh, &bank, reqA, resA));
+        EXPECT(!resA.crossfading && std::fabs(resA.crossfadeAlpha - 1.0f) < 1e-5f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[12] - 0.0f) < 1e-5f);
+
+        // Prime Entity B on "shoot" (root X = 10).
+        bw::BwCharPoseRequest reqB{};
+        reqB.entityKey = kEntB;
+        reqB.animStemHash = hShoot;
+        reqB.evalTimeSec = 1.00;
+        bw::BwCharPoseResult resB{};
+        EXPECT(eval.EvaluatePose(mesh, &bank, reqB, resB));
+        EXPECT(std::fabs(resB.modelBoneMatrices[0].m[12] - 10.0f) < 1e-5f);
+        EXPECT(eval.GetCachedEntityCount() == 2u);
+
+        // Switch Entity A to "pose_b" (root = (20, 4, 0), scale = 2.0) at t = 1.02.
+        reqA.animStemHash = hPoseB;
+        reqA.evalTimeSec = 1.02;
+        EXPECT(eval.EvaluatePose(mesh, &bank, reqA, resA));
+        EXPECT(resA.crossfading && std::fabs(resA.crossfadeAlpha - 0.0f) < 1e-5f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[12] - 0.0f) < 1e-5f);
+
+        // Halfway through 100 ms crossfade (t = 1.07, dt = 0.05 -> alpha = 0.5).
+        reqA.evalTimeSec = 1.07;
+        EXPECT(eval.EvaluatePose(mesh, &bank, reqA, resA));
+        EXPECT(resA.crossfading && std::fabs(resA.crossfadeAlpha - 0.5f) < 1e-4f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[12] - 10.0f) < 1e-4f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[13] - 2.0f) < 1e-4f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[0] - 1.5f) < 1e-4f); // scale blended 1.0 -> 2.0
+
+        // Entity B remains completely unaffected.
+        reqB.evalTimeSec = 1.07;
+        EXPECT(eval.EvaluatePose(mesh, &bank, reqB, resB));
+        EXPECT(!resB.crossfading && std::fabs(resB.modelBoneMatrices[0].m[12] - 10.0f) < 1e-5f);
+
+        // End of 100 ms crossfade (t = 1.12, dt = 0.10 -> converged to 100% pose_b).
+        reqA.evalTimeSec = 1.12;
+        EXPECT(eval.EvaluatePose(mesh, &bank, reqA, resA));
+        EXPECT(!resA.crossfading && std::fabs(resA.crossfadeAlpha - 1.0f) < 1e-5f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[12] - 20.0f) < 1e-4f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[13] - 4.0f) < 1e-4f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[0] - 2.0f) < 1e-4f);
+
+        // Stale-entry sweep: advance Entity A to t = 5.0 while Entity B was last seen at t = 1.07 (> 2.0s stale).
+        reqA.evalTimeSec = 5.00;
+        EXPECT(eval.EvaluatePose(mesh, &bank, reqA, resA));
+        EXPECT(eval.GetCachedEntityCount() == 1u);
+
+        EXPECT(eval.SweepStaleEntries(10.0) == 1u);
+        EXPECT(eval.GetCachedEntityCount() == 0u);
+
+        // Reset clears all state.
+        reqB.evalTimeSec = 10.0;
+        EXPECT(eval.EvaluatePose(mesh, &bank, reqB, resB));
+        EXPECT(eval.GetCachedEntityCount() == 1u);
+        eval.Reset();
+        EXPECT(eval.GetCachedEntityCount() == 0u);
+    }
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -12468,6 +13208,8 @@ int main() {
     TestWidescreenLayoutLogic();
     TestBuildClassifier();
     TestLiveLogHelpersAndHook();
+    TestStage8CharKeyHashAndBinaryLoaders();
+    TestStage8CharPoseEvaluatorAndSockets();
     TestOfflinePeAoBVerification();
 
     if (g_failures > 0) {

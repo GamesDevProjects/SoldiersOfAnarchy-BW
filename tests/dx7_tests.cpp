@@ -1,3 +1,4 @@
+#include "common/bw_char_pose.h"
 #include "common/bw_dx7_bridge_abi.h"
 #include "common/bw_logger.h"
 #include "dx7/dx7_abi.h"
@@ -7,6 +8,7 @@
 #ifdef BW_ENABLE_CAPTURE_AB
 #include "dx7/dx7_capture.h"
 #endif
+#include "dx7/dx7_char_manifest.h"
 #include "dx7/dx7_config.h"
 #include "dx7/dx7_d3d.h"
 #include "dx7/dx7_d3d11.h"
@@ -25559,6 +25561,337 @@ void TestStage7PerLevelAssetCacheClearWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestStage8CharManifestAndPoseIntegration() {
+    using namespace bw::dx7;
+
+    // 1. Rig name mapping (all 5 combat rigs + unknown rejection).
+    {
+        uint32_t rigId = 99u;
+        EXPECT(TryParseCharRigName("con_mann", rigId) && rigId == 0u);
+        EXPECT(TryParseCharRigName("CON_FRAU", rigId) && rigId == 1u);
+        EXPECT(TryParseCharRigName("Nitro_Man", rigId) && rigId == 2u);
+        EXPECT(TryParseCharRigName("monk", rigId) && rigId == 3u);
+        EXPECT(TryParseCharRigName("UnbornKnight", rigId) && rigId == 4u);
+        EXPECT(!TryParseCharRigName("boy", rigId));
+        EXPECT(!TryParseCharRigName("mutant", rigId));
+        EXPECT(std::string(CharRigName(0u)) == "con_mann");
+        EXPECT(std::string(CharRigName(4u)) == "unbornknight");
+        EXPECT(std::string(CharRigName(99u)).empty());
+    }
+
+    // 2. Pure manifest.ini parsing: 5 combat rigs, attachments, materials, normal_ref / orm_ref resolution,
+    //    cycle detection, and path traversal rejection.
+    {
+        const std::string manifestText =
+            "\xEF\xBB\xBF"
+            "; Stage 8 character manifest test\n"
+            "[rig.con_mann]\n"
+            "mesh = characters\\con_mann\\con_mann.bwmesh\n"
+            "anim_bank = characters/shared/human.bwanim\n"
+            "attach_beret = characters/accessories/beret.bwmesh\n"
+            "attach_nvg = characters/accessories/nvg.bwmesh\n"
+            "attach_beard = characters/accessories/beard.bwmesh\n"
+            "attach_glasses = characters/accessories/glasses.bwmesh\n"
+            "default_body_mat = characters\\human\\us_camo.png\n"
+            "default_head_mat = head01.png\n"
+            "scale = 1.05\n"
+            "\n"
+            "[rig.CON_FRAU]\n"
+            "mesh = characters/con_frau/con_frau.bwmesh\n"
+            "anim_bank = characters/shared/human.bwanim\n"
+            "attach_longhair = characters/accessories/longhair.bwmesh\n"
+            "scale = 999.0 # clamps to 10.0\n"
+            "\n"
+            "[rig.nitro_man]\n"
+            "mesh = characters/nitro_man/nitro_man.bwmesh\n"
+            "attach_coat = characters/accessories/coat.bwmesh\n"
+            "attach_glasses = characters/accessories/shades.bwmesh\n"
+            "\n"
+            "[rig.monk]\n"
+            "mesh = characters/monk/monk.bwmesh\n"
+            "attach_cowl = characters/accessories/cowl.bwmesh\n"
+            "\n"
+            "[rig.unbornknight]\n"
+            "mesh = characters/unbornknight/unbornknight.bwmesh\n"
+            "anim_bank = characters/unbornknight/cyborg.bwanim\n"
+            "\n"
+            "[rig.boy]\n"
+            "mesh = characters/boy/boy.bwmesh\n"
+            "\n"
+            "; Shared 1024px body base template\n"
+            "[mat.tactical_male_base]\n"
+            "albedo = characters/con_mann/us_camo_1024.dds\n"
+            "normal = characters/con_mann/tactical_normal_1024.dds\n"
+            "orm = characters/con_mann/tactical_orm_1024.dds\n"
+            "roughness = 0.85\n"
+            "metallic = 0.15\n"
+            "emissive_scale = 0.0\n"
+            "\n"
+            "[mat.us_desert]\n"
+            "albedo = characters/con_mann/us_desert_1024.dds\n"
+            "normal_ref = tactical_male_base\n"
+            "orm_ref = tactical_male_base\n"
+            "\n"
+            "; Multi-hop chain: us_winter -> us_desert -> tactical_male_base\n"
+            "[mat.us_winter]\n"
+            "albedo = characters/con_mann/us_winter_1024.dds\n"
+            "normal_ref = us_desert\n"
+            "orm_ref = us_desert\n"
+            "\n"
+            "; Pure shared 512px gender head normal+ORM template (no albedo)\n"
+            "[mat.male_head_shared]\n"
+            "normal = characters/heads/male_head_normal_512.dds\n"
+            "orm = characters/heads/male_head_orm_512.dds\n"
+            "\n"
+            "[mat.head13]\n"
+            "albedo = characters/heads/head13_512.dds\n"
+            "normal_ref = male_head_shared\n"
+            "orm_ref = male_head_shared\n"
+            "roughness = 0.60\n"
+            "\n"
+            "; Direct normal overrides normal_ref\n"
+            "[mat.knight_l_black]\n"
+            "albedo = characters/unborn/knight_l_black_1024.dds\n"
+            "normal = characters/unborn/knight_custom_n.dds\n"
+            "normal_ref = tactical_male_base\n"
+            "orm_ref = tactical_male_base\n"
+            "metallic = 0.90\n"
+            "emissive_scale = 1.75\n"
+            "\n"
+            "; Self-cycle and 2-cycle must be rejected cleanly\n"
+            "[mat.self_cycle]\n"
+            "albedo = characters/bad/a.dds\n"
+            "normal_ref = self_cycle\n"
+            "\n"
+            "[mat.cycle_a]\n"
+            "albedo = characters/bad/ca.dds\n"
+            "normal_ref = cycle_b\n"
+            "orm_ref = cycle_b\n"
+            "\n"
+            "[mat.cycle_b]\n"
+            "albedo = characters/bad/cb.dds\n"
+            "normal_ref = cycle_a\n"
+            "orm_ref = cycle_a\n"
+            "\n"
+            "; Unsafe traversal path must be dropped\n"
+            "[mat.unsafe_path]\n"
+            "albedo = ../secret/evil.dds\n"
+            "normal = C:\\Windows\\evil.dds\n"
+            "orm = characters/safe/ok_orm.dds\n";
+
+        const CharManifestData data = ParseCharManifestText(manifestText);
+        EXPECT(data.HasAnyEnabledRig());
+        EXPECT(data.GetDefinedRigCount() == 5u);
+
+        const CharRigManifestEntry* mann = data.FindRig(0u);
+        EXPECT(mann != nullptr);
+        if (mann) {
+            EXPECT(mann->meshPath == "characters/con_mann/con_mann.bwmesh");
+            EXPECT(mann->animBankPath == "characters/shared/human.bwanim");
+            EXPECT(mann->attachBeretPath == "characters/accessories/beret.bwmesh");
+            EXPECT(mann->attachNvgPath == "characters/accessories/nvg.bwmesh");
+            EXPECT(mann->attachBeardPath == "characters/accessories/beard.bwmesh");
+            EXPECT(mann->attachGlassesPath == "characters/accessories/glasses.bwmesh");
+            EXPECT(mann->defaultBodyMatHash == bw::CharKeyHash("us_camo"));
+            EXPECT(mann->defaultHeadMatHash == bw::CharKeyHash("head01"));
+            EXPECT(std::fabs(mann->scale - 1.05f) < 1e-5f);
+        }
+
+        const CharRigManifestEntry* frau = data.FindRig(1u);
+        EXPECT(frau != nullptr && frau->attachLonghairPath == "characters/accessories/longhair.bwmesh");
+        if (frau) {
+            EXPECT(std::fabs(frau->scale - 10.0f) < 1e-5f);
+        }
+
+        const CharRigManifestEntry* nitro = data.FindRig(2u);
+        EXPECT(nitro != nullptr && nitro->attachCoatPath == "characters/accessories/coat.bwmesh");
+        const CharRigManifestEntry* monk = data.FindRig(3u);
+        EXPECT(monk != nullptr && monk->attachCowlPath == "characters/accessories/cowl.bwmesh");
+        const CharRigManifestEntry* knight = data.FindRig(4u);
+        EXPECT(knight != nullptr && knight->animBankPath == "characters/unbornknight/cyborg.bwanim");
+
+        // Retail texture path lookup via CharKeyHash matches [mat.head13] and resolves shared normal/ORM.
+        const CharMaterialManifestEntry* head13 = data.FindMaterialByKey("characters\\human\\head13.png");
+        EXPECT(head13 != nullptr);
+        if (head13) {
+            EXPECT(head13->albedoPath == "characters/heads/head13_512.dds");
+            EXPECT(head13->normalPath == "characters/heads/male_head_normal_512.dds");
+            EXPECT(head13->ormPath == "characters/heads/male_head_orm_512.dds");
+            EXPECT(std::fabs(head13->roughness - 0.60f) < 1e-5f);
+        }
+
+        // 1-hop and multi-hop ref resolution.
+        const CharMaterialManifestEntry* desert = data.FindMaterialByKey("us_desert");
+        EXPECT(desert != nullptr && desert->normalPath == "characters/con_mann/tactical_normal_1024.dds");
+        EXPECT(desert != nullptr && desert->ormPath == "characters/con_mann/tactical_orm_1024.dds");
+
+        const CharMaterialManifestEntry* winter = data.FindMaterialByKey("US_WINTER.PNG");
+        EXPECT(winter != nullptr && winter->normalPath == "characters/con_mann/tactical_normal_1024.dds");
+        EXPECT(winter != nullptr && winter->ormPath == "characters/con_mann/tactical_orm_1024.dds");
+
+        // Direct normal takes precedence over normal_ref while orm_ref still resolves.
+        const CharMaterialManifestEntry* knightMat = data.FindMaterialByKey("characters\\unborn\\knight_l_black.png");
+        EXPECT(knightMat != nullptr);
+        if (knightMat) {
+            EXPECT(knightMat->normalPath == "characters/unborn/knight_custom_n.dds");
+            EXPECT(knightMat->ormPath == "characters/con_mann/tactical_orm_1024.dds");
+            EXPECT(std::fabs(knightMat->metallic - 0.90f) < 1e-5f);
+            EXPECT(std::fabs(knightMat->emissiveScale - 1.75f) < 1e-5f);
+        }
+
+        // Cycles leave paths empty and increment rejectedCycles.
+        const CharMaterialManifestEntry* selfCycle = data.FindMaterialByKey("self_cycle");
+        EXPECT(selfCycle != nullptr && selfCycle->normalPath.empty());
+        const CharMaterialManifestEntry* cycleA = data.FindMaterialByKey("cycle_a");
+        const CharMaterialManifestEntry* cycleB = data.FindMaterialByKey("cycle_b");
+        EXPECT(cycleA != nullptr && cycleA->normalPath.empty() && cycleA->ormPath.empty());
+        EXPECT(cycleB != nullptr && cycleB->normalPath.empty() && cycleB->ormPath.empty());
+        EXPECT(data.rejectedCycles >= 5u);
+
+        // Unsafe traversal / drive paths stripped.
+        const CharMaterialManifestEntry* unsafeMat = data.FindMaterialByKey("unsafe_path");
+        EXPECT(unsafeMat != nullptr);
+        if (unsafeMat) {
+            EXPECT(unsafeMat->albedoPath.empty());
+            EXPECT(unsafeMat->normalPath.empty());
+            EXPECT(unsafeMat->ormPath == "characters/safe/ok_orm.dds");
+        }
+    }
+
+    // 3. Filesystem missing-file safety & hot-reload via ReloadIfChanged() + ReloadIfChangedThrottled().
+    {
+        const auto tempDir = MakeUniqueTempDir(L"char_manifest");
+        Dx7CharManifest manifest;
+
+        // Missing file returns false cleanly and leaves disabled/empty state.
+        EXPECT(!manifest.LoadFromBaseDir(tempDir.wstring()));
+        EXPECT(!manifest.IsEnabled());
+        EXPECT(manifest.GetRigCount() == 0u);
+        EXPECT(manifest.GetMaterialCount() == 0u);
+        CharRigManifestEntry rigOut{};
+        CharMaterialManifestEntry matOut{};
+        EXPECT(!manifest.FindRig(0u, rigOut));
+        EXPECT(!manifest.FindMaterialByKey("head13", matOut));
+        EXPECT(!manifest.ReloadIfChanged());
+
+        // Create bw_assets/characters/manifest.ini and reload.
+        const auto charDir = tempDir / L"bw_assets" / L"characters";
+        std::error_code ec;
+        std::filesystem::create_directories(charDir, ec);
+        const auto manifestFile = charDir / L"manifest.ini";
+
+        auto writeManifestAndBumpTime = [&](const std::string& content, uint64_t bumpSeconds) {
+            {
+                std::ofstream ofs(manifestFile, std::ios::binary | std::ios::trunc);
+                ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+            }
+            if (bumpSeconds > 0u) {
+                HANDLE h = CreateFileW(
+                    manifestFile.c_str(),
+                    FILE_WRITE_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    nullptr
+                );
+                if (h != INVALID_HANDLE_VALUE) {
+                    FILETIME ft{};
+                    GetSystemTimeAsFileTime(&ft);
+                    ULARGE_INTEGER uli{};
+                    uli.LowPart = ft.dwLowDateTime;
+                    uli.HighPart = ft.dwHighDateTime;
+                    uli.QuadPart += bumpSeconds * 10000000ull;
+                    ft.dwLowDateTime = uli.LowPart;
+                    ft.dwHighDateTime = uli.HighPart;
+                    SetFileTime(h, nullptr, nullptr, &ft);
+                    CloseHandle(h);
+                }
+            }
+        };
+
+        writeManifestAndBumpTime(
+            "[rig.con_mann]\n"
+            "mesh = characters/con_mann/v1.bwmesh\n"
+            "scale = 1.0\n"
+            "[mat.base_n]\n"
+            "normal = characters/con_mann/n1.dds\n"
+            "[mat.head01]\n"
+            "albedo = characters/heads/head01.dds\n"
+            "normal_ref = base_n\n",
+            0u
+        );
+
+        EXPECT(manifest.ReloadIfChanged());
+        EXPECT(manifest.IsEnabled());
+        EXPECT(manifest.GetRigCount() == 1u);
+        EXPECT(manifest.FindRig(0u, rigOut) && rigOut.meshPath == "characters/con_mann/v1.bwmesh");
+        EXPECT(manifest.FindMaterialByKey("characters\\human\\head01.png", matOut) &&
+               matOut.normalPath == "characters/con_mann/n1.dds");
+
+        // Second immediate ReloadIfChanged returns false (timestamp and size unchanged).
+        EXPECT(!manifest.ReloadIfChanged());
+
+        // Modify file and bump write timestamp -> ReloadIfChanged picks up v2 cleanly.
+        writeManifestAndBumpTime(
+            "[rig.con_mann]\n"
+            "mesh = characters/con_mann/v2.bwmesh\n"
+            "scale = 1.2\n"
+            "[mat.base_n]\n"
+            "normal = characters/con_mann/n2.dds\n"
+            "[mat.head01]\n"
+            "albedo = characters/heads/head01_v2.dds\n"
+            "normal_ref = base_n\n",
+            10u
+        );
+
+        // Throttled check within interval does not reload; after interval it reloads.
+        EXPECT(!manifest.ReloadIfChangedThrottled(100u, 500u));
+        EXPECT(manifest.ReloadIfChangedThrottled(700u, 500u));
+        EXPECT(manifest.FindRig(0u, rigOut) &&
+               rigOut.meshPath == "characters/con_mann/v2.bwmesh" &&
+               std::fabs(rigOut.scale - 1.2f) < 1e-5f);
+        EXPECT(manifest.FindMaterialByKey("head01", matOut) &&
+               matOut.albedoPath == "characters/heads/head01_v2.dds" &&
+               matOut.normalPath == "characters/con_mann/n2.dds");
+
+        // Removing manifest.ini disables cleanly on ReloadIfChanged().
+        std::filesystem::remove(manifestFile, ec);
+        EXPECT(manifest.ReloadIfChanged());
+        EXPECT(!manifest.IsEnabled());
+        EXPECT(manifest.GetRigCount() == 0u);
+        EXPECT(manifest.GetMaterialCount() == 0u);
+
+        manifest.Reset();
+        std::filesystem::remove_all(tempDir, ec);
+    }
+
+    // 4. Cross-target integration check: bw_dx7_core invokes bw::BwCharPoseEvaluator cleanly.
+    {
+        bw::BwSkinnedMesh mesh{};
+        bw::BwSkeletonBone root{};
+        root.parentIndex = -1;
+        const bw::BwMat4 id = bw::BwMat4Identity();
+        std::memcpy(root.invBindMatrix, id.m, sizeof(id.m));
+        root.bindRot[3] = 1.0f;
+        root.bindScale[0] = root.bindScale[1] = root.bindScale[2] = 1.0f;
+        mesh.bones.push_back(root);
+
+        bw::BwMeshSocket sock{};
+        sock.socketId = static_cast<uint32_t>(bw::BwCharSocketId::WeaponRight);
+        sock.boneIndex = 0;
+        std::memcpy(sock.localOffsetMatrix, id.m, sizeof(id.m));
+        sock.localOffsetMatrix[14] = 1.25f;
+        mesh.sockets.push_back(sock);
+
+        bw::BwCharPoseEvaluator eval;
+        bw::BwCharPoseRequest req{};
+        bw::BwMat4 sockMat{};
+        EXPECT(eval.EvaluateSocket(mesh, nullptr, req, static_cast<uint32_t>(bw::BwCharSocketId::WeaponRight), sockMat));
+        EXPECT(std::fabs(sockMat.m[14] - 1.25f) < 1e-5f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -25637,6 +25970,7 @@ int main() {
     TestStage7FoliagePostSsaoSplitAndCsmFloorWarp();
     TestStage7BacklitSunsetFoliageAndBarkWarp();
     TestStage7PerLevelAssetCacheClearWarp();
+    TestStage8CharManifestAndPoseIntegration();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
