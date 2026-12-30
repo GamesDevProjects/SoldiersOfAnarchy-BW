@@ -10192,22 +10192,25 @@ void TestStage4AdaptiveFogMaxFpsAndBridge() {
         EXPECT(GetBridgeSimTime() == 0.0f);
         SetBridgeSimTime(33.25f);
 
-        BwDx7GrassBender rawBenders[6] = {
-            {{10.0f, 20.0f, 1.0f}, 0.70f, 0.75f, 0u},
-            {{30.0f, 40.0f, 2.0f}, 2.50f, 1.00f, 0xFFFFu}, // extra bits masked to kGrassBenderFlagVehicle
+        BwDx7GrassBender rawBenders[7] = {
+            {{10.0f, 20.0f, 1.0f}, 1.00f, 0.90f, kGrassBenderFlagRustle},
+            {{30.0f, 40.0f, 2.0f}, 2.50f, 1.00f, 0xFFFFu}, // extra bits masked to kGrassBenderFlagAllMask
+            {{50.0f, 60.0f, 3.0f}, 1.65f, 1.00f, kGrassBenderFlagPush},
             {{std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f}, 1.0f, 1.0f, 0u}, // NaN pos -> filtered
             {{1.0f, 2.0f, 3.0f}, 0.0f, 1.0f, 0u}, // radius <= 0 -> filtered
             {{1.0f, 2.0f, 3.0f}, 1.0f, 0.0f, 0u}, // strength <= 0 -> filtered
             {{1.0f, 2.0f, 3.0f}, std::numeric_limits<float>::infinity(), 1.0f, 0u}, // Inf radius -> filtered
         };
-        SubmitBridgeGrassBenders(rawBenders, 6u);
+        SubmitBridgeGrassBenders(rawBenders, 7u);
         const auto benders = CopyBridgeSubmittedGrassBenders();
-        EXPECT(benders.size() == 2u);
-        if (benders.size() == 2u) {
-            EXPECT(benders[0].flags == 0u);
-            EXPECT(std::fabs(benders[0].radius - 0.70f) < 1e-5f);
-            EXPECT(benders[1].flags == kGrassBenderFlagVehicle);
+        EXPECT(benders.size() == 3u);
+        if (benders.size() == 3u) {
+            EXPECT(benders[0].flags == kGrassBenderFlagRustle);
+            EXPECT(std::fabs(benders[0].radius - 1.00f) < 1e-5f);
+            EXPECT(benders[1].flags == kGrassBenderFlagAllMask);
             EXPECT(std::fabs(benders[1].radius - 2.50f) < 1e-5f);
+            EXPECT(benders[2].flags == kGrassBenderFlagPush);
+            EXPECT(std::fabs(benders[2].radius - 1.65f) < 1e-5f);
         }
 
         // Cap at kMaxSubmittedGrassBenders (256).
@@ -14787,9 +14790,24 @@ void TestStage5GpuGrassHelpersAndWarp() {
         EXPECT(std::fabs(bCb.posRadius[0][0] - 1.0f) < 1e-4f);
         EXPECT(std::fabs(bCb.posRadius[63][0] - 64.0f) < 1e-4f);
 
+        // Stage 5.7 distance cull (maxDistFromCamera = 20.0, each bender radius = 2.0 -> keeps dist <= 22.0).
+        GrassBendersConstants distCb{};
+        const uint32_t distSelected = SelectNearestGrassBenders(submitted, camPos, true, distCb, 20.0f);
+        EXPECT(distSelected == 22u);
+        EXPECT(distCb.benderInfo[0] == 22u);
+        EXPECT(std::fabs(distCb.posRadius[21][0] - 22.0f) < 1e-4f);
+
+        // Stage 5.7 per-tile bounding-circle cull helper (overlap, exact boundary touch, and disjoint).
+        EXPECT(DoesTileIntersectAnyGrassBender(20.0f, 0.0f, 5.0f, distCb));
+        // Nearest furthest kept bender is at (22, 0) with radius 2.0 -> tile at (29, 0) radius 5.0 touches at dist == 7.0.
+        EXPECT(DoesTileIntersectAnyGrassBender(29.0f, 0.0f, 5.0f, distCb));
+        EXPECT(!DoesTileIntersectAnyGrassBender(29.01f, 0.0f, 5.0f, distCb));
+        EXPECT(!DoesTileIntersectAnyGrassBender(80.0f, 0.0f, 5.0f, distCb));
+
         // Disabled interactive flag must clear buffer and return 0.
         const uint32_t disabledCount = SelectNearestGrassBenders(submitted, camPos, false, bCb);
         EXPECT(disabledCount == 0u && bCb.benderInfo[0] == 0u);
+        EXPECT(!DoesTileIntersectAnyGrassBender(0.0f, 0.0f, 50.0f, bCb));
 
         // UnpackTerrainDrawTriangles: TRIANGLESTRIP indexed 4-vert 2x2 quad -> 2 tris, area = 4.0.
         NormalizedFfpVertex qVerts[4]{};
@@ -15379,18 +15397,31 @@ void TestStage5GpuGrassHelpersAndWarp() {
             EXPECT(countDiffPixels(imgT0a, imgT0b, 1) == 0u);
             EXPECT(countDiffPixels(imgT0a, imgT15, 6) > 100u);
 
-            // 3C: Submitting a BwDx7GrassBender at tile center visibly alters grass pixels vs no bender.
+            // 3C: Submitting a Push BwDx7GrassBender at tile center visibly alters grass pixels vs no bender.
             BwDx7GrassBender centerVehicle{};
             centerVehicle.pos[0] = 0.0f;
             centerVehicle.pos[1] = 0.0f;
             centerVehicle.pos[2] = 0.0f;
             centerVehicle.radius = 3.5f;
             centerVehicle.strength = 1.2f;
-            centerVehicle.flags = kGrassBenderFlagVehicle;
+            centerVehicle.flags = kGrassBenderFlagPush;
 
             std::vector<uint8_t> imgWithBender, imgInteractiveOff;
             renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcWind, 0.0f, {centerVehicle}, false, imgWithBender);
             EXPECT(countDiffPixels(imgT0a, imgWithBender, 6) > 50u);
+
+            // 3D: Stage 5.7 Rustle-only bender animates grass over simTime even when global GrassWind == 0,
+            //     and produces a distinct silhouette from a Push bender.
+            TerrainConfig tcZeroWind = tcWind;
+            tcZeroWind.grassWind = 0.0f;
+            BwDx7GrassBender centerRustle = centerVehicle;
+            centerRustle.flags = kGrassBenderFlagRustle;
+            std::vector<uint8_t> imgRustleT0, imgRustleT1, imgPushZeroWind;
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcZeroWind, 0.0f,  {centerRustle},  false, imgRustleT0);
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcZeroWind, 0.18f, {centerRustle},  false, imgRustleT1);
+            renderScene(SceneMode::Mission, base1OliveTex, scOff, gcOff, tcZeroWind, 0.0f,  {centerVehicle}, false, imgPushZeroWind);
+            EXPECT(countDiffPixels(imgRustleT0, imgRustleT1, 6) > 30u);
+            EXPECT(countDiffPixels(imgRustleT0, imgPushZeroWind, 6) > 50u);
 
             TerrainConfig tcNoInt = tcWind;
             tcNoInt.grassInteractive = false;

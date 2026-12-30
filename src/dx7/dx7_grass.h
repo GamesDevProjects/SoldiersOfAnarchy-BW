@@ -133,12 +133,23 @@ struct GrassPassStats {
 };
 
 // Selects up to 64 nearest valid grass benders by 3D distance to cameraWorldPos.
+// When maxDistFromCamera > 0, rejects benders whose XY distance exceeds (maxDistFromCamera + radius).
 // Returns 0 and zeroes outCb when interactiveEnabled is false or no valid benders exist.
 uint32_t SelectNearestGrassBenders(
     const std::vector<BwDx7GrassBender>& submittedBenders,
     const float cameraWorldPos[3],
     bool interactiveEnabled,
-    GrassBendersConstants& outCb
+    GrassBendersConstants& outCb,
+    float maxDistFromCamera = 0.0f
+) noexcept;
+
+// Returns true iff at least one active bender in bendersCb intersects the terrain tile's
+// world-space XY bounding circle (tileCenterX, tileCenterY, tileRadius).
+bool DoesTileIntersectAnyGrassBender(
+    float tileCenterX,
+    float tileCenterY,
+    float tileRadius,
+    const GrassBendersConstants& bendersCb
 ) noexcept;
 
 // Unpacks visible triangles (TRIANGLELIST / TRIANGLESTRIP, indexed or non-indexed) from one

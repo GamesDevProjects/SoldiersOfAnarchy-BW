@@ -6,6 +6,7 @@
 #include "hook/bw_runtime.h"
 #include "hook/patch_active_pause.h"
 #include "hook/patch_blast_cutout.h"
+#include "hook/patch_loot_highlight.h"
 #include "hook/patch_render_pass.h"
 
 #include <MinHook.h>
@@ -41,38 +42,293 @@ T ReadPodField(const uint8_t* base, size_t offset) noexcept {
     return val;
 }
 
-uint32_t CollectGrassBendersUnchecked(
-    const void* objectLibrary,
+struct VehicleGrassFootprint {
+    float hullRadius = 1.75f;
+    float halfOffset = 1.50f;
+    float rotorRadius = 0.0f;
+    bool isJet = false;
+    bool isHeli = false;
+};
+
+constexpr VehicleGrassFootprint ClassifyVehicleClassId(uint32_t classId) noexcept {
+    switch (classId) {
+        // High-altitude airstrike jets (0x743950): skip grass bending.
+        case kGrassVehClassFloggerJet:
+        case kGrassVehClassFulcrumJet:
+        case kGrassVehClassEagleJet:
+            return VehicleGrassFootprint{0.0f, 0.0f, 0.0f, true, false};
+
+        // Helicopters (Y2KKIUnitHeli 0x744C10 RU / 0x744C50 EN, mainRotor at +0x46C).
+        case kGrassVehClassHindHeli:
+            return VehicleGrassFootprint{2.00f, 2.10f, 8.00f, false, true};
+        case kGrassVehClassHipHeli:
+            return VehicleGrassFootprint{2.20f, 2.40f, 9.00f, false, true};
+        case kGrassVehClassMd500Heli:
+            return VehicleGrassFootprint{1.40f, 1.00f, 5.00f, false, true};
+        case kGrassVehClassOh58Heli:
+            return VehicleGrassFootprint{1.50f, 1.20f, 6.00f, false, true};
+
+        // Ground vehicles calibrated to retail .diff3D world dimensions (0.005f scale).
+        case kGrassVehClassBull:
+            return VehicleGrassFootprint{1.10f, 0.65f, 0.0f, false, false};
+        case kGrassVehClassGaz:
+        case kGrassVehClassGaz2:
+        case kGrassVehClassRager:
+            return VehicleGrassFootprint{1.35f, 1.10f, 0.0f, false, false};
+        case kGrassVehClassHummer:
+        case kGrassVehClassWolf:
+            return VehicleGrassFootprint{1.65f, 1.45f, 0.0f, false, false};
+        case kGrassVehClassUral:
+        case kGrassVehClassVulcan:
+            return VehicleGrassFootprint{1.80f, 1.70f, 0.0f, false, false};
+        case kGrassVehClass2S3:
+        case kGrassVehClassBtr80:
+        case kGrassVehClassBm21:
+        case kGrassVehClassBmp1:
+        case kGrassVehClassT80:
+        case kGrassVehClassT55:
+        case kGrassVehClassShilka:
+        case kGrassVehClassM1A1:
+            return VehicleGrassFootprint{2.00f, 1.85f, 0.0f, false, false};
+
+        default:
+            return VehicleGrassFootprint{1.75f, 1.50f, 0.0f, false, false};
+    }
+}
+
+float Smoothstep01(float edge0, float edge1, float x) noexcept {
+    if (edge1 <= edge0) {
+        return (x >= edge1) ? 1.0f : 0.0f;
+    }
+    const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+void EmitBender(
     BwDx7GrassBender* outBenders,
-    uint32_t maxBenders
+    uint32_t& outCount,
+    uint32_t cap,
+    float x,
+    float y,
+    float z,
+    float radius,
+    float strength,
+    uint32_t flags
 ) noexcept {
-    if (!objectLibrary || !outBenders || maxBenders == 0u) {
-        return 0u;
+    if (outCount >= cap || radius <= 1.0e-4f || strength <= 1.0e-4f) {
+        return;
+    }
+    BwDx7GrassBender& dst = outBenders[outCount++];
+    dst.pos[0] = x;
+    dst.pos[1] = y;
+    dst.pos[2] = z;
+    dst.radius = radius;
+    dst.strength = strength;
+    dst.flags = flags;
+}
+
+void EmitTwoHullPoints(
+    BwDx7GrassBender* outBenders,
+    uint32_t& outCount,
+    uint32_t cap,
+    float x,
+    float y,
+    float z,
+    float yawRad,
+    float hullRadius,
+    float halfOffset,
+    float strength
+) noexcept {
+    // Verified from CY2KKIBasicObject yaw matrix (0x00579F1B) + .diff3D local +Y length axis:
+    // longitudinal unit axis in world XY is (sin(yaw), cos(yaw)).
+    const float safeYaw = std::isfinite(yawRad) ? yawRad : 0.0f;
+    const float fwdX = std::sin(safeYaw);
+    const float fwdY = std::cos(safeYaw);
+    const float dx = fwdX * halfOffset;
+    const float dy = fwdY * halfOffset;
+
+    EmitBender(
+        outBenders, outCount, cap,
+        x + dx, y + dy, z,
+        hullRadius, strength, dx7_bridge::kGrassBenderFlagPush
+    );
+    EmitBender(
+        outBenders, outCount, cap,
+        x - dx, y - dy, z,
+        hullRadius, strength, dx7_bridge::kGrassBenderFlagPush
+    );
+}
+
+float ReadHeliRotorRpmNorm(const uint8_t* heliBytes) noexcept {
+    const void* const mainRotor = ReadPodField<const void*>(heliBytes, kGrassHeliMainRotorOffset);
+    if (!mainRotor) {
+        return 0.0f;
+    }
+    const auto* const rotorBytes = static_cast<const uint8_t*>(mainRotor);
+    const float maxRpm = ReadPodField<float>(rotorBytes, kGrassRotorMaxRpmOffset);
+    const float currentSpeed = ReadPodField<float>(rotorBytes, kGrassRotorCurrentSpeedOffset);
+    if (!std::isfinite(maxRpm) || !std::isfinite(currentSpeed) || maxRpm <= 1.0e-4f || currentSpeed <= 0.0f) {
+        return 0.0f;
+    }
+    const float maxSpeed = maxRpm * kGrassRotorSpeedCapMultiplier;
+    return std::clamp(currentSpeed / maxSpeed, 0.0f, 1.0f);
+}
+
+void CollectVehicleListBenders(
+    const uint8_t* libBytes,
+    const void* landscapeWorld,
+    BwDx7GrassBender* outBenders,
+    uint32_t& outCount,
+    uint32_t cap
+) noexcept {
+    const RetailVisibilityList vehList =
+        ReadPodField<RetailVisibilityList>(libBytes, kGrassObjLibVehicleListOffset);
+    if (!vehList.head || vehList.size == 0u || vehList.size > kGrassMaxObjectLibraryEntries) {
+        return;
     }
 
-    const uint32_t cap = std::min(maxBenders, dx7_bridge::kMaxSubmittedGrassBenders);
-    const auto* const libBytes = static_cast<const uint8_t*>(objectLibrary);
-    const uintptr_t beginAddr = ReadPodField<uintptr_t>(libBytes, kGrassObjLibVecBeginOffset);
-    const uintptr_t endAddr = ReadPodField<uintptr_t>(libBytes, kGrassObjLibVecEndOffset);
+    const uint32_t startOutCount = outCount;
+    const RetailVisibilityNode* prev = vehList.head;
+    const RetailVisibilityNode* cur = vehList.head->next;
+    bool listValid = true;
+
+    for (uint32_t i = 0u; i < vehList.size; ++i) {
+        if (!cur || cur == vehList.head || cur->prev != prev) {
+            listValid = false;
+            break;
+        }
+        const void* const obj = cur->value;
+        prev = cur;
+        cur = cur->next;
+        if (!obj || outCount >= cap) {
+            continue;
+        }
+
+        const auto* const objBytes = static_cast<const uint8_t*>(obj);
+        const uint8_t activeFlag = ReadPodField<uint8_t>(objBytes, kGrassObjActiveFlagOffset);
+        const uint8_t deadFlag = ReadPodField<uint8_t>(objBytes, kGrassObjDeadFlagOffset);
+        if (activeFlag == 0u || deadFlag != 0u) {
+            continue;
+        }
+
+        const uint32_t typeId = ReadPodField<uint32_t>(objBytes, kGrassObjTypeIdOffset);
+        if (typeId != kGrassUnitTypeVehicle) {
+            continue;
+        }
+
+        const float x = ReadPodField<float>(objBytes, kGrassObjPosXOffset);
+        const float y = ReadPodField<float>(objBytes, kGrassObjPosYOffset);
+        const float z = ReadPodField<float>(objBytes, kGrassObjPosZOffset);
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+            continue;
+        }
+
+        const uint32_t classId = ReadPodField<uint32_t>(objBytes, kGrassObjClassIdOffset);
+        const VehicleGrassFootprint fp = ClassifyVehicleClassId(classId);
+        if (fp.isJet) {
+            continue;
+        }
+
+        const float rawScale = ReadPodField<float>(objBytes, kGrassObjScaleOffset);
+        const float scale = (std::isfinite(rawScale) && rawScale > 0.1f && rawScale < 10.0f) ? rawScale : 1.0f;
+        const float yawRad = ReadPodField<float>(objBytes, kGrassObjYawRadiansOffset);
+        const float hullRad = fp.hullRadius * scale;
+        const float halfOff = fp.halfOffset * scale;
+
+        if (!fp.isHeli) {
+            EmitTwoHullPoints(
+                outBenders, outCount, cap,
+                x, y, z, yawRad, hullRad, halfOff, kGrassBenderVehicleStrength
+            );
+            continue;
+        }
+
+        // Helicopter 4-phase downwash model:
+        //   1. Engines off on ground: fuselage 2-point Push (alt 0..1.5 m fade).
+        //   2. Ground spin-up: coaxial ground-projected rotor Push + Rustle ramp with RPM.
+        //   3. Liftoff (first ~1/3 climb): Push smoothly attenuates over alt 0.5..5.5 m.
+        //   4. Low/cruise flight: ground-projected Rustle up to 25 m (smooth fade 15..25 m).
+        const float groundZ = (landscapeWorld != nullptr)
+            ? SamplePauseTerrainHeight(landscapeWorld, x, y, z)
+            : z;
+        const float altitude = std::max(0.0f, z - groundZ);
+        const float rpmNorm = ReadHeliRotorRpmNorm(objBytes);
+        const float rotorRadius = fp.rotorRadius * scale;
+
+        if (altitude < kGrassHeliHullFadeEndAlt) {
+            const float hullFade = 1.0f - Smoothstep01(0.0f, kGrassHeliHullFadeEndAlt, altitude);
+            if (hullFade > 0.01f) {
+                EmitTwoHullPoints(
+                    outBenders, outCount, cap,
+                    x, y, groundZ, yawRad, hullRad, halfOff, hullFade
+                );
+            }
+        }
+
+        if (rpmNorm > kGrassHeliMinActiveRpmNorm) {
+            if (altitude < kGrassHeliPushFadeEndAlt) {
+                const float pushAltFade =
+                    1.0f - Smoothstep01(kGrassHeliPushFadeStartAlt, kGrassHeliPushFadeEndAlt, altitude);
+                const float rotorPushStrength = rpmNorm * kGrassHeliPushMaxStrength * pushAltFade;
+                const float rotorPushRadius = hullRad + (rotorRadius - hullRad) * rpmNorm;
+                if (rotorPushStrength > 0.01f) {
+                    EmitBender(
+                        outBenders, outCount, cap,
+                        x, y, groundZ,
+                        rotorPushRadius, rotorPushStrength, dx7_bridge::kGrassBenderFlagPush
+                    );
+                }
+            }
+
+            if (altitude < kGrassHeliRustleFadeEndAlt) {
+                const float rustleAltFade =
+                    1.0f - Smoothstep01(kGrassHeliRustleFadeStartAlt, kGrassHeliRustleFadeEndAlt, altitude);
+                const float rotorRustleStrength = rpmNorm * kGrassHeliRustleMaxStrength * rustleAltFade;
+                const float targetRustleRadius = rotorRadius * kGrassHeliRustleRadiusScale;
+                const float rotorRustleRadius = hullRad + (targetRustleRadius - hullRad) * rpmNorm;
+                if (rotorRustleStrength > 0.01f) {
+                    EmitBender(
+                        outBenders, outCount, cap,
+                        x, y, groundZ,
+                        rotorRustleRadius, rotorRustleStrength, dx7_bridge::kGrassBenderFlagRustle
+                    );
+                }
+            }
+        }
+    }
+
+    // Require full circular sentinel-list structural integrity before keeping emitted benders.
+    if (!listValid || cur != vehList.head || vehList.head->prev != prev) {
+        outCount = startOutCount;
+    }
+}
+
+void CollectInfantryVectorBenders(
+    const uint8_t* libBytes,
+    BwDx7GrassBender* outBenders,
+    uint32_t& outCount,
+    uint32_t cap
+) noexcept {
+    const uintptr_t beginAddr = ReadPodField<uintptr_t>(libBytes, kGrassObjLibInfantryBeginOffset);
+    const uintptr_t endAddr = ReadPodField<uintptr_t>(libBytes, kGrassObjLibInfantryEndOffset);
 
     if (beginAddr == 0u || endAddr <= beginAddr) {
-        return 0u;
+        return;
     }
     if ((beginAddr % sizeof(void*)) != 0u) {
-        return 0u;
+        return;
     }
     const uintptr_t span = endAddr - beginAddr;
     if ((span % sizeof(void*)) != 0u) {
-        return 0u;
+        return;
     }
 
     const size_t objCount = span / sizeof(void*);
     if (objCount == 0u || objCount > kGrassMaxObjectLibraryEntries) {
-        return 0u;
+        return;
     }
 
     const auto* const objects = reinterpret_cast<const void* const*>(beginAddr);
-    uint32_t outCount = 0u;
 
     for (size_t i = 0u; i < objCount && outCount < cap; ++i) {
         const void* const obj = objects[i];
@@ -88,22 +344,13 @@ uint32_t CollectGrassBendersUnchecked(
         }
 
         const uint32_t typeId = ReadPodField<uint32_t>(objBytes, kGrassObjTypeIdOffset);
-        float radius = 0.0f;
-        float strength = 0.0f;
-        uint32_t flags = 0u;
-        if (typeId == kGrassUnitTypeInfantry) {
-            radius = kGrassBenderInfantryRadius;
-            strength = kGrassBenderInfantryStrength;
-            flags = 0u;
-        } else if (typeId == kGrassUnitTypeVehicle) {
-            radius = kGrassBenderVehicleRadius;
-            strength = kGrassBenderVehicleStrength;
-            flags = dx7_bridge::kGrassBenderFlagVehicle;
-        } else if (typeId == kGrassUnitTypeSpecial) {
-            radius = kGrassBenderSpecialRadius;
-            strength = kGrassBenderSpecialStrength;
-            flags = dx7_bridge::kGrassBenderFlagVehicle;
-        } else {
+        if (typeId != kGrassUnitTypeInfantry && typeId != kGrassUnitTypeSpecial) {
+            continue;
+        }
+
+        // Only moving infantry rustles grass/bushes; stationary/prone soldiers leave foliage undisturbed.
+        const int32_t movingState = ReadPodField<int32_t>(objBytes, kGrassCharMovingStateOffset);
+        if (movingState <= 0) {
             continue;
         }
 
@@ -114,22 +361,42 @@ uint32_t CollectGrassBendersUnchecked(
             continue;
         }
 
-        BwDx7GrassBender& dst = outBenders[outCount++];
-        dst.pos[0] = x;
-        dst.pos[1] = y;
-        dst.pos[2] = z;
-        dst.radius = radius;
-        dst.strength = strength;
-        dst.flags = flags;
+        EmitBender(
+            outBenders, outCount, cap,
+            x, y, z,
+            kGrassBenderInfantryRadius,
+            kGrassBenderInfantryStrength,
+            dx7_bridge::kGrassBenderFlagRustle
+        );
+    }
+}
+
+uint32_t CollectGrassBendersUnchecked(
+    const void* objectLibrary,
+    BwDx7GrassBender* outBenders,
+    uint32_t maxBenders,
+    const void* landscapeWorld
+) noexcept {
+    if (!objectLibrary || !outBenders || maxBenders == 0u) {
+        return 0u;
     }
 
+    const uint32_t cap = std::min(maxBenders, dx7_bridge::kMaxSubmittedGrassBenders);
+    const auto* const libBytes = static_cast<const uint8_t*>(objectLibrary);
+    uint32_t outCount = 0u;
+
+    CollectVehicleListBenders(libBytes, landscapeWorld, outBenders, outCount, cap);
+    if (outCount < cap) {
+        CollectInfantryVectorBenders(libBytes, outBenders, outCount, cap);
+    }
     return outCount;
 }
 
 uint32_t SafeCollectGrassBendersFromSlot(
     uintptr_t objectLibrarySlotAddr,
     BwDx7GrassBender* outBenders,
-    uint32_t maxBenders
+    uint32_t maxBenders,
+    const void* landscapeWorld
 ) noexcept {
     if (objectLibrarySlotAddr == 0u || !outBenders || maxBenders == 0u) {
         return 0u;
@@ -140,7 +407,7 @@ uint32_t SafeCollectGrassBendersFromSlot(
         if (!objectLibrary) {
             return 0u;
         }
-        return CollectGrassBendersUnchecked(objectLibrary, outBenders, maxBenders);
+        return CollectGrassBendersUnchecked(objectLibrary, outBenders, maxBenders, landscapeWorld);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0u;
     }
@@ -186,7 +453,8 @@ void OnPreWorldGeometryEndGrass(dx7_bridge::SceneMode mode) noexcept {
     const uint32_t count = SafeCollectGrassBendersFromSlot(
         objLibSlot,
         benders,
-        dx7_bridge::kMaxSubmittedGrassBenders
+        dx7_bridge::kMaxSubmittedGrassBenders,
+        GetObservedLandscapeWorld()
     );
 
     if (count > 0u) {
@@ -248,10 +516,11 @@ const void* MissionSimClock::GetLastLandscape() const noexcept {
 uint32_t CollectGrassBenders(
     const void* objectLibrary,
     BwDx7GrassBender* outBenders,
-    uint32_t maxBenders
+    uint32_t maxBenders,
+    const void* landscapeWorld
 ) noexcept {
     __try {
-        return CollectGrassBendersUnchecked(objectLibrary, outBenders, maxBenders);
+        return CollectGrassBendersUnchecked(objectLibrary, outBenders, maxBenders, landscapeWorld);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0u;
     }

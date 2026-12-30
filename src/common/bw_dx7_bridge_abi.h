@@ -57,12 +57,12 @@ static_assert(sizeof(BwDx7PauseMarker) == 20, "BwDx7PauseMarker must be 20 bytes
 static_assert(std::is_trivially_copyable_v<BwDx7PauseMarker>, "BwDx7PauseMarker must be POD");
 static_assert(std::is_standard_layout_v<BwDx7PauseMarker>, "BwDx7PauseMarker must have standard layout");
 
-// Stage 5 C ABI POD struct for interactive grass bending (active ground units & vehicles).
+// Stage 5 / 5.7 C ABI POD struct for interactive grass & bush bending (active ground units, vehicles & helicopters).
 struct BwDx7GrassBender {
     float pos[3];        // world-space position (x, y, z)
     float radius;        // bending influence radius (> 0)
     float strength;      // bending strength (> 0)
-    uint32_t flags;      // bit 0: 1 = vehicle/heavy, 0 = infantry
+    uint32_t flags;      // bitmask: bit 0 = Push (radial tilt), bit 1 = Rustle (multi-phase sway, bendZ = 0)
 };
 static_assert(sizeof(BwDx7GrassBender) == 24, "BwDx7GrassBender must be 24 bytes");
 static_assert(std::is_trivially_copyable_v<BwDx7GrassBender>, "BwDx7GrassBender must be POD");
@@ -152,7 +152,10 @@ inline constexpr uint32_t kPauseMarkerKindAllyDest = 0u;
 inline constexpr uint32_t kPauseMarkerKindSelectedDest = 1u;
 inline constexpr uint32_t kPauseMarkerKindFailed = 2u;
 
-inline constexpr uint32_t kGrassBenderFlagVehicle = 1u << 0;
+inline constexpr uint32_t kGrassBenderFlagPush    = 1u << 0;
+inline constexpr uint32_t kGrassBenderFlagVehicle = kGrassBenderFlagPush;
+inline constexpr uint32_t kGrassBenderFlagRustle  = 1u << 1;
+inline constexpr uint32_t kGrassBenderFlagAllMask = kGrassBenderFlagPush | kGrassBenderFlagRustle;
 inline constexpr uint32_t kBlastStampFlagFire = 1u;
 
 inline constexpr uint32_t kCharAttachBeret    = BW_CHAR_ATTACH_BERET;

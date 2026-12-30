@@ -10,26 +10,78 @@
 
 namespace bw {
 
-// Verified CY2KKIObjectLibrary / object offsets for grass bending (identical in RU & EN v1.1.2.178).
-inline constexpr size_t kGrassObjLibVecBeginOffset = 0x6Cu;
-inline constexpr size_t kGrassObjLibVecEndOffset   = 0x70u;
-inline constexpr size_t kGrassObjTypeIdOffset      = 0x08u;
-inline constexpr size_t kGrassObjDeadFlagOffset    = 0x50u;
-inline constexpr size_t kGrassObjPosXOffset        = 0x54u;
-inline constexpr size_t kGrassObjPosYOffset        = 0x58u;
-inline constexpr size_t kGrassObjPosZOffset        = 0x5Cu;
-inline constexpr size_t kGrassObjActiveFlagOffset  = 0xB4u;
+// Verified CY2KKIObjectLibrary / object offsets for grass & bush bending (identical in RU & EN v1.1.2.178).
+// Partition verified from CY2KKIObjectLibrary::RegisterObject (0x005AA570):
+//   +0x30 / +0x34: std::list<Obj*>   (RetailVisibilityList) — all vehicles & helicopters (typeId == 4)
+//   +0x6C / +0x70: std::vector<Obj*> — loot/crates/mines ONLY (typeId 5, 10, 11, 12, 16, 17)
+//   +0x88 / +0x8C: std::vector<Obj*> — infantry & humanoid special (typeId == 0, 13)
+inline constexpr size_t kGrassObjLibVehicleListOffset    = 0x30u; // RetailVisibilityList {head +0x30, size +0x34}
+inline constexpr size_t kGrassObjLibInfantryBeginOffset  = 0x88u;
+inline constexpr size_t kGrassObjLibInfantryEndOffset    = 0x8Cu;
 
-inline constexpr uint32_t kGrassUnitTypeInfantry   = 0u;
-inline constexpr uint32_t kGrassUnitTypeVehicle    = 4u;
-inline constexpr uint32_t kGrassUnitTypeSpecial    = 13u; // 0x0D helicopter / special
+inline constexpr size_t kGrassObjClassIdOffset           = 0x04u; // uint32_t factory classId (0..22)
+inline constexpr size_t kGrassObjTypeIdOffset            = 0x08u; // uint32_t 0 = infantry, 4 = vehicle/heli/jet, 13 = humanoid special
+inline constexpr size_t kGrassObjDeadFlagOffset          = 0x50u; // uint8_t  0 = alive
+inline constexpr size_t kGrassObjPosXOffset              = 0x54u; // float
+inline constexpr size_t kGrassObjPosYOffset              = 0x58u; // float
+inline constexpr size_t kGrassObjPosZOffset              = 0x5Cu; // float
+inline constexpr size_t kGrassObjYawRadiansOffset        = 0x98u; // float    Z-axis yaw; local +Y hull axis -> (sin(yaw), cos(yaw))
+inline constexpr size_t kGrassObjScaleOffset             = 0x9Cu; // float    object scale multiplier (default 1.0f)
+inline constexpr size_t kGrassObjActiveFlagOffset        = 0xB4u; // uint8_t  != 0 = active on map
 
-inline constexpr float kGrassBenderInfantryRadius   = 0.70f;
-inline constexpr float kGrassBenderInfantryStrength = 0.75f;
-inline constexpr float kGrassBenderVehicleRadius    = 2.50f;
-inline constexpr float kGrassBenderVehicleStrength  = 1.00f;
-inline constexpr float kGrassBenderSpecialRadius    = 3.20f;
-inline constexpr float kGrassBenderSpecialStrength  = 0.90f;
+// Verified subclass POD offsets (identical in RU & EN v1.1.2.178):
+// - Char::IsMoving (vfunc+0x304 @ 0x6FE8B0 RU / 0x6FE8F0 EN): *(int32_t*)(char + 0x310) > 0
+// - Y2KKIUnitHeli (0x744C10 RU / 0x744C50 EN, classId 8/9/11/12): Y2KKIUtil_Rotor* mainRotor at +0x46C
+// - Y2KKIUtil_Rotor (0x74BA10 RU / 0x74BA50 EN): float maxRpm at +0x08 (cap = maxRpm * 1.25f), float currentSpeed at +0x10
+inline constexpr size_t kGrassCharMovingStateOffset      = 0x310u;
+inline constexpr size_t kGrassHeliMainRotorOffset        = 0x46Cu;
+inline constexpr size_t kGrassRotorMaxRpmOffset          = 0x08u;
+inline constexpr size_t kGrassRotorCurrentSpeedOffset    = 0x10u;
+inline constexpr float  kGrassRotorSpeedCapMultiplier    = 1.25f;
+
+inline constexpr uint32_t kGrassUnitTypeInfantry         = 0u;
+inline constexpr uint32_t kGrassUnitTypeVehicle          = 4u;
+inline constexpr uint32_t kGrassUnitTypeSpecial          = 13u; // 0x0D humanoid special
+
+// Verified CY2KKIUnit classIds from factory 0x005AC400 & data/ObjData/Units.olb (RU == EN).
+inline constexpr uint32_t kGrassVehClassHummer           = 0u;
+inline constexpr uint32_t kGrassVehClassUral             = 1u;
+inline constexpr uint32_t kGrassVehClassFloggerJet       = 2u;
+inline constexpr uint32_t kGrassVehClass2S3              = 3u;
+inline constexpr uint32_t kGrassVehClassBtr80            = 4u;
+inline constexpr uint32_t kGrassVehClassBm21             = 5u;
+inline constexpr uint32_t kGrassVehClassBmp1             = 6u;
+inline constexpr uint32_t kGrassVehClassBull             = 7u;
+inline constexpr uint32_t kGrassVehClassHindHeli         = 8u;
+inline constexpr uint32_t kGrassVehClassHipHeli          = 9u;
+inline constexpr uint32_t kGrassVehClassFulcrumJet       = 10u;
+inline constexpr uint32_t kGrassVehClassMd500Heli        = 11u;
+inline constexpr uint32_t kGrassVehClassOh58Heli         = 12u;
+inline constexpr uint32_t kGrassVehClassT80              = 13u;
+inline constexpr uint32_t kGrassVehClassT55              = 14u;
+inline constexpr uint32_t kGrassVehClassShilka           = 15u;
+inline constexpr uint32_t kGrassVehClassM1A1             = 16u;
+inline constexpr uint32_t kGrassVehClassVulcan           = 17u;
+inline constexpr uint32_t kGrassVehClassWolf             = 18u;
+inline constexpr uint32_t kGrassVehClassGaz              = 19u;
+inline constexpr uint32_t kGrassVehClassGaz2             = 20u;
+inline constexpr uint32_t kGrassVehClassRager            = 21u;
+inline constexpr uint32_t kGrassVehClassEagleJet         = 22u;
+
+inline constexpr float kGrassBenderInfantryRadius        = 1.00f;
+inline constexpr float kGrassBenderInfantryStrength      = 0.90f;
+inline constexpr float kGrassBenderVehicleStrength       = 1.00f;
+
+// Helicopter 4-phase rotor downwash tuning constants (meters / normalized strength).
+inline constexpr float kGrassHeliHullFadeEndAlt          = 1.50f;
+inline constexpr float kGrassHeliPushFadeStartAlt        = 0.50f;
+inline constexpr float kGrassHeliPushFadeEndAlt          = 5.50f;
+inline constexpr float kGrassHeliPushMaxStrength         = 0.60f;
+inline constexpr float kGrassHeliRustleFadeStartAlt      = 15.0f;
+inline constexpr float kGrassHeliRustleFadeEndAlt        = 25.0f;
+inline constexpr float kGrassHeliRustleMaxStrength       = 1.15f;
+inline constexpr float kGrassHeliRustleRadiusScale       = 1.15f;
+inline constexpr float kGrassHeliMinActiveRpmNorm        = 0.02f;
 
 inline constexpr size_t kGrassMaxObjectLibraryEntries = 65536u;
 inline constexpr double kMissionSimClockWrapPeriodSec = 86400.0;
@@ -60,13 +112,18 @@ private:
     double accumSec_ = 0.0;
 };
 
-// Pure read-only SEH-guarded collector harvesting active, alive ground units and vehicles
-// (typeId 0 = infantry, 4 = vehicle, 13 = special/heli; active != 0 && dead == 0; finite coords)
-// from CY2KKIObjectLibrary [lib+0x6C]/[lib+0x70] with full bounds/alignment validation.
+// Pure read-only SEH-guarded collector harvesting:
+//   - Moving infantry (typeId 0/13 from [lib+0x88/+0x8C], active != 0 && dead == 0, [unit+0x310] > 0)
+//     -> 1 Rustle bender (no flattening).
+//   - Ground vehicles (typeId 4 from RetailVisibilityList [lib+0x30/+0x34], excluding airstrike jets)
+//     -> 2 lengthwise hull Push benders along (sin(yaw), cos(yaw)).
+//   - Helicopters (classId 8/9/11/12, Y2KKIUnitHeli)
+//     -> 4-phase fuselage Push + ground-projected coaxial rotor Push & Rustle using landscapeWorld heightmap.
 uint32_t CollectGrassBenders(
     const void* objectLibrary,
     BwDx7GrassBender* outBenders,
-    uint32_t maxBenders
+    uint32_t maxBenders,
+    const void* landscapeWorld = nullptr
 ) noexcept;
 
 // Lock-free atomic accessors for the global pause-aware Mission simulation clock

@@ -2511,6 +2511,9 @@ static const uint GRASS_FLAG_INTERACTIVE    = 1u << 3;
 static const uint GRASS_FLAG_RANGE_FOG      = 1u << 4;
 static const uint GRASS_FLAG_HAS_ATLAS      = 1u << 5;
 
+static const uint GRASS_BENDER_FLAG_PUSH    = 1u << 0;
+static const uint GRASS_BENDER_FLAG_RUSTLE  = 1u << 1;
+
 struct GrassVSOut
 {
     float4 pos         : SV_Position;
@@ -2841,7 +2844,6 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
     float fanLean = lerp(0.42f, 0.78f, tiltRand);
     float radialReach = finalHeight * (fanLean * t + 0.22f * t * t);
     float verticalRise = finalHeight * (t - 0.12f * t * t);
-    float2 rootOffset = outDir * (0.04f * finalHeight);
 
     // Pause-aware dual-wave world-space wind.
     float simTime = gGrassCameraPosTime.w;
@@ -2852,9 +2854,13 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
                      + float2(-0.45f, 0.89f) * (0.055f * wave2))
                     * (windStrength * finalHeight * t * t);
 
-    // Nearest-64 3D interactive unit/vehicle bending.
-    float2 bendXY = float2(0.0f, 0.0f);
-    float bendZ = 0.0f;
+    // Stage 5.7 nearest-64 3D interactive bending:
+    //   - Push (vehicles & grounded helicopter spin-up): length-preserving sin/cos rigid radial tilt
+    //     + smooth rosette reorientation + terrain tangent-plane slope projection.
+    //   - Rustle (moving infantry & helicopter rotor wash): multi-phase organic sway with bendZ = 0.
+    float2 pushVec = float2(0.0f, 0.0f);
+    float pushMaxW = 0.0f;
+    float2 rustleXY = float2(0.0f, 0.0f);
     uint grassFlags = gGrassCounts.z;
     if ((grassFlags & GRASS_FLAG_INTERACTIVE) != 0u && gGrassBenderInfo.x > 0u)
     {
@@ -2871,31 +2877,85 @@ GrassVSOut GrassVSMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instanc
                 float bDist = sqrt(max(distSq, 1.0e-8f));
                 float falloff = smoothstep(rad, 0.0f, bDist);
                 float strength = gGrassBenderStrengthFlags[bi].x;
-                float w = saturate(falloff * strength);
+                uint bFlags = (uint)(gGrassBenderStrengthFlags[bi].y + 0.5f);
                 float xyLenSq = dot(delta.xy, delta.xy);
                 float2 pushDir = (xyLenSq > 1.0e-6f) ? (delta.xy * rsqrt(xyLenSq)) : outDir;
-                bendXY += pushDir * (w * finalHeight * 0.85f * t);
-                bendZ -= (w * finalHeight * 0.55f * t);
+
+                bool isPush = ((bFlags & GRASS_BENDER_FLAG_PUSH) != 0u) || (bFlags == 0u);
+                bool isRustle = ((bFlags & GRASS_BENDER_FLAG_RUSTLE) != 0u);
+
+                if (isPush)
+                {
+                    float wPush = saturate(falloff * strength);
+                    pushVec += pushDir * wPush;
+                    pushMaxW = max(pushMaxW, wPush);
+                }
+                if (isRustle)
+                {
+                    float wRustle = saturate(falloff * strength);
+                    float2 perpDir = float2(-pushDir.y, pushDir.x);
+                    float tuftPhase = tuftYaw * 2.13f + dot(baseWorldPos.xy, float2(1.7f, 2.3f));
+                    float rWaveA = sin(simTime * 11.5f + tuftPhase + (float)bladeIdx * 1.9f);
+                    float rWaveB = sin(simTime * 17.3f - tuftPhase * 1.37f + shadeJitter * 6.2831853f);
+                    float rGust = 0.55f + 0.45f * sin(simTime * 5.2f + tuftPhase * 0.5f);
+                    float2 jitterDir = pushDir * (0.38f + 0.62f * rWaveA) + perpDir * (0.72f * rWaveB);
+                    rustleXY += jitterDir * (wRustle * rGust * finalHeight * 0.46f * (0.35f * t + 0.65f * t * t));
+                }
             }
         }
-        float bendLenSq = dot(bendXY, bendXY);
-        float maxBend = finalHeight * 1.15f;
-        if (bendLenSq > maxBend * maxBend)
+
+        float rustleLenSq = dot(rustleXY, rustleXY);
+        float maxRustle = finalHeight * 0.55f;
+        if (rustleLenSq > maxRustle * maxRustle)
         {
-            bendXY *= maxBend * rsqrt(bendLenSq);
+            rustleXY *= maxRustle * rsqrt(rustleLenSq);
         }
     }
 
-    // Sink root slightly (-0.015 Z) so tufts never float on sloped terrain triangles.
+    float pushLen = length(pushVec);
+    float bendAmt = saturate(max(pushMaxW, pushLen));
+
+    // Sink root slightly (-0.015 Z). Compute the unbent 3D blade vector first, then smoothly
+    // bend it over the top in 3D toward the terrain-aligned outward target direction (v1).
+    // Because both v0 and v1 lie in the upper hemisphere above worldNormal (dot(v0, v1) > -0.6),
+    // normalized lerp is C-infinity continuous across all 360 deg (zero +-pi flip), has zero
+    // discontinuity at bendAmt -> 0 on slopes, preserves exact 3D blade length everywhere, and
+    // keeps Rustle strictly horizontal (bendZ == 0).
     float3 rootPos = baseWorldPos - float3(0.0f, 0.0f, 0.015f);
     float3 upAxis = normalize(lerp(float3(0.0f, 0.0f, 1.0f), worldNormal, 0.25f));
-    float2 horizOffset = rootOffset + outDir * radialReach + sideDir * (side * halfWidth) + windDisp + bendXY;
-    float3 vertWorldPos = rootPos + float3(horizOffset, 0.0f) + upAxis * max(0.0f, verticalRise + bendZ);
+    float3 unbentBlade = float3(outDir * radialReach, 0.0f) + upAxis * max(0.0f, verticalRise);
+    float bladeLenSq = dot(unbentBlade, unbentBlade);
+    float3 bladePos = unbentBlade;
+    float3 normalTilt = float3(outDir * 0.35f, 0.15f);
+
+    if (bendAmt > 0.0f && bladeLenSq > 1.0e-8f)
+    {
+        float bladeLen = sqrt(bladeLenSq);
+        float3 v0 = unbentBlade / bladeLen;
+        float2 effPushDir = (pushLen > 1.0e-5f) ? (pushVec / pushLen) : outDir;
+        float3 pushDir3 = float3(effPushDir, 0.0f);
+        float3 rawPushTan = pushDir3 - worldNormal * dot(pushDir3, worldNormal);
+        float ptLenSq = dot(rawPushTan, rawPushTan);
+        float3 pushTan = (ptLenSq > 1.0e-6f) ? (rawPushTan * rsqrt(ptLenSq)) : pushDir3;
+        // ~81.4 deg outward tilt from terrain normal (sin = 0.9887, cos = 0.1494) keeps clearance on slopes.
+        float3 v1 = pushTan * 0.9887f + worldNormal * 0.1494f;
+        float3 rawDir = lerp(v0, v1, bendAmt);
+        float3 bladeDir = rawDir * rsqrt(max(dot(rawDir, rawDir), 1.0e-6f));
+        bladePos = bladeDir * bladeLen;
+        normalTilt = lerp(float3(outDir * 0.35f, 0.15f), pushTan * 0.35f + worldNormal * 0.15f, bendAmt);
+    }
+
+    float2 effWindDisp = windDisp * (1.0f - 0.65f * bendAmt);
+    float2 flatXY = outDir * (0.04f * finalHeight)
+                  + sideDir * (side * halfWidth)
+                  + effWindDisp
+                  + rustleXY;
+    float3 vertWorldPos = rootPos + float3(flatXY, 0.0f) + bladePos;
 
     float4 viewPos = mul(float4(vertWorldPos, 1.0f), gGrassView);
     o.pos = mul(float4(vertWorldPos, 1.0f), gGrassViewProj);
     o.worldPos = vertWorldPos;
-    o.worldNormal = normalize(worldNormal + float3(outDir * 0.35f, 0.15f));
+    o.worldNormal = normalize(worldNormal + normalTilt);
     o.tileAlbedo = tileAlbedo;
     o.fowRgb = fowRgb;
     o.bladeMeta = float4(t, dryness, wildFactor, shadeJitter);
@@ -3029,6 +3089,9 @@ static const uint INST_FRAME_FLAG_FOG_ENABLE     = 1u << 2;
 static const uint INST_FRAME_FLAG_RANGE_FOG      = 1u << 3;
 static const uint INST_FRAME_FLAG_BUSH_BEND      = 1u << 4;
 
+static const uint INST_BENDER_FLAG_PUSH          = 1u << 0;
+static const uint INST_BENDER_FLAG_RUSTLE        = 1u << 1;
+
 static const uint INST_MAT_FLAG_HAS_ALBEDO       = 1u << 0;
 static const uint INST_MAT_FLAG_HAS_NORMAL       = 1u << 1;
 static const uint INST_MAT_FLAG_HAS_ORM          = 1u << 2;
@@ -3115,11 +3178,28 @@ float3 ApplyInstMeshSway(
                 float bDist = sqrt(max(distSq, 1.0e-8f));
                 float falloff = smoothstep(rad, 0.0f, bDist);
                 float strength = gGrassBenderStrengthFlags[bi].x;
+                uint bFlags = (uint)(gGrassBenderStrengthFlags[bi].y + 0.5f);
                 float w = saturate(falloff * strength) * flexWeight;
                 float xyLenSq = dot(delta.xy, delta.xy);
                 float2 pushDir = (xyLenSq > 1.0e-6f) ? (delta.xy * rsqrt(xyLenSq)) : float2(1.0f, 0.0f);
-                bendXY += pushDir * (w * bushHeight * 0.65f);
-                bendZ -= w * bushHeight * 0.30f;
+
+                bool isPush = ((bFlags & INST_BENDER_FLAG_PUSH) != 0u) || (bFlags == 0u);
+                bool isRustle = ((bFlags & INST_BENDER_FLAG_RUSTLE) != 0u);
+
+                if (isPush)
+                {
+                    bendXY += pushDir * (w * bushHeight * 0.65f);
+                    bendZ -= w * bushHeight * 0.30f;
+                }
+                if (isRustle)
+                {
+                    // Gentler, lower-frequency sway than grass blades to avoid CSM shadow flicker.
+                    float2 perpDir = float2(-pushDir.y, pushDir.x);
+                    float rWave1 = sin(simTime * 5.2f + phase * 1.3f);
+                    float rWave2 = sin(simTime * 7.4f - phase * 0.9f);
+                    bendXY += (pushDir * (0.35f + 0.65f * rWave1) + perpDir * (0.55f * rWave2))
+                            * (w * bushHeight * 0.22f);
+                }
             }
         }
         float bendLenSq = dot(bendXY, bendXY);

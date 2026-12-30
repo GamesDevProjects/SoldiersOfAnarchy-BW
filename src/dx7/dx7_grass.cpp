@@ -201,7 +201,8 @@ uint32_t SelectNearestGrassBenders(
     const std::vector<BwDx7GrassBender>& submittedBenders,
     const float cameraWorldPos[3],
     bool interactiveEnabled,
-    GrassBendersConstants& outCb
+    GrassBendersConstants& outCb,
+    float maxDistFromCamera
 ) noexcept {
     std::memset(&outCb, 0, sizeof(outCb));
     if (!interactiveEnabled || submittedBenders.empty()) {
@@ -216,6 +217,7 @@ uint32_t SelectNearestGrassBenders(
     const float cx = hasCam ? cameraWorldPos[0] : 0.0f;
     const float cy = hasCam ? cameraWorldPos[1] : 0.0f;
     const float cz = hasCam ? cameraWorldPos[2] : 0.0f;
+    const bool applyDistCull = hasCam && std::isfinite(maxDistFromCamera) && maxDistFromCamera > 0.0f;
 
     struct Candidate {
         BwDx7GrassBender bender;
@@ -234,6 +236,13 @@ uint32_t SelectNearestGrassBenders(
         const float dx = b.pos[0] - cx;
         const float dy = b.pos[1] - cy;
         const float dz = b.pos[2] - cz;
+        if (applyDistCull) {
+            const float clampedRad = std::clamp(b.radius, 0.05f, 32.0f);
+            const float maxXy = maxDistFromCamera + clampedRad;
+            if ((dx * dx + dy * dy) > (maxXy * maxXy)) {
+                continue;
+            }
+        }
         const float distSq = dx * dx + dy * dy + dz * dz;
         if (!std::isfinite(distSq)) {
             continue;
@@ -268,6 +277,31 @@ uint32_t SelectNearestGrassBenders(
 
     outCb.benderInfo[0] = count;
     return count;
+}
+
+bool DoesTileIntersectAnyGrassBender(
+    float tileCenterX,
+    float tileCenterY,
+    float tileRadius,
+    const GrassBendersConstants& bendersCb
+) noexcept {
+    const uint32_t count = std::min(bendersCb.benderInfo[0], kMaxGrassBendersGpu);
+    if (count == 0u || !std::isfinite(tileCenterX) || !std::isfinite(tileCenterY) ||
+        !std::isfinite(tileRadius) || tileRadius < 0.0f) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        const float bx = bendersCb.posRadius[i][0];
+        const float by = bendersCb.posRadius[i][1];
+        const float br = bendersCb.posRadius[i][3];
+        const float dx = bx - tileCenterX;
+        const float dy = by - tileCenterY;
+        const float sumR = tileRadius + br;
+        if ((dx * dx + dy * dy) <= (sumR * sumR)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint32_t UnpackTerrainDrawTriangles(
@@ -664,7 +698,8 @@ bool Dx7GrassPass::Execute(
             *input.submittedBenders,
             input.cameraWorldPos,
             input.terrainCfg.grassInteractive,
-            bendersCb
+            bendersCb,
+            effectiveDist
         );
     }
 
@@ -771,7 +806,8 @@ bool Dx7GrassPass::Execute(
     if (atlasSrv != nullptr) {
         grassFlags |= kGrassFlagHasAtlas;
     }
-    frameCb.grassCounts[2] = grassFlags;
+    const uint32_t baseGrassFlags = grassFlags;
+    frameCb.grassCounts[2] = baseGrassFlags;
     frameCb.grassCounts[3] = input.fogMode;
 
     D3D11_VIEWPORT vp{};
@@ -876,6 +912,12 @@ bool Dx7GrassPass::Execute(
 
         frameCb.grassCounts[0] = tuftsPerTri;
         frameCb.grassCounts[1] = triCount;
+        uint32_t tileFlags = baseGrassFlags;
+        if ((tileFlags & kGrassFlagInteractive) != 0u &&
+            !DoesTileIntersectAnyGrassBender(centerX, centerY, tileRadius, bendersCb)) {
+            tileFlags &= ~kGrassFlagInteractive;
+        }
+        frameCb.grassCounts[2] = tileFlags;
         {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             const HRESULT hr = context->Map(frameCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);

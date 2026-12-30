@@ -339,7 +339,7 @@ void SubmitBridgeGrassBenders(const BwDx7GrassBender* benders, uint32_t count) n
             continue;
         }
         BwDx7GrassBender clean = b;
-        clean.flags &= dx7_bridge::kGrassBenderFlagVehicle;
+        clean.flags &= dx7_bridge::kGrassBenderFlagAllMask;
         g_submittedGrassBenders.push_back(clean);
     }
 }
