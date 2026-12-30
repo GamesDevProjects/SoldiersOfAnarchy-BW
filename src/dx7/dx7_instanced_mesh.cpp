@@ -732,6 +732,11 @@ void Dx7InstancedMeshPass::ResetRegistry() noexcept {
     registry_.Reset();
 }
 
+void Dx7InstancedMeshPass::ClearMeshCache() noexcept {
+    ClearFrameBatches();
+    ReleaseMeshCache();
+}
+
 bool Dx7InstancedMeshPass::HasOverrides(const std::wstring& baseDir) {
     return registry_.HasAnyOverrides(baseDir);
 }

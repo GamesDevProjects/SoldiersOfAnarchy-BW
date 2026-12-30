@@ -60,6 +60,7 @@ struct D3D11SurfaceSyncStats {
     uint64_t instancedMeshMainBatches = 0;
     uint64_t instancedMeshInstances = 0;
     uint64_t instancedMeshHidden = 0;
+    uint64_t assetCacheClears = 0;
 };
 
 struct DynamicRingStats {
@@ -561,6 +562,11 @@ public:
     // Unbinds PS shader resources (0..2), shaders, and OM render targets to avoid
     // SRV/RTV/DSV hazards and prevent stale bindings between 2D present, Clear, CSM, and 3D FFP draws.
     void UnbindPipelineViews() noexcept;
+
+    // Clears cached external PBR/grass textures (assetManager_) and cached .glb GPU meshes
+    // (instancedMeshPass_) between levels while keeping shaders, state caches, CPU manifests
+    // (pbrRegistry_ / overrides registry), and retail Dx7Surface caches intact.
+    void ClearAssetCaches() noexcept;
 
     // Clears color and/or depth/stencil on the target RTV/DSV over one or more clipped rects.
     // Uses native ClearRenderTargetView/ClearDepthStencilView when clearing the entire target,

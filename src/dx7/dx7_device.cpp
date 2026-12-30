@@ -825,6 +825,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
         BeginBridgeFrame();
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
         D3D11Backend* backend = ddraw_ ? ddraw_->GetD3D11Backend() : nullptr;
+        if (ConsumePendingBridgeAssetCacheClear() && backend != nullptr) {
+            backend->ClearAssetCaches();
+        }
         bool shadowsUnavailable =
             (backend == nullptr) ||
             backend->IsDeviceLost() ||

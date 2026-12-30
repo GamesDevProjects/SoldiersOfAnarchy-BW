@@ -229,6 +229,10 @@ Dx7BridgeDispatch ResolveDx7BridgeExportsWithLookup(
             dispatch.loadBlastMask = reinterpret_cast<dx7_bridge::LoadBlastMaskFn>(
                 lookup(ddrawModule, dx7_bridge::kExportLoadBlastMask));
         }
+        if (dx7_bridge::IsCacheClearBridgeAbiCompatible(abiVersion)) {
+            dispatch.clearAssetCaches = reinterpret_cast<dx7_bridge::ClearAssetCachesFn>(
+                lookup(ddrawModule, dx7_bridge::kExportClearAssetCaches));
+        }
     } else if (dispatch.HasAnyExport() || getAbiVersion != nullptr) {
         BW_LOG_WARN(
             "RenderPass: ddraw.dll bridge ABI version %u < %u; disabling Stage 4 bridge exports while keeping Stage 1-3 active.",
@@ -254,7 +258,7 @@ RenderPassBridgeClient::RenderPassBridgeClient(
     : moduleQuery_(moduleQuery ? moduleQuery : &DefaultQueryDdrawModule),
       exportResolve_(exportResolve ? exportResolve : &ResolveDx7BridgeExports) {}
 
-Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
+Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() const noexcept {
     HMODULE const cur = moduleQuery_();
     if (cur == nullptr) {
         if (cachedModule_.load(std::memory_order_acquire) != nullptr) {
@@ -278,6 +282,7 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
                 fnClearBlastMask_.store(nullptr, std::memory_order_release);
                 fnSaveBlastMask_.store(nullptr, std::memory_order_release);
                 fnLoadBlastMask_.store(nullptr, std::memory_order_release);
+                fnClearAssetCaches_.store(nullptr, std::memory_order_release);
                 cachedModule_.store(nullptr, std::memory_order_release);
             }
         }
@@ -306,6 +311,7 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
             fnClearBlastMask_.store(resolved.clearBlastMask, std::memory_order_release);
             fnSaveBlastMask_.store(resolved.saveBlastMask, std::memory_order_release);
             fnLoadBlastMask_.store(resolved.loadBlastMask, std::memory_order_release);
+            fnClearAssetCaches_.store(resolved.clearAssetCaches, std::memory_order_release);
             resolveCount_.fetch_add(1u, std::memory_order_relaxed);
             cachedModule_.store(cur, std::memory_order_release);
         }
@@ -330,6 +336,7 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() noexcept {
         fnClearBlastMask_.load(std::memory_order_acquire),
         fnSaveBlastMask_.load(std::memory_order_acquire),
         fnLoadBlastMask_.load(std::memory_order_acquire),
+        fnClearAssetCaches_.load(std::memory_order_acquire),
     };
 }
 
@@ -353,6 +360,7 @@ void RenderPassBridgeClient::Reset() noexcept {
     fnClearBlastMask_.store(nullptr, std::memory_order_release);
     fnSaveBlastMask_.store(nullptr, std::memory_order_release);
     fnLoadBlastMask_.store(nullptr, std::memory_order_release);
+    fnClearAssetCaches_.store(nullptr, std::memory_order_release);
     cachedModule_.store(nullptr, std::memory_order_release);
     resolveCount_.store(0u, std::memory_order_release);
     currentSceneMode_.store(static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown), std::memory_order_release);
@@ -579,6 +587,13 @@ bool RenderPassBridgeClient::LoadBlastMask(const wchar_t* sidecarPath) noexcept 
     }
     const Dx7BridgeDispatch d = RefreshAndGet();
     return d.loadBlastMask ? (d.loadBlastMask(sidecarPath) != 0u) : false;
+}
+
+void RenderPassBridgeClient::ClearAssetCaches() const noexcept {
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.clearAssetCaches) {
+        d.clearAssetCaches();
+    }
 }
 
 dx7_bridge::SceneMode RenderPassBridgeClient::CurrentSceneMode() const noexcept {

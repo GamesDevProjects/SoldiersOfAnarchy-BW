@@ -5505,8 +5505,9 @@ void TestRenderPassPatchLogic() {
     using namespace bw::dx7_bridge;
 
     // 1. ABI enum sanitization & version compatibility helper.
-    EXPECT(kBwDx7BridgeAbiVersion == 5u);
+    EXPECT(kBwDx7BridgeAbiVersion == 6u);
     EXPECT(kBwDx7BridgeAbiVersionStage56 == 5u);
+    EXPECT(kBwDx7BridgeAbiVersionCacheClear == 6u);
     EXPECT(!IsStage4BridgeAbiCompatible(0u));
     EXPECT(!IsStage4BridgeAbiCompatible(1u));
     EXPECT(IsStage4BridgeAbiCompatible(2u));
@@ -5527,6 +5528,12 @@ void TestRenderPassPatchLogic() {
     EXPECT(IsStage56BridgeAbiCompatible(5u));
     EXPECT(IsStage56BridgeAbiCompatible(kBwDx7BridgeAbiVersion));
     EXPECT(IsStage56BridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
+    EXPECT(!IsCacheClearBridgeAbiCompatible(0u));
+    EXPECT(!IsCacheClearBridgeAbiCompatible(4u));
+    EXPECT(!IsCacheClearBridgeAbiCompatible(5u));
+    EXPECT(IsCacheClearBridgeAbiCompatible(6u));
+    EXPECT(IsCacheClearBridgeAbiCompatible(kBwDx7BridgeAbiVersion));
+    EXPECT(IsCacheClearBridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
 
     static_assert(sizeof(BwDx7BlastStamp) == 24, "BwDx7BlastStamp size");
     static_assert(std::is_trivially_copyable_v<BwDx7BlastStamp>, "BwDx7BlastStamp POD");
@@ -5908,6 +5915,7 @@ void TestRenderPassPatchLogic() {
                         EXPECT(resolved.clearBlastMask != nullptr);
                         EXPECT(resolved.saveBlastMask != nullptr);
                         EXPECT(resolved.loadBlastMask != nullptr);
+                        EXPECT(resolved.clearAssetCaches != nullptr);
                         FreeLibrary(ddrawMod);
                     }
                 }
@@ -11611,20 +11619,24 @@ void TestStage6PbrBridgeAndConfig() {
                bw::ComputeDiff3dModelTagHash("Objects\\Units\\Ural\\ural_h.diff3d"));
     }
 
-    // 3. Bridge ABI v5 compatibility predicates, ResolveDx7BridgeExports v5 vs v4 gating,
-    //    and RenderPassBridgeClient Stage 5.6 forwarding.
+    // 3. Bridge ABI v6 compatibility predicates, ResolveDx7BridgeExports v4/v5/v6 gating,
+    //    RenderPassBridgeClient Stage 5.6 + cache-clear forwarding, and mission-exit trigger predicate.
     {
         using namespace bw::dx7_bridge;
-        EXPECT(kBwDx7BridgeAbiVersion == 5u);
+        EXPECT(kBwDx7BridgeAbiVersion == 6u);
         EXPECT(!IsStage6BridgeAbiCompatible(3u));
         EXPECT(IsStage6BridgeAbiCompatible(4u));
         EXPECT(IsStage6BridgeAbiCompatible(5u));
-        EXPECT(IsStage5BridgeAbiCompatible(5u));
-        EXPECT(IsStage4BridgeAbiCompatible(5u));
+        EXPECT(IsStage6BridgeAbiCompatible(6u));
+        EXPECT(IsStage5BridgeAbiCompatible(6u));
+        EXPECT(IsStage4BridgeAbiCompatible(6u));
         EXPECT(!IsStage56BridgeAbiCompatible(4u));
         EXPECT(IsStage56BridgeAbiCompatible(5u));
+        EXPECT(IsStage56BridgeAbiCompatible(6u));
+        EXPECT(!IsCacheClearBridgeAbiCompatible(5u));
+        EXPECT(IsCacheClearBridgeAbiCompatible(6u));
 
-        // Exercise ResolveDx7BridgeExportsWithLookup gating for ABI v4 vs ABI v5.
+        // Exercise ResolveDx7BridgeExportsWithLookup gating for ABI v4 vs v5 vs v6.
         struct AbiGateMock {
             uint32_t reportedAbi = 0u;
             float lastW = 0.0f;
@@ -11632,6 +11644,7 @@ void TestStage6PbrBridgeAndConfig() {
             uint32_t stampCalls = 0u;
             uint32_t lastStampCount = 0u;
             uint32_t clearCalls = 0u;
+            uint32_t clearCacheCalls = 0u;
             std::wstring lastSavePath;
             std::wstring lastLoadPath;
             uint32_t saveRet = 1u;
@@ -11668,6 +11681,7 @@ void TestStage6PbrBridgeAndConfig() {
                 s_abi.lastLoadPath = p ? p : L"";
                 return s_abi.loadRet;
             }
+            static void WINAPI OnClearAssetCaches() { ++s_abi.clearCacheCalls; }
 
             static FARPROC Lookup(HMODULE, const char* name) noexcept {
                 if (std::strcmp(name, kExportGetAbiVersion) == 0) return reinterpret_cast<FARPROC>(&GetAbi);
@@ -11689,10 +11703,12 @@ void TestStage6PbrBridgeAndConfig() {
                 if (std::strcmp(name, kExportClearBlastMask) == 0) return reinterpret_cast<FARPROC>(&OnClearMask);
                 if (std::strcmp(name, kExportSaveBlastMask) == 0) return reinterpret_cast<FARPROC>(&OnSaveMask);
                 if (std::strcmp(name, kExportLoadBlastMask) == 0) return reinterpret_cast<FARPROC>(&OnLoadMask);
+                if (std::strcmp(name, kExportClearAssetCaches) == 0) return reinterpret_cast<FARPROC>(&OnClearAssetCaches);
                 return nullptr;
             }
             static HMODULE QueryV4() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5604u)); }
             static HMODULE QueryV5() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5605u)); }
+            static HMODULE QueryV6() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5606u)); }
             static bw::Dx7BridgeDispatch ResolveViaLookup(HMODULE m) noexcept {
                 return bw::ResolveDx7BridgeExportsWithLookup(m, &Lookup);
             }
@@ -11700,7 +11716,7 @@ void TestStage6PbrBridgeAndConfig() {
 
         const auto fakeMod = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5600u));
 
-        // ABI v4: Stage 4/5/6 exports resolve, all 5 Stage 5.6 exports stay gated off (nullptr).
+        // ABI v4: Stage 4/5/6 exports resolve, Stage 5.6 and cache-clear exports stay gated off (nullptr).
         s_abi.reportedAbi = 4u;
         const bw::Dx7BridgeDispatch d4 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
         EXPECT(d4.setSceneMode != nullptr);
@@ -11713,6 +11729,7 @@ void TestStage6PbrBridgeAndConfig() {
         EXPECT(d4.clearBlastMask == nullptr);
         EXPECT(d4.saveBlastMask == nullptr);
         EXPECT(d4.loadBlastMask == nullptr);
+        EXPECT(d4.clearAssetCaches == nullptr);
 
         // RenderPassBridgeClient on ABI v4 safely no-ops and returns false for Save/Load.
         bw::RenderPassBridgeClient v4Client(&AbiGateFns::QueryV4, &AbiGateFns::ResolveViaLookup);
@@ -11720,11 +11737,12 @@ void TestStage6PbrBridgeAndConfig() {
         v4Client.SetMapBounds(256.0f, 256.0f);
         v4Client.SubmitBlastStamps(&stamp, 1u);
         v4Client.ClearBlastMask();
+        v4Client.ClearAssetCaches();
         EXPECT(!v4Client.SaveBlastMask(L"test.sav.bwscorch"));
         EXPECT(!v4Client.LoadBlastMask(L"test.sav.bwscorch"));
-        EXPECT(s_abi.lastW == 0.0f && s_abi.stampCalls == 0u && s_abi.clearCalls == 0u);
+        EXPECT(s_abi.lastW == 0.0f && s_abi.stampCalls == 0u && s_abi.clearCalls == 0u && s_abi.clearCacheCalls == 0u);
 
-        // ABI v5: all Stage 4/5/6 and Stage 5.6 exports resolve and dispatch cleanly.
+        // ABI v5: Stage 5.6 exports resolve, while ABI v6 clearAssetCaches stays gated off (nullptr).
         s_abi.reportedAbi = 5u;
         const bw::Dx7BridgeDispatch d5 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
         EXPECT(d5.setModelTag != nullptr);
@@ -11734,6 +11752,7 @@ void TestStage6PbrBridgeAndConfig() {
         EXPECT(d5.clearBlastMask != nullptr);
         EXPECT(d5.saveBlastMask != nullptr);
         EXPECT(d5.loadBlastMask != nullptr);
+        EXPECT(d5.clearAssetCaches == nullptr);
 
         bw::RenderPassBridgeClient v5Client(&AbiGateFns::QueryV5, &AbiGateFns::ResolveViaLookup);
         v5Client.SetMapBounds(512.0f, 384.0f);
@@ -11748,6 +11767,9 @@ void TestStage6PbrBridgeAndConfig() {
 
         v5Client.ClearBlastMask();
         EXPECT(s_abi.clearCalls == 1u);
+
+        v5Client.ClearAssetCaches();
+        EXPECT(s_abi.clearCacheCalls == 0u);
 
         EXPECT(!v5Client.SaveBlastMask(nullptr));
         EXPECT(!v5Client.SaveBlastMask(L""));
@@ -11766,6 +11788,53 @@ void TestStage6PbrBridgeAndConfig() {
         s_abi.loadRet = 0u;
         EXPECT(!v5Client.SaveBlastMask(L"SaveGames\\fail.sav.bwscorch"));
         EXPECT(!v5Client.LoadBlastMask(L"SaveGames\\fail.sav.bwscorch"));
+
+        // ABI v6: bw_dx7_clear_asset_caches resolves and dispatches via const ClearAssetCaches().
+        s_abi.reportedAbi = 6u;
+        const bw::Dx7BridgeDispatch d6 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
+        EXPECT(d6.clearAssetCaches != nullptr);
+
+        bw::RenderPassBridgeClient v6Client(&AbiGateFns::QueryV6, &AbiGateFns::ResolveViaLookup);
+        const bw::RenderPassBridgeClient& constV6Client = v6Client;
+        constV6Client.ClearAssetCaches();
+        EXPECT(s_abi.clearCacheCalls == 1u);
+        constV6Client.ClearAssetCaches();
+        EXPECT(s_abi.clearCacheCalls == 2u);
+
+        // 4. Mission-exit trigger predicate for per-level D3D11 asset cache clearing.
+        void* const m1 = reinterpret_cast<void*>(static_cast<uintptr_t>(0x10010u));
+        void* const m2 = reinterpret_cast<void*>(static_cast<uintptr_t>(0x20020u));
+        EXPECT(!bw::ShouldClearAssetCachesOnMissionLifecycle(nullptr, nullptr));
+        EXPECT(!bw::ShouldClearAssetCachesOnMissionLifecycle(nullptr, m1));
+        EXPECT(!bw::ShouldClearAssetCachesOnMissionLifecycle(m1, m1));
+        EXPECT(bw::ShouldClearAssetCachesOnMissionLifecycle(m1, nullptr));
+        EXPECT(bw::ShouldClearAssetCachesOnMissionLifecycle(m1, m2));
+
+        // Verify MissionTracker callback sequence: Tick 1 (nullptr->m1) does NOT clear,
+        // mission exit (m1->nullptr) clears once, mission swap (m2->m1) clears once.
+        static uint32_t s_missionCacheClearCount = 0u;
+        s_missionCacheClearCount = 0u;
+        auto onMissionLifecycle = [](void* prev, void* cur) {
+            if (bw::ShouldClearAssetCachesOnMissionLifecycle(prev, cur)) {
+                ++s_missionCacheClearCount;
+            }
+        };
+        bw::ResetTrackedMission();
+        EXPECT(bw::RegisterMissionLifecycleCallback(onMissionLifecycle));
+        bw::TrackMissionTick(m1);
+        EXPECT(s_missionCacheClearCount == 0u);
+        bw::TrackMissionTick(m1);
+        EXPECT(s_missionCacheClearCount == 0u);
+        bw::TrackMissionEnded(m1);
+        EXPECT(s_missionCacheClearCount == 1u);
+        bw::TrackMissionEnded(m1);
+        EXPECT(s_missionCacheClearCount == 1u);
+        bw::TrackMissionTick(m2);
+        EXPECT(s_missionCacheClearCount == 1u);
+        bw::TrackMissionTick(m1);
+        EXPECT(s_missionCacheClearCount == 2u);
+        bw::UnregisterMissionLifecycleCallback(onMissionLifecycle);
+        bw::ResetTrackedMission();
     }
 }
 

@@ -97,6 +97,10 @@ public:
     // Resets manifest registry and cached GPU meshes (used when asset baseDir changes).
     void ResetRegistry() noexcept;
 
+    // Clears queued frame batches, cached .glb GPU meshes, and missing-mesh negative probes
+    // while keeping shaders, input layouts, CBs, instanceVb_, states, and overrides registry intact.
+    void ClearMeshCache() noexcept;
+
     bool IsReady() const noexcept {
         return mainVs_ != nullptr && mainPs_ != nullptr &&
                csmVs_ != nullptr && csmPs_ != nullptr &&

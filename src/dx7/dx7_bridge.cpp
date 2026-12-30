@@ -13,6 +13,8 @@ namespace bw::dx7 {
 namespace {
 
 std::atomic<uint32_t> g_sceneMode{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};
+std::atomic<uint32_t> g_lastNonUnknownSceneMode{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};
+std::atomic<bool> g_pendingAssetCacheClear{false};
 std::atomic<uint32_t> g_passTag{static_cast<uint32_t>(dx7_bridge::PassTag::Default)};
 std::atomic<bool> g_csmReady{false};
 
@@ -74,6 +76,34 @@ void NotifyBoundaryCallback(BridgeBoundaryEvent evt) noexcept {
 void SetBridgeSceneMode(uint32_t mode) noexcept {
     const dx7_bridge::SceneMode sanitized = dx7_bridge::SanitizeSceneMode(mode);
     g_sceneMode.store(static_cast<uint32_t>(sanitized), std::memory_order_release);
+    if (sanitized != dx7_bridge::SceneMode::Unknown) {
+        const dx7_bridge::SceneMode prev = dx7_bridge::SanitizeSceneMode(
+            g_lastNonUnknownSceneMode.exchange(
+                static_cast<uint32_t>(sanitized),
+                std::memory_order_acq_rel
+            )
+        );
+        if ((prev == dx7_bridge::SceneMode::Mission ||
+             prev == dx7_bridge::SceneMode::Bunker) &&
+            prev != sanitized) {
+            RequestBridgeAssetCacheClear();
+        }
+    }
+}
+
+void RequestBridgeAssetCacheClear() noexcept {
+    g_pendingAssetCacheClear.store(true, std::memory_order_release);
+}
+
+bool ConsumePendingBridgeAssetCacheClear() noexcept {
+    const bool pending = g_pendingAssetCacheClear.exchange(false, std::memory_order_acq_rel);
+    if (pending) {
+        g_lastNonUnknownSceneMode.store(
+            static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown),
+            std::memory_order_release
+        );
+    }
+    return pending;
 }
 
 dx7_bridge::SceneMode GetBridgeSceneMode() noexcept {
@@ -509,6 +539,8 @@ void ClearBridgeBoundaryCallback(void* expectedUserData) noexcept {
 
 void ResetBridgeState() noexcept {
     g_sceneMode.store(static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown), std::memory_order_release);
+    g_lastNonUnknownSceneMode.store(static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown), std::memory_order_release);
+    g_pendingAssetCacheClear.store(false, std::memory_order_release);
     g_passTag.store(static_cast<uint32_t>(dx7_bridge::PassTag::Default), std::memory_order_release);
     g_csmReady.store(false, std::memory_order_release);
     g_worldGeometryEndMarked.store(false, std::memory_order_release);

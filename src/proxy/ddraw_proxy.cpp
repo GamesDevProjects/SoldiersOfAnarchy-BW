@@ -135,6 +135,10 @@ extern "C" uint32_t WINAPI bw_dx7_load_blast_mask(const wchar_t* sidecarPath) {
     return bw::dx7::LoadBridgeBlastMask(sidecarPath) ? 1u : 0u;
 }
 
+extern "C" void WINAPI bw_dx7_clear_asset_caches(void) {
+    bw::dx7::RequestBridgeAssetCacheClear();
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);

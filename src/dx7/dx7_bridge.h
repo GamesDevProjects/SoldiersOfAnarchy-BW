@@ -84,6 +84,11 @@ void SetBridgeModelTag(uint32_t modelTagHash) noexcept;
 uint32_t GetBridgeModelTag() noexcept;
 void TagBridgeTextureSurface(void* ddsSurface7, const char* vfsPath) noexcept;
 
+// Stage 7 deferred per-level D3D11 PBR asset and instanced mesh cache clearing.
+// Survives BeginBridgeFrame() and is consumed strictly on the main render thread in BeginScene().
+void RequestBridgeAssetCacheClear() noexcept;
+bool ConsumePendingBridgeAssetCacheClear() noexcept;
+
 // Stage 5.6 world-space blast/fire burn mask state and persistence callback hooks.
 // Unconsumed pending blast ops survive BeginBridgeFrame() and are only consumed by
 // DrainPendingBlastOps() or cleared by ResetBridgeState().

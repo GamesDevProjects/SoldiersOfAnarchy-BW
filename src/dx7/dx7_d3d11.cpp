@@ -3487,6 +3487,28 @@ void D3D11Backend::UnbindPipelineViews() noexcept {
     context_->IASetInputLayout(nullptr);
 }
 
+void D3D11Backend::ClearAssetCaches() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (context_ && !IsDeviceLost()) {
+        UnbindPipelineViews();
+    }
+    const size_t releasedTextures = assetManager_.GetCachedEntryCount();
+    const size_t releasedMeshes = instancedMeshPass_.GetCachedMeshCount();
+    instancedMeshPass_.ClearMeshCache();
+    assetManager_.ReleaseAll();
+    if (releasedTextures > 0u || releasedMeshes > 0u) {
+        ++stats_.assetCacheClears;
+        if (context_ && !IsDeviceLost()) {
+            context_->Flush();
+        }
+        BW_LOG_INFO(
+            "D3D11Backend: cleared per-level asset caches (%zu textures, %zu meshes).",
+            releasedTextures,
+            releasedMeshes
+        );
+    }
+}
+
 bool D3D11Backend::ClearSurfaceRects(
     ID3D11RenderTargetView* targetRtv,
     ID3D11DepthStencilView* targetDsv,

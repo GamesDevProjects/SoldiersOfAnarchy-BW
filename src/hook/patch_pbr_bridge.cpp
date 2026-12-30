@@ -4,6 +4,7 @@
 #include "common/bw_dx7_bridge_abi.h"
 #include "common/bw_logger.h"
 #include "common/bw_signatures.h"
+#include "hook/bw_runtime.h"
 #include "hook/patch_render_pass.h"
 
 #include <MinHook.h>
@@ -200,6 +201,15 @@ HRESULT __fastcall HookedMeshRender(void* self, void* /*edx*/) {
     return hr;
 }
 
+void OnMissionLifecycleChangedPbrCache(void* previousMission, void* currentMission) {
+    if (!g_installed.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (ShouldClearAssetCachesOnMissionLifecycle(previousMission, currentMission)) {
+        GetRenderPassBridgeClient().ClearAssetCaches();
+    }
+}
+
 } // namespace
 
 std::string NormalizeDiff3dModelStem(const char* path) {
@@ -313,6 +323,11 @@ bool InstallPbrBridgePatch(const Config& cfg) {
         return false;
     }
 
+    // Ensure MissionTracker is active even if other version.dll features are disabled,
+    // so mission exit/swap always requests deferred D3D11 asset cache clearing.
+    InstallMissionTracker();
+    RegisterMissionLifecycleCallback(&OnMissionLifecycleChangedPbrCache);
+
     BW_LOG_INFO(
         "PbrBridge: hooks installed (LoadTex=0x%08X, LoadObj=0x%08X, Ctor=0x%08X, Dtor=0x%08X, Clone=0x%08X, Render=0x%08X).",
         static_cast<unsigned>(*loadTexAddr),
@@ -329,6 +344,8 @@ void UninstallPbrBridgePatch() {
     if (!g_installed.exchange(false)) {
         return;
     }
+
+    UnregisterMissionLifecycleCallback(&OnMissionLifecycleChangedPbrCache);
 
     auto removeOne = [](void*& targetSlot, auto& origAtomic) {
         if (targetSlot) {

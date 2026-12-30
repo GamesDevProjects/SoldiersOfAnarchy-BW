@@ -1192,6 +1192,8 @@ void TestDdrawDllExports() {
         GetProcAddress(mod, bw::dx7_bridge::kExportSaveBlastMask));
     const auto pLoadBlastMask = reinterpret_cast<bw::dx7_bridge::LoadBlastMaskFn>(
         GetProcAddress(mod, bw::dx7_bridge::kExportLoadBlastMask));
+    const auto pClearAssetCaches = reinterpret_cast<bw::dx7_bridge::ClearAssetCachesFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportClearAssetCaches));
     EXPECT(pCreate != nullptr);
     EXPECT(pCreateEx != nullptr);
     EXPECT(pEnumExA != nullptr);
@@ -1214,12 +1216,13 @@ void TestDdrawDllExports() {
     EXPECT(pClearBlastMask != nullptr);
     EXPECT(pSaveBlastMask != nullptr);
     EXPECT(pLoadBlastMask != nullptr);
+    EXPECT(pClearAssetCaches != nullptr);
 
     // Bridge exports must operate lock-free before DirectDraw initialization and report 0 when CSM is not ready.
     if (pSetSceneMode && pSetPassTag && pIsCsmActive && pShouldSkipShadowRtt &&
         pMarkWorldGeoEnd && pMarkWorldEnd && pSubmitLight && pSubmitLootMarkers &&
         pSetSimTime && pSubmitGrassBenders && pSetMapBounds && pSubmitBlastStamps &&
-        pClearBlastMask && pSaveBlastMask && pLoadBlastMask) {
+        pClearBlastMask && pSaveBlastMask && pLoadBlastMask && pClearAssetCaches) {
         pSetSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
         pSetPassTag(static_cast<uint32_t>(bw::dx7_bridge::PassTag::LandscapeTerrain));
         EXPECT(pIsCsmActive() == 0u);
@@ -1236,6 +1239,7 @@ void TestDdrawDllExports() {
         pClearBlastMask();
         EXPECT(pSaveBlastMask(L"dummy.bwscorch") == 0u);
         EXPECT(pLoadBlastMask(L"dummy.bwscorch") == 0u);
+        pClearAssetCaches();
         pMarkWorldGeoEnd();
         pMarkWorldEnd();
         BwDx7DynamicLight testLight{};
@@ -24577,6 +24581,607 @@ void TestStage7BacklitSunsetFoliageAndBarkWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestStage7PerLevelAssetCacheClearWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // 1. Bridge scene-mode & deferred cache-clear state machine.
+    {
+        ResetBridgeState();
+        EXPECT(!ConsumePendingBridgeAssetCacheClear());
+
+        // Per-frame Unknown <-> Mission toggles must NOT trigger cache clearing.
+        for (int frame = 0; frame < 5; ++frame) {
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            EXPECT(!ConsumePendingBridgeAssetCacheClear());
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+            EXPECT(!ConsumePendingBridgeAssetCacheClear());
+        }
+
+        // Mission -> Bunker triggers pending clear.
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+        EXPECT(ConsumePendingBridgeAssetCacheClear());
+        EXPECT(!ConsumePendingBridgeAssetCacheClear());
+
+        // Consume resets lastNonUnknownSceneMode to Unknown so Bunker Frame 1 does NOT double-clear.
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+        EXPECT(!ConsumePendingBridgeAssetCacheClear());
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+        EXPECT(!ConsumePendingBridgeAssetCacheClear());
+
+        // Bunker -> Start triggers pending clear.
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Start));
+        EXPECT(ConsumePendingBridgeAssetCacheClear());
+        EXPECT(!ConsumePendingBridgeAssetCacheClear());
+
+        // Start -> Mission and Start -> Bunker do NOT trigger clear.
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Start));
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+        EXPECT(!ConsumePendingBridgeAssetCacheClear());
+
+        // Explicit request (e.g. HookedMissionLoad / Mission exit) + Consume resets lastNonUnknownSceneMode
+        // so entering Mission or Bunker on Frame 1 does NOT trigger a Frame-2 double-clear.
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+        RequestBridgeAssetCacheClear();
+        EXPECT(ConsumePendingBridgeAssetCacheClear());
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+        EXPECT(!ConsumePendingBridgeAssetCacheClear());
+
+        // ResetBridgeState clears pending request and tracked non-Unknown scene mode.
+        RequestBridgeAssetCacheClear();
+        ResetBridgeState();
+        EXPECT(!ConsumePendingBridgeAssetCacheClear());
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Start));
+        EXPECT(!ConsumePendingBridgeAssetCacheClear());
+    }
+
+    // 2. Headless WARP end-to-end multi-mission test:
+    //    Mission A loads PBR textures + .glb instanced mesh + grass atlas ->
+    //    background thread calls RequestBridgeAssetCacheClear() (simulating LoadThread) ->
+    //    main render thread BeginScene() on mainBackbuffer_ clears assetManager_ & instancedMeshPass_
+    //    while keeping IsReady() == true and pbrRegistry_ manifest intact ->
+    //    Mission B renders with clean lazy reload & distinct valid output ->
+    //    second BeginScene() without request is a no-op -> clean zero-leak shutdown.
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    const auto tempDir = MakeUniqueTempDir(L"s7_cache_clear_warp");
+    const auto pbrDir = tempDir / L"bw_assets" / L"pbr";
+    const auto modelsDir = tempDir / L"bw_assets" / L"models";
+    const auto terrainDir = tempDir / L"bw_assets" / L"terrain";
+    std::error_code ec;
+    std::filesystem::create_directories(pbrDir, ec);
+    std::filesystem::create_directories(modelsDir, ec);
+    std::filesystem::create_directories(terrainDir, ec);
+
+    auto writeFileBytes = [](const std::filesystem::path& p, const std::vector<uint8_t>& data) {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    };
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    // PBR assets for Mission A (blue vehicle) and Mission B (orange-gold vehicle), plus grass atlas.
+    writeFileBytes(pbrDir / L"veh_a_albedo.png", makeSolidPng(8u, 8u, 30u, 90u, 235u, 255u));
+    writeFileBytes(pbrDir / L"veh_a_normal.png", makeSolidPng(8u, 8u, 128u, 128u, 255u, 255u));
+    writeFileBytes(pbrDir / L"veh_a_orm.png",    makeSolidPng(8u, 8u, 255u, 180u, 20u, 255u));
+    writeFileBytes(pbrDir / L"veh_b_albedo.png", makeSolidPng(8u, 8u, 235u, 155u, 30u, 255u));
+    writeFileBytes(pbrDir / L"veh_b_normal.png", makeSolidPng(8u, 8u, 128u, 128u, 255u, 255u));
+    writeFileBytes(pbrDir / L"veh_b_orm.png",    makeSolidPng(8u, 8u, 255u, 170u, 25u, 255u));
+    writeFileBytes(terrainDir / L"grass_atlas.png", makeSolidPng(16u, 16u, 65u, 175u, 55u, 255u));
+    {
+        std::ofstream ofs(pbrDir / L"materials.ini", std::ios::binary);
+        ofs << "[material.mission_a_veh]\n"
+            << "Texture = veh_a.png\n"
+            << "Albedo = pbr/veh_a_albedo\n"
+            << "Normal = pbr/veh_a_normal\n"
+            << "Orm = pbr/veh_a_orm\n"
+            << "\n"
+            << "[material.mission_b_veh]\n"
+            << "Texture = veh_b.png\n"
+            << "Albedo = pbr/veh_b_albedo\n"
+            << "Normal = pbr/veh_b_normal\n"
+            << "Orm = pbr/veh_b_orm\n";
+    }
+
+    // Synthetic .glb builder for Mission A (bright green box) and Mission B (bright magenta-pink box).
+    auto writeBoxGlb = [&](const std::filesystem::path& glbPath, uint8_t r, uint8_t g, uint8_t b) {
+        const std::vector<uint8_t> texPng = makeSolidPng(8u, 8u, r, g, b, 255u);
+        struct VPos { float x, y, z; };
+        struct VCol { float r, g, b, a; };
+        const VPos boxPos[24] = {
+            {-0.9f, 0.0f,  0.9f}, { 0.9f, 0.0f,  0.9f}, { 0.9f, 2.4f,  0.9f}, {-0.9f, 2.4f,  0.9f},
+            { 0.9f, 0.0f, -0.9f}, {-0.9f, 0.0f, -0.9f}, {-0.9f, 2.4f, -0.9f}, { 0.9f, 2.4f, -0.9f},
+            {-0.9f, 0.0f, -0.9f}, {-0.9f, 0.0f,  0.9f}, {-0.9f, 2.4f,  0.9f}, {-0.9f, 2.4f, -0.9f},
+            { 0.9f, 0.0f,  0.9f}, { 0.9f, 0.0f, -0.9f}, { 0.9f, 2.4f, -0.9f}, { 0.9f, 2.4f,  0.9f},
+            {-0.9f, 2.4f,  0.9f}, { 0.9f, 2.4f,  0.9f}, { 0.9f, 2.4f, -0.9f}, {-0.9f, 2.4f, -0.9f},
+            {-0.9f, 0.0f, -0.9f}, { 0.9f, 0.0f, -0.9f}, { 0.9f, 0.0f,  0.9f}, {-0.9f, 0.0f,  0.9f},
+        };
+        const VPos boxNorm[24] = {
+            {0,0,1},{0,0,1},{0,0,1},{0,0,1},
+            {0,0,-1},{0,0,-1},{0,0,-1},{0,0,-1},
+            {-1,0,0},{-1,0,0},{-1,0,0},{-1,0,0},
+            {1,0,0},{1,0,0},{1,0,0},{1,0,0},
+            {0,1,0},{0,1,0},{0,1,0},{0,1,0},
+            {0,-1,0},{0,-1,0},{0,-1,0},{0,-1,0},
+        };
+        float boxUv[24][2]{};
+        VCol boxCol[24]{};
+        for (int i = 0; i < 24; ++i) {
+            const int c = i & 3;
+            boxUv[i][0] = (c == 1 || c == 2) ? 1.0f : 0.0f;
+            boxUv[i][1] = (c == 2 || c == 3) ? 1.0f : 0.0f;
+            boxCol[i] = {0.0f, 0.0f, 0.0f, 1.0f};
+        }
+        uint16_t boxIdx[36]{};
+        for (uint16_t f = 0u; f < 6u; ++f) {
+            const uint16_t base = static_cast<uint16_t>(f * 4u);
+            boxIdx[f * 6u + 0u] = base + 0u;
+            boxIdx[f * 6u + 1u] = base + 1u;
+            boxIdx[f * 6u + 2u] = base + 2u;
+            boxIdx[f * 6u + 3u] = base + 0u;
+            boxIdx[f * 6u + 4u] = base + 2u;
+            boxIdx[f * 6u + 5u] = base + 3u;
+        }
+        std::vector<uint8_t> bin;
+        const uint32_t bpOff = AppendBytesAligned4(bin, &boxPos[0].x, 72u);
+        const uint32_t bnOff = AppendBytesAligned4(bin, &boxNorm[0].x, 72u);
+        const uint32_t buOff = AppendBytesAligned4(bin, &boxUv[0][0], 48u);
+        const uint32_t bcOff = AppendBytesAligned4(bin, &boxCol[0].r, 96u);
+        const uint32_t biOff = AppendBytesAligned4(bin, boxIdx, 36u);
+        const uint32_t imgOff = AppendBytesAligned4(bin, texPng.data(), texPng.size());
+
+        std::ostringstream js;
+        js << "{"
+           << "\"asset\":{\"version\":\"2.0\"},"
+           << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],"
+           << "\"materials\":[{\"name\":\"m0\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],"
+           << "\"textures\":[{\"source\":0}],"
+           << "\"images\":[{\"bufferView\":5,\"mimeType\":\"image/png\"}],"
+           << "\"meshes\":[{\"primitives\":[{\"material\":0,"
+           << "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"COLOR_0\":3},\"indices\":4}]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << bpOff << ",\"byteLength\":288},"
+           << "{\"buffer\":0,\"byteOffset\":" << bnOff << ",\"byteLength\":288},"
+           << "{\"buffer\":0,\"byteOffset\":" << buOff << ",\"byteLength\":192},"
+           << "{\"buffer\":0,\"byteOffset\":" << bcOff << ",\"byteLength\":384},"
+           << "{\"buffer\":0,\"byteOffset\":" << biOff << ",\"byteLength\":72},"
+           << "{\"buffer\":0,\"byteOffset\":" << imgOff << ",\"byteLength\":" << texPng.size() << "}"
+           << "],"
+           << "\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":24,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":24,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":24,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5126,\"count\":24,\"type\":\"VEC4\"},"
+           << "{\"bufferView\":4,\"componentType\":5123,\"count\":36,\"type\":\"SCALAR\"}"
+           << "]}";
+        writeFileBytes(glbPath, BuildSyntheticGlbForTest(js.str(), bin));
+    };
+
+    writeBoxGlb(modelsDir / L"mesh_a.glb", 40u, 215u, 70u);
+    writeBoxGlb(modelsDir / L"mesh_b.glb", 220u, 45u, 195u);
+    writeFileBytes(modelsDir / L"mesh_a_orm.png", makeSolidPng(8u, 8u, 255u, 200u, 0u, 255u));
+    writeFileBytes(modelsDir / L"mesh_b_orm.png", makeSolidPng(8u, 8u, 255u, 190u, 0u, 255u));
+    {
+        std::ofstream ofs(modelsDir / L"overrides.ini", std::ios::binary);
+        ofs << "[override.prop_a]\n"
+            << "Model = prop_a\n"
+            << "Texture = prop_a.tga\n"
+            << "Biome = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/mesh_a.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = auto_min_z\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Orm = models/mesh_a_orm.png\n"
+            << "\n"
+            << "[override.prop_b]\n"
+            << "Model = prop_b\n"
+            << "Texture = prop_b.tga\n"
+            << "Biome = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/mesh_b.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = auto_min_z\n"
+            << "Scale = 1.0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Orm = models/mesh_b_orm.png\n";
+    }
+
+    using BwDD7 = bw::dx7::IDirectDraw7;
+    using BwD3D7 = bw::dx7::IDirect3D7;
+    using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+    using BwDev7 = bw::dx7::IDirect3DDevice7;
+    using BwSDesc2 = bw::dx7::DDSURFACEDESC2;
+    using BwMat4 = bw::dx7::D3DMATRIX;
+    using BwVp7 = bw::dx7::D3DVIEWPORT7;
+    using BwLight7 = bw::dx7::D3DLIGHT7;
+    using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+    BwDD7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    if (!ddImpl) {
+        if (dd) dd->Release();
+        std::filesystem::remove_all(tempDir, ec);
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    EXPECT(backend != nullptr && backend->ArePbrShadersReady() &&
+           backend->AreInstancedMeshShadersReady() && backend->AreGrassShadersReady());
+
+    constexpr uint32_t kW = 96u;
+    constexpr uint32_t kH = 96u;
+
+    BwD3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    BwSurf7* mainRt = nullptr;
+    BwSurf7* mainZ = nullptr;
+    {
+        BwSDesc2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+        rtDesc.dwWidth = kW;
+        rtDesc.dwHeight = kH;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        EXPECT(dd->CreateSurface(&rtDesc, &mainRt, nullptr) == kDD_OK && mainRt != nullptr);
+
+        BwSDesc2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        zDesc.dwWidth = kW;
+        zDesc.dwHeight = kH;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+        EXPECT(dd->CreateSurface(&zDesc, &mainZ, nullptr) == kDD_OK && mainZ != nullptr);
+        if (mainRt && mainZ) {
+            EXPECT(mainRt->AddAttachedSurface(mainZ) == kDD_OK);
+        }
+    }
+
+    auto makeTaggedTex = [&](uint8_t r, uint8_t g, uint8_t b, const char* vfsTag) -> BwSurf7* {
+        BwSDesc2 td{};
+        td.dwSize = sizeof(td);
+        td.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        td.ddsCaps.dwCaps = kDDSCAPS_TEXTURE;
+        td.dwWidth = 8u;
+        td.dwHeight = 8u;
+        td.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        BwSurf7* surf = nullptr;
+        if (dd->CreateSurface(&td, &surf, nullptr) != kDD_OK || !surf) {
+            return nullptr;
+        }
+        BwSDesc2 lockDesc{};
+        lockDesc.dwSize = sizeof(lockDesc);
+        if (surf->Lock(nullptr, &lockDesc, kDDLOCK_WAIT, nullptr) == kDD_OK && lockDesc.lpSurface) {
+            const DWORD argb = 0xFF000000u | (static_cast<DWORD>(r) << 16u) |
+                               (static_cast<DWORD>(g) << 8u) | static_cast<DWORD>(b);
+            auto* dst = static_cast<uint8_t*>(lockDesc.lpSurface);
+            for (uint32_t y = 0u; y < 8u; ++y) {
+                auto* row = reinterpret_cast<DWORD*>(dst + static_cast<size_t>(y) * lockDesc.lPitch);
+                for (uint32_t x = 0u; x < 8u; ++x) {
+                    row[x] = argb;
+                }
+            }
+            surf->Unlock(nullptr);
+        }
+        if (vfsTag) {
+            TagBridgeTextureSurface(surf, vfsTag);
+        }
+        return surf;
+    };
+
+    // Green terrain texture triggers grass spawning (so grass_atlas.png loads into assetManager_).
+    BwSurf7* terrainTex = makeTaggedTex(75u, 145u, 55u, nullptr);
+    BwSurf7* vehATex = makeTaggedTex(180u, 30u, 30u, "Textures\\Units\\veh_a.png");
+    BwSurf7* vehBTex = makeTaggedTex(180u, 30u, 30u, "Textures\\Units\\veh_b.png");
+    BwSurf7* propATex = makeTaggedTex(220u, 40u, 220u, "Textures\\Trees\\prop_a.tga");
+    BwSurf7* propBTex = makeTaggedTex(220u, 40u, 220u, "Textures\\Trees\\prop_b.tga");
+
+    BwDev7* devIface = nullptr;
+    EXPECT(d3d && mainRt && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &devIface) == kD3D_OK);
+
+    if (backend && devIface && mainRt && terrainTex && vehATex && vehBTex && propATex && propBTex) {
+        backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+        ShadowsConfig sc{};
+        sc.enabled = true;
+        sc.resolution = 512u;
+        backend->SetShadowsConfigOverride(true, sc);
+
+        GraphicsConfig gc{};
+        gc.ssao = false;
+        gc.fxaa = false;
+        gc.dynamicLights = false;
+        gc.adaptiveFog = false;
+        gc.hdContent = true;
+        backend->SetGraphicsConfigOverride(true, gc);
+
+        TerrainConfig tc{};
+        tc.grassQuality = 2u;
+        tc.grassDensity = 1.0f;
+        tc.grassDistance = 60.0f;
+        backend->SetTerrainConfigOverride(true, tc);
+
+        struct TerrainV252 {
+            float x, y, z;
+            float nx, ny, nz;
+            DWORD diffuse;
+            float u0, v0;
+            float u1, v1;
+        };
+        const TerrainV252 terrainQuad[6] = {
+            {-10.0f, -10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f, 0.0f, 0.0f},
+            { 10.0f, -10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f, 1.0f, 0.0f},
+            { 10.0f,  10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f, 1.0f, 1.0f},
+            {-10.0f, -10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f, 0.0f, 0.0f},
+            { 10.0f,  10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f, 1.0f, 1.0f},
+            {-10.0f,  10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f, 0.0f, 1.0f},
+        };
+        struct ObjV112 {
+            float x, y, z;
+            float nx, ny, nz;
+            float u, v;
+        };
+        const ObjV112 vehQuad[6] = {
+            {-3.5f, -0.5f, 0.2f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            {-0.5f, -0.5f, 0.2f, 0.0f, -1.0f, 0.0f, 1.0f, 1.0f},
+            {-0.5f, -0.5f, 2.8f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-3.5f, -0.5f, 0.2f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            {-0.5f, -0.5f, 2.8f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-3.5f, -0.5f, 2.8f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f},
+        };
+        const ObjV112 propQuad[6] = {
+            {-80.0f, 0.0f, -100.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 80.0f, 0.0f, -100.0f, 0.0f, -1.0f, 0.0f, 1.0f, 1.0f},
+            { 80.0f, 0.0f,  100.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-80.0f, 0.0f, -100.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 80.0f, 0.0f,  100.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-80.0f, 0.0f,  100.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f},
+        };
+
+        auto makeLookAtZUp = [](float ex, float ey, float ez, float tx, float ty, float tz) -> BwMat4 {
+            float zx = tx - ex, zy = ty - ey, zz = tz - ez;
+            const float zInv = 1.0f / std::sqrt(zx * zx + zy * zy + zz * zz);
+            zx *= zInv; zy *= zInv; zz *= zInv;
+            float xx = -zy, xy = zx, xz = 0.0f;
+            const float xInv = 1.0f / std::sqrt(xx * xx + xy * xy + xz * xz);
+            xx *= xInv; xy *= xInv; xz *= xInv;
+            const float yx = zy * xz - zz * xy;
+            const float yy = zz * xx - zx * xz;
+            const float yz = zx * xy - zy * xx;
+            BwMat4 m = MakeIdentityD3DMatrix();
+            m.m[0][0] = xx; m.m[0][1] = yx; m.m[0][2] = zx;
+            m.m[1][0] = xy; m.m[1][1] = yy; m.m[1][2] = zy;
+            m.m[2][0] = xz; m.m[2][1] = yz; m.m[2][2] = zz;
+            m.m[3][0] = -(ex * xx + ey * xy + ez * xz);
+            m.m[3][1] = -(ex * yx + ey * yy + ez * yz);
+            m.m[3][2] = -(ex * zx + ey * zy + ez * zz);
+            return m;
+        };
+
+        BwMat4 idMat = MakeIdentityD3DMatrix();
+        BwMat4 view = makeLookAtZUp(0.0f, -9.5f, 7.5f, 0.0f, 0.0f, 1.0f);
+        BwMat4 proj{};
+        const float yScale = 1.0f / std::tan(3.14159265f / 6.0f);
+        const float zNear = 0.5f;
+        const float zFar = 100.0f;
+        proj.m[0][0] = yScale;
+        proj.m[1][1] = yScale;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+        const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        BwMat4 propWorld = MakeIdentityD3DMatrix();
+        propWorld.m[0][0] = 0.01f;
+        propWorld.m[1][1] = 0.01f;
+        propWorld.m[2][2] = 0.01f;
+        propWorld.m[3][0] = 2.0f;
+        propWorld.m[3][1] = 0.0f;
+        propWorld.m[3][2] = 1.0f;
+
+        auto drawMissionBody = [&](
+            BwSurf7* vehTex,
+            BwSurf7* propTex,
+            const char* propModelStem
+        ) {
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            SetBridgeSimTime(1.0f);
+            EXPECT(devIface->SetViewport(const_cast<BwVp7*>(&vp)) == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF101820u, 1.0f, 0u) == kD3D_OK);
+
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view) == kD3D_OK);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, 1u) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, 1u) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF555555u) == kD3D_OK);
+
+            BwLight7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.9f, 0.88f, 0.82f, 1.0f};
+            sun.dcvAmbient = {0.25f, 0.25f, 0.25f, 1.0f};
+            sun.dvDirection = {0.3f, 0.4f, -0.85f};
+            EXPECT(devIface->SetLight(0u, &sun) == kD3D_OK);
+            EXPECT(devIface->LightEnable(0u, 1) == kD3D_OK);
+
+            BwMaterial7 mat{};
+            mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+            EXPECT(devIface->SetMaterial(&mat) == kD3D_OK);
+            EXPECT(devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE) == kD3D_OK);
+            EXPECT(devIface->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE) == kD3D_OK);
+            EXPECT(devIface->SetTextureStageState(0u, kD3DTSS_COLORARG2, kD3DTA_DIFFUSE) == kD3D_OK);
+
+            // 1. Terrain quad (triggers grass pass + grass_atlas.png load).
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+            SetBridgeModelTag(0u);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat) == kD3D_OK);
+            EXPECT(devIface->SetTexture(0u, terrainTex) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(
+                kD3DPT_TRIANGLELIST, 0x252u, const_cast<TerrainV252*>(terrainQuad), 6u, 0u) == kD3D_OK);
+
+            // 2. PBR vehicle quad (loads albedo + normal + orm via Dx7PbrRegistry -> Dx7AssetManager).
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            SetBridgeModelTag(0u);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat) == kD3D_OK);
+            EXPECT(devIface->SetTexture(0u, vehTex) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(
+                kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(vehQuad), 6u, 0u) == kD3D_OK);
+
+            // 3. Instanced .glb prop draw (loads .glb mesh + Material0.Orm).
+            SetBridgeModelTag(HashModelTagAscii(propModelStem, std::strlen(propModelStem)));
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &propWorld) == kD3D_OK);
+            EXPECT(devIface->SetTexture(0u, propTex) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(
+                kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(propQuad), 6u, 0u) == kD3D_OK);
+            SetBridgeModelTag(0u);
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+        };
+
+        auto readMainRt = [&](std::vector<uint8_t>& outRgba) {
+            uint32_t rw = 0u, rh = 0u;
+            ID3D11Texture2D* tex = Dx7Surface::FromInterface(mainRt)->GetGpuTexture();
+            EXPECT(tex != nullptr);
+            if (tex) {
+                EXPECT(backend->ReadbackTexture2D(tex, 0u, outRgba, rw, rh));
+                EXPECT(rw == kW && rh == kH && outRgba.size() == static_cast<size_t>(kW) * kH * 4u);
+            }
+        };
+
+        // --- Mission A ---
+        EXPECT(devIface->BeginScene() == kD3D_OK);
+        drawMissionBody(vehATex, propATex, "prop_a");
+
+        const size_t missionATexCount = backend->GetAssetManager().GetCachedEntryCount();
+        const size_t missionAMeshCount = backend->GetInstancedMeshPass().GetCachedMeshCount();
+        const D3D11SurfaceSyncStats statsAfterA = backend->GetStats();
+        EXPECT(missionATexCount >= 5u); // 3 PBR maps + 1 mesh ORM + 1 grass atlas
+        EXPECT(missionAMeshCount == 1u);
+        EXPECT(backend->GetPbrRegistry().GetMaterialCount() == 2u);
+        EXPECT(statsAfterA.pbrDrawsRendered > 0u);
+        EXPECT(statsAfterA.grassPassesRendered > 0u);
+        EXPECT(statsAfterA.instancedMeshMainBatches > 0u);
+        EXPECT(statsAfterA.assetCacheClears == 0u);
+
+        std::vector<uint8_t> missionARgba;
+        readMainRt(missionARgba);
+
+        // Verify IDirect3D7::EvictManagedTextures() stays a no-op mid-mission.
+        EXPECT(d3d->EvictManagedTextures() == kD3D_OK);
+        EXPECT(backend->GetAssetManager().GetCachedEntryCount() == missionATexCount);
+        EXPECT(backend->GetInstancedMeshPass().GetCachedMeshCount() == missionAMeshCount);
+        EXPECT(backend->GetStats().assetCacheClears == 0u);
+
+        // --- Background worker thread simulates LoadThread requesting cache clear ---
+        {
+            std::thread loadThread([]() {
+                RequestBridgeAssetCacheClear();
+            });
+            loadThread.join();
+        }
+        // Strictly deferred: nothing released synchronously on the worker thread.
+        EXPECT(backend->GetAssetManager().GetCachedEntryCount() == missionATexCount);
+        EXPECT(backend->GetInstancedMeshPass().GetCachedMeshCount() == missionAMeshCount);
+        EXPECT(backend->GetStats().assetCacheClears == 0u);
+
+        // --- Mission B Frame 1: BeginScene() on mainBackbuffer_ consumes flag & clears caches ---
+        EXPECT(devIface->BeginScene() == kD3D_OK);
+        EXPECT(backend->GetAssetManager().GetCachedEntryCount() == 0u);
+        EXPECT(backend->GetInstancedMeshPass().GetCachedMeshCount() == 0u);
+        EXPECT(backend->GetInstancedMeshPass().IsReady());
+        EXPECT(backend->GetPbrRegistry().GetMaterialCount() == 2u);
+        EXPECT(backend->GetStats().assetCacheClears == 1u);
+
+        // Finish Mission B frame and verify clean lazy reload + valid distinct output.
+        drawMissionBody(vehBTex, propBTex, "prop_b");
+
+        const size_t missionBTexCount = backend->GetAssetManager().GetCachedEntryCount();
+        const size_t missionBMeshCount = backend->GetInstancedMeshPass().GetCachedMeshCount();
+        EXPECT(missionBTexCount >= 5u);
+        EXPECT(missionBMeshCount == 1u);
+        EXPECT(backend->GetStats().assetCacheClears == 1u);
+
+        std::vector<uint8_t> missionBRgba;
+        readMainRt(missionBRgba);
+        EXPECT(missionARgba.size() == missionBRgba.size());
+
+        uint32_t diffPixels = 0u;
+        uint32_t nonBgPixelsB = 0u;
+        for (size_t i = 0u; i + 3u < missionBRgba.size(); i += 4u) {
+            if (std::abs(static_cast<int>(missionARgba[i + 0u]) - static_cast<int>(missionBRgba[i + 0u])) >= 20 ||
+                std::abs(static_cast<int>(missionARgba[i + 1u]) - static_cast<int>(missionBRgba[i + 1u])) >= 20 ||
+                std::abs(static_cast<int>(missionARgba[i + 2u]) - static_cast<int>(missionBRgba[i + 2u])) >= 20) {
+                ++diffPixels;
+            }
+            if (missionBRgba[i + 0u] > 40u || missionBRgba[i + 1u] > 40u || missionBRgba[i + 2u] > 40u) {
+                ++nonBgPixelsB;
+            }
+        }
+        EXPECT(nonBgPixelsB > 100u);
+        EXPECT(diffPixels > 50u);
+
+        // --- Mission B Frame 2 without request: BeginScene() is a cache no-op ---
+        EXPECT(devIface->BeginScene() == kD3D_OK);
+        EXPECT(backend->GetAssetManager().GetCachedEntryCount() == missionBTexCount);
+        EXPECT(backend->GetInstancedMeshPass().GetCachedMeshCount() == missionBMeshCount);
+        EXPECT(backend->GetStats().assetCacheClears == 1u);
+        EXPECT(devIface->EndScene() == kD3D_OK);
+    }
+
+    if (devIface) devIface->Release();
+    if (propBTex) propBTex->Release();
+    if (propATex) propATex->Release();
+    if (vehBTex) vehBTex->Release();
+    if (vehATex) vehATex->Release();
+    if (terrainTex) terrainTex->Release();
+    if (mainZ) mainZ->Release();
+    if (mainRt) mainRt->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -24652,6 +25257,7 @@ int main() {
     TestStage7InstanceVariationAndVariantsWarp();
     TestStage7FoliagePostSsaoSplitAndCsmFloorWarp();
     TestStage7BacklitSunsetFoliageAndBarkWarp();
+    TestStage7PerLevelAssetCacheClearWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

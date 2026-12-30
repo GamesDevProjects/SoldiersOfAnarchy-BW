@@ -100,7 +100,8 @@ inline constexpr uint32_t kBwDx7BridgeAbiVersionStage4 = 2u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage5 = 3u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage6 = 4u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage56 = 5u;
-inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage56;
+inline constexpr uint32_t kBwDx7BridgeAbiVersionCacheClear = 6u;
+inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionCacheClear;
 
 inline constexpr uint32_t kDynamicLightTypePoint = 0u;
 inline constexpr uint32_t kDynamicLightTypeSpot = 1u;
@@ -148,6 +149,7 @@ inline constexpr const char* kExportSubmitBlastStamps = "bw_dx7_submit_blast_sta
 inline constexpr const char* kExportClearBlastMask = "bw_dx7_clear_blast_mask";
 inline constexpr const char* kExportSaveBlastMask = "bw_dx7_save_blast_mask";
 inline constexpr const char* kExportLoadBlastMask = "bw_dx7_load_blast_mask";
+inline constexpr const char* kExportClearAssetCaches = "bw_dx7_clear_asset_caches";
 
 // Win32 x86 __stdcall (WINAPI) function pointer typedefs for dynamic GetProcAddress resolution.
 using GetAbiVersionFn = uint32_t(WINAPI*)(void);
@@ -175,6 +177,7 @@ using SubmitBlastStampsFn = void(WINAPI*)(const BwDx7BlastStamp* stamps, uint32_
 using ClearBlastMaskFn = void(WINAPI*)(void);
 using SaveBlastMaskFn = uint32_t(WINAPI*)(const wchar_t* sidecarPath);
 using LoadBlastMaskFn = uint32_t(WINAPI*)(const wchar_t* sidecarPath);
+using ClearAssetCachesFn = void(WINAPI*)(void);
 
 constexpr bool IsStage4BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage4;
@@ -190,6 +193,10 @@ constexpr bool IsStage6BridgeAbiCompatible(uint32_t abiVersion) noexcept {
 
 constexpr bool IsStage56BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage56;
+}
+
+constexpr bool IsCacheClearBridgeAbiCompatible(uint32_t abiVersion) noexcept {
+    return abiVersion >= kBwDx7BridgeAbiVersionCacheClear;
 }
 
 // Deterministic 32-bit FNV-1a lowercase ASCII hash for model tags (0 = untagged / wildcard).

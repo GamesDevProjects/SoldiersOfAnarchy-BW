@@ -31,6 +31,7 @@ struct Dx7BridgeDispatch {
     dx7_bridge::ClearBlastMaskFn clearBlastMask = nullptr;
     dx7_bridge::SaveBlastMaskFn saveBlastMask = nullptr;
     dx7_bridge::LoadBlastMaskFn loadBlastMask = nullptr;
+    dx7_bridge::ClearAssetCachesFn clearAssetCaches = nullptr;
 
     bool HasAnyExport() const noexcept {
         return setSceneMode != nullptr ||
@@ -50,7 +51,8 @@ struct Dx7BridgeDispatch {
                submitBlastStamps != nullptr ||
                clearBlastMask != nullptr ||
                saveBlastMask != nullptr ||
-               loadBlastMask != nullptr;
+               loadBlastMask != nullptr ||
+               clearAssetCaches != nullptr;
     }
 };
 
@@ -81,7 +83,7 @@ public:
     RenderPassBridgeClient& operator=(const RenderPassBridgeClient&) = delete;
 
     // Refreshes cached exports if the active ddraw.dll HMODULE changed, then returns them.
-    Dx7BridgeDispatch RefreshAndGet() noexcept;
+    Dx7BridgeDispatch RefreshAndGet() const noexcept;
 
     // Resets cached module/dispatch pointers and tracked scene/pass/boundary state.
     void Reset() noexcept;
@@ -129,6 +131,9 @@ public:
     bool SaveBlastMask(const wchar_t* sidecarPath) noexcept;
     bool LoadBlastMask(const wchar_t* sidecarPath) noexcept;
 
+    // Stage 7 deferred per-level D3D11 PBR asset and instanced mesh cache clear request.
+    void ClearAssetCaches() const noexcept;
+
     dx7_bridge::SceneMode CurrentSceneMode() const noexcept;
     dx7_bridge::PassTag CurrentPassTag() const noexcept;
     bool HasWorldGeometryEndFired() const noexcept;
@@ -139,27 +144,28 @@ private:
     ModuleQueryFn moduleQuery_ = nullptr;
     ExportResolveFn exportResolve_ = nullptr;
 
-    std::mutex resolveMutex_;
-    std::atomic<HMODULE> cachedModule_{nullptr};
-    std::atomic<dx7_bridge::SetSceneModeFn> fnSetSceneMode_{nullptr};
-    std::atomic<dx7_bridge::SetPassTagFn> fnSetPassTag_{nullptr};
-    std::atomic<dx7_bridge::ShouldSkipStockShadowRttFn> fnShouldSkipStockShadowRtt_{nullptr};
-    std::atomic<dx7_bridge::MarkWorldGeometryEndFn> fnMarkWorldGeometryEnd_{nullptr};
-    std::atomic<dx7_bridge::MarkWorldEndFn> fnMarkWorldEnd_{nullptr};
-    std::atomic<dx7_bridge::SubmitLightFn> fnSubmitLight_{nullptr};
-    std::atomic<dx7_bridge::SubmitLootMarkersFn> fnSubmitLootMarkers_{nullptr};
-    std::atomic<dx7_bridge::SetPauseBannerFn> fnSetPauseBanner_{nullptr};
-    std::atomic<dx7_bridge::SubmitPauseOverlayFn> fnSubmitPauseOverlay_{nullptr};
-    std::atomic<dx7_bridge::SetSimTimeFn> fnSetSimTime_{nullptr};
-    std::atomic<dx7_bridge::SubmitGrassBendersFn> fnSubmitGrassBenders_{nullptr};
-    std::atomic<dx7_bridge::SetModelTagFn> fnSetModelTag_{nullptr};
-    std::atomic<dx7_bridge::TagTextureSurfaceFn> fnTagTextureSurface_{nullptr};
-    std::atomic<dx7_bridge::SetMapBoundsFn> fnSetMapBounds_{nullptr};
-    std::atomic<dx7_bridge::SubmitBlastStampsFn> fnSubmitBlastStamps_{nullptr};
-    std::atomic<dx7_bridge::ClearBlastMaskFn> fnClearBlastMask_{nullptr};
-    std::atomic<dx7_bridge::SaveBlastMaskFn> fnSaveBlastMask_{nullptr};
-    std::atomic<dx7_bridge::LoadBlastMaskFn> fnLoadBlastMask_{nullptr};
-    std::atomic<uint32_t> resolveCount_{0u};
+    mutable std::mutex resolveMutex_;
+    mutable std::atomic<HMODULE> cachedModule_{nullptr};
+    mutable std::atomic<dx7_bridge::SetSceneModeFn> fnSetSceneMode_{nullptr};
+    mutable std::atomic<dx7_bridge::SetPassTagFn> fnSetPassTag_{nullptr};
+    mutable std::atomic<dx7_bridge::ShouldSkipStockShadowRttFn> fnShouldSkipStockShadowRtt_{nullptr};
+    mutable std::atomic<dx7_bridge::MarkWorldGeometryEndFn> fnMarkWorldGeometryEnd_{nullptr};
+    mutable std::atomic<dx7_bridge::MarkWorldEndFn> fnMarkWorldEnd_{nullptr};
+    mutable std::atomic<dx7_bridge::SubmitLightFn> fnSubmitLight_{nullptr};
+    mutable std::atomic<dx7_bridge::SubmitLootMarkersFn> fnSubmitLootMarkers_{nullptr};
+    mutable std::atomic<dx7_bridge::SetPauseBannerFn> fnSetPauseBanner_{nullptr};
+    mutable std::atomic<dx7_bridge::SubmitPauseOverlayFn> fnSubmitPauseOverlay_{nullptr};
+    mutable std::atomic<dx7_bridge::SetSimTimeFn> fnSetSimTime_{nullptr};
+    mutable std::atomic<dx7_bridge::SubmitGrassBendersFn> fnSubmitGrassBenders_{nullptr};
+    mutable std::atomic<dx7_bridge::SetModelTagFn> fnSetModelTag_{nullptr};
+    mutable std::atomic<dx7_bridge::TagTextureSurfaceFn> fnTagTextureSurface_{nullptr};
+    mutable std::atomic<dx7_bridge::SetMapBoundsFn> fnSetMapBounds_{nullptr};
+    mutable std::atomic<dx7_bridge::SubmitBlastStampsFn> fnSubmitBlastStamps_{nullptr};
+    mutable std::atomic<dx7_bridge::ClearBlastMaskFn> fnClearBlastMask_{nullptr};
+    mutable std::atomic<dx7_bridge::SaveBlastMaskFn> fnSaveBlastMask_{nullptr};
+    mutable std::atomic<dx7_bridge::LoadBlastMaskFn> fnLoadBlastMask_{nullptr};
+    mutable std::atomic<dx7_bridge::ClearAssetCachesFn> fnClearAssetCaches_{nullptr};
+    mutable std::atomic<uint32_t> resolveCount_{0u};
 
     std::atomic<uint32_t> currentSceneMode_{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};
     std::atomic<uint32_t> currentPassTag_{static_cast<uint32_t>(dx7_bridge::PassTag::Default)};
@@ -265,6 +271,17 @@ HRESULT InvokeMissionSelectorRenderWithBridge(
     void* self,
     HRESULT(__thiscall* orig)(void*)
 ) noexcept;
+
+// Pure mission-lifecycle predicate for per-level D3D11 asset cache clearing:
+// triggers strictly on mission exit or mission swap (previousMission != nullptr &&
+// previousMission != currentMission), never on initial mission entry (nullptr -> Mission)
+// which fires on Mission Tick 1 after loading.
+constexpr bool ShouldClearAssetCachesOnMissionLifecycle(
+    const void* previousMission,
+    const void* currentMission
+) noexcept {
+    return previousMission != nullptr && previousMission != currentMission;
+}
 
 bool InstallRenderPassPatch(const Config& cfg);
 void UninstallRenderPassPatch();

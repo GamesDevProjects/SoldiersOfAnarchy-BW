@@ -532,6 +532,7 @@ HRESULT __fastcall HookedMissionLoad(
         ResetObservedLandscapeCache();
         g_lifecycle.BeginLoad(isSavegame != 0u);
         GetRenderPassBridgeClient().ClearBlastMask();
+        GetRenderPassBridgeClient().ClearAssetCaches();
     }
 
     LoadMissionFn orig = g_origMissionLoad.load(std::memory_order_acquire);
