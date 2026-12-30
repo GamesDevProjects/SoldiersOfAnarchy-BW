@@ -298,7 +298,7 @@ struct alignas(16) SkinnedCharObjectConstants {
     D3DMATRIX world;             // 64 bytes: row-vector model (with rig scale) -> world
     D3DMATRIX worldInvTranspose; // 64 bytes: inverse-transpose upper 3x3 for world normals
     float tintFade[4];           // 16 bytes: rgb = tintRgb (sRGB [0..1]), a = fadeAlpha [0..1]
-    float fowParams[4];          // 16 bytes: rgb = FoW modulation [0..1], a = reserved
+    float fowParams[4];          // 16 bytes: rgb = FoW modulation [0..1], a = worldDetSign (+1 or -1)
 };
 static_assert(sizeof(SkinnedCharObjectConstants) == 160, "SkinnedCharObjectConstants exact size check");
 static_assert(sizeof(SkinnedCharObjectConstants) % 16 == 0, "SkinnedCharObjectConstants must be 16-byte aligned");
@@ -1141,7 +1141,7 @@ cbuffer SkinnedCharObjectCB : register(b4)
     row_major float4x4 gCharWorld;
     row_major float4x4 gCharWorldInvTranspose;
     float4 gCharTintFade;  // rgb = sRGB tint, a = fadeAlpha
-    float4 gCharFowParams; // rgb = FoW RGB modulation
+    float4 gCharFowParams; // rgb = FoW RGB modulation, a = worldDetSign (+1 or -1)
 };
 
 cbuffer SkinnedCharMatCB : register(b5)
@@ -3698,7 +3698,9 @@ float4 SkinnedCharPSMain(SkinnedCharVSOut i) : SV_Target
         if (abs(i.worldTangent.w) > 0.5f && tLenSq > 1.0e-6f)
         {
             float3 T = rawT * rsqrt(tLenSq);
-            float3 B = cross(geomN, T) * ((i.worldTangent.w < 0.0f) ? -1.0f : 1.0f);
+            float worldDetSign = (gCharFowParams.w < 0.0f) ? -1.0f : 1.0f;
+            float handedness = ((i.worldTangent.w < 0.0f) ? -1.0f : 1.0f) * worldDetSign;
+            float3 B = cross(geomN, T) * handedness;
             tbn = float3x3(T, B, geomN);
         }
         else

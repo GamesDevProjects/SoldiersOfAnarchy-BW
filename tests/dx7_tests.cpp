@@ -26889,6 +26889,472 @@ void TestStage8SkinnedCharRendererWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestStage8NegativeDetWindingAndBitangentWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+    using BwMat4 = bw::dx7::D3DMATRIX;
+
+    const int64_t baselineDev = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    // 1. Verify ComputeUpper3x3Det and ShouldUseFrontCounterClockwiseForChar sign parity
+    //    against ShouldUseFrontCounterClockwiseForGlb(world * viewProj) across all 4 sign cases.
+    auto makeLookAtLhZUp = [](float ex, float ey, float ez, float tx, float ty, float tz) -> BwMat4 {
+        float zx = tx - ex, zy = ty - ey, zz = tz - ez;
+        const float zInv = 1.0f / std::sqrt(zx * zx + zy * zy + zz * zz);
+        zx *= zInv; zy *= zInv; zz *= zInv;
+        // LH Z-up camera matching soa.exe: world +X maps to screen right, det(view) = -1.
+        float xx = zy, xy = -zx, xz = 0.0f;
+        const float xInv = 1.0f / std::sqrt(xx * xx + xy * xy + xz * xz);
+        xx *= xInv; xy *= xInv; xz *= xInv;
+        const float yx = xy * zz - xz * zy;
+        const float yy = xz * zx - xx * zz;
+        const float yz = xx * zy - xy * zx;
+        BwMat4 m = MakeIdentityD3DMatrix();
+        m.m[0][0] = xx; m.m[0][1] = yx; m.m[0][2] = zx;
+        m.m[1][0] = xy; m.m[1][1] = yy; m.m[1][2] = zy;
+        m.m[2][0] = xz; m.m[2][1] = yz; m.m[2][2] = zz;
+        m.m[3][0] = -(ex * xx + ey * xy + ez * xz);
+        m.m[3][1] = -(ex * yx + ey * yy + ez * yz);
+        m.m[3][2] = -(ex * zx + ey * zy + ez * zz);
+        return m;
+    };
+
+    const BwMat4 viewLh = makeLookAtLhZUp(0.0f, -9.0f, 1.3f, 0.0f, 0.0f, 1.3f);
+    BwMat4 projLh{};
+    const float yScale = 1.0f / std::tan(3.14159265f / 6.0f);
+    const float zNear = 0.5f;
+    const float zFar = 100.0f;
+    projLh.m[0][0] = yScale;
+    projLh.m[1][1] = yScale;
+    projLh.m[2][2] = zFar / (zFar - zNear);
+    projLh.m[2][3] = 1.0f;
+    projLh.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+
+    const BwMat4 viewProjNeg = MultiplyD3DMatrix(viewLh, projLh);
+    EXPECT(ShouldUseFrontCounterClockwiseForGlb(viewProjNeg));
+
+    BwMat4 projFlippedX = projLh;
+    projFlippedX.m[0][0] = -yScale;
+    const BwMat4 viewProjPos = MultiplyD3DMatrix(viewLh, projFlippedX);
+    EXPECT(!ShouldUseFrontCounterClockwiseForGlb(viewProjPos));
+
+    // Matches retail soa.exe CY2KKIChar rootNode + 0x70 matrix: diag(+0.005, -0.005, +0.005), det = -1.25e-7.
+    BwMat4 negWorld = MakeIdentityD3DMatrix();
+    negWorld.m[0][0] =  0.005f;
+    negWorld.m[1][1] = -0.005f;
+    negWorld.m[2][2] =  0.005f;
+
+    BwMat4 negUniformWorld = MakeIdentityD3DMatrix();
+    negUniformWorld.m[0][0] = -0.005f;
+    negUniformWorld.m[1][1] = -0.005f;
+    negUniformWorld.m[2][2] = -0.005f;
+
+    // 180-deg Z-rotation with +0.005 scale: det = +1.25e-7 > 0, maps +Y model face to -Y world face identically.
+    BwMat4 posWorld = MakeIdentityD3DMatrix();
+    posWorld.m[0][0] = -0.005f;
+    posWorld.m[1][1] = -0.005f;
+    posWorld.m[2][2] =  0.005f;
+
+    EXPECT(ComputeUpper3x3Det(negWorld) < 0.0);
+    EXPECT(ComputeUpper3x3Det(negUniformWorld) < 0.0);
+    EXPECT(ComputeUpper3x3Det(posWorld) > 0.0);
+
+    EXPECT(ShouldUseFrontCounterClockwiseForChar(negWorld, viewProjNeg) ==
+           ShouldUseFrontCounterClockwiseForGlb(MultiplyD3DMatrix(negWorld, viewProjNeg)));
+    EXPECT(!ShouldUseFrontCounterClockwiseForChar(negWorld, viewProjNeg));
+
+    EXPECT(ShouldUseFrontCounterClockwiseForChar(negUniformWorld, viewProjNeg) ==
+           ShouldUseFrontCounterClockwiseForGlb(MultiplyD3DMatrix(negUniformWorld, viewProjNeg)));
+    EXPECT(!ShouldUseFrontCounterClockwiseForChar(negUniformWorld, viewProjNeg));
+
+    EXPECT(ShouldUseFrontCounterClockwiseForChar(posWorld, viewProjNeg) ==
+           ShouldUseFrontCounterClockwiseForGlb(MultiplyD3DMatrix(posWorld, viewProjNeg)));
+    EXPECT(ShouldUseFrontCounterClockwiseForChar(posWorld, viewProjNeg));
+
+    EXPECT(ShouldUseFrontCounterClockwiseForChar(negWorld, viewProjPos) ==
+           ShouldUseFrontCounterClockwiseForGlb(MultiplyD3DMatrix(negWorld, viewProjPos)));
+    EXPECT(ShouldUseFrontCounterClockwiseForChar(negWorld, viewProjPos));
+
+    EXPECT(ShouldUseFrontCounterClockwiseForChar(posWorld, viewProjPos) ==
+           ShouldUseFrontCounterClockwiseForGlb(MultiplyD3DMatrix(posWorld, viewProjPos)));
+    EXPECT(!ShouldUseFrontCounterClockwiseForChar(posWorld, viewProjPos));
+
+    // 2. Build synthetic single-sided outward-CCW skinned quads to verify on WARP that:
+    //    - det(charWorld) < 0 with det(viewProj) < 0 renders outward front faces (0 pixels under old bug)
+    //    - back-facing single-sided quad is still culled (0 pixels)
+    //    - culled attachment (beret) also renders outward front faces under det(charWorld) < 0
+    //    - PBR normal-map bitangent B is NOT V-inverted under det(charWorld) < 0 (matches det > 0 parity)
+    const auto tempDir = MakeUniqueTempDir(L"s8_negdet_warp");
+    const auto charDir = tempDir / L"bw_assets" / L"characters";
+    std::error_code ec;
+    std::filesystem::create_directories(charDir, ec);
+
+    auto writeBytes = [](const std::filesystem::path& p, const void* data, size_t size) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    };
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    const auto bodyAlbedoPng = makeSolidPng(8u, 8u, 55u, 195u, 75u, 255u);
+    // Normal maps with strong +/-G (bitangent axis): G=250 tilts along +B (+Z up toward sun), G=6 tilts along -B (-Z down).
+    const auto normUpPng = makeSolidPng(8u, 8u, 128u, 250u, 160u, 255u);
+    const auto normDownPng = makeSolidPng(8u, 8u, 128u, 6u, 160u, 255u);
+    const auto ormMattePng = makeSolidPng(8u, 8u, 255u, 242u, 0u, 255u);
+    const auto beretRedPng = makeSolidPng(8u, 8u, 235u, 35u, 35u, 255u);
+
+    writeBytes(charDir / L"quad_albedo.png", bodyAlbedoPng.data(), bodyAlbedoPng.size());
+    writeBytes(charDir / L"quad_norm_up.png", normUpPng.data(), normUpPng.size());
+    writeBytes(charDir / L"quad_norm_down.png", normDownPng.data(), normDownPng.size());
+    writeBytes(charDir / L"quad_orm_matte.png", ormMattePng.data(), ormMattePng.size());
+    writeBytes(charDir / L"quad_beret_red.png", beretRedPng.data(), beretRedPng.size());
+
+    auto serializeBwMesh = [](const bw::BwSkinnedMesh& mesh) -> std::vector<uint8_t> {
+        bw::BwSkinnedMeshHeader hdr{};
+        hdr.magic = bw::kBwSkinnedMeshMagic;
+        hdr.version = bw::kBwSkinnedMeshVersion;
+        hdr.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
+        hdr.indexCount = static_cast<uint32_t>(mesh.indices.size());
+        hdr.submeshCount = static_cast<uint32_t>(mesh.submeshes.size());
+        hdr.boneCount = static_cast<uint32_t>(mesh.bones.size());
+        hdr.socketCount = static_cast<uint32_t>(mesh.sockets.size());
+        hdr.flags = 0u;
+
+        std::vector<uint8_t> out;
+        auto append = [&](const void* ptr, size_t bytes) {
+            const auto* b = static_cast<const uint8_t*>(ptr);
+            out.insert(out.end(), b, b + bytes);
+        };
+        append(&hdr, sizeof(hdr));
+        append(mesh.vertices.data(), mesh.vertices.size() * sizeof(bw::BwSkinnedVertex));
+        append(mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
+        append(mesh.submeshes.data(), mesh.submeshes.size() * sizeof(bw::BwSkinnedSubmesh));
+        append(mesh.bones.data(), mesh.bones.size() * sizeof(bw::BwSkeletonBone));
+        return out;
+    };
+
+    auto makeSingleQuadMesh = [&](
+        float xHalf,
+        float yPlane,
+        float z0,
+        float z1,
+        bool outwardPlusY,
+        uint32_t materialSlot
+    ) -> std::vector<uint8_t> {
+        bw::BwSkinnedMesh mesh{};
+        const bw::BwMat4 id = bw::BwMat4Identity();
+        bw::BwSkeletonBone root{};
+        root.parentIndex = -1;
+        std::memcpy(root.invBindMatrix, id.m, sizeof(id.m));
+        root.bindRot[3] = 1.0f;
+        root.bindScale[0] = root.bindScale[1] = root.bindScale[2] = 1.0f;
+        root.nameHash = bw::CharKeyHash("root");
+        mesh.bones.push_back(root);
+
+        // Outward RH CCW quad at y = yPlane:
+        // If outwardPlusY: N=(0,+1,0), T=(-1,0,0), w=+1 => B = cross(N,T)*w = (0,0,+1) (+Z up).
+        //   Vertices (+x,y,z0), (-x,y,z0), (-x,y,z1), (+x,y,z1) have (p1-p0)x(p2-p0) = (0, +area, 0) along +N.
+        // If !outwardPlusY: N=(0,-1,0), reverse order so (p1-p0)x(p2-p0) = (0, -area, 0) along +N.
+        const float p0[3] = { outwardPlusY ?  xHalf : -xHalf, yPlane, z0};
+        const float p1[3] = { outwardPlusY ? -xHalf :  xHalf, yPlane, z0};
+        const float p2[3] = { outwardPlusY ? -xHalf :  xHalf, yPlane, z1};
+        const float p3[3] = { outwardPlusY ?  xHalf : -xHalf, yPlane, z1};
+        const float n[3] = {0.0f, outwardPlusY ? 1.0f : -1.0f, 0.0f};
+        const float t[4] = {outwardPlusY ? -1.0f : 1.0f, 0.0f, 0.0f, 1.0f};
+        const float* ps[4] = {p0, p1, p2, p3};
+        const float uvs[4][2] = {{0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}};
+
+        for (int k = 0; k < 4; ++k) {
+            bw::BwSkinnedVertex v{};
+            v.pos[0] = ps[k][0]; v.pos[1] = ps[k][1]; v.pos[2] = ps[k][2];
+            v.normal[0] = n[0]; v.normal[1] = n[1]; v.normal[2] = n[2];
+            v.tangent[0] = t[0]; v.tangent[1] = t[1]; v.tangent[2] = t[2]; v.tangent[3] = t[3];
+            v.uv[0] = uvs[k][0]; v.uv[1] = uvs[k][1];
+            v.joints[0] = 0u;
+            v.weights[0] = 255u;
+            mesh.vertices.push_back(v);
+        }
+        mesh.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+
+        bw::BwSkinnedSubmesh sub{};
+        sub.indexOffset = 0u;
+        sub.indexCount = 6u;
+        sub.materialSlot = materialSlot;
+        mesh.submeshes.push_back(sub);
+        return serializeBwMesh(mesh);
+    };
+
+    const auto frontQuadBytes = makeSingleQuadMesh(
+        180.0f, 100.0f, 80.0f, 440.0f, /*outwardPlusY=*/true, static_cast<uint32_t>(bw::BwCharMaterialSlot::Body));
+    const auto backQuadBytes = makeSingleQuadMesh(
+        180.0f, 100.0f, 80.0f, 440.0f, /*outwardPlusY=*/false, static_cast<uint32_t>(bw::BwCharMaterialSlot::Body));
+    const auto beretQuadBytes = makeSingleQuadMesh(
+        120.0f, 100.0f, 460.0f, 580.0f, /*outwardPlusY=*/true, static_cast<uint32_t>(bw::BwCharMaterialSlot::Beret));
+
+    writeBytes(charDir / L"front_quad.bwmesh", frontQuadBytes.data(), frontQuadBytes.size());
+    writeBytes(charDir / L"back_quad.bwmesh", backQuadBytes.data(), backQuadBytes.size());
+    writeBytes(charDir / L"beret_quad.bwmesh", beretQuadBytes.data(), beretQuadBytes.size());
+
+    {
+        const std::string manifest =
+            "[rig.con_mann]\n"
+            "mesh = characters/front_quad.bwmesh\n"
+            "attach_beret = characters/beret_quad.bwmesh\n"
+            "default_body_mat = quad_up\n"
+            "scale = 1.0\n"
+            "\n"
+            "[rig.con_frau]\n"
+            "mesh = characters/back_quad.bwmesh\n"
+            "default_body_mat = quad_up\n"
+            "scale = 1.0\n"
+            "\n"
+            "[mat.quad_up]\n"
+            "albedo = characters/quad_albedo.png\n"
+            "normal = characters/quad_norm_up.png\n"
+            "orm = characters/quad_orm_matte.png\n"
+            "roughness = 1.0\n"
+            "metallic = 0.0\n"
+            "\n"
+            "[mat.quad_down]\n"
+            "albedo = characters/quad_albedo.png\n"
+            "normal = characters/quad_norm_down.png\n"
+            "orm = characters/quad_orm_matte.png\n"
+            "roughness = 1.0\n"
+            "metallic = 0.0\n"
+            "\n"
+            "[mat.beret_red]\n"
+            "albedo = characters/quad_beret_red.png\n"
+            "roughness = 0.85\n";
+        writeBytes(charDir / L"manifest.ini", manifest.data(), manifest.size());
+    }
+
+    {
+        constexpr uint32_t kW = 128u;
+        constexpr uint32_t kH = 128u;
+        using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+        using BwVp7 = bw::dx7::D3DVIEWPORT7;
+        using BwLight7 = bw::dx7::D3DLIGHT7;
+        using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+        bw::dx7::IDirectDraw7* dd7Iface = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7Iface), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        EXPECT(dd7Iface != nullptr);
+        auto* dd = static_cast<Dx7DirectDraw*>(dd7Iface);
+        EXPECT(dd != nullptr);
+
+        D3D11BackendOptions bopts{};
+        bopts.forceWarp = true;
+        dd->ConfigureD3D11Backend(bopts);
+        D3D11Backend* backend = dd->EnsureD3D11Backend();
+        EXPECT(backend != nullptr);
+        EXPECT(backend->AreSkinnedCharShadersReady());
+        backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+        ShadowsConfig scfg{};
+        scfg.enabled = false;
+        backend->SetShadowsConfigOverride(true, scfg);
+
+        GraphicsConfig gcfg{};
+        gcfg.hdContent = true;
+        gcfg.ssao = false;
+        gcfg.fxaa = false;
+        gcfg.dynamicLights = false;
+        gcfg.adaptiveFog = false;
+        backend->SetGraphicsConfigOverride(true, gcfg);
+
+        TerrainConfig tcfg{};
+        tcfg.grassQuality = 0u;
+        tcfg.microDetail = false;
+        backend->SetTerrainConfigOverride(true, tcfg);
+
+        bw::dx7::DDSURFACEDESC2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.dwWidth = kW;
+        rtDesc.dwHeight = kH;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+        BwSurf7* mainRt = nullptr;
+        EXPECT(dd7Iface->CreateSurface(&rtDesc, &mainRt, nullptr) == kDD_OK);
+
+        bw::dx7::DDSURFACEDESC2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.dwWidth = kW;
+        zDesc.dwHeight = kH;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+        BwSurf7* zBuf = nullptr;
+        EXPECT(dd7Iface->CreateSurface(&zDesc, &zBuf, nullptr) == kDD_OK);
+        EXPECT(mainRt->AddAttachedSurface(zBuf) == kDD_OK);
+
+        bw::dx7::IDirect3D7* d3d7 = nullptr;
+        EXPECT(dd7Iface->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d7)) == kDD_OK);
+        bw::dx7::IDirect3DDevice7* devIface = nullptr;
+        EXPECT(d3d7->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &devIface) == kD3D_OK);
+
+        BwMat4 idMat = MakeIdentityD3DMatrix();
+        BwMat4 viewMut = viewLh;
+        BwMat4 projMut = projLh;
+        const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        auto renderQuad = [&](
+            bw::BwCharRigId rigId,
+            const BwMat4& worldMat,
+            const char* matName,
+            uint32_t attachFlags
+        ) -> std::vector<uint8_t> {
+            BwSkinnedCharDrawDesc d{};
+            d.structSize = sizeof(BwSkinnedCharDrawDesc);
+            d.entityKey = 0u;
+            d.rigId = static_cast<uint32_t>(rigId);
+            d.animStemHash = 0u;
+            d.floatFrame = 0.0f;
+            d.deltaSec = 0.016f;
+            std::memcpy(d.worldMatrix, &worldMat, sizeof(d.worldMatrix));
+            d.bodyTexHash = bw::CharKeyHash(matName);
+            d.beretTexHash = bw::CharKeyHash("beret_red");
+            d.attachFlags = attachFlags;
+            d.fadeAlpha = 1.0f;
+            d.tintRgb = 0x00FFFFFFu;
+
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->SetViewport(const_cast<BwVp7*>(&vp)) == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF0A1018u, 1.0f, 0u) == kD3D_OK);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat) == kD3D_OK);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &viewMut) == kD3D_OK);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &projMut) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, 1u) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, 1u) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF202020u) == kD3D_OK);
+
+            // Sun shining from above-front (+Z, -Y) toward (0, +0.35, -0.94):
+            // Lsun = (0, -0.35, +0.94) lights +B (+Z) brightly and leaves -B (-Z) in shadow.
+            BwLight7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            sun.dcvAmbient = {0.10f, 0.10f, 0.10f, 1.0f};
+            sun.dvDirection = {0.0f, 0.35f, -0.94f};
+            EXPECT(devIface->SetLight(0u, &sun) == kD3D_OK);
+            EXPECT(devIface->LightEnable(0u, 1) == kD3D_OK);
+
+            BwMaterial7 mat{};
+            mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+            EXPECT(devIface->SetMaterial(&mat) == kD3D_OK);
+
+            EXPECT(SubmitBridgeSkinnedChar(&d));
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+
+            std::vector<uint8_t> rgba;
+            uint32_t rw = 0u, rh = 0u;
+            ID3D11Texture2D* tex = Dx7Surface::FromInterface(mainRt)->GetGpuTexture();
+            EXPECT(tex != nullptr);
+            if (tex) {
+                EXPECT(backend->ReadbackTexture2D(tex, 0u, rgba, rw, rh));
+                EXPECT(rw == kW && rh == kH);
+            }
+            return rgba;
+        };
+
+        auto analyzeGreen = [&](const std::vector<uint8_t>& rgba, uint32_t& outCount, double& outAvgGreen) {
+            outCount = 0u;
+            double sum = 0.0;
+            for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+                const int r = rgba[i + 0u];
+                const int g = rgba[i + 1u];
+                const int b = rgba[i + 2u];
+                if (g > r + 15 && g > b + 10 && g > 30) {
+                    ++outCount;
+                    sum += static_cast<double>(g);
+                }
+            }
+            outAvgGreen = (outCount > 0u) ? (sum / static_cast<double>(outCount)) : 0.0;
+        };
+
+        auto countRed = [&](const std::vector<uint8_t>& rgba) -> uint32_t {
+            uint32_t c = 0u;
+            for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+                const int r = rgba[i + 0u];
+                const int g = rgba[i + 1u];
+                const int b = rgba[i + 2u];
+                if (r > g + 60 && r > b + 60 && r > 90) {
+                    ++c;
+                }
+            }
+            return c;
+        };
+
+        // 2a. Outward-facing single-sided front quad with det(negWorld) < 0 and det(viewProjNeg) < 0 MUST render
+        //     (would be 0 pixels / back-face culled inside-out without per-character worldDetSign winding flip).
+        const auto negUpRgba = renderQuad(bw::BwCharRigId::ConMann, negWorld, "quad_up", BW_CHAR_ATTACH_BERET);
+        uint32_t negUpCount = 0u;
+        double negUpLuma = 0.0;
+        analyzeGreen(negUpRgba, negUpCount, negUpLuma);
+        EXPECT(negUpCount > 200u);
+        // Culled beret attachment also renders cleanly under det(negWorld) < 0.
+        EXPECT(countRed(negUpRgba) > 30u);
+
+        // 2b. Back-facing single-sided quad under the same det(negWorld) < 0 MUST be culled (0 pixels).
+        const auto negBackRgba = renderQuad(bw::BwCharRigId::ConFrau, negWorld, "quad_up", 0u);
+        uint32_t negBackCount = 0u;
+        double negBackLuma = 0.0;
+        analyzeGreen(negBackRgba, negBackCount, negBackLuma);
+        EXPECT(negBackCount == 0u);
+
+        // 2c. Normal-map bitangent sign under det(negWorld) < 0:
+        //     quad_up (+B = +Z toward sun) MUST be much brighter than quad_down (-B = -Z away from sun).
+        const auto negDownRgba = renderQuad(bw::BwCharRigId::ConMann, negWorld, "quad_down", 0u);
+        uint32_t negDownCount = 0u;
+        double negDownLuma = 0.0;
+        analyzeGreen(negDownRgba, negDownCount, negDownLuma);
+        EXPECT(negDownCount == negUpCount);
+        EXPECT(negUpLuma > negDownLuma + 40.0);
+
+        // 2d. Exact parity with det(posWorld) > 0 covering the exact same world rectangle, normal, and +Z bitangent.
+        const auto posUpRgba = renderQuad(bw::BwCharRigId::ConMann, posWorld, "quad_up", 0u);
+        const auto posDownRgba = renderQuad(bw::BwCharRigId::ConMann, posWorld, "quad_down", 0u);
+        uint32_t posUpCount = 0u, posDownCount = 0u;
+        double posUpLuma = 0.0, posDownLuma = 0.0;
+        analyzeGreen(posUpRgba, posUpCount, posUpLuma);
+        analyzeGreen(posDownRgba, posDownCount, posDownLuma);
+        EXPECT(posUpCount == negUpCount);
+        EXPECT(posDownCount == negDownCount);
+        EXPECT(std::fabs(negUpLuma - posUpLuma) < 2.0);
+        EXPECT(std::fabs(negDownLuma - posDownLuma) < 2.0);
+
+        devIface->Release();
+        d3d7->Release();
+        zBuf->Release();
+        mainRt->Release();
+        dd7Iface->Release();
+    }
+
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDev);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -26969,6 +27435,7 @@ int main() {
     TestStage7PerLevelAssetCacheClearWarp();
     TestStage8CharManifestAndPoseIntegration();
     TestStage8SkinnedCharRendererWarp();
+    TestStage8NegativeDetWindingAndBitangentWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

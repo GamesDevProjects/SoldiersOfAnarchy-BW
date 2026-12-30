@@ -228,6 +228,34 @@ constexpr AttachmentSlotBinding kAttachmentBindings[] = {
 
 } // namespace
 
+double ComputeUpper3x3Det(const D3DMATRIX& m) noexcept {
+    const double a00 = static_cast<double>(m.m[0][0]);
+    const double a01 = static_cast<double>(m.m[0][1]);
+    const double a02 = static_cast<double>(m.m[0][2]);
+
+    const double a10 = static_cast<double>(m.m[1][0]);
+    const double a11 = static_cast<double>(m.m[1][1]);
+    const double a12 = static_cast<double>(m.m[1][2]);
+
+    const double a20 = static_cast<double>(m.m[2][0]);
+    const double a21 = static_cast<double>(m.m[2][1]);
+    const double a22 = static_cast<double>(m.m[2][2]);
+
+    return a00 * (a11 * a22 - a12 * a21)
+         - a01 * (a10 * a22 - a12 * a20)
+         + a02 * (a10 * a21 - a11 * a20);
+}
+
+bool ShouldUseFrontCounterClockwiseForChar(
+    const D3DMATRIX& charWorld,
+    const D3DMATRIX& viewProj
+) noexcept {
+    const bool useViewProjCcw = ShouldUseFrontCounterClockwiseForGlb(viewProj);
+    const double worldDet = ComputeUpper3x3Det(charWorld);
+    const bool worldMirrored = std::isfinite(worldDet) && (worldDet < 0.0);
+    return worldMirrored ? !useViewProjCcw : useViewProjCcw;
+}
+
 // ---------------------------------------------------------------------------
 // CachedSkinnedGpuMesh
 // ---------------------------------------------------------------------------
@@ -833,6 +861,9 @@ bool Dx7SkinnedCharPass::SubmitCharacter(
         finalWorld = MultiplyD3DMatrix(s, rawWorld);
     }
 
+    const double worldDet = ComputeUpper3x3Det(finalWorld);
+    const float worldDetSign = (std::isfinite(worldDet) && worldDet < 0.0) ? -1.0f : 1.0f;
+
     QueuedCharacter qc{};
     qc.desc = desc;
     qc.desc.attachFlags &= dx7_bridge::kCharAttachAllMask;
@@ -841,6 +872,7 @@ bool Dx7SkinnedCharPass::SubmitCharacter(
     qc.pose = poseResult;
     qc.world = finalWorld;
     qc.worldInvTranspose = ComputeWorldInverseTranspose(finalWorld);
+    qc.worldDetSign = worldDetSign;
 
     UnpackTintRgb(desc.tintRgb, qc.tintFade);
     const float safeAlpha = std::isfinite(desc.fadeAlpha) ? std::clamp(desc.fadeAlpha, 0.0f, 1.0f) : 1.0f;
@@ -848,7 +880,7 @@ bool Dx7SkinnedCharPass::SubmitCharacter(
     qc.fowParams[0] = 1.0f;
     qc.fowParams[1] = 1.0f;
     qc.fowParams[2] = 1.0f;
-    qc.fowParams[3] = 1.0f;
+    qc.fowParams[3] = worldDetSign;
 
     queuedChars_.push_back(std::move(qc));
     return true;
@@ -1360,7 +1392,7 @@ bool Dx7SkinnedCharPass::RenderMainPass(
         context->PSSetSamplers(2u, 1u, &csmCmpSampler);
     }
 
-    const bool useCcw = ShouldUseFrontCounterClockwiseForGlb(frameCbData.viewProj);
+    const bool useViewProjCcw = ShouldUseFrontCounterClockwiseForGlb(frameCbData.viewProj);
     const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     bool anyRendered = false;
@@ -1378,6 +1410,7 @@ bool Dx7SkinnedCharPass::RenderMainPass(
             return anyRendered;
         }
 
+        const bool charUseCcw = (qc.worldDetSign < 0.0f) ? !useViewProjCcw : useViewProjCcw;
         const bool useFadeBlend = (qc.tintFade[3] < 0.995f);
         context->OMSetBlendState(useFadeBlend ? fadeBs_ : opaqueBs_, blendFactor, 0xFFFFFFFFu);
 
@@ -1390,7 +1423,7 @@ bool Dx7SkinnedCharPass::RenderMainPass(
                 *baseMesh,
                 static_cast<uint32_t>(BwCharMaterialSlot::Body),
                 /*useTwoSided=*/false,
-                useCcw,
+                charUseCcw,
                 ioStats)) {
             UnbindMainPass(context);
             return anyRendered;
@@ -1418,7 +1451,7 @@ bool Dx7SkinnedCharPass::RenderMainPass(
                     *attMesh,
                     att.materialSlot,
                     att.twoSided,
-                    useCcw,
+                    charUseCcw,
                     ioStats)) {
                 UnbindMainPass(context);
                 return anyRendered;

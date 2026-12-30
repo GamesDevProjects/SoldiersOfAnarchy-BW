@@ -19,6 +19,16 @@ namespace bw::dx7 {
 
 inline constexpr uint32_t kMaxQueuedSkinnedChars = 512u;
 
+// Computes the determinant of the upper 3x3 linear block of a row-vector D3DMATRIX in double precision.
+double ComputeUpper3x3Det(const D3DMATRIX& m) noexcept;
+
+// Returns true when outward RH CCW character geometry must be rasterized with
+// D3D11_RASTERIZER_DESC::FrontCounterClockwise = TRUE for the combined charWorld * viewProj transform.
+bool ShouldUseFrontCounterClockwiseForChar(
+    const D3DMATRIX& charWorld,
+    const D3DMATRIX& viewProj
+) noexcept;
+
 struct SkinnedCharMainFrameParams {
     ID3D11RenderTargetView* targetRtv = nullptr;
     ID3D11DepthStencilView* targetDsv = nullptr;
@@ -185,6 +195,7 @@ private:
         BwCharPoseResult pose{};
         D3DMATRIX world{};
         D3DMATRIX worldInvTranspose{};
+        float worldDetSign = 1.0f;
         float tintFade[4]{1.0f, 1.0f, 1.0f, 1.0f};
         float fowParams[4]{1.0f, 1.0f, 1.0f, 1.0f};
     };
