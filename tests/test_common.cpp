@@ -5506,9 +5506,10 @@ void TestRenderPassPatchLogic() {
     using namespace bw::dx7_bridge;
 
     // 1. ABI enum sanitization & version compatibility helper.
-    EXPECT(kBwDx7BridgeAbiVersion == 6u);
+    EXPECT(kBwDx7BridgeAbiVersion == 7u);
     EXPECT(kBwDx7BridgeAbiVersionStage56 == 5u);
     EXPECT(kBwDx7BridgeAbiVersionCacheClear == 6u);
+    EXPECT(kBwDx7BridgeAbiVersionStage8 == 7u);
     EXPECT(!IsStage4BridgeAbiCompatible(0u));
     EXPECT(!IsStage4BridgeAbiCompatible(1u));
     EXPECT(IsStage4BridgeAbiCompatible(2u));
@@ -5535,12 +5536,30 @@ void TestRenderPassPatchLogic() {
     EXPECT(IsCacheClearBridgeAbiCompatible(6u));
     EXPECT(IsCacheClearBridgeAbiCompatible(kBwDx7BridgeAbiVersion));
     EXPECT(IsCacheClearBridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
+    EXPECT(!IsStage8BridgeAbiCompatible(0u));
+    EXPECT(!IsStage8BridgeAbiCompatible(5u));
+    EXPECT(!IsStage8BridgeAbiCompatible(6u));
+    EXPECT(IsStage8BridgeAbiCompatible(7u));
+    EXPECT(IsStage8BridgeAbiCompatible(kBwDx7BridgeAbiVersion));
+    EXPECT(IsStage8BridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
 
     static_assert(sizeof(BwDx7BlastStamp) == 24, "BwDx7BlastStamp size");
     static_assert(std::is_trivially_copyable_v<BwDx7BlastStamp>, "BwDx7BlastStamp POD");
     static_assert(std::is_standard_layout_v<BwDx7BlastStamp>, "BwDx7BlastStamp standard layout");
     EXPECT(kBlastStampFlagFire == 1u);
     EXPECT(kMaxSubmittedBlastStampsPerCall == 128u);
+
+    static_assert(sizeof(BwSkinnedCharDrawDesc) == 128, "BwSkinnedCharDrawDesc size");
+    static_assert(std::is_trivially_copyable_v<BwSkinnedCharDrawDesc>, "BwSkinnedCharDrawDesc POD");
+    static_assert(std::is_standard_layout_v<BwSkinnedCharDrawDesc>, "BwSkinnedCharDrawDesc standard layout");
+    EXPECT(BW_CHAR_ATTACH_BERET == (1u << 0));
+    EXPECT(BW_CHAR_ATTACH_NVG == (1u << 1));
+    EXPECT(BW_CHAR_ATTACH_LONGHAIR == (1u << 2));
+    EXPECT(BW_CHAR_ATTACH_BEARD == (1u << 3));
+    EXPECT(BW_CHAR_ATTACH_COWL == (1u << 4));
+    EXPECT(BW_CHAR_ATTACH_COAT == (1u << 5));
+    EXPECT(BW_CHAR_ATTACH_GLASSES == (1u << 6));
+    EXPECT(BW_CHAR_ATTACH_DEAD == (1u << 7));
 
     EXPECT(SanitizeSceneMode(0u) == SceneMode::Unknown);
     EXPECT(SanitizeSceneMode(1u) == SceneMode::Start);
@@ -5917,6 +5936,8 @@ void TestRenderPassPatchLogic() {
                         EXPECT(resolved.saveBlastMask != nullptr);
                         EXPECT(resolved.loadBlastMask != nullptr);
                         EXPECT(resolved.clearAssetCaches != nullptr);
+                        EXPECT(resolved.submitSkinnedChar != nullptr);
+                        EXPECT(resolved.evalCharSocket != nullptr);
                         FreeLibrary(ddrawMod);
                     }
                 }
@@ -11620,24 +11641,30 @@ void TestStage6PbrBridgeAndConfig() {
                bw::ComputeDiff3dModelTagHash("Objects\\Units\\Ural\\ural_h.diff3d"));
     }
 
-    // 3. Bridge ABI v6 compatibility predicates, ResolveDx7BridgeExports v4/v5/v6 gating,
-    //    RenderPassBridgeClient Stage 5.6 + cache-clear forwarding, and mission-exit trigger predicate.
+    // 3. Bridge ABI v7 compatibility predicates, ResolveDx7BridgeExports v4/v5/v6/v7 gating,
+    //    RenderPassBridgeClient Stage 5.6 + cache-clear + Stage 8 forwarding, and mission-exit trigger predicate.
     {
         using namespace bw::dx7_bridge;
-        EXPECT(kBwDx7BridgeAbiVersion == 6u);
+        EXPECT(kBwDx7BridgeAbiVersion == 7u);
         EXPECT(!IsStage6BridgeAbiCompatible(3u));
         EXPECT(IsStage6BridgeAbiCompatible(4u));
         EXPECT(IsStage6BridgeAbiCompatible(5u));
         EXPECT(IsStage6BridgeAbiCompatible(6u));
-        EXPECT(IsStage5BridgeAbiCompatible(6u));
-        EXPECT(IsStage4BridgeAbiCompatible(6u));
+        EXPECT(IsStage6BridgeAbiCompatible(7u));
+        EXPECT(IsStage5BridgeAbiCompatible(7u));
+        EXPECT(IsStage4BridgeAbiCompatible(7u));
         EXPECT(!IsStage56BridgeAbiCompatible(4u));
         EXPECT(IsStage56BridgeAbiCompatible(5u));
         EXPECT(IsStage56BridgeAbiCompatible(6u));
+        EXPECT(IsStage56BridgeAbiCompatible(7u));
         EXPECT(!IsCacheClearBridgeAbiCompatible(5u));
         EXPECT(IsCacheClearBridgeAbiCompatible(6u));
+        EXPECT(IsCacheClearBridgeAbiCompatible(7u));
+        EXPECT(!IsStage8BridgeAbiCompatible(5u));
+        EXPECT(!IsStage8BridgeAbiCompatible(6u));
+        EXPECT(IsStage8BridgeAbiCompatible(7u));
 
-        // Exercise ResolveDx7BridgeExportsWithLookup gating for ABI v4 vs v5 vs v6.
+        // Exercise ResolveDx7BridgeExportsWithLookup gating for ABI v4 vs v5 vs v6 vs v7.
         struct AbiGateMock {
             uint32_t reportedAbi = 0u;
             float lastW = 0.0f;
@@ -11646,6 +11673,12 @@ void TestStage6PbrBridgeAndConfig() {
             uint32_t lastStampCount = 0u;
             uint32_t clearCalls = 0u;
             uint32_t clearCacheCalls = 0u;
+            uint32_t submitCharCalls = 0u;
+            uint64_t lastCharEntityKey = 0u;
+            uint32_t evalSocketCalls = 0u;
+            uint32_t lastSocketId = 0u;
+            int submitCharRet = 1;
+            int evalSocketRet = 1;
             std::wstring lastSavePath;
             std::wstring lastLoadPath;
             uint32_t saveRet = 1u;
@@ -11683,6 +11716,28 @@ void TestStage6PbrBridgeAndConfig() {
                 return s_abi.loadRet;
             }
             static void WINAPI OnClearAssetCaches() { ++s_abi.clearCacheCalls; }
+            static int WINAPI OnSubmitSkinnedChar(const BwSkinnedCharDrawDesc* d) {
+                ++s_abi.submitCharCalls;
+                s_abi.lastCharEntityKey = d ? d->entityKey : 0u;
+                return s_abi.submitCharRet;
+            }
+            static int WINAPI OnEvalCharSocket(
+                uint64_t entityKey,
+                uint32_t,
+                uint32_t,
+                float,
+                uint32_t socketId,
+                float outMatrix16[16]
+            ) {
+                ++s_abi.evalSocketCalls;
+                s_abi.lastCharEntityKey = entityKey;
+                s_abi.lastSocketId = socketId;
+                if (outMatrix16) {
+                    for (int i = 0; i < 16; ++i) outMatrix16[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+                    outMatrix16[12] = 0.75f;
+                }
+                return s_abi.evalSocketRet;
+            }
 
             static FARPROC Lookup(HMODULE, const char* name) noexcept {
                 if (std::strcmp(name, kExportGetAbiVersion) == 0) return reinterpret_cast<FARPROC>(&GetAbi);
@@ -11705,11 +11760,14 @@ void TestStage6PbrBridgeAndConfig() {
                 if (std::strcmp(name, kExportSaveBlastMask) == 0) return reinterpret_cast<FARPROC>(&OnSaveMask);
                 if (std::strcmp(name, kExportLoadBlastMask) == 0) return reinterpret_cast<FARPROC>(&OnLoadMask);
                 if (std::strcmp(name, kExportClearAssetCaches) == 0) return reinterpret_cast<FARPROC>(&OnClearAssetCaches);
+                if (std::strcmp(name, kExportSubmitSkinnedChar) == 0) return reinterpret_cast<FARPROC>(&OnSubmitSkinnedChar);
+                if (std::strcmp(name, kExportEvalCharSocket) == 0) return reinterpret_cast<FARPROC>(&OnEvalCharSocket);
                 return nullptr;
             }
             static HMODULE QueryV4() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5604u)); }
             static HMODULE QueryV5() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5605u)); }
             static HMODULE QueryV6() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5606u)); }
+            static HMODULE QueryV7() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5607u)); }
             static bw::Dx7BridgeDispatch ResolveViaLookup(HMODULE m) noexcept {
                 return bw::ResolveDx7BridgeExportsWithLookup(m, &Lookup);
             }
@@ -11790,10 +11848,12 @@ void TestStage6PbrBridgeAndConfig() {
         EXPECT(!v5Client.SaveBlastMask(L"SaveGames\\fail.sav.bwscorch"));
         EXPECT(!v5Client.LoadBlastMask(L"SaveGames\\fail.sav.bwscorch"));
 
-        // ABI v6: bw_dx7_clear_asset_caches resolves and dispatches via const ClearAssetCaches().
+        // ABI v6: bw_dx7_clear_asset_caches resolves, while Stage 8 exports stay gated off (nullptr).
         s_abi.reportedAbi = 6u;
         const bw::Dx7BridgeDispatch d6 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
         EXPECT(d6.clearAssetCaches != nullptr);
+        EXPECT(d6.submitSkinnedChar == nullptr);
+        EXPECT(d6.evalCharSocket == nullptr);
 
         bw::RenderPassBridgeClient v6Client(&AbiGateFns::QueryV6, &AbiGateFns::ResolveViaLookup);
         const bw::RenderPassBridgeClient& constV6Client = v6Client;
@@ -11801,6 +11861,42 @@ void TestStage6PbrBridgeAndConfig() {
         EXPECT(s_abi.clearCacheCalls == 1u);
         constV6Client.ClearAssetCaches();
         EXPECT(s_abi.clearCacheCalls == 2u);
+
+        BwSkinnedCharDrawDesc charDesc{};
+        charDesc.structSize = sizeof(BwSkinnedCharDrawDesc);
+        charDesc.entityKey = 0xCAFEBABEull;
+        float sockMat[16]{};
+        EXPECT(!constV6Client.SubmitSkinnedChar(&charDesc));
+        EXPECT(!constV6Client.EvalCharSocket(0xCAFEBABEull, 0u, 123u, 0.5f, 0u, sockMat));
+        EXPECT(s_abi.submitCharCalls == 0u && s_abi.evalSocketCalls == 0u);
+
+        // ABI v7: Stage 8 exports resolve and dispatch with structSize / null validation.
+        s_abi.reportedAbi = 7u;
+        const bw::Dx7BridgeDispatch d7 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
+        EXPECT(d7.clearAssetCaches != nullptr);
+        EXPECT(d7.submitSkinnedChar != nullptr);
+        EXPECT(d7.evalCharSocket != nullptr);
+
+        bw::RenderPassBridgeClient v7Client(&AbiGateFns::QueryV7, &AbiGateFns::ResolveViaLookup);
+        EXPECT(!v7Client.SubmitSkinnedChar(nullptr));
+        BwSkinnedCharDrawDesc badDesc = charDesc;
+        badDesc.structSize = 16u;
+        EXPECT(!v7Client.SubmitSkinnedChar(&badDesc));
+        EXPECT(!v7Client.EvalCharSocket(0xCAFEBABEull, 0u, 123u, 0.5f, 0u, nullptr));
+        EXPECT(s_abi.submitCharCalls == 0u && s_abi.evalSocketCalls == 0u);
+
+        s_abi.submitCharRet = 1;
+        s_abi.evalSocketRet = 1;
+        EXPECT(v7Client.SubmitSkinnedChar(&charDesc));
+        EXPECT(s_abi.submitCharCalls == 1u && s_abi.lastCharEntityKey == 0xCAFEBABEull);
+        EXPECT(v7Client.EvalCharSocket(0xCAFEBABEull, 0u, 123u, 0.5f, 1u, sockMat));
+        EXPECT(s_abi.evalSocketCalls == 1u && s_abi.lastSocketId == 1u);
+        EXPECT(std::fabs(sockMat[12] - 0.75f) < 1e-5f);
+
+        s_abi.submitCharRet = 0;
+        s_abi.evalSocketRet = 0;
+        EXPECT(!v7Client.SubmitSkinnedChar(&charDesc));
+        EXPECT(!v7Client.EvalCharSocket(0xCAFEBABEull, 0u, 123u, 0.5f, 0u, sockMat));
 
         // 4. Mission-exit trigger predicate for per-level D3D11 asset cache clearing.
         void* const m1 = reinterpret_cast<void*>(static_cast<uintptr_t>(0x10010u));

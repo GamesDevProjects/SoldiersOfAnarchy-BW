@@ -825,6 +825,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
         BeginBridgeFrame();
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
         D3D11Backend* backend = ddraw_ ? ddraw_->GetD3D11Backend() : nullptr;
+        if (backend != nullptr) {
+            backend->BeginSkinnedCharFrame();
+        }
         if (ConsumePendingBridgeAssetCacheClear() && backend != nullptr) {
             backend->ClearAssetCaches();
         }
@@ -944,11 +947,83 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
         if (!csmRenderedThisScene_) {
             SetBridgeCsmReady(false);
         }
+        // Fallback when a world scene submitted Stage 8 skinned characters with zero vanilla FFP draws.
+        if (backend != nullptr && !backend->IsDeviceLost() && backend->HasQueuedSkinnedChars()) {
+#ifdef BW_ENABLE_CAPTURE_AB
+            const bool vanillaPreview = IsLiveVanillaPreviewActive(backend);
+#else
+            const bool vanillaPreview = false;
+#endif
+            const GraphicsConfig gfxCfg = backend->GetEffectiveGraphicsConfig();
+            const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
+            if (!vanillaPreview &&
+                gfxCfg.hdContent &&
+                GetBridgeSceneMode() != dx7_bridge::SceneMode::Start &&
+                backend->AreSkinnedCharShadersReady()) {
+                ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(renderTarget_);
+                Dx7Surface* zbufRaw = nullptr;
+                ID3D11DepthStencilView* dsv = nullptr;
+                if (ValidateAttachedZBuffer(renderTarget_, zbufRaw) && zbufRaw != nullptr) {
+                    dsv = backend->EnsureSurfaceDsv(zbufRaw, /*shaderReadable=*/true);
+                }
+                SurfaceReleaseGuard zGuard(zbufRaw);
+                if (rtv != nullptr) {
+                    InstancedMeshMainFrameParams lightFog{};
+                    PopulateInstancedMeshLightingAndFog(
+                        &liveState_,
+                        (liveState_.renderStates[kD3DRENDERSTATE_FOGENABLE] != 0u) ? &liveState_ : nullptr,
+                        hasCapturedSun_,
+                        capturedSunDir_,
+                        GetBridgeSceneMode() == dx7_bridge::SceneMode::Mission,
+                        /*isMainBackbuffer=*/true,
+                        gfxCfg.adaptiveFog,
+                        lightFog
+                    );
+
+                    SkinnedCharMainFrameParams scParams{};
+                    scParams.targetRtv = rtv;
+                    scParams.targetDsv = dsv;
+                    scParams.view = (sceneCameraPriority_ > 0u) ? sceneCameraView_ : liveState_.view;
+                    scParams.proj = (sceneCameraPriority_ > 0u) ? sceneCameraProj_ : liveState_.projection;
+                    scParams.viewport = (sceneCameraPriority_ > 0u) ? sceneCameraViewport_ : liveState_.viewport;
+                    D3DMATRIX invView{};
+                    if (InvertD3DMatrix(scParams.view, invView) &&
+                        std::isfinite(invView.m[3][0]) &&
+                        std::isfinite(invView.m[3][1]) &&
+                        std::isfinite(invView.m[3][2])) {
+                        scParams.cameraWorldPos[0] = invView.m[3][0];
+                        scParams.cameraWorldPos[1] = invView.m[3][1];
+                        scParams.cameraWorldPos[2] = invView.m[3][2];
+                    }
+                    std::memcpy(scParams.sunDir, lightFog.sunDir, sizeof(scParams.sunDir));
+                    std::memcpy(scParams.sunDiffuse, lightFog.sunDiffuse, sizeof(scParams.sunDiffuse));
+                    scParams.hasDirSun = lightFog.hasDirSun;
+                    std::memcpy(scParams.sunAmbient, lightFog.sunAmbient, sizeof(scParams.sunAmbient));
+                    scParams.fogEnable = lightFog.fogEnable;
+                    scParams.rangeFog = lightFog.rangeFog;
+                    scParams.fogMode = lightFog.fogMode;
+                    std::memcpy(scParams.fogColor, lightFog.fogColor, sizeof(scParams.fogColor));
+                    scParams.fogStart = lightFog.fogStart;
+                    scParams.fogEnd = lightFog.fogEnd;
+                    scParams.fogDensity = lightFog.fogDensity;
+                    scParams.csmActive = false;
+                    scParams.dynamicLightsActive = false;
+                    if (backend->ExecuteSkinnedCharMainPass(scParams, nullptr, &terrainCfg)) {
+                        renderTarget_->MarkGpuAuthoritative();
+                    }
+                }
+            }
+            backend->ClearQueuedSkinnedChars();
+        }
     }
 
 #ifdef BW_ENABLE_CAPTURE_AB
     finalizeMainSceneCaptureGuards();
 #endif
+
+    if (renderTarget_ == mainBackbuffer_ && backend != nullptr) {
+        backend->ClearQueuedSkinnedChars();
+    }
 
     inScene_ = false;
     sceneOwnerThreadId_ = 0u;
@@ -1543,13 +1618,18 @@ bool Dx7Direct3DDevice::ShouldRecordCurrentPass(D3D11Backend* backend) const noe
         gfxCfg.ssao ||
         gfxCfg.fxaa ||
         (isMissionMode && backend->AreGrassShadersReady() && terrainCfg.grassQuality > 0u);
+    const bool skinnedCharsWanted =
+        isWorldMode &&
+        gfxCfg.hdContent &&
+        backend->AreSkinnedCharShadersReady() &&
+        backend->IsSkinnedCharActiveOrQueued();
 #ifdef BW_ENABLE_CAPTURE_AB
     const bool captureWanted =
         isWorldMode &&
         backend->GetEffectiveCaptureConfig().enabled;
-    return csmWanted || stage4Wanted || captureWanted;
+    return csmWanted || stage4Wanted || skinnedCharsWanted || captureWanted;
 #else
-    return csmWanted || stage4Wanted;
+    return csmWanted || stage4Wanted || skinnedCharsWanted;
 #endif
 }
 
@@ -2317,6 +2397,127 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     HRESULT replayHr = kD3D_OK;
     bool instancedOpaqueFlushed = false;
     bool instancedFoliageFlushed = false;
+    bool skinnedCharsFlushed = false;
+
+    auto flushSkinnedChars = [&]() noexcept {
+        if (skinnedCharsFlushed ||
+            vanillaOverride ||
+            !mutateSceneState ||
+            bwReplayCtx == nullptr ||
+            !bwReplayCtx->isWorldFlush ||
+            !bwReplayCtx->graphicsCfg.hdContent ||
+            colorTargetSurface == nullptr ||
+            colorTargetSurface != mainBackbuffer_ ||
+            !backend->AreSkinnedCharShadersReady() ||
+            !backend->HasQueuedSkinnedChars()) {
+            return;
+        }
+        skinnedCharsFlushed = true;
+
+        try {
+            SkinnedCharMainFrameParams params{};
+            params.targetRtv = targetRtv;
+            params.targetDsv = targetDsv;
+
+            if (capturedCameraPriority_ > 0u) {
+                params.view = capturedCameraView_;
+                params.proj = capturedCameraProj_;
+                params.viewport = capturedCameraViewport_;
+            } else if (sceneCameraPriority_ > 0u) {
+                params.view = sceneCameraView_;
+                params.proj = sceneCameraProj_;
+                params.viewport = sceneCameraViewport_;
+            } else {
+                params.view = liveState_.view;
+                params.proj = liveState_.projection;
+                params.viewport = liveState_.viewport;
+            }
+
+            D3DMATRIX invView{};
+            if (InvertD3DMatrix(params.view, invView) &&
+                std::isfinite(invView.m[3][0]) &&
+                std::isfinite(invView.m[3][1]) &&
+                std::isfinite(invView.m[3][2])) {
+                params.cameraWorldPos[0] = invView.m[3][0];
+                params.cameraWorldPos[1] = invView.m[3][1];
+                params.cameraWorldPos[2] = invView.m[3][2];
+            } else if (bwReplayCtx->csmFrame != nullptr && bwReplayCtx->csmFrame->valid) {
+                params.cameraWorldPos[0] = bwReplayCtx->csmFrame->cameraWorldPos[0];
+                params.cameraWorldPos[1] = bwReplayCtx->csmFrame->cameraWorldPos[1];
+                params.cameraWorldPos[2] = bwReplayCtx->csmFrame->cameraWorldPos[2];
+            }
+
+            const FfpState* firstSunState = nullptr;
+            const FfpState* firstFogState = nullptr;
+            for (const RecordedDrawData& rd : recordedDraws_) {
+                if (rd.isTransformed2D) {
+                    continue;
+                }
+                if (!firstSunState) {
+                    for (uint32_t li = 0u; li < kMaxLights; ++li) {
+                        const uint8_t bit = static_cast<uint8_t>(1u << li);
+                        if ((rd.state.lightSetMask & bit) != 0u &&
+                            (rd.state.lightEnabledMask & bit) != 0u &&
+                            rd.state.lights[li].dltType == kD3DLIGHT_DIRECTIONAL) {
+                            firstSunState = &rd.state;
+                            break;
+                        }
+                    }
+                }
+                if (!firstFogState && rd.state.renderStates[kD3DRENDERSTATE_FOGENABLE] != 0u) {
+                    firstFogState = &rd.state;
+                }
+                if (firstSunState && firstFogState) {
+                    break;
+                }
+            }
+            if (!firstSunState) {
+                firstSunState = &liveState_;
+            }
+
+            InstancedMeshMainFrameParams lightFog{};
+            PopulateInstancedMeshLightingAndFog(
+                firstSunState,
+                firstFogState,
+                hasCapturedSun_,
+                capturedSunDir_,
+                bwReplayCtx->isMissionFlush,
+                renderTarget_ == mainBackbuffer_,
+                bwReplayCtx->graphicsCfg.adaptiveFog,
+                lightFog
+            );
+
+            std::memcpy(params.sunDir, lightFog.sunDir, sizeof(params.sunDir));
+            std::memcpy(params.sunDiffuse, lightFog.sunDiffuse, sizeof(params.sunDiffuse));
+            params.hasDirSun = lightFog.hasDirSun;
+            std::memcpy(params.sunAmbient, lightFog.sunAmbient, sizeof(params.sunAmbient));
+            params.fogEnable = lightFog.fogEnable;
+            params.rangeFog = lightFog.rangeFog;
+            params.fogMode = lightFog.fogMode;
+            std::memcpy(params.fogColor, lightFog.fogColor, sizeof(params.fogColor));
+            params.fogStart = lightFog.fogStart;
+            params.fogEnd = lightFog.fogEnd;
+            params.fogDensity = lightFog.fogDensity;
+            params.csmActive = bwReplayCtx->csmActiveForReplay;
+            params.dynamicLightsActive = (bwReplayCtx->activeDynamicLightCount > 0u);
+
+            if (backend->ExecuteSkinnedCharMainPass(
+                    params,
+                    bwReplayCtx->csmFrame,
+                    &bwReplayCtx->terrainCfg)) {
+                colorTargetSurface->MarkGpuAuthoritative();
+                worldPassHas3DDrawsInScene_ = true;
+                if (!hasSceneGeometryProj_) {
+                    hasSceneGeometryProj_ = true;
+                    sceneGeometryProjPriority_ = 2u;
+                    sceneGeometryProj_ = params.proj;
+                    sceneGeometryViewport_ = params.viewport;
+                }
+            }
+        } catch (...) {
+            // Best-effort visual pass: never break frame rendering on allocation failure.
+        }
+    };
 
     auto flushInstancedMeshes = [&](InstancedMeshSubmeshFilter filter) noexcept {
         const bool alreadyFlushed =
@@ -2449,9 +2650,12 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     for (size_t cmdIdx = 0u; cmdIdx < recordedCommands_.size(); ++cmdIdx) {
         const RecordedCommand& cmd = recordedCommands_[cmdIdx];
         if (cmd.kind == RecordedCmdKind::WorldGeometryEnd) {
-            // Stage 7 GPU-instanced opaque meshes (Foliage=0 trunks/rocks): run strictly BEFORE
-            // SSAO so opaque trunks write to main color/depth buffers and retain ground-contact SSAO.
+            // Stage 7 GPU-instanced opaque meshes (Foliage=0 trunks/rocks) and Stage 8
+            // GPU-skinned PBR combat characters: run strictly BEFORE SSAO so they write to
+            // main color/depth buffers and receive contact-shadow SSAO, 32 dynamic lights,
+            // CSM shadows, FoW, Adaptive Fog, and FXAA.
             flushInstancedMeshes(InstancedMeshSubmeshFilter::OpaqueOnly);
+            flushSkinnedChars();
 
             // Explicit world-geometry boundary marker: run depth-based contact-shadow SSAO
             // once per scene right after opaque terrain/buildings/units/trunks and BEFORE
@@ -2677,6 +2881,9 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     }
 
     if (SUCCEEDED(replayHr)) {
+        if (!skinnedCharsFlushed) {
+            flushSkinnedChars();
+        }
         if (!instancedOpaqueFlushed && !instancedFoliageFlushed) {
             flushInstancedMeshes(InstancedMeshSubmeshFilter::All);
         } else {
@@ -2742,6 +2949,20 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         isMissionFlush ||
         (curMode == dx7_bridge::SceneMode::Bunker) ||
         (worldPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
+    const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
+    const GraphicsConfig graphicsCfg = backend->GetEffectiveGraphicsConfig();
+
+    const bool hasQueuedSkinnedChars =
+        !vanillaOverride &&
+        graphicsCfg.hdContent &&
+        isWorldFlush &&
+        (renderTarget_ == mainBackbuffer_) &&
+        backend->AreSkinnedCharShadersReady() &&
+        backend->HasQueuedSkinnedChars();
+    if (hasQueuedSkinnedChars) {
+        hasCasterOrTerrain = true;
+    }
+
     const bool canRunCsm =
         !vanillaOverride &&
         shadowsCfg.enabled &&
@@ -2759,8 +2980,6 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     if (isMissionFlush && renderTarget_ == mainBackbuffer_) {
         backend->MaybeReloadGrassConfig();
     }
-    const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
-    const GraphicsConfig graphicsCfg = backend->GetEffectiveGraphicsConfig();
 
     // Stage 7 single pre-scan of recordedDraws_ before CSM Pass 1: match .glb mesh overrides
     // and Action=hide rules once per flush. Strictly bypassed on vanillaOverride (Pass A / F9),
@@ -2900,6 +3119,12 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                     }
                 }
 
+                if (shadowPassOk && hasQueuedSkinnedChars) {
+                    if (!backend->ExecuteSkinnedCharCsmPass(csmFrame.cascades[c].lightViewProj)) {
+                        shadowPassOk = false;
+                    }
+                }
+
                 backend->EndCsmCascadePass();
             }
 
@@ -3007,10 +3232,11 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         vanillaOverride ? nullptr : &bwReplayCtx
     );
 
-    // Defense-in-depth: clear DynamicLightsCB, BlastMaskCB, and instanced-mesh frame batches
-    // after world flush so Pass A (vanillaOverride), post-WorldEnd GUI/HUD, and subsequent
-    // RTT/Bunker/Start draws can never observe stale constants or skip masks.
+    // Defense-in-depth: clear DynamicLightsCB, BlastMaskCB, instanced-mesh frame batches,
+    // and queued Stage 8 skinned characters after world flush so Pass A (vanillaOverride),
+    // post-WorldEnd GUI/HUD, and subsequent RTT/Bunker/Start draws can never observe stale data.
     backend->GetInstancedMeshPass().ClearFrameBatches();
+    backend->ClearQueuedSkinnedChars();
     if (activeDynamicLightCount > 0u) {
         DynamicLightsConstants zeroDyn{};
         (void)backend->UpdateDynamicLightsConstants(zeroDyn);

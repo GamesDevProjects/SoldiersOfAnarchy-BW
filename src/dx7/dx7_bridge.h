@@ -38,6 +38,17 @@ inline constexpr float kMaxBlastMapBound = 16384.0f;
 using BlastSaveCallback = bool(*)(void* ctx, const wchar_t* path);
 using BlastLoadCallback = bool(*)(void* ctx, const wchar_t* path);
 
+using SkinnedCharSubmitCallback = bool(*)(void* ctx, const BwSkinnedCharDrawDesc* desc);
+using SkinnedCharEvalSocketCallback = bool(*)(
+    void* ctx,
+    uint64_t entityKey,
+    uint32_t rigId,
+    uint32_t animStemHash,
+    float floatFrame,
+    uint32_t socketId,
+    float outMatrix16[16]
+);
+
 // Lock-free atomic scene mode and pass tag state shared between ddraw.dll C ABI exports
 // and the D3D7/D3D11 renderer (Dx7Direct3DDevice / D3D11Backend).
 void SetBridgeSceneMode(uint32_t mode) noexcept;
@@ -104,6 +115,25 @@ void SetBlastPersistenceCallbacks(
     BlastLoadCallback loadCb
 ) noexcept;
 void ClearBlastPersistenceCallbacks(void* expectedCtx) noexcept;
+
+// Stage 8 GPU-skinned PBR character submission and hand-socket evaluation bridge hooks.
+// Synchronous dispatch into the active D3D11Backend; returns false when Stage 8 is inactive,
+// HdContent=0, F9 Vanilla preview is active, or the requested rig mesh is unavailable.
+bool SubmitBridgeSkinnedChar(const BwSkinnedCharDrawDesc* desc) noexcept;
+bool EvalBridgeCharSocket(
+    uint64_t entityKey,
+    uint32_t rigId,
+    uint32_t animStemHash,
+    float floatFrame,
+    uint32_t socketId,
+    float outMatrix16[16]
+) noexcept;
+void SetSkinnedCharCallbacks(
+    void* ctx,
+    SkinnedCharSubmitCallback submitCb,
+    SkinnedCharEvalSocketCallback evalSocketCb
+) noexcept;
+void ClearSkinnedCharCallbacks(void* expectedCtx) noexcept;
 
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept;
 BwDx7PauseBannerState GetBridgePauseBanner() noexcept;

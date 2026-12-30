@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/bw_char_pose.h"
 #include "common/bw_dx7_bridge_abi.h"
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_csm.h"
@@ -246,6 +247,74 @@ struct alignas(16) InstMeshCsmConstants {
 };
 static_assert(sizeof(InstMeshCsmConstants) == 112, "InstMeshCsmConstants exact size check");
 static_assert(sizeof(InstMeshCsmConstants) % 16 == 0, "InstMeshCsmConstants must be 16-byte aligned");
+
+// ---------------------------------------------------------------------------
+// Stage 8 GPU-Skinned PBR Character Layouts (Slot 0, b0/b1/b2/b3/b4/b5)
+// ---------------------------------------------------------------------------
+
+inline constexpr D3D11_INPUT_ELEMENT_DESC kSkinnedCharInputElements[] = {
+    {"POSITION",     0, DXGI_FORMAT_R32G32B32_FLOAT,    0, static_cast<UINT>(offsetof(BwSkinnedVertex, pos)),     D3D11_INPUT_PER_VERTEX_DATA, 0u},
+    {"NORMAL",       0, DXGI_FORMAT_R32G32B32_FLOAT,    0, static_cast<UINT>(offsetof(BwSkinnedVertex, normal)),  D3D11_INPUT_PER_VERTEX_DATA, 0u},
+    {"TANGENT",      0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(BwSkinnedVertex, tangent)), D3D11_INPUT_PER_VERTEX_DATA, 0u},
+    {"TEXCOORD",     0, DXGI_FORMAT_R32G32_FLOAT,       0, static_cast<UINT>(offsetof(BwSkinnedVertex, uv)),      D3D11_INPUT_PER_VERTEX_DATA, 0u},
+    {"BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT,      0, static_cast<UINT>(offsetof(BwSkinnedVertex, joints)),  D3D11_INPUT_PER_VERTEX_DATA, 0u},
+    {"BLENDWEIGHT",  0, DXGI_FORMAT_R8G8B8A8_UNORM,     0, static_cast<UINT>(offsetof(BwSkinnedVertex, weights)), D3D11_INPUT_PER_VERTEX_DATA, 0u},
+};
+inline constexpr UINT kSkinnedCharInputElementCount =
+    static_cast<UINT>(sizeof(kSkinnedCharInputElements) / sizeof(kSkinnedCharInputElements[0]));
+
+inline constexpr uint32_t kSkinnedFrameFlagCsmActive     = 1u << 0;
+inline constexpr uint32_t kSkinnedFrameFlagDynamicLights = 1u << 1;
+inline constexpr uint32_t kSkinnedFrameFlagFogEnable     = 1u << 2;
+inline constexpr uint32_t kSkinnedFrameFlagRangeFog      = 1u << 3;
+
+struct alignas(16) SkinnedCharFrameConstants {
+    D3DMATRIX viewProj;      // 64 bytes: row-vector world -> clip
+    D3DMATRIX view;          // 64 bytes: row-vector world -> view
+    float cameraPos[4];      // 16 bytes: xyz = camera world pos, w = reserved
+    float sunDir[4];         // 16 bytes: xyz = normalized sun travel dir, w = reserved
+    float sunDiffuse[4];     // 16 bytes: rgb = sun diffuse (sRGB), w = 1 if active else 0
+    float sunAmbient[4];     // 16 bytes: rgb = global + sun ambient (sRGB), w = iblStrength
+    float fogColorParams[4]; // 16 bytes: rgb = fog color (sRGB), w = fogDensity
+    float fogRange[4];       // 16 bytes: x = fogStart, y = fogEnd, z/w = reserved
+    uint32_t flags[4];       // 16 bytes: x = kSkinnedFrameFlag* mask, y = fogMode, z/w = reserved
+};
+static_assert(sizeof(SkinnedCharFrameConstants) == 240, "SkinnedCharFrameConstants exact size check");
+static_assert(sizeof(SkinnedCharFrameConstants) % 16 == 0, "SkinnedCharFrameConstants must be 16-byte aligned");
+
+struct alignas(16) SkinnedCharShadowConstants {
+    D3DMATRIX lightViewProj; // 64 bytes: cascade world -> light clip
+};
+static_assert(sizeof(SkinnedCharShadowConstants) == 64, "SkinnedCharShadowConstants exact size check");
+static_assert(sizeof(SkinnedCharShadowConstants) % 16 == 0, "SkinnedCharShadowConstants must be 16-byte aligned");
+
+struct alignas(16) SkinnedCharBonePaletteConstants {
+    D3DMATRIX bones[kBwCharMaxBones]; // 4096 bytes: row-major skinning matrices
+};
+static_assert(sizeof(SkinnedCharBonePaletteConstants) == 4096, "SkinnedCharBonePaletteConstants exact size check");
+static_assert(sizeof(SkinnedCharBonePaletteConstants) % 16 == 0, "SkinnedCharBonePaletteConstants must be 16-byte aligned");
+
+struct alignas(16) SkinnedCharObjectConstants {
+    D3DMATRIX world;             // 64 bytes: row-vector model (with rig scale) -> world
+    D3DMATRIX worldInvTranspose; // 64 bytes: inverse-transpose upper 3x3 for world normals
+    float tintFade[4];           // 16 bytes: rgb = tintRgb (sRGB [0..1]), a = fadeAlpha [0..1]
+    float fowParams[4];          // 16 bytes: rgb = FoW modulation [0..1], a = reserved
+};
+static_assert(sizeof(SkinnedCharObjectConstants) == 160, "SkinnedCharObjectConstants exact size check");
+static_assert(sizeof(SkinnedCharObjectConstants) % 16 == 0, "SkinnedCharObjectConstants must be 16-byte aligned");
+
+inline constexpr uint32_t kSkinnedMatFlagHasAlbedo = 1u << 0;
+inline constexpr uint32_t kSkinnedMatFlagHasNormal = 1u << 1;
+inline constexpr uint32_t kSkinnedMatFlagHasOrm    = 1u << 2;
+inline constexpr uint32_t kSkinnedMatFlagBc5Normal = 1u << 3;
+
+struct alignas(16) SkinnedCharMatConstants {
+    float matParams[4];  // 16 bytes: x = normalStrength, y = roughnessScale, z = metallicScale, w = aoStrength
+    float matExtra[4];   // 16 bytes: x = emissiveScale, y = defaultRoughness, z = defaultMetallic, w = reserved
+    uint32_t matFlags[4];// 16 bytes: x = kSkinnedMatFlag* mask, y/z/w = reserved
+};
+static_assert(sizeof(SkinnedCharMatConstants) == 48, "SkinnedCharMatConstants exact size check");
+static_assert(sizeof(SkinnedCharMatConstants) % 16 == 0, "SkinnedCharMatConstants must be 16-byte aligned");
 
 // ---------------------------------------------------------------------------
 // D3DCOLOR Unpacking, Normal-Matrix & FVF Normalization Helpers
@@ -900,7 +969,7 @@ inline uint32_t SelectAndPopulateDynamicLights(
 inline constexpr const char kFfpHlslSource[] = R"HLSL(
 // Soldiers of Anarchy: Basov Works - Clean-Room Direct3D 7 FFP HLSL Shaders
 
-#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER)
+#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER) && !defined(BW_SKINNED_CHAR_SHADER)
 struct FfpLight
 {
     float4 diffuse;   // rgb = diffuse, a = type (1=point, 2=spot, 3=directional)
@@ -959,7 +1028,7 @@ cbuffer GrassBendersCB : register(b1)
     float4 gGrassBenderPosRadius[64];     // xyz = world pos, w = radius
     float4 gGrassBenderStrengthFlags[64]; // x = strength, y = flags
 };
-#else // BW_INST_MESH_SHADER
+#elif defined(BW_INST_MESH_SHADER)
 #ifdef BW_INST_MESH_CSM
 cbuffer InstMeshCsmCB : register(b0)
 {
@@ -989,6 +1058,31 @@ cbuffer GrassBendersCB : register(b1)
     uint4  gGrassBenderInfo;              // x = benderCount (0..64)
     float4 gGrassBenderPosRadius[64];     // xyz = world pos, w = radius
     float4 gGrassBenderStrengthFlags[64]; // x = strength, y = flags
+};
+#else // BW_SKINNED_CHAR_SHADER
+#ifdef BW_SKINNED_CHAR_SHADOW
+cbuffer SkinnedCharShadowCB : register(b0)
+{
+    row_major float4x4 gCharLightViewProj;
+};
+#else
+cbuffer SkinnedCharFrameCB : register(b0)
+{
+    row_major float4x4 gCharViewProj;
+    row_major float4x4 gCharView;
+    float4 gCharCameraPos;      // xyz = camera world pos
+    float4 gCharSunDir;         // xyz = normalized sun travel dir
+    float4 gCharSunDiffuse;     // rgb = sun diffuse (sRGB), w = 1 if active
+    float4 gCharSunAmbient;     // rgb = global + sun ambient (sRGB), w = iblStrength
+    float4 gCharFogColorParams; // rgb = fog color (sRGB), w = fogDensity
+    float4 gCharFogRange;       // x = fogStart, y = fogEnd
+    uint4  gCharFlags;          // x = SKINNED_FRAME_FLAG_* mask, y = fogMode
+};
+#endif
+
+cbuffer BonePaletteCB : register(b1)
+{
+    row_major float4x4 gBones[64];
 };
 #endif
 
@@ -1041,13 +1135,30 @@ cbuffer InstMeshMatCB : register(b4)
     float4 gInstFoliageParams; // x = sssStrength, y = snowAmount, z = alphaCutoutRef, w = reserved
     uint4  gInstMatFlags;      // x = INST_MAT_FLAG_* mask
 };
+#elif defined(BW_SKINNED_CHAR_SHADER)
+cbuffer SkinnedCharObjectCB : register(b4)
+{
+    row_major float4x4 gCharWorld;
+    row_major float4x4 gCharWorldInvTranspose;
+    float4 gCharTintFade;  // rgb = sRGB tint, a = fadeAlpha
+    float4 gCharFowParams; // rgb = FoW RGB modulation
+};
+
+cbuffer SkinnedCharMatCB : register(b5)
+{
+    float4 gCharMatParams; // x = normalStrength, y = roughScale, z = metalScale, w = aoStrength
+    float4 gCharMatExtra;  // x = emissiveScale, y = defaultRoughness, z = defaultMetallic
+    uint4  gCharMatFlags;  // x = SKINNED_MAT_FLAG_* mask
+};
 #endif
 
+#ifndef BW_SKINNED_CHAR_SHADER
 cbuffer BlastMaskCB : register(b5)
 {
     float4 gBlastMapParams; // x = invWorldWidth, y = invWorldHeight, z = terrainScorchStrength, w = asfloat(blastFlags)
     float4 gBlastTune;      // x = 0.68f grass cutout threshold, y = 0.15f grass singe start, z = 0.85f max terrain char blend
 };
+#endif
 
 struct VSIn
 {
@@ -1124,7 +1235,7 @@ float ComputeFogEquation(uint mode, float dist, float fogStart, float fogEnd, fl
     return 1.0f;
 }
 
-#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER)
+#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER) && !defined(BW_SKINNED_CHAR_SHADER)
 float4 SelectMaterialColor(uint srcCode, float4 matColor, float4 vtxDiffuse, float4 vtxSpecular, bool allowVtxDiff, bool allowVtxSpec)
 {
     if (srcCode == 1u && allowVtxDiff) return vtxDiffuse;
@@ -1276,10 +1387,10 @@ ShadowVSOut ShadowVSMain(VSIn input)
     return o;
 }
 #endif
-#endif // !BW_GRASS_SHADER && !BW_INST_MESH_SHADER
+#endif // !BW_GRASS_SHADER && !BW_INST_MESH_SHADER && !BW_SKINNED_CHAR_SHADER
 
 Texture2D              gTex0          : register(t0);
-#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER)
+#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER) && !defined(BW_SKINNED_CHAR_SHADER)
 Texture2D              gTex1          : register(t1);
 #elif defined(BW_GRASS_SHADER)
 #ifdef BW_GRASS_PS
@@ -1289,7 +1400,7 @@ Buffer<float4>         gGrassTris     : register(t1);
 #endif
 #endif
 Texture2DArray         gShadowMap     : register(t2);
-#if defined(BW_PBR_PIXEL_SHADER) || defined(BW_INST_MESH_SHADER)
+#if defined(BW_PBR_PIXEL_SHADER) || defined(BW_INST_MESH_SHADER) || defined(BW_SKINNED_CHAR_SHADER)
 Texture2D              gPbrNormal     : register(t3);
 Texture2D              gPbrOrm        : register(t4);
 #endif
@@ -1297,14 +1408,16 @@ Texture2D              gPbrOrm        : register(t4);
 Texture2D              gPbrEmissive   : register(t5);
 #endif
 SamplerState           gSamp0         : register(s0);
-#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER)
+#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER) && !defined(BW_SKINNED_CHAR_SHADER)
 SamplerState           gSamp1         : register(s1);
 #elif defined(BW_GRASS_SHADER) && defined(BW_GRASS_PS)
 SamplerState           gGrassAtlasSamp : register(s1);
 #endif
 SamplerComparisonState gShadowSampler : register(s2);
+#ifndef BW_SKINNED_CHAR_SHADER
 Texture2D<float>       gBlastMask     : register(t6);
 SamplerState           gBlastMaskSamp : register(s3);
+#endif
 
 float4 ResolveTexArg(uint arg, float4 current, float4 diffuse, float4 specular, float4 texSample, float4 tfactor)
 {
@@ -1671,7 +1784,7 @@ float3 ComputeDynamicLightsContribution(float3 worldPos, float3 worldNormal, boo
 }
 #endif
 
-#if defined(BW_PBR_PIXEL_SHADER) || (defined(BW_INST_MESH_SHADER) && defined(BW_INST_MESH_PS))
+#if defined(BW_PBR_PIXEL_SHADER) || (defined(BW_INST_MESH_SHADER) && defined(BW_INST_MESH_PS)) || (defined(BW_SKINNED_CHAR_SHADER) && defined(BW_SKINNED_CHAR_PS))
 static const float PBR_PI = 3.14159265359f;
 
 float3 PbrSrgbToLinear(float3 c)
@@ -1756,7 +1869,7 @@ float3x3 PbrCotangentFrameD3D11(float3 N, float3 p, float2 uv)
 }
 #endif
 
-#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER)
+#if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER) && !defined(BW_SKINNED_CHAR_SHADER)
 float4 FfpPSMain(VSOut i) : SV_Target
 {
     float4 current = i.diffuse;
@@ -2903,7 +3016,7 @@ float4 GrassPSMain(GrassVSOut i) : SV_Target
     return float4(saturate(litColor), 1.0f);
 }
 #endif // !BW_GRASS_PS
-#else // BW_INST_MESH_SHADER
+#elif defined(BW_INST_MESH_SHADER)
 // ---------------------------------------------------------------------------
 // Stage 7 GPU-Instanced Static Mesh & 3D Foliage Shaders (SM 4.0 / 4.1)
 // Reuses ComputeCsmVisibility, ComputeDynamicLightsContribution, ComputeFogEquation,
@@ -3362,7 +3475,277 @@ float4 InstMeshPSMain(InstMeshVSOut i) : SV_Target
 }
 #endif
 #endif // !BW_INST_MESH_PS
-#endif // !BW_GRASS_SHADER && !BW_INST_MESH_SHADER
+#else // BW_SKINNED_CHAR_SHADER
+// ---------------------------------------------------------------------------
+// Stage 8 GPU-Skinned PBR Combat Character Shaders (4-Bone LBS + GGX PBR)
+// Reuses ComputeCsmVisibility, ComputeFogEquation, PbrEvalCookTorrance,
+// PbrCotangentFrameD3D11, PbrSrgbToLinear, and PbrLinearToSrgb.
+// ---------------------------------------------------------------------------
+
+static const uint SKINNED_FRAME_FLAG_CSM_ACTIVE     = 1u << 0;
+static const uint SKINNED_FRAME_FLAG_DYNAMIC_LIGHTS = 1u << 1;
+static const uint SKINNED_FRAME_FLAG_FOG_ENABLE     = 1u << 2;
+static const uint SKINNED_FRAME_FLAG_RANGE_FOG      = 1u << 3;
+
+static const uint SKINNED_MAT_FLAG_HAS_ALBEDO       = 1u << 0;
+static const uint SKINNED_MAT_FLAG_HAS_NORMAL       = 1u << 1;
+static const uint SKINNED_MAT_FLAG_HAS_ORM          = 1u << 2;
+static const uint SKINNED_MAT_FLAG_BC5_NORMAL       = 1u << 3;
+
+struct SkinnedCharVSIn
+{
+    float3 pos     : POSITION;
+    float3 normal  : NORMAL;
+    float4 tangent : TANGENT;
+    float2 uv      : TEXCOORD0;
+    uint4  joints  : BLENDINDICES;
+    float4 weights : BLENDWEIGHT;
+};
+
+struct SkinnedCharVSOut
+{
+    float4 pos          : SV_Position;
+    float3 worldPos     : TEXCOORD0;
+    float3 worldNormal  : TEXCOORD1;
+    float4 worldTangent : TEXCOORD2;
+    float2 uv           : TEXCOORD3;
+    float2 depthFog     : TEXCOORD4; // x = abs(viewZ), y = fogDist
+};
+
+#ifndef BW_SKINNED_CHAR_PS
+float4x4 ComputeSkinnedBoneMatrix(uint4 joints, float4 weights)
+{
+    uint4 j = min(joints, uint4(63u, 63u, 63u, 63u));
+    float4 w = weights;
+    float wSum = w.x + w.y + w.z + w.w;
+    if (wSum > 1.0e-5f)
+    {
+        w /= wSum;
+    }
+    else
+    {
+        w = float4(1.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    return gBones[j.x] * w.x
+         + gBones[j.y] * w.y
+         + gBones[j.z] * w.z
+         + gBones[j.w] * w.w;
+}
+
+#ifdef BW_SKINNED_CHAR_SHADOW
+float4 SkinnedCharShadowVSMain(SkinnedCharVSIn input) : SV_Position
+{
+    float4x4 skinMat = ComputeSkinnedBoneMatrix(input.joints, input.weights);
+    float3 skinnedPos = mul(float4(input.pos, 1.0f), skinMat).xyz;
+    float4 worldPos4 = mul(float4(skinnedPos, 1.0f), gCharWorld);
+    return mul(worldPos4, gCharLightViewProj);
+}
+#else
+SkinnedCharVSOut SkinnedCharVSMain(SkinnedCharVSIn input)
+{
+    SkinnedCharVSOut o;
+    float4x4 skinMat = ComputeSkinnedBoneMatrix(input.joints, input.weights);
+
+    float3 skinnedPos = mul(float4(input.pos, 1.0f), skinMat).xyz;
+    float3 skinnedNormal = mul(float4(input.normal, 0.0f), skinMat).xyz;
+    float3 skinnedTangent = mul(float4(input.tangent.xyz, 0.0f), skinMat).xyz;
+
+    float4 worldPos4 = mul(float4(skinnedPos, 1.0f), gCharWorld);
+    float4 viewPos4 = mul(worldPos4, gCharView);
+    o.pos = mul(worldPos4, gCharViewProj);
+    o.worldPos = worldPos4.xyz;
+
+    float3 rawWorldN = mul(float4(skinnedNormal, 0.0f), gCharWorldInvTranspose).xyz;
+    float wnLenSq = dot(rawWorldN, rawWorldN);
+    o.worldNormal = (wnLenSq > 1.0e-12f) ? (rawWorldN * rsqrt(wnLenSq)) : float3(0.0f, 0.0f, 1.0f);
+
+    float3 rawWorldT = mul(float4(skinnedTangent, 0.0f), gCharWorld).xyz;
+    float wtLenSq = dot(rawWorldT, rawWorldT);
+    o.worldTangent = float4(
+        (wtLenSq > 1.0e-12f) ? (rawWorldT * rsqrt(wtLenSq)) : float3(0.0f, 0.0f, 0.0f),
+        input.tangent.w
+    );
+
+    o.uv = input.uv;
+    float fogDist = ((gCharFlags.x & SKINNED_FRAME_FLAG_RANGE_FOG) != 0u)
+        ? length(viewPos4.xyz)
+        : abs(viewPos4.z);
+    o.depthFog = float2(abs(viewPos4.z), fogDist);
+    return o;
+}
+#endif
+#else // BW_SKINNED_CHAR_PS
+float4 SkinnedCharPSMain(SkinnedCharVSOut i) : SV_Target
+{
+    const uint matFlags = gCharMatFlags.x;
+    const bool csmActive = (gCharFlags.x & SKINNED_FRAME_FLAG_CSM_ACTIVE) != 0u;
+    const bool dynLightsActive = (gCharFlags.x & SKINNED_FRAME_FLAG_DYNAMIC_LIGHTS) != 0u;
+
+    // gTex0 is bound as *_SRGB so hardware decodes Albedo RGB directly to linear space.
+    float4 albedoSample = ((matFlags & SKINNED_MAT_FLAG_HAS_ALBEDO) != 0u)
+        ? gTex0.Sample(gSamp0, i.uv)
+        : float4(0.55f, 0.55f, 0.55f, 1.0f);
+    float outAlpha = saturate(albedoSample.a * saturate(gCharTintFade.a));
+
+    float3 albedoLin = albedoSample.rgb * PbrSrgbToLinear(saturate(gCharTintFade.rgb));
+
+    float nLenSq = dot(i.worldNormal, i.worldNormal);
+    float3 geomN = (nLenSq > 1.0e-6f)
+        ? (i.worldNormal * rsqrt(nLenSq))
+        : normalize(cross(ddx(i.worldPos), ddy(i.worldPos)) + float3(0.0f, 0.0f, 1.0e-6f));
+    float3 N = geomN;
+
+    if ((matFlags & SKINNED_MAT_FLAG_HAS_NORMAL) != 0u && gCharMatParams.x > 1.0e-4f)
+    {
+        float3 mapN;
+        if ((matFlags & SKINNED_MAT_FLAG_BC5_NORMAL) != 0u)
+        {
+            float2 nxy = gPbrNormal.Sample(gSamp0, i.uv).rg * 2.0f - 1.0f;
+            float nz = sqrt(saturate(1.0f - dot(nxy, nxy)));
+            mapN = float3(nxy, nz);
+        }
+        else
+        {
+            mapN = gPbrNormal.Sample(gSamp0, i.uv).rgb * 2.0f - 1.0f;
+        }
+        mapN.xy *= gCharMatParams.x;
+        mapN = normalize(mapN);
+
+        float3x3 tbn;
+        float3 rawT = i.worldTangent.xyz - geomN * dot(i.worldTangent.xyz, geomN);
+        float tLenSq = dot(rawT, rawT);
+        if (abs(i.worldTangent.w) > 0.5f && tLenSq > 1.0e-6f)
+        {
+            float3 T = rawT * rsqrt(tLenSq);
+            float3 B = cross(geomN, T) * ((i.worldTangent.w < 0.0f) ? -1.0f : 1.0f);
+            tbn = float3x3(T, B, geomN);
+        }
+        else
+        {
+            tbn = PbrCotangentFrameD3D11(geomN, i.worldPos, i.uv);
+        }
+        N = normalize(mul(mapN, tbn));
+    }
+
+    float ao = 1.0f;
+    float rough = clamp(gCharMatExtra.y * gCharMatParams.y, 0.04f, 1.0f);
+    float metal = saturate(gCharMatExtra.z);
+    if ((matFlags & SKINNED_MAT_FLAG_HAS_ORM) != 0u)
+    {
+        float4 ormSample = gPbrOrm.Sample(gSamp0, i.uv);
+        ao = lerp(1.0f, ormSample.r, gCharMatParams.w);
+        rough = clamp(ormSample.g * gCharMatParams.y, 0.04f, 1.0f);
+        metal = (gCharMatParams.z > 0.0f)
+            ? saturate(ormSample.b * gCharMatParams.z)
+            : saturate(ormSample.b);
+    }
+
+    float dielectricF0 = lerp(0.04f, 0.015f, rough * rough);
+    float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), albedoLin, metal);
+    float3 toCam = gCharCameraPos.xyz - i.worldPos;
+    float camLenSq = dot(toCam, toCam);
+    float3 V = (camLenSq > 1.0e-8f) ? (toCam * rsqrt(camLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    float NdotV = max(dot(N, V), 1.0e-4f);
+
+    float csmVis = 1.0f;
+    if (csmActive)
+    {
+        csmVis = ComputeCsmVisibility(i.worldPos, geomN, i.depthFog.x);
+    }
+    float shadowStrength = csmActive ? saturate(gShadowParams.x) : 0.0f;
+    float sunVis = lerp(1.0f - shadowStrength, 1.0f, csmVis);
+    float skyOcc = lerp(1.0f - shadowStrength * 0.35f, 1.0f, csmVis);
+
+    float3 ambientSrgb = max(gCharSunAmbient.rgb, 0.0f);
+    float3 sunDiffSrgb = max(gCharSunDiffuse.rgb, 0.0f);
+    float3 sunAmbientLin = PbrSrgbToLinear(min(ambientSrgb, 1.08f));
+    float3 peakLitLin = PbrSrgbToLinear(min(ambientSrgb + sunDiffSrgb, 1.12f));
+    float3 sunDiffOnlyLin = PbrSrgbToLinear(min(sunDiffSrgb, 1.12f));
+    float3 sunRadiance = PBR_PI * max(peakLitLin - sunAmbientLin, sunDiffOnlyLin);
+
+    float3 Lsun = float3(0.45f, -0.55f, 0.70f);
+    float sunLenSq = dot(gCharSunDir.xyz, gCharSunDir.xyz);
+    if (sunLenSq > 1.0e-6f)
+    {
+        Lsun = -gCharSunDir.xyz * rsqrt(sunLenSq);
+    }
+
+    float3 directLit = PbrEvalCookTorrance(N, V, Lsun, albedoLin, rough, metal, F0) *
+                       sunRadiance * sunVis;
+
+    float3 dynLit = float3(0.0f, 0.0f, 0.0f);
+    if (dynLightsActive && gDynLightInfo.x > 0u && (gDynLightInfo.y & DYN_LIGHT_FLAG_ENABLED) != 0u)
+    {
+        uint count = min(gDynLightInfo.x, 32u);
+        [loop]
+        for (uint li = 0u; li < count; ++li)
+        {
+            float4 pr = gDynLightPosRadius[li];
+            float3 toLight = pr.xyz - i.worldPos;
+            float distSq = dot(toLight, toLight);
+            float radius = max(pr.w, 1.0e-4f);
+            if (distSq >= radius * radius)
+            {
+                continue;
+            }
+            float dist = sqrt(max(distSq, 1.0e-8f));
+            float falloff = 1.0f - saturate(dist / radius);
+            float atten = falloff * falloff;
+            float3 L = toLight / dist;
+
+            float4 dc = gDynLightDirConeCos[li];
+            if (dc.w > -1.5f)
+            {
+                float cosAngle = dot(-L, dc.xyz);
+                float innerCos = lerp(dc.w, 1.0f, 0.35f);
+                atten *= smoothstep(dc.w, max(dc.w + 0.02f, innerCos), cosAngle);
+            }
+
+            float4 ci = gDynLightColorIntensity[li];
+            float3 lightRad = PbrSrgbToLinear(ci.rgb) * (ci.w * atten * gDynLightParams.x * PBR_PI);
+            dynLit += PbrEvalCookTorrance(N, V, L, albedoLin, rough, metal, F0) * lightRad;
+        }
+    }
+
+    float3 fogLin = PbrSrgbToLinear(gCharFogColorParams.rgb);
+    float3 skyCol = sunAmbientLin * 1.25f + fogLin * 0.08f;
+    float3 groundCol = sunAmbientLin * 0.75f;
+    float3 hemiDiff = lerp(groundCol, skyCol, N.z * 0.5f + 0.5f);
+
+    float3 R = reflect(-V, N);
+    float3 hemiSpec = lerp(groundCol, skyCol * 1.15f, saturate(R.z * 0.5f + 0.5f));
+    float3 F90 = max(float3(1.0f - rough, 1.0f - rough, 1.0f - rough), F0);
+    float3 F_env = lerp(F0, F90, pow(saturate(1.0f - NdotV), 5.0f));
+    float3 kD_env = (1.0f - F_env) * (1.0f - metal);
+    float specAtten = lerp(0.85f, 0.04f, rough * rough);
+    float3 ambientLit = (kD_env * albedoLin * hemiDiff + hemiSpec * F_env * specAtten) *
+                        (ao * skyOcc * gCharSunAmbient.w);
+
+    float3 emissiveLin = (gCharMatExtra.x > 0.0f) ? (albedoLin * gCharMatExtra.x) : float3(0.0f, 0.0f, 0.0f);
+
+    float3 fowLin = PbrSrgbToLinear(saturate(gCharFowParams.rgb));
+    float3 linearCol = (directLit + dynLit + ambientLit + emissiveLin) * fowLin;
+    linearCol = linearCol / (1.0f + max(linearCol - 0.85f, 0.0f) * 0.50f);
+
+    float3 outRgb = PbrLinearToSrgb(linearCol);
+
+    if ((gCharFlags.x & SKINNED_FRAME_FLAG_FOG_ENABLE) != 0u && gCharFlags.y != 0u)
+    {
+        float fogFactor = ComputeFogEquation(
+            gCharFlags.y,
+            i.depthFog.y,
+            gCharFogRange.x,
+            gCharFogRange.y,
+            gCharFogColorParams.w
+        );
+        outRgb = lerp(gCharFogColorParams.rgb, outRgb, fogFactor);
+    }
+
+    return float4(outRgb, outAlpha);
+}
+#endif // !BW_SKINNED_CHAR_PS
+#endif // !BW_GRASS_SHADER && !BW_INST_MESH_SHADER && !BW_SKINNED_CHAR_SHADER
 )HLSL";
 
 // ---------------------------------------------------------------------------

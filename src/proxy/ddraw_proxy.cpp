@@ -139,6 +139,28 @@ extern "C" void WINAPI bw_dx7_clear_asset_caches(void) {
     bw::dx7::RequestBridgeAssetCacheClear();
 }
 
+extern "C" int WINAPI bw_dx7_submit_skinned_char(const BwSkinnedCharDrawDesc* desc) {
+    return bw::dx7::SubmitBridgeSkinnedChar(desc) ? 1 : 0;
+}
+
+extern "C" int WINAPI bw_dx7_eval_char_socket(
+    uint64_t entityKey,
+    uint32_t rigId,
+    uint32_t animStemHash,
+    float floatFrame,
+    uint32_t socketId,
+    float outMatrix16[16]
+) {
+    return bw::dx7::EvalBridgeCharSocket(
+        entityKey,
+        rigId,
+        animStemHash,
+        floatFrame,
+        socketId,
+        outMatrix16
+    ) ? 1 : 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);

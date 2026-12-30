@@ -11,6 +11,7 @@
 #include "dx7/dx7_instanced_mesh.h"
 #include "dx7/dx7_pbr.h"
 #include "dx7/dx7_shaders.h"
+#include "dx7/dx7_skinned_char.h"
 #include "dx7/dx7_state.h"
 
 #include <d3d11.h>
@@ -60,6 +61,9 @@ struct D3D11SurfaceSyncStats {
     uint64_t instancedMeshMainBatches = 0;
     uint64_t instancedMeshInstances = 0;
     uint64_t instancedMeshHidden = 0;
+    uint64_t skinnedCharCsmDraws = 0;
+    uint64_t skinnedCharMainDraws = 0;
+    uint64_t skinnedCharsRendered = 0;
     uint64_t assetCacheClears = 0;
 };
 
@@ -211,6 +215,9 @@ public:
     bool AreInstancedMeshShadersReady() const noexcept {
         return instancedMeshPass_.IsReady();
     }
+    bool AreSkinnedCharShadersReady() const noexcept {
+        return skinnedCharPass_.IsReady();
+    }
     bool AreLootOverlayShadersReady() const noexcept {
         return lootOverlayVs_ != nullptr && lootOverlayPs_ != nullptr &&
                lootOverlayInputLayout_ != nullptr && lootOverlayBs_ != nullptr &&
@@ -259,6 +266,8 @@ public:
     const Dx7PbrRegistry& GetPbrRegistry() const noexcept { return pbrRegistry_; }
     Dx7InstancedMeshPass& GetInstancedMeshPass() noexcept { return instancedMeshPass_; }
     const Dx7InstancedMeshPass& GetInstancedMeshPass() const noexcept { return instancedMeshPass_; }
+    Dx7SkinnedCharPass& GetSkinnedCharPass() noexcept { return skinnedCharPass_; }
+    const Dx7SkinnedCharPass& GetSkinnedCharPass() const noexcept { return skinnedCharPass_; }
     Dx7BlastMask& GetBlastMask() noexcept { return blastMask_; }
     const Dx7BlastMask& GetBlastMask() const noexcept { return blastMask_; }
     DynamicRingStats GetVertexRingStats() const noexcept {
@@ -524,6 +533,27 @@ public:
         bool& outShouldSkip
     );
 
+    // Stage 8 GPU-skinned PBR combat character pass helpers & Bridge ABI v7 targets.
+    void BeginSkinnedCharFrame() noexcept;
+    void ClearQueuedSkinnedChars() noexcept;
+    bool HasQueuedSkinnedChars() const noexcept;
+    bool IsSkinnedCharActiveOrQueued() noexcept;
+    bool SubmitSkinnedChar(const BwSkinnedCharDrawDesc* desc);
+    bool EvalCharSocket(
+        uint64_t entityKey,
+        uint32_t rigId,
+        uint32_t animStemHash,
+        float floatFrame,
+        uint32_t socketId,
+        float outMatrix16[16]
+    );
+    bool ExecuteSkinnedCharCsmPass(const D3DMATRIX& cascadeLightViewProj);
+    bool ExecuteSkinnedCharMainPass(
+        const SkinnedCharMainFrameParams& params,
+        const CsmFrameData* csmFrame,
+        const TerrainConfig* terrainCfg
+    );
+
     // Copies targetSurface mip 0 to a lazy scratch texture and runs single-pass FXAA back
     // into targetSurface strictly over the 3D world viewport at WorldEnd (before 2D GUI/HUD).
     bool ExecuteFxaaPass(
@@ -680,6 +710,16 @@ private:
     void PacePresentFrame(int maxFps) noexcept;
     static bool OnBridgeBlastSave(void* ctx, const wchar_t* path);
     static bool OnBridgeBlastLoad(void* ctx, const wchar_t* path);
+    static bool OnBridgeSubmitSkinnedChar(void* ctx, const BwSkinnedCharDrawDesc* desc);
+    static bool OnBridgeEvalCharSocket(
+        void* ctx,
+        uint64_t entityKey,
+        uint32_t rigId,
+        uint32_t animStemHash,
+        float floatFrame,
+        uint32_t socketId,
+        float outMatrix16[16]
+    );
 
     D3D11BackendOptions options_{};
 
@@ -771,6 +811,9 @@ private:
 
     // Stage 7 GPU-instanced static .glb mesh & 3D foliage renderer (internal; never touches g_liveGpuResourceCount).
     Dx7InstancedMeshPass instancedMeshPass_;
+
+    // Stage 8 GPU-skinned PBR combat character renderer (internal; never touches g_liveGpuResourceCount).
+    Dx7SkinnedCharPass skinnedCharPass_;
 
     // Stage 5.6 world-space 1024x1024 blast/fire burn mask (internal; never touches g_liveGpuResourceCount).
     Dx7BlastMask blastMask_;

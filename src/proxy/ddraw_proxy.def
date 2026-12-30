@@ -24,3 +24,5 @@ EXPORTS
     bw_dx7_save_blast_mask
     bw_dx7_load_blast_mask
     bw_dx7_clear_asset_caches
+    bw_dx7_submit_skinned_char
+    bw_dx7_eval_char_socket

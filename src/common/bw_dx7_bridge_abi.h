@@ -80,6 +80,39 @@ static_assert(sizeof(BwDx7BlastStamp) == 24, "BwDx7BlastStamp must be 24 bytes")
 static_assert(std::is_trivially_copyable_v<BwDx7BlastStamp>, "BwDx7BlastStamp must be POD");
 static_assert(std::is_standard_layout_v<BwDx7BlastStamp>, "BwDx7BlastStamp must have standard layout");
 
+// Stage 8 character modular attachment bitmask flags.
+inline constexpr uint32_t BW_CHAR_ATTACH_BERET    = 1u << 0;
+inline constexpr uint32_t BW_CHAR_ATTACH_NVG      = 1u << 1;
+inline constexpr uint32_t BW_CHAR_ATTACH_LONGHAIR = 1u << 2;
+inline constexpr uint32_t BW_CHAR_ATTACH_BEARD    = 1u << 3;
+inline constexpr uint32_t BW_CHAR_ATTACH_COWL     = 1u << 4;
+inline constexpr uint32_t BW_CHAR_ATTACH_COAT     = 1u << 5;
+inline constexpr uint32_t BW_CHAR_ATTACH_GLASSES  = 1u << 6;
+inline constexpr uint32_t BW_CHAR_ATTACH_DEAD     = 1u << 7;
+
+// Stage 8 C ABI POD struct for GPU-skinned PBR character draw submission.
+struct BwSkinnedCharDrawDesc {
+    uint32_t structSize;     // must equal sizeof(BwSkinnedCharDrawDesc) (128)
+    uint32_t reserved0;      // explicit padding for 8-byte alignment of entityKey
+    uint64_t entityKey;      // stable per-character instance key (e.g. CY2KKIChar* address)
+    uint32_t rigId;          // 0=con_mann, 1=con_frau, 2=nitro_man, 3=monk, 4=unbornknight
+    uint32_t animStemHash;   // bw::CharKeyHash of active .diff3D animation stem
+    float floatFrame;        // continuous animation frame index (animTimeMs * fps / 1000)
+    float deltaSec;          // frame delta time in seconds for smooth pose crossfade
+    float worldMatrix[16];   // row-major 4x4 DirectX row-vector character world matrix
+    uint32_t bodyTexHash;    // bw::CharKeyHash of body/uniform/armor/coat/cowl texture
+    uint32_t headTexHash;    // bw::CharKeyHash of head/face texture
+    uint32_t beretTexHash;   // bw::CharKeyHash of beret texture
+    uint32_t hairTexHash;    // bw::CharKeyHash of longhair texture
+    uint32_t beardTexHash;   // bw::CharKeyHash of beard texture
+    uint32_t attachFlags;    // bitmask of BW_CHAR_ATTACH_* flags
+    float fadeAlpha;         // [0..1] opacity multiplier (e.g. FoW / UnbornKnight cloak)
+    uint32_t tintRgb;        // 0x00RRGGBB tint (0 or 0xFFFFFFFF = neutral white)
+};
+static_assert(sizeof(BwSkinnedCharDrawDesc) == 128, "BwSkinnedCharDrawDesc must be 128 bytes");
+static_assert(std::is_trivially_copyable_v<BwSkinnedCharDrawDesc>, "BwSkinnedCharDrawDesc must be POD");
+static_assert(std::is_standard_layout_v<BwSkinnedCharDrawDesc>, "BwSkinnedCharDrawDesc must have standard layout");
+
 namespace bw::dx7_bridge {
 
 // Semantic scene modes pushed from version.dll (patch_render_pass) to ddraw.dll.
@@ -101,7 +134,8 @@ inline constexpr uint32_t kBwDx7BridgeAbiVersionStage5 = 3u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage6 = 4u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage56 = 5u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionCacheClear = 6u;
-inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionCacheClear;
+inline constexpr uint32_t kBwDx7BridgeAbiVersionStage8 = 7u;
+inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage8;
 
 inline constexpr uint32_t kDynamicLightTypePoint = 0u;
 inline constexpr uint32_t kDynamicLightTypeSpot = 1u;
@@ -120,6 +154,16 @@ inline constexpr uint32_t kPauseMarkerKindFailed = 2u;
 
 inline constexpr uint32_t kGrassBenderFlagVehicle = 1u << 0;
 inline constexpr uint32_t kBlastStampFlagFire = 1u;
+
+inline constexpr uint32_t kCharAttachBeret    = BW_CHAR_ATTACH_BERET;
+inline constexpr uint32_t kCharAttachNvg      = BW_CHAR_ATTACH_NVG;
+inline constexpr uint32_t kCharAttachLonghair = BW_CHAR_ATTACH_LONGHAIR;
+inline constexpr uint32_t kCharAttachBeard    = BW_CHAR_ATTACH_BEARD;
+inline constexpr uint32_t kCharAttachCowl     = BW_CHAR_ATTACH_COWL;
+inline constexpr uint32_t kCharAttachCoat     = BW_CHAR_ATTACH_COAT;
+inline constexpr uint32_t kCharAttachGlasses  = BW_CHAR_ATTACH_GLASSES;
+inline constexpr uint32_t kCharAttachDead     = BW_CHAR_ATTACH_DEAD;
+inline constexpr uint32_t kCharAttachAllMask  = 0xFFu;
 
 inline constexpr uint32_t kMaxSubmittedDynamicLights = 128u;
 inline constexpr uint32_t kMaxSubmittedLootMarkers = 256u;
@@ -150,6 +194,8 @@ inline constexpr const char* kExportClearBlastMask = "bw_dx7_clear_blast_mask";
 inline constexpr const char* kExportSaveBlastMask = "bw_dx7_save_blast_mask";
 inline constexpr const char* kExportLoadBlastMask = "bw_dx7_load_blast_mask";
 inline constexpr const char* kExportClearAssetCaches = "bw_dx7_clear_asset_caches";
+inline constexpr const char* kExportSubmitSkinnedChar = "bw_dx7_submit_skinned_char";
+inline constexpr const char* kExportEvalCharSocket = "bw_dx7_eval_char_socket";
 
 // Win32 x86 __stdcall (WINAPI) function pointer typedefs for dynamic GetProcAddress resolution.
 using GetAbiVersionFn = uint32_t(WINAPI*)(void);
@@ -178,6 +224,15 @@ using ClearBlastMaskFn = void(WINAPI*)(void);
 using SaveBlastMaskFn = uint32_t(WINAPI*)(const wchar_t* sidecarPath);
 using LoadBlastMaskFn = uint32_t(WINAPI*)(const wchar_t* sidecarPath);
 using ClearAssetCachesFn = void(WINAPI*)(void);
+using SubmitSkinnedCharFn = int(WINAPI*)(const BwSkinnedCharDrawDesc* desc);
+using EvalCharSocketFn = int(WINAPI*)(
+    uint64_t entityKey,
+    uint32_t rigId,
+    uint32_t animStemHash,
+    float floatFrame,
+    uint32_t socketId,
+    float outMatrix16[16]
+);
 
 constexpr bool IsStage4BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage4;
@@ -197,6 +252,10 @@ constexpr bool IsStage56BridgeAbiCompatible(uint32_t abiVersion) noexcept {
 
 constexpr bool IsCacheClearBridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionCacheClear;
+}
+
+constexpr bool IsStage8BridgeAbiCompatible(uint32_t abiVersion) noexcept {
+    return abiVersion >= kBwDx7BridgeAbiVersionStage8;
 }
 
 // Deterministic 32-bit FNV-1a lowercase ASCII hash for model tags (0 = untagged / wildcard).

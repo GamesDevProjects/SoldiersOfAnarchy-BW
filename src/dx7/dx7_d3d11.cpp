@@ -433,66 +433,88 @@ D3D11Backend::~D3D11Backend() {
 }
 
 bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
-    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
-    if (IsInitialized()) {
-        if (renderThreadId_.load(std::memory_order_acquire) == 0u) {
-            renderThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
+    {
+        std::unique_lock<std::recursive_mutex> ctxLock(contextMutex_);
+        if (IsInitialized()) {
+            if (renderThreadId_.load(std::memory_order_acquire) == 0u) {
+                renderThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
+            }
+            return true;
         }
-        return true;
+
+        options_ = options;
+        deviceLost_.store(false, std::memory_order_release);
+        renderThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
+        multithreadProtected_ = false;
+        lastShutdownDeviceRefCount_ = 0;
+
+        if (!CreateDeviceAndContext(options)) {
+            ctxLock.unlock();
+            Shutdown();
+            return false;
+        }
+
+        if (!CreatePresentPipeline()) {
+            ctxLock.unlock();
+            Shutdown();
+            return false;
+        }
+
+        if (!CreateFfpPipeline()) {
+            ctxLock.unlock();
+            Shutdown();
+            return false;
+        }
+
+        if (!CreatePostProcessPipeline()) {
+            ctxLock.unlock();
+            Shutdown();
+            return false;
+        }
+
+        if (!grassPass_.Initialize(device_, featureLevel_)) {
+            BW_LOG_WARN("D3D11Backend::Initialize: procedural GPU grass pass failed to initialize; continuing without GPU grass");
+        }
+
+        if (!instancedMeshPass_.Initialize(device_, featureLevel_)) {
+            BW_LOG_WARN("D3D11Backend::Initialize: instanced mesh pass failed to initialize; continuing without instanced mesh overrides");
+        }
+
+        if (!skinnedCharPass_.Initialize(device_, featureLevel_)) {
+            BW_LOG_WARN("D3D11Backend::Initialize: skinned character pass failed to initialize; continuing without Stage 8 characters");
+        }
+
+        if (!blastMask_.EnsureGpuResources(device_)) {
+            BW_LOG_WARN("D3D11Backend::Initialize: blast burn mask GPU init failed; continuing without burn mask");
+        }
+        blastMaskCbActive_ = false;
+        SetBlastPersistenceCallbacks(this, &D3D11Backend::OnBridgeBlastSave, &D3D11Backend::OnBridgeBlastLoad);
+
+        BW_LOG_INFO(
+            "D3D11 backend ready: adapter='%s', driver=%s, featureLevel=%s, debugLayer=%d, multithread=%d",
+            adapterName_.c_str(),
+            DriverTypeToString(driverType_),
+            FeatureLevelToString(featureLevel_),
+            debugLayerActive_ ? 1 : 0,
+            multithreadProtected_ ? 1 : 0
+        );
     }
 
-    options_ = options;
-    deviceLost_.store(false, std::memory_order_release);
-    renderThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
-    multithreadProtected_ = false;
-    lastShutdownDeviceRefCount_ = 0;
-
-    if (!CreateDeviceAndContext(options)) {
-        Shutdown();
-        return false;
-    }
-
-    if (!CreatePresentPipeline()) {
-        Shutdown();
-        return false;
-    }
-
-    if (!CreateFfpPipeline()) {
-        Shutdown();
-        return false;
-    }
-
-    if (!CreatePostProcessPipeline()) {
-        Shutdown();
-        return false;
-    }
-
-    if (!grassPass_.Initialize(device_, featureLevel_)) {
-        BW_LOG_WARN("D3D11Backend::Initialize: procedural GPU grass pass failed to initialize; continuing without GPU grass");
-    }
-
-    if (!instancedMeshPass_.Initialize(device_, featureLevel_)) {
-        BW_LOG_WARN("D3D11Backend::Initialize: instanced mesh pass failed to initialize; continuing without instanced mesh overrides");
-    }
-
-    if (!blastMask_.EnsureGpuResources(device_)) {
-        BW_LOG_WARN("D3D11Backend::Initialize: blast burn mask GPU init failed; continuing without burn mask");
-    }
-    blastMaskCbActive_ = false;
-    SetBlastPersistenceCallbacks(this, &D3D11Backend::OnBridgeBlastSave, &D3D11Backend::OnBridgeBlastLoad);
-
-    BW_LOG_INFO(
-        "D3D11 backend ready: adapter='%s', driver=%s, featureLevel=%s, debugLayer=%d, multithread=%d",
-        adapterName_.c_str(),
-        DriverTypeToString(driverType_),
-        FeatureLevelToString(featureLevel_),
-        debugLayerActive_ ? 1 : 0,
-        multithreadProtected_ ? 1 : 0
+    // Register Stage 8 synchronous bridge callbacks outside contextMutex_ to maintain
+    // strict lock ordering (g_skinnedCharCbMutex -> contextMutex_).
+    SetSkinnedCharCallbacks(
+        this,
+        &D3D11Backend::OnBridgeSubmitSkinnedChar,
+        &D3D11Backend::OnBridgeEvalCharSocket
     );
     return true;
 }
 
 void D3D11Backend::Shutdown() {
+    // Unregister Stage 8 bridge callbacks BEFORE acquiring contextMutex_ so any in-flight
+    // bridge call completes cleanly without lock-order inversion.
+    ClearSkinnedCharCallbacks(this);
+
 #ifdef BW_ENABLE_CAPTURE_AB
     // Drain remaining async staging slots & finalize video recording while device/context
     // are still alive, then drain and join screenshot worker outside contextMutex_.
@@ -512,6 +534,7 @@ void D3D11Backend::Shutdown() {
 #endif
     ReleaseSwapChain();
     pbrRegistry_.Reset();
+    skinnedCharPass_.Shutdown();
     instancedMeshPass_.ReleaseGpuResources();
     assetManager_.ReleaseAll();
     grassPass_.Release();
@@ -654,6 +677,7 @@ void D3D11Backend::SetAssetBaseDirOverride(bool enabled, const std::wstring& bas
     assetBaseDirOverride_ = enabled ? baseDir : std::wstring{};
     pbrRegistry_.Reset();
     instancedMeshPass_.ResetRegistry();
+    skinnedCharPass_.ResetRegistry();
 }
 
 std::wstring D3D11Backend::GetEffectiveAssetBaseDir() const {
@@ -1243,7 +1267,7 @@ void D3D11Backend::SampleCaptureHelpTelemetry(CaptureHelpTelemetry& out) const n
     }
 
     out.cachedTextures = assetManager_.GetCachedEntryCount();
-    out.cachedMeshes = instancedMeshPass_.GetCachedMeshCount();
+    out.cachedMeshes = instancedMeshPass_.GetCachedMeshCount() + skinnedCharPass_.GetCachedMeshCount();
     out.cacheClears = stats_.assetCacheClears;
 }
 
@@ -3673,17 +3697,23 @@ void D3D11Backend::ClearAssetCaches() noexcept {
     }
     const size_t releasedTextures = assetManager_.GetCachedEntryCount();
     const size_t releasedMeshes = instancedMeshPass_.GetCachedMeshCount();
+    const size_t releasedCharMeshes = skinnedCharPass_.GetCachedMeshCount();
+    const size_t releasedCharAnims = skinnedCharPass_.GetCachedAnimBankCount();
     instancedMeshPass_.ClearMeshCache();
+    skinnedCharPass_.ClearAssetCache();
     assetManager_.ReleaseAll();
-    if (releasedTextures > 0u || releasedMeshes > 0u) {
+    if (releasedTextures > 0u || releasedMeshes > 0u ||
+        releasedCharMeshes > 0u || releasedCharAnims > 0u) {
         ++stats_.assetCacheClears;
         if (context_ && !IsDeviceLost()) {
             context_->Flush();
         }
         BW_LOG_INFO(
-            "D3D11Backend: cleared per-level asset caches (%zu textures, %zu meshes).",
+            "D3D11Backend: cleared per-level asset caches (%zu textures, %zu meshes, %zu char meshes, %zu char anim banks).",
             releasedTextures,
-            releasedMeshes
+            releasedMeshes,
+            releasedCharMeshes,
+            releasedCharAnims
         );
     }
 }
@@ -4851,6 +4881,203 @@ bool D3D11Backend::TryExecuteInstancedMeshImmediate(
         stats_.instancedMeshInstances += passStats.instancesRendered;
     }
     return handled;
+}
+
+bool D3D11Backend::OnBridgeSubmitSkinnedChar(void* ctx, const BwSkinnedCharDrawDesc* desc) {
+    auto* self = static_cast<D3D11Backend*>(ctx);
+    return self ? self->SubmitSkinnedChar(desc) : false;
+}
+
+bool D3D11Backend::OnBridgeEvalCharSocket(
+    void* ctx,
+    uint64_t entityKey,
+    uint32_t rigId,
+    uint32_t animStemHash,
+    float floatFrame,
+    uint32_t socketId,
+    float outMatrix16[16]
+) {
+    auto* self = static_cast<D3D11Backend*>(ctx);
+    return self
+        ? self->EvalCharSocket(entityKey, rigId, animStemHash, floatFrame, socketId, outMatrix16)
+        : false;
+}
+
+void D3D11Backend::BeginSkinnedCharFrame() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    skinnedCharPass_.BeginFrame();
+}
+
+void D3D11Backend::ClearQueuedSkinnedChars() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    skinnedCharPass_.ClearFrameQueue();
+}
+
+bool D3D11Backend::HasQueuedSkinnedChars() const noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    return skinnedCharPass_.HasQueuedCharacters();
+}
+
+bool D3D11Backend::IsSkinnedCharActiveOrQueued() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !skinnedCharPass_.IsReady()) {
+        return false;
+    }
+    if (!GetEffectiveGraphicsConfig().hdContent) {
+        return false;
+    }
+#ifdef BW_ENABLE_CAPTURE_AB
+    if (captureController_.IsLiveVanillaPreview(GetEffectiveCaptureConfig())) {
+        return false;
+    }
+#endif
+    return skinnedCharPass_.IsManifestEnabledOrQueued(GetEffectiveAssetBaseDir());
+}
+
+bool D3D11Backend::SubmitSkinnedChar(const BwSkinnedCharDrawDesc* desc) {
+    if (!desc || desc->structSize != sizeof(BwSkinnedCharDrawDesc)) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !skinnedCharPass_.IsReady()) {
+        return false;
+    }
+    if (!GetEffectiveGraphicsConfig().hdContent) {
+        return false;
+    }
+#ifdef BW_ENABLE_CAPTURE_AB
+    if (captureController_.IsLiveVanillaPreview(GetEffectiveCaptureConfig())) {
+        return false;
+    }
+#endif
+    if (GetBridgeSceneMode() == dx7_bridge::SceneMode::Start) {
+        return false;
+    }
+    return skinnedCharPass_.SubmitCharacter(device_, GetEffectiveAssetBaseDir(), *desc);
+}
+
+bool D3D11Backend::EvalCharSocket(
+    uint64_t entityKey,
+    uint32_t rigId,
+    uint32_t animStemHash,
+    float floatFrame,
+    uint32_t socketId,
+    float outMatrix16[16]
+) {
+    if (!outMatrix16 || !std::isfinite(floatFrame)) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !skinnedCharPass_.IsReady()) {
+        return false;
+    }
+    if (!GetEffectiveGraphicsConfig().hdContent) {
+        return false;
+    }
+#ifdef BW_ENABLE_CAPTURE_AB
+    if (captureController_.IsLiveVanillaPreview(GetEffectiveCaptureConfig())) {
+        return false;
+    }
+#endif
+    if (GetBridgeSceneMode() == dx7_bridge::SceneMode::Start) {
+        return false;
+    }
+    return skinnedCharPass_.EvalCharSocket(
+        device_,
+        GetEffectiveAssetBaseDir(),
+        entityKey,
+        rigId,
+        animStemHash,
+        floatFrame,
+        socketId,
+        outMatrix16
+    );
+}
+
+bool D3D11Backend::ExecuteSkinnedCharCsmPass(const D3DMATRIX& cascadeLightViewProj) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !skinnedCharPass_.IsReady()) {
+        return false;
+    }
+    if (!skinnedCharPass_.HasQueuedCharacters()) {
+        return true;
+    }
+    SkinnedCharStats passStats{};
+    const bool ok = skinnedCharPass_.RenderCsmPass(
+        device_,
+        context_,
+        GetEffectiveAssetBaseDir(),
+        cascadeLightViewProj,
+        &passStats
+    );
+    if (ok) {
+        stats_.skinnedCharCsmDraws += passStats.csmDraws;
+    }
+    return ok;
+}
+
+bool D3D11Backend::ExecuteSkinnedCharMainPass(
+    const SkinnedCharMainFrameParams& params,
+    const CsmFrameData* csmFrame,
+    const TerrainConfig* terrainCfg
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !skinnedCharPass_.IsReady()) {
+        return false;
+    }
+    if (!params.targetRtv || !skinnedCharPass_.HasQueuedCharacters()) {
+        return false;
+    }
+
+    const bool csmReady =
+        params.csmActive &&
+        csmFrame != nullptr &&
+        csmFrame->valid &&
+        csmSrv_ != nullptr &&
+        csmCmpSampler_ != nullptr &&
+        csmTerrainCb_ != nullptr;
+
+    CsmTerrainConstants csmCbData{};
+    PopulateCsmTerrainConstants(
+        csmReady ? csmFrame : nullptr,
+        csmReady,
+        /*isTerrainDraw=*/false,
+        /*isTransformed2D=*/false,
+        /*hasNormal=*/true,
+        csmCbData,
+        terrainCfg,
+        params.cameraWorldPos,
+        params.sunDir,
+        params.dynamicLightsActive
+    );
+    if (csmTerrainCb_ != nullptr && !UpdateCsmTerrainConstants(csmCbData)) {
+        return false;
+    }
+
+    SkinnedCharMainFrameParams localParams = params;
+    localParams.csmActive = csmReady;
+    localParams.assetManager = &assetManager_;
+    localParams.baseDir = GetEffectiveAssetBaseDir();
+
+    UnbindPipelineViews();
+    SkinnedCharStats passStats{};
+    const bool drew = skinnedCharPass_.RenderMainPass(
+        device_,
+        context_,
+        localParams,
+        csmTerrainCb_,
+        csmReady ? csmSrv_ : nullptr,
+        csmReady ? csmCmpSampler_ : nullptr,
+        dynamicLightsCb_,
+        &passStats
+    );
+    UnbindPipelineViews();
+
+    if (drew) {
+        stats_.skinnedCharMainDraws += passStats.mainDraws;
+        stats_.skinnedCharsRendered += passStats.charactersRendered;
+    }
+    return drew;
 }
 
 bool D3D11Backend::ExecuteFxaaPass(

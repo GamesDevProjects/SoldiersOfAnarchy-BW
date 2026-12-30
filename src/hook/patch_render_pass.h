@@ -32,6 +32,8 @@ struct Dx7BridgeDispatch {
     dx7_bridge::SaveBlastMaskFn saveBlastMask = nullptr;
     dx7_bridge::LoadBlastMaskFn loadBlastMask = nullptr;
     dx7_bridge::ClearAssetCachesFn clearAssetCaches = nullptr;
+    dx7_bridge::SubmitSkinnedCharFn submitSkinnedChar = nullptr;
+    dx7_bridge::EvalCharSocketFn evalCharSocket = nullptr;
 
     bool HasAnyExport() const noexcept {
         return setSceneMode != nullptr ||
@@ -52,7 +54,9 @@ struct Dx7BridgeDispatch {
                clearBlastMask != nullptr ||
                saveBlastMask != nullptr ||
                loadBlastMask != nullptr ||
-               clearAssetCaches != nullptr;
+               clearAssetCaches != nullptr ||
+               submitSkinnedChar != nullptr ||
+               evalCharSocket != nullptr;
     }
 };
 
@@ -134,6 +138,17 @@ public:
     // Stage 7 deferred per-level D3D11 PBR asset and instanced mesh cache clear request.
     void ClearAssetCaches() const noexcept;
 
+    // Stage 8 GPU-skinned PBR character submission and hand-socket query helpers (null-safe on ABI v5/v6).
+    bool SubmitSkinnedChar(const BwSkinnedCharDrawDesc* desc) const noexcept;
+    bool EvalCharSocket(
+        uint64_t entityKey,
+        uint32_t rigId,
+        uint32_t animStemHash,
+        float floatFrame,
+        uint32_t socketId,
+        float outMatrix16[16]
+    ) const noexcept;
+
     dx7_bridge::SceneMode CurrentSceneMode() const noexcept;
     dx7_bridge::PassTag CurrentPassTag() const noexcept;
     bool HasWorldGeometryEndFired() const noexcept;
@@ -165,6 +180,8 @@ private:
     mutable std::atomic<dx7_bridge::SaveBlastMaskFn> fnSaveBlastMask_{nullptr};
     mutable std::atomic<dx7_bridge::LoadBlastMaskFn> fnLoadBlastMask_{nullptr};
     mutable std::atomic<dx7_bridge::ClearAssetCachesFn> fnClearAssetCaches_{nullptr};
+    mutable std::atomic<dx7_bridge::SubmitSkinnedCharFn> fnSubmitSkinnedChar_{nullptr};
+    mutable std::atomic<dx7_bridge::EvalCharSocketFn> fnEvalCharSocket_{nullptr};
     mutable std::atomic<uint32_t> resolveCount_{0u};
 
     std::atomic<uint32_t> currentSceneMode_{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};

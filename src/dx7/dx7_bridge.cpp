@@ -54,6 +54,11 @@ void* g_blastCbCtx = nullptr;
 BlastSaveCallback g_blastSaveCb = nullptr;
 BlastLoadCallback g_blastLoadCb = nullptr;
 
+std::mutex g_skinnedCharCbMutex;
+void* g_skinnedCharCbCtx = nullptr;
+SkinnedCharSubmitCallback g_skinnedCharSubmitCb = nullptr;
+SkinnedCharEvalSocketCallback g_skinnedCharEvalSocketCb = nullptr;
+
 bool IsFiniteVec3(const float v[3]) noexcept {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
@@ -485,6 +490,71 @@ void ClearBlastPersistenceCallbacks(void* expectedCtx) noexcept {
         g_blastCbCtx = nullptr;
         g_blastSaveCb = nullptr;
         g_blastLoadCb = nullptr;
+    }
+}
+
+bool SubmitBridgeSkinnedChar(const BwSkinnedCharDrawDesc* desc) noexcept {
+    if (!desc || desc->structSize != sizeof(BwSkinnedCharDrawDesc)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_skinnedCharCbMutex);
+    if (!g_skinnedCharSubmitCb) {
+        return false;
+    }
+    try {
+        return g_skinnedCharSubmitCb(g_skinnedCharCbCtx, desc);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool EvalBridgeCharSocket(
+    uint64_t entityKey,
+    uint32_t rigId,
+    uint32_t animStemHash,
+    float floatFrame,
+    uint32_t socketId,
+    float outMatrix16[16]
+) noexcept {
+    if (!outMatrix16 || !std::isfinite(floatFrame)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_skinnedCharCbMutex);
+    if (!g_skinnedCharEvalSocketCb) {
+        return false;
+    }
+    try {
+        return g_skinnedCharEvalSocketCb(
+            g_skinnedCharCbCtx,
+            entityKey,
+            rigId,
+            animStemHash,
+            floatFrame,
+            socketId,
+            outMatrix16
+        );
+    } catch (...) {
+        return false;
+    }
+}
+
+void SetSkinnedCharCallbacks(
+    void* ctx,
+    SkinnedCharSubmitCallback submitCb,
+    SkinnedCharEvalSocketCallback evalSocketCb
+) noexcept {
+    std::lock_guard<std::mutex> lock(g_skinnedCharCbMutex);
+    g_skinnedCharCbCtx = ctx;
+    g_skinnedCharSubmitCb = submitCb;
+    g_skinnedCharEvalSocketCb = evalSocketCb;
+}
+
+void ClearSkinnedCharCallbacks(void* expectedCtx) noexcept {
+    std::lock_guard<std::mutex> lock(g_skinnedCharCbMutex);
+    if (expectedCtx == nullptr || g_skinnedCharCbCtx == expectedCtx) {
+        g_skinnedCharCbCtx = nullptr;
+        g_skinnedCharSubmitCb = nullptr;
+        g_skinnedCharEvalSocketCb = nullptr;
     }
 }
 

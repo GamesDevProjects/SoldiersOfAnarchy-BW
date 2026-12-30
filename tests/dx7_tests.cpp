@@ -1196,6 +1196,10 @@ void TestDdrawDllExports() {
         GetProcAddress(mod, bw::dx7_bridge::kExportLoadBlastMask));
     const auto pClearAssetCaches = reinterpret_cast<bw::dx7_bridge::ClearAssetCachesFn>(
         GetProcAddress(mod, bw::dx7_bridge::kExportClearAssetCaches));
+    const auto pSubmitSkinnedChar = reinterpret_cast<bw::dx7_bridge::SubmitSkinnedCharFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSubmitSkinnedChar));
+    const auto pEvalCharSocket = reinterpret_cast<bw::dx7_bridge::EvalCharSocketFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportEvalCharSocket));
     EXPECT(pCreate != nullptr);
     EXPECT(pCreateEx != nullptr);
     EXPECT(pEnumExA != nullptr);
@@ -1219,12 +1223,22 @@ void TestDdrawDllExports() {
     EXPECT(pSaveBlastMask != nullptr);
     EXPECT(pLoadBlastMask != nullptr);
     EXPECT(pClearAssetCaches != nullptr);
+    EXPECT(pSubmitSkinnedChar != nullptr);
+    EXPECT(pEvalCharSocket != nullptr);
 
     // Bridge exports must operate lock-free before DirectDraw initialization and report 0 when CSM is not ready.
     if (pSetSceneMode && pSetPassTag && pIsCsmActive && pShouldSkipShadowRtt &&
         pMarkWorldGeoEnd && pMarkWorldEnd && pSubmitLight && pSubmitLootMarkers &&
         pSetSimTime && pSubmitGrassBenders && pSetMapBounds && pSubmitBlastStamps &&
-        pClearBlastMask && pSaveBlastMask && pLoadBlastMask && pClearAssetCaches) {
+        pClearBlastMask && pSaveBlastMask && pLoadBlastMask && pClearAssetCaches &&
+        pSubmitSkinnedChar && pEvalCharSocket) {
+        BwSkinnedCharDrawDesc emptyChar{};
+        emptyChar.structSize = sizeof(BwSkinnedCharDrawDesc);
+        float sockMat[16]{};
+        EXPECT(pSubmitSkinnedChar(nullptr) == 0);
+        EXPECT(pSubmitSkinnedChar(&emptyChar) == 0);
+        EXPECT(pEvalCharSocket(1ull, 0u, 1u, 0.0f, 0u, sockMat) == 0);
+        EXPECT(pEvalCharSocket(1ull, 0u, 1u, 0.0f, 0u, nullptr) == 0);
         pSetSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
         pSetPassTag(static_cast<uint32_t>(bw::dx7_bridge::PassTag::LandscapeTerrain));
         EXPECT(pIsCsmActive() == 0u);
@@ -25892,6 +25906,797 @@ void TestStage8CharManifestAndPoseIntegration() {
     }
 }
 
+void TestStage8SkinnedCharRendererWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineDev = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    // 1. Verify FL 10_0 (ps_4_0) shader compilation & clean zero-leak teardown.
+    {
+        D3D11Backend fl100Backend;
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.forceFeatureLevel100 = true;
+        EXPECT(fl100Backend.Initialize(opts));
+        EXPECT(fl100Backend.GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0);
+        EXPECT(fl100Backend.AreSkinnedCharShadersReady());
+        fl100Backend.Shutdown();
+        EXPECT(fl100Backend.GetLastShutdownDeviceRefCount() == 0u);
+    }
+
+    // Build synthetic Stage 8 character assets in a temp bw_assets/characters/ tree.
+    const auto tempDir = MakeUniqueTempDir(L"s8_skinned_warp");
+    const auto charDir = tempDir / L"bw_assets" / L"characters";
+    std::error_code ec;
+    std::filesystem::create_directories(charDir, ec);
+
+    auto writeBytes = [](const std::filesystem::path& p, const void* data, size_t size) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    };
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    // Textures: green uniform albedo, neutral/tilted normal maps, matte/dark-AO ORM maps, bright red beret.
+    const auto bodyAlbedoPng = makeSolidPng(8u, 8u, 55u, 190u, 75u, 255u);
+    const auto bodyFlatNormPng = makeSolidPng(8u, 8u, 128u, 128u, 255u, 255u);
+    const auto bodyTiltedNormPng = makeSolidPng(8u, 8u, 245u, 128u, 160u, 255u);
+    const auto bodyBrightOrmPng = makeSolidPng(8u, 8u, 255u, 230u, 0u, 255u);   // AO=1.0, rough=0.90, metal=0
+    const auto bodyDarkMetalOrmPng = makeSolidPng(8u, 8u, 70u, 50u, 230u, 255u);// AO=0.27, rough=0.20, metal=0.90
+    const auto beretRedPng = makeSolidPng(8u, 8u, 235u, 35u, 35u, 255u);
+
+    writeBytes(charDir / L"body_albedo.png", bodyAlbedoPng.data(), bodyAlbedoPng.size());
+    writeBytes(charDir / L"body_norm_flat.png", bodyFlatNormPng.data(), bodyFlatNormPng.size());
+    writeBytes(charDir / L"body_norm_tilt.png", bodyTiltedNormPng.data(), bodyTiltedNormPng.size());
+    writeBytes(charDir / L"body_orm_bright.png", bodyBrightOrmPng.data(), bodyBrightOrmPng.size());
+    writeBytes(charDir / L"body_orm_dark.png", bodyDarkMetalOrmPng.data(), bodyDarkMetalOrmPng.size());
+    writeBytes(charDir / L"beret_red.png", beretRedPng.data(), beretRedPng.size());
+
+    // Helper: serialize a BwSkinnedMesh into .bwmesh v1 binary format.
+    auto serializeBwMesh = [](const bw::BwSkinnedMesh& mesh) -> std::vector<uint8_t> {
+        bw::BwSkinnedMeshHeader hdr{};
+        hdr.magic = bw::kBwSkinnedMeshMagic;
+        hdr.version = bw::kBwSkinnedMeshVersion;
+        hdr.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
+        hdr.indexCount = static_cast<uint32_t>(mesh.indices.size());
+        hdr.submeshCount = static_cast<uint32_t>(mesh.submeshes.size());
+        hdr.boneCount = static_cast<uint32_t>(mesh.bones.size());
+        hdr.socketCount = static_cast<uint32_t>(mesh.sockets.size());
+        hdr.flags = 0u;
+
+        std::vector<uint8_t> out;
+        auto append = [&](const void* ptr, size_t bytes) {
+            const auto* b = static_cast<const uint8_t*>(ptr);
+            out.insert(out.end(), b, b + bytes);
+        };
+        append(&hdr, sizeof(hdr));
+        append(mesh.vertices.data(), mesh.vertices.size() * sizeof(bw::BwSkinnedVertex));
+        append(mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
+        append(mesh.submeshes.data(), mesh.submeshes.size() * sizeof(bw::BwSkinnedSubmesh));
+        append(mesh.bones.data(), mesh.bones.size() * sizeof(bw::BwSkeletonBone));
+        if (!mesh.sockets.empty()) {
+            append(mesh.sockets.data(), mesh.sockets.size() * sizeof(bw::BwMeshSocket));
+        }
+        return out;
+    };
+
+    // Helper: build an outward-CCW 6-face skinned box in SoA Z-up coordinates.
+    auto addSkinnedBox = [](
+        bw::BwSkinnedMesh& mesh,
+        float x0, float x1,
+        float y0, float y1,
+        float z0, float z1,
+        uint8_t boneIdx,
+        uint32_t materialSlot
+    ) {
+        const uint32_t baseVert = static_cast<uint32_t>(mesh.vertices.size());
+        const uint32_t startIdx = static_cast<uint32_t>(mesh.indices.size());
+
+        auto pushFace = [&](
+            const float p0[3], const float p1[3], const float p2[3], const float p3[3],
+            const float n[3], const float t[4]
+        ) {
+            const uint32_t fv = static_cast<uint32_t>(mesh.vertices.size());
+            const float* ps[4] = {p0, p1, p2, p3};
+            const float uvs[4][2] = {{0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}};
+            for (int k = 0; k < 4; ++k) {
+                bw::BwSkinnedVertex v{};
+                v.pos[0] = ps[k][0]; v.pos[1] = ps[k][1]; v.pos[2] = ps[k][2];
+                v.normal[0] = n[0]; v.normal[1] = n[1]; v.normal[2] = n[2];
+                v.tangent[0] = t[0]; v.tangent[1] = t[1]; v.tangent[2] = t[2]; v.tangent[3] = t[3];
+                v.uv[0] = uvs[k][0]; v.uv[1] = uvs[k][1];
+                v.joints[0] = boneIdx;
+                v.weights[0] = 255u;
+                mesh.vertices.push_back(v);
+            }
+            // Outward CCW triangles: (0,1,2) and (0,2,3)
+            mesh.indices.push_back(fv + 0u);
+            mesh.indices.push_back(fv + 1u);
+            mesh.indices.push_back(fv + 2u);
+            mesh.indices.push_back(fv + 0u);
+            mesh.indices.push_back(fv + 2u);
+            mesh.indices.push_back(fv + 3u);
+        };
+
+        const float a[3] = {x0, y0, z0}, b[3] = {x1, y0, z0}, c[3] = {x1, y0, z1}, d[3] = {x0, y0, z1};
+        const float e[3] = {x0, y1, z0}, f[3] = {x1, y1, z0}, g[3] = {x1, y1, z1}, h[3] = {x0, y1, z1};
+
+        const float nMy[3] = {0.0f, -1.0f, 0.0f}, tMy[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        const float nPy[3] = {0.0f,  1.0f, 0.0f}, tPy[4] = {-1.0f, 0.0f, 0.0f, 1.0f};
+        const float nMx[3] = {-1.0f, 0.0f, 0.0f}, tMx[4] = {0.0f, -1.0f, 0.0f, 1.0f};
+        const float nPx[3] = { 1.0f, 0.0f, 0.0f}, tPx[4] = {0.0f,  1.0f, 0.0f, 1.0f};
+        const float nPz[3] = {0.0f,  0.0f, 1.0f}, tPz[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        const float nMz[3] = {0.0f,  0.0f,-1.0f}, tMz[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+
+        pushFace(a, b, c, d, nMy, tMy); // -Y (facing camera at y=-9)
+        pushFace(f, e, h, g, nPy, tPy); // +Y
+        pushFace(e, a, d, h, nMx, tMx); // -X
+        pushFace(b, f, g, c, nPx, tPx); // +X
+        pushFace(d, c, g, h, nPz, tPz); // +Z (top)
+        pushFace(e, f, b, a, nMz, tMz); // -Z (bottom)
+
+        (void)baseVert;
+        bw::BwSkinnedSubmesh sub{};
+        sub.indexOffset = startIdx;
+        sub.indexCount = static_cast<uint32_t>(mesh.indices.size()) - startIdx;
+        sub.materialSlot = materialSlot;
+        mesh.submeshes.push_back(sub);
+    };
+
+    // 2-bone skeleton: bone 0 = root (at origin), bone 1 = upper body / arm (child of 0, bind pos (0,0,1)).
+    auto makeTwoBoneSkeleton = [](bw::BwSkinnedMesh& mesh, bool withSocket) {
+        const bw::BwMat4 id = bw::BwMat4Identity();
+
+        bw::BwSkeletonBone b0{};
+        b0.parentIndex = -1;
+        std::memcpy(b0.invBindMatrix, id.m, sizeof(id.m));
+        b0.bindRot[3] = 1.0f;
+        b0.bindScale[0] = b0.bindScale[1] = b0.bindScale[2] = 1.0f;
+        b0.nameHash = bw::CharKeyHash("root");
+
+        bw::BwSkeletonBone b1{};
+        b1.parentIndex = 0;
+        bw::BwMat4 invB1 = bw::BwMat4Identity();
+        invB1.m[14] = -1.0f;
+        std::memcpy(b1.invBindMatrix, invB1.m, sizeof(invB1.m));
+        b1.bindPos[2] = 1.0f;
+        b1.bindRot[3] = 1.0f;
+        b1.bindScale[0] = b1.bindScale[1] = b1.bindScale[2] = 1.0f;
+        b1.nameHash = bw::CharKeyHash("torso");
+
+        mesh.bones = {b0, b1};
+
+        if (withSocket) {
+            bw::BwMeshSocket sock{};
+            sock.socketId = static_cast<uint32_t>(bw::BwCharSocketId::WeaponRight);
+            sock.boneIndex = 1;
+            bw::BwMat4 off = bw::BwMat4Identity();
+            off.m[12] = 0.5f;
+            std::memcpy(sock.localOffsetMatrix, off.m, sizeof(off.m));
+            mesh.sockets.push_back(sock);
+        }
+    };
+
+    // Base mesh: box centered at X=[-0.75..0.75], Y=[-0.6..0.6], Z=[0.4..2.2], skinned 100% to bone 1.
+    bw::BwSkinnedMesh baseMesh{};
+    makeTwoBoneSkeleton(baseMesh, /*withSocket=*/true);
+    addSkinnedBox(baseMesh, -0.75f, 0.75f, -0.6f, 0.6f, 0.4f, 2.2f, 1u, static_cast<uint32_t>(bw::BwCharMaterialSlot::Body));
+    const auto baseMeshBytes = serializeBwMesh(baseMesh);
+    writeBytes(charDir / L"test_mann.bwmesh", baseMeshBytes.data(), baseMeshBytes.size());
+
+    // Modular beret attachment: box above torso X=[-0.6..0.6], Y=[-0.65..0.65], Z=[2.35..3.15], skinned to bone 1.
+    bw::BwSkinnedMesh beretMesh{};
+    makeTwoBoneSkeleton(beretMesh, /*withSocket=*/false);
+    addSkinnedBox(beretMesh, -0.6f, 0.6f, -0.65f, 0.65f, 2.35f, 3.15f, 1u, static_cast<uint32_t>(bw::BwCharMaterialSlot::Beret));
+    const auto beretMeshBytes = serializeBwMesh(beretMesh);
+    writeBytes(charDir / L"test_beret.bwmesh", beretMeshBytes.data(), beretMeshBytes.size());
+
+    // Animation bank with 2 clips:
+    // - "idle": 2 frames, bone 1 at (0, 0, 1) (bind pose)
+    // - "shift_right": 2 frames, frame 0 at (0, 0, 1), frame 1 at (+3.2, 0, 1)
+    const uint32_t clipIdleHash = bw::CharKeyHash("idle");
+    const uint32_t clipShiftHash = bw::CharKeyHash("shift_right");
+    {
+        bw::BwAnimBankHeader hdr{};
+        hdr.magic = bw::kBwAnimBankMagic;
+        hdr.version = bw::kBwAnimBankVersion;
+        hdr.boneCount = 2u;
+        hdr.clipCount = 2u;
+
+        bw::BwAnimClipDesc clips[2]{};
+        clips[0].stemHash = clipIdleHash;
+        clips[0].frameCount = 2u;
+        clips[0].fps = 10.0f;
+        clips[0].firstKeyOffset = 0u;
+
+        clips[1].stemHash = clipShiftHash;
+        clips[1].frameCount = 2u;
+        clips[1].fps = 10.0f;
+        clips[1].firstKeyOffset = 4u;
+
+        auto makeKey = [](float px, float py, float pz) {
+            bw::BwBoneTransform tr{};
+            tr.pos[0] = px; tr.pos[1] = py; tr.pos[2] = pz;
+            tr.rot[3] = 1.0f;
+            tr.scale[0] = tr.scale[1] = tr.scale[2] = 1.0f;
+            return tr;
+        };
+
+        const bw::BwBoneTransform keys[8] = {
+            // idle frame 0: bone0, bone1
+            makeKey(0.0f, 0.0f, 0.0f), makeKey(0.0f, 0.0f, 1.0f),
+            // idle frame 1: bone0, bone1
+            makeKey(0.0f, 0.0f, 0.0f), makeKey(0.0f, 0.0f, 1.0f),
+            // shift_right frame 0: bone0, bone1
+            makeKey(0.0f, 0.0f, 0.0f), makeKey(0.0f, 0.0f, 1.0f),
+            // shift_right frame 1: bone0, bone1 shifted +3.2 in X
+            makeKey(0.0f, 0.0f, 0.0f), makeKey(3.2f, 0.0f, 1.0f),
+        };
+
+        std::vector<uint8_t> animBytes;
+        auto append = [&](const void* ptr, size_t bytes) {
+            const auto* b = static_cast<const uint8_t*>(ptr);
+            animBytes.insert(animBytes.end(), b, b + bytes);
+        };
+        append(&hdr, sizeof(hdr));
+        append(clips, sizeof(clips));
+        append(keys, sizeof(keys));
+        writeBytes(charDir / L"test_human.bwanim", animBytes.data(), animBytes.size());
+    }
+
+    // manifest.ini mapping rig.con_mann + materials (flat vs tilted normal / bright vs dark ORM + beret_red).
+    {
+        const std::string manifest =
+            "[rig.con_mann]\n"
+            "mesh = characters/test_mann.bwmesh\n"
+            "anim_bank = characters/test_human.bwanim\n"
+            "attach_beret = characters/test_beret.bwmesh\n"
+            "default_body_mat = body_flat\n"
+            "scale = 1.0\n"
+            "\n"
+            "[mat.body_flat]\n"
+            "albedo = characters/body_albedo.png\n"
+            "normal = characters/body_norm_flat.png\n"
+            "orm = characters/body_orm_bright.png\n"
+            "roughness = 1.0\n"
+            "metallic = 0.0\n"
+            "\n"
+            "[mat.body_dark_tilt]\n"
+            "albedo = characters/body_albedo.png\n"
+            "normal = characters/body_norm_tilt.png\n"
+            "orm = characters/body_orm_dark.png\n"
+            "roughness = 1.0\n"
+            "metallic = 1.0\n"
+            "\n"
+            "[mat.beret_red]\n"
+            "albedo = characters/beret_red.png\n"
+            "roughness = 0.8\n";
+        writeBytes(charDir / L"manifest.ini", manifest.data(), manifest.size());
+    }
+
+    // Create WARP DirectDraw7 + IDirect3DDevice7 + 128x128 main RT + attached D32 Z-buffer.
+    {
+        constexpr uint32_t kW = 128u;
+        constexpr uint32_t kH = 128u;
+        using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+        using BwMat4 = bw::dx7::D3DMATRIX;
+        using BwVp7 = bw::dx7::D3DVIEWPORT7;
+        using BwLight7 = bw::dx7::D3DLIGHT7;
+        using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+        bw::dx7::IDirectDraw7* dd7Iface = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7Iface), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        EXPECT(dd7Iface != nullptr);
+        auto* dd = static_cast<Dx7DirectDraw*>(dd7Iface);
+        EXPECT(dd != nullptr);
+
+        D3D11BackendOptions bopts{};
+        bopts.forceWarp = true;
+        dd->ConfigureD3D11Backend(bopts);
+        D3D11Backend* backend = dd->EnsureD3D11Backend();
+        EXPECT(backend != nullptr);
+        EXPECT(backend->AreSkinnedCharShadersReady());
+        backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+        ShadowsConfig scfg{};
+        scfg.enabled = true;
+        scfg.resolution = 1024u;
+        scfg.cascade0Distance = 24.0f;
+        scfg.cascade1Distance = 60.0f;
+        scfg.cascade2Distance = 120.0f;
+        scfg.softness = 0.5f;
+        scfg.strength = 0.90f;
+        backend->SetShadowsConfigOverride(true, scfg);
+
+        GraphicsConfig gcfg{};
+        gcfg.hdContent = true;
+        gcfg.ssao = true;
+        gcfg.ssaoStrength = 0.5f;
+        gcfg.fxaa = true;
+        gcfg.dynamicLights = true;
+        gcfg.dynamicLightIntensity = 1.0f;
+        gcfg.adaptiveFog = false;
+        backend->SetGraphicsConfigOverride(true, gcfg);
+
+        TerrainConfig tcfg{};
+        tcfg.grassQuality = 0u;
+        tcfg.microDetail = false;
+        backend->SetTerrainConfigOverride(true, tcfg);
+
+        // Main color RT + attached Z-buffer.
+        bw::dx7::DDSURFACEDESC2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.dwWidth = kW;
+        rtDesc.dwHeight = kH;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+        BwSurf7* mainRt = nullptr;
+        EXPECT(dd7Iface->CreateSurface(&rtDesc, &mainRt, nullptr) == kDD_OK);
+
+        bw::dx7::DDSURFACEDESC2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.dwWidth = kW;
+        zDesc.dwHeight = kH;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+        BwSurf7* zBuf = nullptr;
+        EXPECT(dd7Iface->CreateSurface(&zDesc, &zBuf, nullptr) == kDD_OK);
+        EXPECT(mainRt->AddAttachedSurface(zBuf) == kDD_OK);
+
+        bw::dx7::IDirect3D7* d3d7 = nullptr;
+        EXPECT(dd7Iface->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d7)) == kDD_OK);
+        bw::dx7::IDirect3DDevice7* devIface = nullptr;
+        EXPECT(d3d7->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &devIface) == kD3D_OK);
+
+        // Light gray ground plane (Z=0) that receives CSM shadows from the skinned character.
+        struct GroundV {
+            float x, y, z;
+            float nx, ny, nz;
+            DWORD diff;
+        };
+        const GroundV groundQuad[6] = {
+            {-12.0f, -12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFCCCCCCu},
+            { 12.0f, -12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFCCCCCCu},
+            { 12.0f,  12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFCCCCCCu},
+            {-12.0f, -12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFCCCCCCu},
+            { 12.0f,  12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFCCCCCCu},
+            {-12.0f,  12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFCCCCCCu},
+        };
+
+        auto makeLookAtZUp = [](float ex, float ey, float ez, float tx, float ty, float tz) -> BwMat4 {
+            float zx = tx - ex, zy = ty - ey, zz = tz - ez;
+            const float zInv = 1.0f / std::sqrt(zx * zx + zy * zy + zz * zz);
+            zx *= zInv; zy *= zInv; zz *= zInv;
+            float xx = -zy, xy = zx, xz = 0.0f;
+            const float xInv = 1.0f / std::sqrt(xx * xx + xy * xy + xz * xz);
+            xx *= xInv; xy *= xInv; xz *= xInv;
+            const float yx = zy * xz - zz * xy;
+            const float yy = zz * xx - zx * xz;
+            const float yz = zx * xy - zy * xx;
+            BwMat4 m = MakeIdentityD3DMatrix();
+            m.m[0][0] = xx; m.m[0][1] = yx; m.m[0][2] = zx;
+            m.m[1][0] = xy; m.m[1][1] = yy; m.m[1][2] = zy;
+            m.m[2][0] = xz; m.m[2][1] = yz; m.m[2][2] = zz;
+            m.m[3][0] = -(ex * xx + ey * xy + ez * xz);
+            m.m[3][1] = -(ex * yx + ey * yy + ez * yz);
+            m.m[3][2] = -(ex * zx + ey * zy + ez * zz);
+            return m;
+        };
+
+        BwMat4 idMat = MakeIdentityD3DMatrix();
+        BwMat4 view = makeLookAtZUp(0.0f, -9.0f, 4.5f, 0.0f, 0.0f, 1.2f);
+        BwMat4 proj{};
+        const float yScale = 1.0f / std::tan(3.14159265f / 6.0f);
+        const float zNear = 0.5f;
+        const float zFar = 100.0f;
+        proj.m[0][0] = yScale;
+        proj.m[1][1] = yScale;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+        const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        auto makeBaseCharDesc = [&]() -> BwSkinnedCharDrawDesc {
+            BwSkinnedCharDrawDesc d{};
+            d.structSize = sizeof(BwSkinnedCharDrawDesc);
+            d.entityKey = 0x1001ull;
+            d.rigId = static_cast<uint32_t>(bw::BwCharRigId::ConMann);
+            d.animStemHash = clipIdleHash;
+            d.floatFrame = 0.0f;
+            d.deltaSec = 0.016f;
+            std::memcpy(d.worldMatrix, &idMat, sizeof(d.worldMatrix));
+            d.bodyTexHash = bw::CharKeyHash("body_flat");
+            d.beretTexHash = bw::CharKeyHash("beret_red");
+            d.attachFlags = 0u;
+            d.fadeAlpha = 1.0f;
+            d.tintRgb = 0x00FFFFFFu;
+            return d;
+        };
+
+        auto renderScene = [&](
+            SceneMode mode,
+            bool drawGround,
+            const BwSkinnedCharDrawDesc* charDesc,
+            bool* outSubmitOk = nullptr
+        ) -> std::vector<uint8_t> {
+            SetBridgeSceneMode(static_cast<uint32_t>(mode));
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->SetViewport(const_cast<BwVp7*>(&vp)) == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF0A1018u, 1.0f, 0u) == kD3D_OK);
+
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat) == kD3D_OK);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view) == kD3D_OK);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, 1u) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, 1u) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF383838u) == kD3D_OK);
+
+            // Sun shining from (-X, -Y, +Z) down toward (+X, +Y, -Z) so the front face (-Y) is well-lit
+            // and casts a clean CSM shadow onto the ground plane at (+X, +Y).
+            BwLight7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.95f, 0.92f, 0.88f, 1.0f};
+            sun.dcvAmbient = {0.22f, 0.22f, 0.22f, 1.0f};
+            sun.dvDirection = {0.42f, 0.50f, -0.76f};
+            EXPECT(devIface->SetLight(0u, &sun) == kD3D_OK);
+            EXPECT(devIface->LightEnable(0u, 1) == kD3D_OK);
+
+            BwMaterial7 mat{};
+            mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+            EXPECT(devIface->SetMaterial(&mat) == kD3D_OK);
+            EXPECT(devIface->SetTexture(0u, nullptr) == kD3D_OK);
+            EXPECT(devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_SELECTARG1) == kD3D_OK);
+            EXPECT(devIface->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_DIFFUSE) == kD3D_OK);
+
+            if (drawGround) {
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x052u, const_cast<GroundV*>(groundQuad), 6u, 0u) == kD3D_OK);
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            }
+
+            if (charDesc != nullptr) {
+                const bool ok = SubmitBridgeSkinnedChar(charDesc);
+                if (outSubmitOk) {
+                    *outSubmitOk = ok;
+                }
+            }
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+
+            std::vector<uint8_t> rgba;
+            uint32_t rw = 0u, rh = 0u;
+            ID3D11Texture2D* tex = Dx7Surface::FromInterface(mainRt)->GetGpuTexture();
+            EXPECT(tex != nullptr);
+            if (tex) {
+                EXPECT(backend->ReadbackTexture2D(tex, 0u, rgba, rw, rh));
+                EXPECT(rw == kW && rh == kH);
+            }
+            return rgba;
+        };
+
+        auto countGreenPixels = [&](const std::vector<uint8_t>& rgba, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1) -> uint32_t {
+            uint32_t count = 0u;
+            for (uint32_t y = y0; y < y1; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                    const int r = rgba[idx + 0u];
+                    const int g = rgba[idx + 1u];
+                    const int b = rgba[idx + 2u];
+                    if (g > r + 30 && g > b + 20 && g > 70) {
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        };
+
+        auto countRedPixels = [&](const std::vector<uint8_t>& rgba, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1) -> uint32_t {
+            uint32_t count = 0u;
+            for (uint32_t y = y0; y < y1; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                    const int r = rgba[idx + 0u];
+                    const int g = rgba[idx + 1u];
+                    const int b = rgba[idx + 2u];
+                    if (r > g + 60 && r > b + 60 && r > 100) {
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        };
+
+        auto avgGreenLuma = [&](const std::vector<uint8_t>& rgba) -> double {
+            double sum = 0.0;
+            uint32_t count = 0u;
+            for (uint32_t y = 0u; y < kH; ++y) {
+                for (uint32_t x = 0u; x < kW; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                    const int r = rgba[idx + 0u];
+                    const int g = rgba[idx + 1u];
+                    const int b = rgba[idx + 2u];
+                    if (g > r + 8 && g > b + 4 && g > 12) {
+                        sum += static_cast<double>(g);
+                        ++count;
+                    }
+                }
+            }
+            return (count > 0u) ? (sum / static_cast<double>(count)) : 0.0;
+        };
+
+        // 2. 4-Bone GPU Vertex Deformation vs Bind Pose:
+        //    Bind pose (idle frame 0) renders centered; shift_right frame 1 deforms bone 1 by +3.2 X,
+        //    visibly shifting green pixels out of center into the left viewport column (view +X maps left).
+        bool submitOk = false;
+        BwSkinnedCharDrawDesc descBind = makeBaseCharDesc();
+        descBind.entityKey = 0u; // stateless so crossfade doesn't mix bind vs deformed check
+        const auto bindRgba = renderScene(SceneMode::Mission, /*drawGround=*/false, &descBind, &submitOk);
+        EXPECT(submitOk);
+
+        BwSkinnedCharDrawDesc descDeformed = makeBaseCharDesc();
+        descDeformed.entityKey = 0u;
+        descDeformed.animStemHash = clipShiftHash;
+        descDeformed.floatFrame = 1.0f;
+        const auto deformedRgba = renderScene(SceneMode::Mission, /*drawGround=*/false, &descDeformed, &submitOk);
+        EXPECT(submitOk);
+
+        const uint32_t bindCenter = countGreenPixels(bindRgba, 44u, 84u, 20u, 110u);
+        const uint32_t bindLeft = countGreenPixels(bindRgba, 2u, 40u, 20u, 110u);
+        const uint32_t defCenter = countGreenPixels(deformedRgba, 44u, 84u, 20u, 110u);
+        const uint32_t defLeft = countGreenPixels(deformedRgba, 2u, 40u, 20u, 110u);
+        EXPECT(bindCenter > 80u);
+        EXPECT(bindLeft == 0u);
+        EXPECT(defLeft > 60u);
+        EXPECT(defCenter < bindCenter / 2u);
+
+        // 3. Modular Attachment Sub-Draw (BW_CHAR_ATTACH_BERET):
+        //    Red beret appears ONLY when attachFlags includes BW_CHAR_ATTACH_BERET.
+        EXPECT(countRedPixels(bindRgba, 32u, 96u, 0u, 80u) == 0u);
+        BwSkinnedCharDrawDesc descBeret = makeBaseCharDesc();
+        descBeret.entityKey = 0u;
+        descBeret.attachFlags = BW_CHAR_ATTACH_BERET;
+        const auto beretRgba = renderScene(SceneMode::Mission, /*drawGround=*/false, &descBeret, &submitOk);
+        EXPECT(submitOk);
+        EXPECT(countRedPixels(beretRgba, 32u, 96u, 0u, 80u) > 30u);
+
+        // 4. PBR Normal + ORM Shading Response:
+        //    Swapping material from body_flat (flat normal, AO=1.0, rough=0.90) to body_dark_tilt
+        //    (tilted normal, AO=0.27, rough=0.20, metal=0.90) measurably alters shaded luminance.
+        BwSkinnedCharDrawDesc descPbrAlt = makeBaseCharDesc();
+        descPbrAlt.entityKey = 0u;
+        descPbrAlt.bodyTexHash = bw::CharKeyHash("body_dark_tilt");
+        const auto pbrAltRgba = renderScene(SceneMode::Mission, /*drawGround=*/false, &descPbrAlt, &submitOk);
+        EXPECT(submitOk);
+        const double lumaFlat = avgGreenLuma(bindRgba);
+        const double lumaAlt = avgGreenLuma(pbrAltRgba);
+        EXPECT(lumaFlat > 90.0);
+        EXPECT(lumaAlt > 10.0);
+        EXPECT(std::fabs(lumaFlat - lumaAlt) > 15.0);
+
+        // 5. 3-Cascade CSM Shadow Casting from Skinned Mesh onto Ground Plane:
+        const D3D11SurfaceSyncStats statsBeforeCsm = backend->GetStats();
+        const auto groundOnlyRgba = renderScene(SceneMode::Mission, /*drawGround=*/true, nullptr);
+        const auto groundWithCharRgba = renderScene(SceneMode::Mission, /*drawGround=*/true, &descBind, &submitOk);
+        EXPECT(submitOk);
+        const D3D11SurfaceSyncStats statsAfterCsm = backend->GetStats();
+        EXPECT(statsAfterCsm.skinnedCharCsmDraws >= statsBeforeCsm.skinnedCharCsmDraws + 3u);
+
+        // Count neutral gray ground pixels visibly darkened by the cast shadow (excluding green character pixels).
+        uint32_t shadowedGroundPixels = 0u;
+        for (uint32_t y = 0u; y < kH; ++y) {
+            for (uint32_t x = 0u; x < kW; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                const int r0 = groundOnlyRgba[idx + 0u];
+                const int g0 = groundOnlyRgba[idx + 1u];
+                const int b0 = groundOnlyRgba[idx + 2u];
+                const int r1 = groundWithCharRgba[idx + 0u];
+                const int g1 = groundWithCharRgba[idx + 1u];
+                const int b1 = groundWithCharRgba[idx + 2u];
+                // Ground pixel is neutral gray (r ~= g ~= b > 100); shadowed ground stays neutral gray but noticeably darker.
+                const bool wasGround = (r0 > 100 && std::abs(r0 - g0) < 12 && std::abs(g0 - b0) < 12);
+                const bool stillGrayGround = (std::abs(r1 - g1) < 15 && std::abs(g1 - b1) < 15);
+                if (wasGround && stillGrayGround && (g0 - g1) >= 20) {
+                    ++shadowedGroundPixels;
+                }
+            }
+        }
+        EXPECT(shadowedGroundPixels >= 20u);
+
+        // 6. 3D Bunker Compatibility & Pre-WorldGeometryEnd Ordering (SSAO + FXAA):
+        const D3D11SurfaceSyncStats statsBeforeBunker = backend->GetStats();
+        const auto bunkerRgba = renderScene(SceneMode::Bunker, /*drawGround=*/true, &descBind, &submitOk);
+        EXPECT(submitOk);
+        const D3D11SurfaceSyncStats statsAfterBunker = backend->GetStats();
+        EXPECT(statsAfterBunker.skinnedCharsRendered > statsBeforeBunker.skinnedCharsRendered);
+        EXPECT(statsAfterBunker.ssaoPassesRendered > statsBeforeBunker.ssaoPassesRendered);
+        EXPECT(statsAfterBunker.fxaaPassesRendered > statsBeforeBunker.fxaaPassesRendered);
+        EXPECT(countGreenPixels(bunkerRgba, 44u, 84u, 20u, 110u) > 60u);
+
+        // 7. bw_dx7_eval_char_socket Parity (including live crossfade state):
+        {
+            const uint64_t entKey = 0x50CCull;
+            BwSkinnedCharDrawDesc d0 = makeBaseCharDesc();
+            d0.entityKey = entKey;
+            d0.animStemHash = clipIdleHash;
+            d0.floatFrame = 0.0f;
+            d0.deltaSec = 0.016f;
+            EXPECT(SubmitBridgeSkinnedChar(&d0));
+
+            float sockIdle[16]{};
+            EXPECT(EvalBridgeCharSocket(
+                entKey,
+                d0.rigId,
+                clipIdleHash,
+                0.0f,
+                static_cast<uint32_t>(bw::BwCharSocketId::WeaponRight),
+                sockIdle
+            ));
+            // Bone 1 at (0,0,1) + socket local offset (0.5, 0, 0) => (0.5, 0, 1.0)
+            EXPECT(std::fabs(sockIdle[12] - 0.5f) < 1e-4f);
+            EXPECT(std::fabs(sockIdle[14] - 1.0f) < 1e-4f);
+
+            // Switch to shift_right frame 1 (bone 1 at X=+3.2 => socket X=3.7) and advance 0.05s (50% of 0.10s crossfade).
+            backend->BeginSkinnedCharFrame();
+            BwSkinnedCharDrawDesc d1 = d0;
+            d1.animStemHash = clipShiftHash;
+            d1.floatFrame = 1.0f;
+            d1.deltaSec = 0.016f;
+            EXPECT(SubmitBridgeSkinnedChar(&d1)); // starts crossfade at alpha=0
+
+            backend->BeginSkinnedCharFrame();
+            d1.deltaSec = 0.05f;
+            EXPECT(SubmitBridgeSkinnedChar(&d1)); // advances 0.05s => alpha = 0.5 => bone1.x = 1.6 => socket.x = 2.1
+
+            float sockMid[16]{};
+            EXPECT(EvalBridgeCharSocket(
+                entKey,
+                d1.rigId,
+                clipShiftHash,
+                1.0f,
+                static_cast<uint32_t>(bw::BwCharSocketId::WeaponRight),
+                sockMid
+            ));
+            EXPECT(sockMid[12] > 1.5f && sockMid[12] < 2.7f);
+            EXPECT(std::fabs(sockMid[12] - 2.1f) < 0.05f);
+            backend->ClearQueuedSkinnedChars();
+        }
+
+        // 8. HdContent=0, Live F9 Vanilla Preview, and Capture A/B Pass A Bypass:
+        {
+            // HdContent=0 -> Submit and Eval return false, 0 draws emitted.
+            GraphicsConfig hdOff = gcfg;
+            hdOff.hdContent = false;
+            backend->SetGraphicsConfigOverride(true, hdOff);
+
+            const D3D11SurfaceSyncStats statsBeforeOff = backend->GetStats();
+            bool okOff = true;
+            const auto offRgba = renderScene(SceneMode::Mission, /*drawGround=*/false, &descBind, &okOff);
+            EXPECT(!okOff);
+            float sockOff[16]{};
+            EXPECT(!EvalBridgeCharSocket(0x1001ull, 0u, clipIdleHash, 0.0f, 0u, sockOff));
+            EXPECT(backend->GetStats().skinnedCharMainDraws == statsBeforeOff.skinnedCharMainDraws);
+            EXPECT(countGreenPixels(offRgba, 0u, kW, 0u, kH) == 0u);
+
+            backend->SetGraphicsConfigOverride(true, gcfg);
+        }
+
+#ifdef BW_ENABLE_CAPTURE_AB
+        {
+            // Live F9 Vanilla preview bypass -> Submit and Eval return false, 0 draws emitted.
+            Dx7CaptureConfig capCfg{};
+            capCfg.enabled = true;
+            capCfg.outputDir = (tempDir / L"caps").wstring();
+            backend->SetCaptureConfigOverride(true, capCfg);
+            backend->GetCaptureController().SetLiveVanillaPreview(true);
+
+            const D3D11SurfaceSyncStats statsBeforeF9 = backend->GetStats();
+            bool okF9 = true;
+            const auto f9Rgba = renderScene(SceneMode::Mission, /*drawGround=*/false, &descBind, &okF9);
+            EXPECT(!okF9);
+            float sockF9[16]{};
+            EXPECT(!EvalBridgeCharSocket(0x1001ull, 0u, clipIdleHash, 0.0f, 0u, sockF9));
+            EXPECT(backend->GetStats().skinnedCharMainDraws == statsBeforeF9.skinnedCharMainDraws);
+            EXPECT(countGreenPixels(f9Rgba, 0u, kW, 0u, kH) == 0u);
+
+            // Dual-pass Capture A/B: Pass A (Vanilla scratch) has 0 skinned char pixels while Pass B has full char.
+            backend->GetCaptureController().SetLiveVanillaPreview(false);
+            backend->GetCaptureController().RequestScreenshot();
+            bool okCap = false;
+            const auto passBRgba = renderScene(SceneMode::Mission, /*drawGround=*/true, &descBind, &okCap);
+            EXPECT(okCap);
+            EXPECT(countGreenPixels(passBRgba, 44u, 84u, 20u, 110u) > 60u);
+
+            ID3D11Texture2D* passATex = backend->GetCaptureScratchColorTexture();
+            EXPECT(passATex != nullptr);
+            if (passATex) {
+                std::vector<uint8_t> passARgba;
+                uint32_t pw = 0u, ph = 0u;
+                EXPECT(backend->ReadbackTexture2D(passATex, 0u, passARgba, pw, ph));
+                EXPECT(countGreenPixels(passARgba, 0u, kW, 0u, kH) == 0u);
+            }
+
+            backend->GetCaptureController().Shutdown();
+            capCfg.enabled = false;
+            backend->SetCaptureConfigOverride(false, capCfg);
+        }
+#endif
+
+        // 9. ClearAssetCaches() Release, Telemetry & Clean Reload:
+        {
+            // Ensure base + beret + anim bank + pose cache are populated.
+            BwSkinnedCharDrawDesc dCache = makeBaseCharDesc();
+            dCache.entityKey = 0x7777ull;
+            dCache.attachFlags = BW_CHAR_ATTACH_BERET;
+            const auto beforeClearRgba = renderScene(SceneMode::Mission, /*drawGround=*/false, &dCache, &submitOk);
+            EXPECT(submitOk);
+
+            EXPECT(backend->GetSkinnedCharPass().GetCachedMeshCount() >= 2u);
+            EXPECT(backend->GetSkinnedCharPass().GetCachedAnimBankCount() >= 1u);
+            EXPECT(backend->GetSkinnedCharPass().GetPoseCacheEntityCount() >= 1u);
+#ifdef BW_ENABLE_CAPTURE_AB
+            CaptureHelpTelemetry tele{};
+            backend->SampleCaptureHelpTelemetry(tele);
+            EXPECT(tele.cachedMeshes >= 2u);
+#endif
+            const uint64_t clearsBefore = backend->GetStats().assetCacheClears;
+            backend->ClearAssetCaches();
+            EXPECT(backend->GetSkinnedCharPass().GetCachedMeshCount() == 0u);
+            EXPECT(backend->GetSkinnedCharPass().GetCachedAnimBankCount() == 0u);
+            EXPECT(backend->GetSkinnedCharPass().GetPoseCacheEntityCount() == 0u);
+            EXPECT(backend->GetStats().assetCacheClears == clearsBefore + 1u);
+            // Shaders, pipeline states, and manifest metadata remain warm.
+            EXPECT(backend->AreSkinnedCharShadersReady());
+            EXPECT(backend->GetSkinnedCharPass().IsManifestEnabled());
+
+            // Next frame reloads meshes/textures/anim bank cleanly and renders identical character + beret.
+            const auto afterReloadRgba = renderScene(SceneMode::Mission, /*drawGround=*/false, &dCache, &submitOk);
+            EXPECT(submitOk);
+            EXPECT(backend->GetSkinnedCharPass().GetCachedMeshCount() >= 2u);
+            EXPECT(backend->GetSkinnedCharPass().GetCachedAnimBankCount() >= 1u);
+            EXPECT(countGreenPixels(afterReloadRgba, 44u, 84u, 20u, 110u) ==
+                   countGreenPixels(beforeClearRgba, 44u, 84u, 20u, 110u));
+            EXPECT(countRedPixels(afterReloadRgba, 32u, 96u, 0u, 80u) ==
+                   countRedPixels(beforeClearRgba, 32u, 96u, 0u, 80u));
+        }
+
+        // Clean COM & GPU teardown.
+        devIface->Release();
+        d3d7->Release();
+        zBuf->Release();
+        mainRt->Release();
+        dd7Iface->Release();
+    }
+
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    // 10. Zero COM/GPU/Surface/Device leaks.
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDev);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -25971,6 +26776,7 @@ int main() {
     TestStage7BacklitSunsetFoliageAndBarkWarp();
     TestStage7PerLevelAssetCacheClearWarp();
     TestStage8CharManifestAndPoseIntegration();
+    TestStage8SkinnedCharRendererWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
