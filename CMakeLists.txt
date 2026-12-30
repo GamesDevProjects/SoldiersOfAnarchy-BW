@@ -142,6 +142,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_blast_cutout.cpp
     src/hook/patch_pbr_bridge.h
     src/hook/patch_pbr_bridge.cpp
+    src/hook/patch_skinned_char.h
+    src/hook/patch_skinned_char.cpp
     src/hook/patch_lod.h
     src/hook/patch_lod.cpp
     src/hook/bw_design_space.h

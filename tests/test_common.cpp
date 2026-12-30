@@ -30,6 +30,7 @@
 #include "hook/patch_pathfinding_router.h"
 #include "hook/patch_pbr_bridge.h"
 #include "hook/patch_render_pass.h"
+#include "hook/patch_skinned_char.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_widescreen_core.h"
 #include "hook/patch_widescreen_layout.h"
@@ -5487,6 +5488,103 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                 }
             }
             EXPECT(validVehicleVtableCount == 26u);
+        }
+    }
+
+    // Verify Stage 8 (S8-04): all 5 RU+EN character render/dtor/socket/texTable signatures resolve 1:1
+    // uniquely at exact expected VAs, and DecodeCharTexTableVa resolves 0x0084B3D8 on RU and EN.
+    {
+        struct ExpectedStage8Sig {
+            const bw::sig::SignatureSpec* spec;
+            uint32_t ruVa;
+            uint32_t enVa;
+        };
+        const ExpectedStage8Sig expectedStage8[5] = {
+            {&bw::sig::kY2kItemRender,       0x006E1650u, 0x006E1690u},
+            {&bw::sig::kC3dNodeRender,       0x0062ACF0u, 0x0062ACF0u},
+            {&bw::sig::kC3dNodeDtor,         0x0062AB10u, 0x0062AB10u},
+            {&bw::sig::kC3dNodeAnimEvaluate, 0x0063EEF0u, 0x0063EEF0u},
+            {&bw::sig::kCharTexLoadTexture,  0x00573020u, 0x00573020u},
+        };
+
+        std::set<uint32_t> stage8Vas;
+        for (const ExpectedStage8Sig& item : expectedStage8) {
+            const auto count = bw::CountPeFileSectionMatches(*textSec, item.spec->pattern);
+            const auto va = bw::ScanPeFileSectionUnique(*textSec, item.spec->pattern);
+            const uint32_t expectedVa = expectSimonSchusterLogo ? item.enVa : item.ruVa;
+            if (!count || *count != 1u || !va || *va != expectedVa) {
+                std::fprintf(
+                    stderr,
+                    "FAIL: [%s] Stage 8 signature %s expected unique VA 0x%08X, got count=%s VA=0x%08X\n",
+                    buildLabel,
+                    item.spec->name,
+                    static_cast<unsigned>(expectedVa),
+                    count ? std::to_string(*count).c_str() : "invalid",
+                    va ? static_cast<unsigned>(*va) : 0u
+                );
+                ++g_failures;
+                continue;
+            }
+            EXPECT(stage8Vas.insert(*va).second);
+        }
+        EXPECT(stage8Vas.size() == 5u);
+
+        // Verify C3DNode::~C3DNode (0x0062AB10) ends with plain 0-arg __thiscall ret (0xC3 at 0x0062AC1E).
+        {
+            const uint32_t dtorRetVa = 0x0062AC1Eu;
+            EXPECT(dtorRetVa >= textBaseVa);
+            const size_t retIdx = static_cast<size_t>(dtorRetVa - textBaseVa);
+            EXPECT(retIdx < textSec->bytes.size() && textSec->bytes[retIdx] == 0xC3u);
+        }
+
+        // Decode g_charTexTable VA from kCharTexLoadTexture + 0x20 -> 0x0084B3D8 (RU == EN).
+        const auto charTexLoadVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kCharTexLoadTexture.pattern);
+        EXPECT(charTexLoadVa.has_value() && *charTexLoadVa == 0x00573020u);
+        if (charTexLoadVa) {
+            const size_t idx = static_cast<size_t>(*charTexLoadVa - textBaseVa);
+            const size_t needBytes = bw::sig::kCharTexLoadTextureTableDispOffset + sizeof(uint32_t);
+            EXPECT(idx + needBytes <= textSec->bytes.size());
+            if (idx + needBytes <= textSec->bytes.size()) {
+                const auto decodedTableVa = bw::sig::DecodeCharTexTableVa(
+                    textSec->bytes.data() + idx,
+                    textSec->bytes.size() - idx
+                );
+                EXPECT(decodedTableVa.has_value() && *decodedTableVa == 0x0084B3D8u);
+                if (decodedTableVa) {
+                    const size_t tableBytes =
+                        static_cast<size_t>(bw::sig::kCharTexTableEntryCount) *
+                        static_cast<size_t>(bw::sig::kCharTexTableEntryStride);
+                    EXPECT(*decodedTableVa >= dataBaseVa);
+                    const size_t tableOff = static_cast<size_t>(*decodedTableVa - dataBaseVa);
+                    EXPECT(tableOff + tableBytes <= dataSec->bytes.size());
+                    if (tableOff + tableBytes <= dataSec->bytes.size()) {
+                        auto readEntryStr = [&](uint32_t entryIdx) -> std::string {
+                            const char* p = reinterpret_cast<const char*>(
+                                dataSec->bytes.data() + tableOff +
+                                static_cast<size_t>(entryIdx) * bw::sig::kCharTexTableEntryStride
+                            );
+                            size_t n = 0u;
+                            while (n < 259u && p[n] != '\0') {
+                                ++n;
+                            }
+                            return std::string(p, n);
+                        };
+                        EXPECT(bw::NormalizeCharKey(readEntryStr(0u)) == "camouflage_grey");
+                        EXPECT(bw::NormalizeCharKey(readEntryStr(59u)) == "head_man_1a");
+                        EXPECT(bw::NormalizeCharKey(readEntryStr(93u)) == "head_man_3a");
+                        EXPECT(bw::NormalizeCharKey(readEntryStr(100u)) == "head01");
+                        EXPECT(bw::NormalizeCharKey(readEntryStr(111u)) == "head12");
+                    }
+                }
+
+                // Truncated and tampered buffers must fail cleanly.
+                EXPECT(!bw::sig::DecodeCharTexTableVa(
+                    textSec->bytes.data() + idx, needBytes - 1u).has_value());
+                uint8_t badBytes[40]{};
+                std::memcpy(badBytes, textSec->bytes.data() + idx, needBytes);
+                badBytes[bw::sig::kCharTexLoadTextureTableLeaOffset] = 0x90u;
+                EXPECT(!bw::sig::DecodeCharTexTableVa(badBytes, sizeof(badBytes)).has_value());
+            }
         }
     }
 
@@ -13241,6 +13339,349 @@ void TestStage8CharPoseEvaluatorAndSockets() {
     }
 }
 
+void TestStage8SkinnedCharHooksAndHelpers() {
+    // 1. Rig typeId mapping (5 combat rigs mapped 0..4; boy/girl/mutant/unknown -> nullopt).
+    {
+        const auto rMann = bw::MapCharTypeIdToRigId(bw::kCharTypeIdConMann);
+        const auto rFrau = bw::MapCharTypeIdToRigId(bw::kCharTypeIdConFrau);
+        const auto rNitro = bw::MapCharTypeIdToRigId(bw::kCharTypeIdNitroMan);
+        const auto rMonk = bw::MapCharTypeIdToRigId(bw::kCharTypeIdMonk);
+        const auto rKnight = bw::MapCharTypeIdToRigId(bw::kCharTypeIdUnbornKnight);
+
+        EXPECT(rMann.has_value() && *rMann == 0u);
+        EXPECT(rFrau.has_value() && *rFrau == 1u);
+        EXPECT(rNitro.has_value() && *rNitro == 2u);
+        EXPECT(rMonk.has_value() && *rMonk == 3u);
+        EXPECT(rKnight.has_value() && *rKnight == 4u);
+
+        EXPECT(!bw::MapCharTypeIdToRigId(bw::kCharTypeIdBoy).has_value());
+        EXPECT(!bw::MapCharTypeIdToRigId(bw::kCharTypeIdGirl).has_value());
+        EXPECT(!bw::MapCharTypeIdToRigId(bw::kCharTypeIdMutant).has_value());
+        EXPECT(!bw::MapCharTypeIdToRigId(0u).has_value());
+        EXPECT(!bw::MapCharTypeIdToRigId(0xFFFFFFFFu).has_value());
+    }
+
+    // 2. floatFrame conversion from continuous millisecond animTimeMs and clip FPS.
+    {
+        EXPECT(std::fabs(bw::ComputeCharFloatFrame(0u, 10u) - 0.0f) < 1e-6f);
+        EXPECT(std::fabs(bw::ComputeCharFloatFrame(100u, 10u) - 1.0f) < 1e-6f);
+        EXPECT(std::fabs(bw::ComputeCharFloatFrame(1250u, 10u) - 12.5f) < 1e-5f);
+        EXPECT(std::fabs(bw::ComputeCharFloatFrame(500u, 0u) - 5.0f) < 1e-6f); // fps==0 -> 10 FPS default
+        EXPECT(std::fabs(bw::ComputeCharFloatFrame(500u, 20u) - 10.0f) < 1e-5f);
+    }
+
+    // 3. ResolveCharacterHeadHash: deterministic objectId grunt-pool routing strictly for the 13 bare
+    //    generic heads; strict 1:1 for COTUC balaclavas (head_man_3a, head12) and all head01..57 portraits.
+    {
+        std::set<uint32_t> malePoolSet;
+        for (uint32_t i = 0u; i < bw::kCharGruntMalePoolSize; ++i) {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "grunt_m_%02u", static_cast<unsigned>(i));
+            const uint32_t h = bw::CharKeyHash(buf);
+            EXPECT(h != 0u);
+            EXPECT(malePoolSet.insert(h).second);
+        }
+        EXPECT(malePoolSet.size() == 24u);
+
+        std::set<uint32_t> femalePoolSet;
+        for (uint32_t i = 0u; i < bw::kCharGruntFemalePoolSize; ++i) {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "grunt_f_%02u", static_cast<unsigned>(i));
+            const uint32_t h = bw::CharKeyHash(buf);
+            EXPECT(h != 0u);
+            EXPECT(femalePoolSet.insert(h).second);
+        }
+        EXPECT(femalePoolSet.size() == 8u);
+
+        // All 8 bare generic male heads route deterministically into grunt_m_00..23.
+        const char* maleGenericHeads[8] = {
+            "characters\\human\\head_man_1a.png",
+            "characters/human/HEAD_MAN_1B.PNG",
+            "head_man_1c.png",
+            "head_man_1d",
+            "characters\\human\\head_man_2a.png",
+            "characters\\human\\head_man_2b.png",
+            "characters\\human\\head_man_2c.png",
+            "characters\\human\\head_man_2d.png",
+        };
+        for (const char* path : maleGenericHeads) {
+            const uint32_t h1 = bw::ResolveCharacterHeadHash(path, 4057u);
+            const uint32_t h2 = bw::ResolveCharacterHeadHash(path, 4057u);
+            EXPECT(h1 == h2);
+            EXPECT(malePoolSet.find(h1) != malePoolSet.end());
+            // Same objectId routes consistently across any bare generic male head slot.
+            EXPECT(h1 == bw::ResolveCharacterHeadHash("head_man_1a", 4057u));
+        }
+
+        // Verify broad deterministic coverage across all 24 male grunt faces.
+        std::set<uint32_t> observedMaleFaces;
+        for (uint32_t oid = 1000u; oid < 1300u; ++oid) {
+            const uint32_t h = bw::ResolveCharacterHeadHash("characters\\human\\head_man_2b.png", oid);
+            EXPECT(malePoolSet.find(h) != malePoolSet.end());
+            observedMaleFaces.insert(h);
+        }
+        EXPECT(observedMaleFaces.size() == 24u);
+
+        // All 5 bare generic female heads route deterministically into grunt_f_00..07.
+        const char* femaleGenericHeads[5] = {
+            "characters\\human\\head_woman_1a.png",
+            "characters/human/HEAD_WOMAN_1B.PNG",
+            "head_woman_1c.png",
+            "head_woman_1e",
+            "characters\\human\\head_woman_1f.png",
+        };
+        for (const char* path : femaleGenericHeads) {
+            const uint32_t h1 = bw::ResolveCharacterHeadHash(path, 9123u);
+            const uint32_t h2 = bw::ResolveCharacterHeadHash(path, 9123u);
+            EXPECT(h1 == h2);
+            EXPECT(femalePoolSet.find(h1) != femalePoolSet.end());
+            EXPECT(h1 == bw::ResolveCharacterHeadHash("head_woman_1a", 9123u));
+        }
+
+        // Verify broad deterministic coverage across all 8 female grunt faces.
+        std::set<uint32_t> observedFemaleFaces;
+        for (uint32_t oid = 2000u; oid < 2150u; ++oid) {
+            const uint32_t h = bw::ResolveCharacterHeadHash("characters\\human\\head_woman_1f.png", oid);
+            EXPECT(femalePoolSet.find(h) != femalePoolSet.end());
+            observedFemaleFaces.insert(h);
+        }
+        EXPECT(observedFemaleFaces.size() == 8u);
+
+        // Non-existent head_woman_1d is NOT in the 5-head female generic list -> stays 1:1.
+        EXPECT(bw::ResolveCharacterHeadHash("characters\\human\\head_woman_1d.png", 1234u) ==
+               bw::CharKeyHash("head_woman_1d"));
+
+        // COTUC black balaclava masks (head_man_3a, head12) are NEVER randomized.
+        for (uint32_t oid : {0u, 1u, 1666u, 4748u, 8586u, 99999u}) {
+            EXPECT(bw::ResolveCharacterHeadHash("characters\\human\\head_man_3a.png", oid) ==
+                   bw::CharKeyHash("head_man_3a"));
+            EXPECT(bw::ResolveCharacterHeadHash("characters\\human\\HEAD_MAN_3A.PNG", oid) ==
+                   bw::CharKeyHash("head_man_3a"));
+            EXPECT(bw::ResolveCharacterHeadHash("characters\\human\\head12.png", oid) ==
+                   bw::CharKeyHash("head12"));
+        }
+
+        // All portrait-matched head01..head57 slots stay strictly 1:1 regardless of objectId.
+        for (uint32_t n = 1u; n <= 57u; ++n) {
+            char pathBuf[64]{};
+            std::snprintf(pathBuf, sizeof(pathBuf), "characters\\human\\head%02u.png", static_cast<unsigned>(n));
+            const uint32_t expectedHash = bw::CharKeyHash(pathBuf);
+            EXPECT(bw::ResolveCharacterHeadHash(pathBuf, 4748u) == expectedHash);
+            EXPECT(bw::ResolveCharacterHeadHash(pathBuf, 9999u) == expectedHash);
+            EXPECT(malePoolSet.find(expectedHash) == malePoolSet.end());
+            EXPECT(femalePoolSet.find(expectedHash) == femalePoolSet.end());
+        }
+
+        // UnbornKnight armor head stays 1:1; empty/degenerate returns 0.
+        EXPECT(bw::ResolveCharacterHeadHash("characters\\unborn\\knight_l_black.png", 6671u) ==
+               bw::CharKeyHash("knight_l_black"));
+        EXPECT(bw::ResolveCharacterHeadHash("", 123u) == 0u);
+        EXPECT(bw::ResolveCharacterHeadHash("characters/human/.png", 123u) == 0u);
+    }
+
+    // 4. tintRgb alpha preservation (0xFF000000 OR when flag 0x20 is active).
+    {
+        EXPECT(bw::ResolveCharTintRgb(0x00u, 0x00000000u) == 0xFFFFFFFFu);
+        EXPECT(bw::ResolveCharTintRgb(0x1Fu, 0x00112233u) == 0xFFFFFFFFu);
+        // Intentional pitch-black tint (0x000000) becomes 0xFF000000 (non-zero, RGB stays 0,0,0).
+        const uint32_t pitchBlack = bw::ResolveCharTintRgb(bw::kY2kItemFlagApplyTint, 0x00000000u);
+        EXPECT(pitchBlack == 0xFF000000u);
+        EXPECT(pitchBlack != 0u);
+        EXPECT((pitchBlack & 0x00FFFFFFu) == 0x000000u);
+        // Colored tint preserves RGB and forces 0xFF alpha.
+        EXPECT(bw::ResolveCharTintRgb(0x25u, 0x00804020u) == 0xFF804020u);
+        EXPECT(bw::ResolveCharTintRgb(0x20u, 0x12ABCDEFu) == 0xFFABCDEFu);
+    }
+
+    // 5. Appearance flag extraction per rig (BuildCharAttachFlags).
+    {
+        // con_mann: BERET, BEARD, NVG, DEAD; ignores showLonghair.
+        bw::CharAppearanceInputs in{};
+        in.rigId = static_cast<uint32_t>(bw::BwCharRigId::ConMann);
+        in.showBerret = true;
+        in.showLonghair = true;
+        in.showBeard = true;
+        in.hasNvg = true;
+        in.hitPoints = 100;
+        in.deadFlag = 0u;
+        EXPECT(bw::BuildCharAttachFlags(in) ==
+               (BW_CHAR_ATTACH_BERET | BW_CHAR_ATTACH_BEARD | BW_CHAR_ATTACH_NVG));
+
+        in.hitPoints = 0;
+        EXPECT((bw::BuildCharAttachFlags(in) & BW_CHAR_ATTACH_DEAD) != 0u);
+        in.hitPoints = 50;
+        in.deadFlag = 1u;
+        EXPECT((bw::BuildCharAttachFlags(in) & BW_CHAR_ATTACH_DEAD) != 0u);
+
+        // con_frau: BERET, LONGHAIR, NVG, DEAD; ignores showBeard.
+        in = bw::CharAppearanceInputs{};
+        in.rigId = static_cast<uint32_t>(bw::BwCharRigId::ConFrau);
+        in.showBerret = true;
+        in.showLonghair = true;
+        in.showBeard = true;
+        in.hasNvg = true;
+        EXPECT(bw::BuildCharAttachFlags(in) ==
+               (BW_CHAR_ATTACH_BERET | BW_CHAR_ATTACH_LONGHAIR | BW_CHAR_ATTACH_NVG));
+
+        // nitro_man: COAT + GLASSES always on, optional BERET/BEARD, ignores LONGHAIR/NVG.
+        in = bw::CharAppearanceInputs{};
+        in.rigId = static_cast<uint32_t>(bw::BwCharRigId::NitroMan);
+        EXPECT(bw::BuildCharAttachFlags(in) == (BW_CHAR_ATTACH_COAT | BW_CHAR_ATTACH_GLASSES));
+        in.showBerret = true;
+        in.showBeard = true;
+        in.showLonghair = true;
+        in.hasNvg = true;
+        EXPECT(bw::BuildCharAttachFlags(in) ==
+               (BW_CHAR_ATTACH_COAT | BW_CHAR_ATTACH_GLASSES | BW_CHAR_ATTACH_BERET | BW_CHAR_ATTACH_BEARD));
+
+        // monk: COWL always on, ignores human beret/hair/beard/nvg.
+        in = bw::CharAppearanceInputs{};
+        in.rigId = static_cast<uint32_t>(bw::BwCharRigId::Monk);
+        in.showBerret = true;
+        in.showLonghair = true;
+        in.showBeard = true;
+        in.hasNvg = true;
+        EXPECT(bw::BuildCharAttachFlags(in) == BW_CHAR_ATTACH_COWL);
+        in.hitPoints = -5;
+        EXPECT(bw::BuildCharAttachFlags(in) == (BW_CHAR_ATTACH_COWL | BW_CHAR_ATTACH_DEAD));
+
+        // unbornknight: ignores all human accessories, only DEAD.
+        in = bw::CharAppearanceInputs{};
+        in.rigId = static_cast<uint32_t>(bw::BwCharRigId::UnbornKnight);
+        in.showBerret = true;
+        in.showLonghair = true;
+        in.showBeard = true;
+        in.hasNvg = true;
+        EXPECT(bw::BuildCharAttachFlags(in) == 0u);
+        in.deadFlag = 1u;
+        EXPECT(bw::BuildCharAttachFlags(in) == BW_CHAR_ATTACH_DEAD);
+    }
+
+    // 6. Monotonic per-frame delta timer (SkinnedCharFrameClock).
+    {
+        bw::SkinnedCharFrameClock clock{};
+        constexpr int64_t kFreq = 1000000; // 1 MHz (1 tick = 1 us)
+
+        // Frame 1: first sample initializes baseline -> 0.0f; subsequent chars in same frame get same 0.0f.
+        EXPECT(std::fabs(clock.GetFrameDeltaSec(1000000, kFreq) - 0.0f) < 1e-6f);
+        EXPECT(std::fabs(clock.GetFrameDeltaSec(1005000, kFreq) - 0.0f) < 1e-6f);
+
+        // Frame 2: 20 ms later -> returns 0.02f for char #1 and char #2..N.
+        clock.MarkNewFrame();
+        EXPECT(std::fabs(clock.GetFrameDeltaSec(1020000, kFreq) - 0.02f) < 1e-6f);
+        EXPECT(std::fabs(clock.GetFrameDeltaSec(1025000, kFreq) - 0.02f) < 1e-6f);
+
+        // Frame 3: huge 5-second pause spike clamps to 0.25f.
+        clock.MarkNewFrame();
+        EXPECT(std::fabs(clock.GetFrameDeltaSec(6020000, kFreq) - 0.25f) < 1e-6f);
+
+        // Frame 4: negative / rewind tick returns 0.0f safely.
+        clock.MarkNewFrame();
+        EXPECT(std::fabs(clock.GetFrameDeltaSec(5000000, kFreq) - 0.0f) < 1e-6f);
+
+        // Reset clears baseline cleanly.
+        clock.Reset();
+        EXPECT(std::fabs(clock.GetFrameDeltaSec(9000000, kFreq) - 0.0f) < 1e-6f);
+        clock.MarkNewFrame();
+        EXPECT(std::fabs(clock.GetFrameDeltaSec(9016000, kFreq) - 0.016f) < 1e-6f);
+    }
+
+    // 7. RAII TLS suppression scope & weapon socket exemptions.
+    {
+        int fakeSock1 = 1;
+        int fakeSock2 = 2;
+        int fakeOther = 3;
+        int fakeOuterSock = 4;
+
+        EXPECT(!bw::IsCharVanillaMeshSuppressed());
+        EXPECT(!bw::IsCurrentCharWeaponSocketNode(&fakeSock1));
+        EXPECT(!bw::IsCurrentCharWeaponSocketNode(nullptr));
+
+        {
+            bw::ScopedCharVanillaMeshSuppress outer(&fakeOuterSock, nullptr);
+            EXPECT(bw::IsCharVanillaMeshSuppressed());
+            EXPECT(bw::IsCurrentCharWeaponSocketNode(&fakeOuterSock));
+            EXPECT(!bw::IsCurrentCharWeaponSocketNode(&fakeSock1));
+            EXPECT(!bw::IsCurrentCharWeaponSocketNode(nullptr));
+
+            {
+                bw::ScopedCharVanillaMeshSuppress inner(&fakeSock1, &fakeSock2);
+                EXPECT(bw::IsCharVanillaMeshSuppressed());
+                EXPECT(bw::IsCurrentCharWeaponSocketNode(&fakeSock1));
+                EXPECT(bw::IsCurrentCharWeaponSocketNode(&fakeSock2));
+                EXPECT(!bw::IsCurrentCharWeaponSocketNode(&fakeOther));
+                EXPECT(!bw::IsCurrentCharWeaponSocketNode(&fakeOuterSock));
+
+                {
+                    bw::ScopedCharVanillaMeshUnsuppress unsuppress;
+                    EXPECT(!bw::IsCharVanillaMeshSuppressed());
+                }
+                EXPECT(bw::IsCharVanillaMeshSuppressed());
+                EXPECT(bw::IsCurrentCharWeaponSocketNode(&fakeSock1));
+                EXPECT(bw::IsCurrentCharWeaponSocketNode(&fakeSock2));
+            }
+
+            // Outer scope restored intact.
+            EXPECT(bw::IsCharVanillaMeshSuppressed());
+            EXPECT(bw::IsCurrentCharWeaponSocketNode(&fakeOuterSock));
+            EXPECT(!bw::IsCurrentCharWeaponSocketNode(&fakeSock1));
+        }
+
+        // Fully restored after exit.
+        EXPECT(!bw::IsCharVanillaMeshSuppressed());
+        EXPECT(!bw::IsCurrentCharWeaponSocketNode(&fakeOuterSock));
+        EXPECT(!bw::IsCurrentCharWeaponSocketNode(&fakeSock1));
+    }
+
+    // 8. Pure DecodeCharTexTableVa decoder validation & disabled config guard.
+    {
+        uint8_t validBuf[36]{};
+        validBuf[bw::sig::kCharTexLoadTextureTableLeaOffset] = 0x8Du;
+        validBuf[bw::sig::kCharTexLoadTextureTableLeaOffset + 1u] = 0x86u;
+        const uint32_t expectedVa = 0x0084B3D8u;
+        std::memcpy(validBuf + bw::sig::kCharTexLoadTextureTableDispOffset, &expectedVa, sizeof(expectedVa));
+
+        const auto ok = bw::sig::DecodeCharTexTableVa(validBuf, sizeof(validBuf));
+        EXPECT(ok.has_value() && *ok == expectedVa);
+        EXPECT(!bw::sig::DecodeCharTexTableVa(nullptr, sizeof(validBuf)).has_value());
+        EXPECT(!bw::sig::DecodeCharTexTableVa(validBuf, bw::sig::kCharTexLoadTextureTableDispOffset + 3u).has_value());
+
+        const uint32_t zeroVa = 0u;
+        std::memcpy(validBuf + bw::sig::kCharTexLoadTextureTableDispOffset, &zeroVa, sizeof(zeroVa));
+        EXPECT(!bw::sig::DecodeCharTexTableVa(validBuf, sizeof(validBuf)).has_value());
+
+        validBuf[bw::sig::kCharTexLoadTextureTableLeaOffset + 1u] = 0x85u;
+        std::memcpy(validBuf + bw::sig::kCharTexLoadTextureTableDispOffset, &expectedVa, sizeof(expectedVa));
+        EXPECT(!bw::sig::DecodeCharTexTableVa(validBuf, sizeof(validBuf)).has_value());
+
+        bw::Config disabledCfg{};
+        disabledCfg.enabled = false;
+        EXPECT(!bw::InstallSkinnedCharPatch(disabledCfg));
+    }
+
+    // 9. Weapon socket node name verification (defense-in-depth against non-weapon C3DNode reuse).
+    {
+        const uint32_t sockR = static_cast<uint32_t>(bw::BwCharSocketId::WeaponRight);
+        const uint32_t sockL = static_cast<uint32_t>(bw::BwCharSocketId::WeaponLeft);
+        const uint32_t sockMid = static_cast<uint32_t>(bw::BwCharSocketId::Middle);
+
+        EXPECT(bw::IsExpectedWeaponSocketNodeName("dmyw_001", sockR));
+        EXPECT(bw::IsExpectedWeaponSocketNodeName("DMYW_001", sockR));
+        EXPECT(bw::IsExpectedWeaponSocketNodeName("dmyw_001_sort2", sockR));
+        EXPECT(!bw::IsExpectedWeaponSocketNodeName("dmyw_002", sockR));
+        EXPECT(!bw::IsExpectedWeaponSocketNodeName("dmyp_middle", sockR));
+
+        EXPECT(bw::IsExpectedWeaponSocketNodeName("dmyw_002", sockL));
+        EXPECT(bw::IsExpectedWeaponSocketNodeName("DmyW_002_extra", sockL));
+        EXPECT(!bw::IsExpectedWeaponSocketNodeName("dmyw_001", sockL));
+        EXPECT(!bw::IsExpectedWeaponSocketNodeName("dmyp_middle", sockL));
+
+        EXPECT(!bw::IsExpectedWeaponSocketNodeName("dmyw_001", sockMid));
+        EXPECT(!bw::IsExpectedWeaponSocketNodeName("dmyw_00", sockR));
+        EXPECT(!bw::IsExpectedWeaponSocketNodeName("", sockR));
+    }
+}
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -13306,6 +13747,7 @@ int main() {
     TestLiveLogHelpersAndHook();
     TestStage8CharKeyHashAndBinaryLoaders();
     TestStage8CharPoseEvaluatorAndSockets();
+    TestStage8SkinnedCharHooksAndHelpers();
     TestOfflinePeAoBVerification();
 
     if (g_failures > 0) {

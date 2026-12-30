@@ -23,6 +23,7 @@
 #include "hook/patch_pathfinding_router.h"
 #include "hook/patch_pbr_bridge.h"
 #include "hook/patch_render_pass.h"
+#include "hook/patch_skinned_char.h"
 #include "hook/patch_skip_intro.h"
 #include "hook/patch_widescreen_core.h"
 #include "hook/patch_widescreen_layout.h"
@@ -331,6 +332,7 @@ void Runtime::Initialize() {
     InstallGrassBridgePatch(g_config);
     InstallBlastCutoutPatch(g_config);
     InstallPbrBridgePatch(g_config);
+    InstallSkinnedCharPatch(g_config);
     InstallLodPatch(g_config);
     InstallPathfindingRouterPatch(g_config);
     InstallPathfindingMoveScriptPatch(g_config);
@@ -371,6 +373,7 @@ void Runtime::Shutdown() {
     UninstallPathfindingMoveScriptPatch();
     UninstallPathfindingRouterPatch();
     UninstallLodPatch();
+    UninstallSkinnedCharPatch();
     UninstallPbrBridgePatch();
     UninstallBlastCutoutPatch();
     UninstallGrassBridgePatch();

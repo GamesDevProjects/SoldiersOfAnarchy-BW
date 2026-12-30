@@ -6,6 +6,7 @@
 #include "common/bw_signatures.h"
 #include "hook/bw_runtime.h"
 #include "hook/patch_render_pass.h"
+#include "hook/patch_skinned_char.h"
 
 #include <MinHook.h>
 #include <windows.h>
@@ -186,6 +187,9 @@ HRESULT __fastcall HookedMeshClone(void* self, void* /*edx*/, void** outClone) {
 }
 
 HRESULT __fastcall HookedMeshRender(void* self, void* /*edx*/) {
+    if (IsCharVanillaMeshSuppressed()) {
+        return S_OK;
+    }
     MeshRenderFn orig = g_origMeshRender.load(std::memory_order_acquire);
     if (!orig) {
         return E_FAIL;
@@ -367,6 +371,10 @@ void UninstallPbrBridgePatch() {
         std::lock_guard<std::mutex> lock(g_meshTagMapMutex);
         g_meshTagMap.clear();
     }
+}
+
+bool IsPbrBridgeInstalled() noexcept {
+    return g_installed.load(std::memory_order_acquire);
 }
 
 } // namespace bw

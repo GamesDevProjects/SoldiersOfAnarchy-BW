@@ -992,6 +992,48 @@ inline constexpr uintptr_t kWorldPickR1WorldSlotImmOffset = 0x13u;
 inline constexpr uintptr_t kWorldPickR1CallOffset = 0x19u;
 inline constexpr uintptr_t kWorldPickR1NextOffset = 0x1Eu;
 
+// Stage 8 GPU-skinned PBR combat character hooks & texture table anchor
+// (verified 1:1 unique RU + EN v1.1.2.178):
+// - kY2kItemRender: CY2KItem::Render (0x006E1650 RU / 0x006E1690 EN)
+// - kC3dNodeRender: C3DNode::Render (0x0062ACF0 RU == EN)
+// - kC3dNodeDtor: C3DNode::~C3DNode (0x0062AB10 RU == EN)
+// - kC3dNodeAnimEvaluate: C3DNodeAnim::Evaluate (0x0063EEF0 RU == EN)
+// - kCharTexLoadTexture: CharTexMgr::LoadTexture anchor (0x00573020 RU == EN;
+//   decodes g_charTexTable VA at +0x20 -> 0x0084B3D8, 192 entries x 0x11C stride)
+inline constexpr SignatureSpec kY2kItemRender{
+    "Y2K_ITEM_RENDER",
+    ".text",
+    "81 EC 98 00 00 00 53 55 8B D9 56 57 33 FF 8B 83 80 00 00 00 33 F6 3B C7 0F 84 ?? ?? ?? ?? F6 43 30 20"
+};
+
+inline constexpr SignatureSpec kC3dNodeRender{
+    "C3D_NODE_RENDER",
+    ".text",
+    "83 EC 40 53 56 8B F1 57 8B 46 2C 8B 4E 28 3B C8 74 0E 8B 16 50 8B CE FF 52 64 8B 46 2C 89 46 28 A1 ?? ?? ?? ?? 8D 54 24"
+};
+
+inline constexpr SignatureSpec kC3dNodeDtor{
+    "C3D_NODE_DTOR",
+    ".text",
+    "6A FF 68 ?? ?? 7A 00 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 0C 53 55 56 8B F1 57 89 74 24 10 C7 06 48 0A 7D 00"
+};
+
+inline constexpr SignatureSpec kC3dNodeAnimEvaluate{
+    "C3D_NODE_ANIM_EVALUATE",
+    ".text",
+    "81 EC 18 01 00 00 53 55 56 8B F1 57 8B 46 1C 85 C0 0F 84 ?? ?? ?? ?? 8B 4E 20 2B C8 B8 31 0C C3"
+};
+
+inline constexpr SignatureSpec kCharTexLoadTexture{
+    "CHAR_TEX_LOAD_TEXTURE",
+    ".text",
+    "8B 44 24 04 81 EC 04 01 00 00 8D 4C 24 00 55 56 8D 34 C0 57 C1 E6 03 2B F0 33 FF C1 E6 02 8D 86 ?? ?? ?? ?? 50"
+};
+inline constexpr uintptr_t kCharTexLoadTextureTableLeaOffset = 0x1Eu;
+inline constexpr uintptr_t kCharTexLoadTextureTableDispOffset = 0x20u;
+inline constexpr uint32_t kCharTexTableEntryCount = 192u;
+inline constexpr uint32_t kCharTexTableEntryStride = 0x11Cu;
+
 // Decodes the 32-bit global CY2KKIObjectLibrary* slot VA from a kObjectLibrarySlot match.
 inline std::optional<uint32_t> DecodeObjectLibrarySlotVa(
     const uint8_t* matchBytes,
@@ -1099,9 +1141,29 @@ inline std::optional<uint32_t> DecodeWorldPickR1Va(
     return targetVa;
 }
 
+// Decodes g_charTexTable VA from a kCharTexLoadTexture match (lea eax, [esi + disp32] at +0x1E).
+inline std::optional<uint32_t> DecodeCharTexTableVa(
+    const uint8_t* matchBytes,
+    size_t maxBytes
+) noexcept {
+    if (!matchBytes || maxBytes < kCharTexLoadTextureTableDispOffset + sizeof(uint32_t)) {
+        return std::nullopt;
+    }
+    if (matchBytes[kCharTexLoadTextureTableLeaOffset] != 0x8Du ||
+        matchBytes[kCharTexLoadTextureTableLeaOffset + 1u] != 0x86u) {
+        return std::nullopt;
+    }
+    uint32_t tableVa = 0u;
+    std::memcpy(&tableVa, matchBytes + kCharTexLoadTextureTableDispOffset, sizeof(tableVa));
+    if (tableVa == 0u) {
+        return std::nullopt;
+    }
+    return tableVa;
+}
+
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 139> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 144> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -1241,6 +1303,11 @@ inline constexpr std::array<SignatureSpec, 139> kAllSignatures{{
     kMinimapRefresh1,
     kMinimapRefresh2,
     kWorldPickR1Site,
+    kY2kItemRender,
+    kC3dNodeRender,
+    kC3dNodeDtor,
+    kC3dNodeAnimEvaluate,
+    kCharTexLoadTexture,
 }};
 
 } // namespace bw::sig

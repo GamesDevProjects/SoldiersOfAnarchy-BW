@@ -20,4 +20,7 @@ uint32_t ComputeDiff3dModelTagHash(const char* path);
 bool InstallPbrBridgePatch(const Config& cfg);
 void UninstallPbrBridgePatch();
 
+// Returns true while the shared Mesh::Render hook (0x0062CE20) is active.
+bool IsPbrBridgeInstalled() noexcept;
+
 } // namespace bw
