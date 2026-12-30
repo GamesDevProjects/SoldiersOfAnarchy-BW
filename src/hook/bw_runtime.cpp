@@ -7,6 +7,9 @@
 #include "hook/patch_active_pause.h"
 #include "hook/patch_blast_cutout.h"
 #include "hook/patch_camera.h"
+#ifdef BW_ENABLE_CAPTURE_AB
+#include "hook/patch_capture_dev.h"
+#endif
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_dynamic_lights.h"
 #include "hook/patch_grass_bridge.h"
@@ -77,6 +80,9 @@ void NotifyMissionLifecycle(void* previousMission, void* currentMission) {
 
 void __fastcall HookedMissionTick(void* mission, void* /*edx*/, uint32_t dt) {
     TrackMissionTick(mission);
+#ifdef BW_ENABLE_CAPTURE_AB
+    TickCaptureDev(mission);
+#endif
     MissionTickFn orig = g_origMissionTick.load(std::memory_order_acquire);
     if (orig) {
         orig(mission, dt);
@@ -171,11 +177,16 @@ bool NeedsMissionTracker(const Config& cfg) {
         cfg.cameraExpandLimits ||
         cfg.cameraFixZoomDrift ||
         (std::isfinite(cfg.cameraFastMultiplier) && cfg.cameraFastMultiplier > 1.0f);
+    bool captureNeeds = false;
+#ifdef BW_ENABLE_CAPTURE_AB
+    captureNeeds = cfg.captureEnabled;
+#endif
     return cameraNeeds ||
            cfg.activePause ||
            cfg.pathfinding.enabled ||
            cfg.graphics.dynamicLights ||
-           cfg.controls.lootHighlight;
+           cfg.controls.lootHighlight ||
+           captureNeeds;
 }
 
 bool ShouldInstallWidescreenDependents(const Config& cfg, bool coreInstalled) {
@@ -337,6 +348,11 @@ void Runtime::Initialize() {
             "Runtime: skipping WidescreenUi and WidescreenLayout because WidescreenHud=0."
         );
     }
+#ifdef BW_ENABLE_CAPTURE_AB
+    // MUST install strictly AFTER InstallWindowFocusPatch and InstallWidescreenCorePatch,
+    // both of which AoB-scan sig::kMessageHandlerMinimize1 starting at 0x628520+0x00.
+    InstallCaptureDevPatch(g_config);
+#endif
 
     BW_LOG_INFO("MinHook ready; runtime patch modules active.");
 }
@@ -345,6 +361,9 @@ void Runtime::Shutdown() {
     if (!g_initialized.exchange(false)) {
         return;
     }
+#ifdef BW_ENABLE_CAPTURE_AB
+    UninstallCaptureDevPatch();
+#endif
     UninstallWidescreenLayoutPatch();
     UninstallWidescreenUiPatch();
     UninstallWidescreenCorePatch();

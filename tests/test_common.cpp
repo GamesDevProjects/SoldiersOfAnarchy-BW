@@ -13,6 +13,9 @@
 #include "hook/patch_active_pause.h"
 #include "hook/patch_blast_cutout.h"
 #include "hook/patch_camera.h"
+#ifdef BW_ENABLE_CAPTURE_AB
+#include "hook/patch_capture_dev.h"
+#endif
 #include "hook/patch_ddraw_frame.h"
 #include "hook/patch_dynamic_lights.h"
 #include "hook/patch_grass_bridge.h"
@@ -663,6 +666,7 @@ void TestConfigParser() {
     EXPECT(written.find("TerrainScorchStrength=0.45") != std::string::npos);
     EXPECT(written.find("BlastPersistence=1") != std::string::npos);
     EXPECT(written.find("BlastDebugLog=0") != std::string::npos);
+    EXPECT(written.find("[Capture]") == std::string::npos); // never emit [Capture] in public default INI
     EXPECT(written.find("\xE2\x80\x94") == std::string::npos); // zero em dashes
 
     const bw::Config reloaded = bw::LoadConfig(iniPath.wstring());
@@ -5302,6 +5306,120 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
             }
         }
         EXPECT(stage56Vas.size() == 7u);
+    }
+
+    // Verify CAP-7 (Capture-mode spawner & picker): all 8 RU+EN signatures resolve 1:1 uniquely
+    // at exact expected VAs, and pure decoders resolve retail operator delete, g_world slot, and PickR1.
+    {
+        struct ExpectedCap7Sig {
+            const bw::sig::SignatureSpec* spec;
+            uint32_t ruVa;
+            uint32_t enVa;
+        };
+        const ExpectedCap7Sig expectedCap7[8] = {
+            {&bw::sig::kObjLibCreateObject,       0x005AA090u, 0x005AA090u},
+            {&bw::sig::kObjLibRemoveObject,       0x005AAEE0u, 0x005AAEE0u},
+            {&bw::sig::kObjSetFlagF0,             0x0057C100u, 0x0057C100u},
+            {&bw::sig::kObjCheckCollision,        0x0057A1A0u, 0x0057A1A0u},
+            {&bw::sig::kRetailOperatorDeleteSite, 0x005660C9u, 0x005660C9u},
+            {&bw::sig::kMinimapRefresh1,          0x006E3AE0u, 0x006E3B20u},
+            {&bw::sig::kMinimapRefresh2,          0x006E3B40u, 0x006E3B80u},
+            {&bw::sig::kWorldPickR1Site,          0x00566023u, 0x00566023u},
+        };
+
+        std::set<uint32_t> cap7Vas;
+        for (const ExpectedCap7Sig& item : expectedCap7) {
+            const auto count = bw::CountPeFileSectionMatches(*textSec, item.spec->pattern);
+            const auto va = bw::ScanPeFileSectionUnique(*textSec, item.spec->pattern);
+            const uint32_t expectedVa = expectSimonSchusterLogo ? item.enVa : item.ruVa;
+            if (!count || *count != 1u || !va || *va != expectedVa) {
+                std::fprintf(
+                    stderr,
+                    "FAIL: [%s] CAP-7 signature %s expected unique VA 0x%08X, got count=%s VA=0x%08X\n",
+                    buildLabel,
+                    item.spec->name,
+                    static_cast<unsigned>(expectedVa),
+                    count ? std::to_string(*count).c_str() : "invalid",
+                    va ? static_cast<unsigned>(*va) : 0u
+                );
+                ++g_failures;
+                continue;
+            }
+            EXPECT(cap7Vas.insert(*va).second);
+        }
+        EXPECT(cap7Vas.size() == 8u);
+
+        // Verify DecodeRetailOperatorDeleteVa (0x7565C0 RU / 0x756600 EN) + tampered rejection.
+        const auto opDelSiteVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kRetailOperatorDeleteSite.pattern);
+        EXPECT(opDelSiteVa.has_value() && *opDelSiteVa == 0x005660C9u);
+        if (opDelSiteVa) {
+            const size_t idx = static_cast<size_t>(*opDelSiteVa - textBaseVa);
+            EXPECT(idx + bw::sig::kRetailOperatorDeleteNextOffset <= textSec->bytes.size());
+            if (idx + bw::sig::kRetailOperatorDeleteNextOffset <= textSec->bytes.size()) {
+                const auto decodedDel = bw::sig::DecodeRetailOperatorDeleteVa(
+                    textSec->bytes.data() + idx,
+                    textSec->bytes.size() - idx,
+                    *opDelSiteVa
+                );
+                const uint32_t expectedDelVa = expectSimonSchusterLogo ? 0x00756600u : 0x007565C0u;
+                EXPECT(decodedDel.has_value() && *decodedDel == expectedDelVa);
+                if (decodedDel) {
+                    EXPECT(*decodedDel >= textBaseVa && *decodedDel < textBaseVa + textSec->bytes.size());
+                }
+
+                // Truncated and tampered buffers must fail cleanly.
+                EXPECT(!bw::sig::DecodeRetailOperatorDeleteVa(
+                    textSec->bytes.data() + idx, bw::sig::kRetailOperatorDeleteNextOffset - 1u, *opDelSiteVa).has_value());
+                uint8_t badDel[16]{};
+                std::memcpy(badDel, textSec->bytes.data() + idx, bw::sig::kRetailOperatorDeleteNextOffset);
+                badDel[bw::sig::kRetailOperatorDeleteCallOffset] = 0x90u;
+                EXPECT(!bw::sig::DecodeRetailOperatorDeleteVa(badDel, sizeof(badDel), *opDelSiteVa).has_value());
+            }
+        }
+
+        // Verify DecodeWorldGlobalSlotVa (0x880F88 RU / 0x880F98 EN) & DecodeWorldPickR1Va (0x6861F0).
+        const auto pickSiteVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kWorldPickR1Site.pattern);
+        EXPECT(pickSiteVa.has_value() && *pickSiteVa == 0x00566023u);
+        if (pickSiteVa) {
+            const size_t idx = static_cast<size_t>(*pickSiteVa - textBaseVa);
+            EXPECT(idx + bw::sig::kWorldPickR1NextOffset <= textSec->bytes.size());
+            if (idx + bw::sig::kWorldPickR1NextOffset <= textSec->bytes.size()) {
+                const auto decodedWorldSlot = bw::sig::DecodeWorldGlobalSlotVa(
+                    textSec->bytes.data() + idx,
+                    textSec->bytes.size() - idx
+                );
+                const auto decodedPickR1 = bw::sig::DecodeWorldPickR1Va(
+                    textSec->bytes.data() + idx,
+                    textSec->bytes.size() - idx,
+                    *pickSiteVa
+                );
+                const uint32_t expectedWorldSlot = expectSimonSchusterLogo ? 0x00880F98u : 0x00880F88u;
+                EXPECT(decodedWorldSlot.has_value() && *decodedWorldSlot == expectedWorldSlot);
+                EXPECT(decodedPickR1.has_value() && *decodedPickR1 == 0x006861F0u);
+                if (decodedWorldSlot) {
+                    // g_world resides in the .bss tail of .data (beyond SizeOfRawData, inside VirtualSize).
+                    EXPECT(*decodedWorldSlot >= dataBaseVa);
+                }
+                if (decodedPickR1) {
+                    EXPECT(*decodedPickR1 >= textBaseVa && *decodedPickR1 < textBaseVa + textSec->bytes.size());
+                }
+
+                // Truncated and tampered buffers must fail cleanly.
+                EXPECT(!bw::sig::DecodeWorldGlobalSlotVa(
+                    textSec->bytes.data() + idx, bw::sig::kWorldPickR1WorldSlotImmOffset + 3u).has_value());
+                EXPECT(!bw::sig::DecodeWorldPickR1Va(
+                    textSec->bytes.data() + idx, bw::sig::kWorldPickR1NextOffset - 1u, *pickSiteVa).has_value());
+
+                uint8_t badPick[32]{};
+                std::memcpy(badPick, textSec->bytes.data() + idx, bw::sig::kWorldPickR1NextOffset);
+                badPick[0x11u] = 0x90u;
+                EXPECT(!bw::sig::DecodeWorldGlobalSlotVa(badPick, sizeof(badPick)).has_value());
+
+                std::memcpy(badPick, textSec->bytes.data() + idx, bw::sig::kWorldPickR1NextOffset);
+                badPick[bw::sig::kWorldPickR1CallOffset] = 0x90u;
+                EXPECT(!bw::sig::DecodeWorldPickR1Va(badPick, sizeof(badPick), *pickSiteVa).has_value());
+            }
+        }
     }
 
     // Sanity-check .data section scanning on real retail builds.
@@ -11908,6 +12026,249 @@ void TestStage56BlastCutoutLogic() {
     }
 }
 
+#ifdef BW_ENABLE_CAPTURE_AB
+void TestCaptureDevLogic() {
+    // 1. [Capture] config parsing, defaults, clamping 1..254, and NeedsMissionTracker gating.
+    {
+        const bw::Config defaults = bw::ParseConfigText("");
+        EXPECT(defaults.captureEnabled == false);
+        EXPECT(defaults.captureSpawnVehicleKey == VK_F8);
+
+        const bw::Config enabledCustom = bw::ParseConfigText(
+            "[Capture]\n"
+            "Enabled = 1\n"
+            "SpawnVehicleKey = 117\n"
+        );
+        EXPECT(enabledCustom.captureEnabled == true);
+        EXPECT(enabledCustom.captureSpawnVehicleKey == VK_F6);
+
+        const bw::Config clampLow = bw::ParseConfigText("[Capture]\nSpawnVehicleKey = 0\n");
+        EXPECT(clampLow.captureSpawnVehicleKey == 1);
+
+        const bw::Config clampNeg = bw::ParseConfigText("[Capture]\nSpawnVehicleKey = -50\n");
+        EXPECT(clampNeg.captureSpawnVehicleKey == 1);
+
+        const bw::Config clampHigh = bw::ParseConfigText("[Capture]\nSpawnVehicleKey = 999\n");
+        EXPECT(clampHigh.captureSpawnVehicleKey == 254);
+
+        const bw::Config exactMin = bw::ParseConfigText("[Capture]\nSpawnVehicleKey = 1\n");
+        EXPECT(exactMin.captureSpawnVehicleKey == 1);
+
+        const bw::Config exactMax = bw::ParseConfigText("[Capture]\nSpawnVehicleKey = 254\n");
+        EXPECT(exactMax.captureSpawnVehicleKey == 254);
+
+        const bw::Config malformed = bw::ParseConfigText(
+            "[Capture]\n"
+            "Enabled = maybe\n"
+            "SpawnVehicleKey = F8\n"
+        );
+        EXPECT(malformed.captureEnabled == false);
+        EXPECT(malformed.captureSpawnVehicleKey == VK_F8);
+
+        // NeedsMissionTracker must return true solely because captureEnabled=true.
+        bw::Config minimal{};
+        minimal.cameraExpandLimits = false;
+        minimal.cameraFixZoomDrift = false;
+        minimal.cameraFastMultiplier = 1.0f;
+        minimal.activePause = false;
+        minimal.pathfinding.enabled = false;
+        minimal.graphics.dynamicLights = false;
+        minimal.controls.lootHighlight = false;
+        minimal.captureEnabled = false;
+        EXPECT(!bw::NeedsMissionTracker(minimal));
+        minimal.captureEnabled = true;
+        EXPECT(bw::NeedsMissionTracker(minimal));
+    }
+
+    // 2. ShouldSuppressCaptureFKey: layout-independent VK_F1..VK_F12 suppression + Alt+F4 exemption.
+    {
+        const LPARAM noAlt = 0;
+        const LPARAM altDown = static_cast<LPARAM>(1u << 29);
+        const UINT keyMsgs[4] = {WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP};
+
+        // Disabled mode suppresses nothing.
+        for (UINT msg : keyMsgs) {
+            for (WPARAM vk = VK_F1; vk <= VK_F12; ++vk) {
+                EXPECT(!bw::ShouldSuppressCaptureFKey(false, msg, vk, noAlt));
+                EXPECT(!bw::ShouldSuppressCaptureFKey(false, msg, vk, altDown));
+            }
+        }
+
+        // Enabled mode suppresses all VK_F1..VK_F12 across all 4 key message types EXCEPT Alt+F4.
+        for (UINT msg : keyMsgs) {
+            for (WPARAM vk = VK_F1; vk <= VK_F12; ++vk) {
+                EXPECT(bw::ShouldSuppressCaptureFKey(true, msg, vk, noAlt));
+                const bool isAltF4 =
+                    (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && vk == VK_F4;
+                EXPECT(bw::ShouldSuppressCaptureFKey(true, msg, vk, altDown) == !isAltF4);
+            }
+        }
+
+        // Explicit Alt+F4 checks: WM_SYSKEYDOWN/WM_SYSKEYUP + bit 29 exempt; plain F4 suppressed.
+        EXPECT(!bw::ShouldSuppressCaptureFKey(true, WM_SYSKEYDOWN, VK_F4, altDown));
+        EXPECT(!bw::ShouldSuppressCaptureFKey(true, WM_SYSKEYUP, VK_F4, altDown));
+        EXPECT(bw::ShouldSuppressCaptureFKey(true, WM_KEYDOWN, VK_F4, noAlt));
+        EXPECT(bw::ShouldSuppressCaptureFKey(true, WM_KEYUP, VK_F4, noAlt));
+        EXPECT(bw::ShouldSuppressCaptureFKey(true, WM_KEYDOWN, VK_F4, altDown));
+        EXPECT(bw::ShouldSuppressCaptureFKey(true, WM_SYSKEYDOWN, VK_F4, noAlt));
+
+        // F10 (arrives as WM_SYSKEYDOWN/WM_SYSKEYUP without Alt) is suppressed cleanly.
+        EXPECT(bw::ShouldSuppressCaptureFKey(true, WM_SYSKEYDOWN, VK_F10, noAlt));
+        EXPECT(bw::ShouldSuppressCaptureFKey(true, WM_SYSKEYUP, VK_F10, noAlt));
+
+        // Non-F-keys and non-key messages are never suppressed.
+        EXPECT(!bw::ShouldSuppressCaptureFKey(true, WM_KEYDOWN, VK_ESCAPE, noAlt));
+        EXPECT(!bw::ShouldSuppressCaptureFKey(true, WM_KEYDOWN, 'W', noAlt));
+        EXPECT(!bw::ShouldSuppressCaptureFKey(true, WM_KEYDOWN, VK_F1 - 1, noAlt));
+        EXPECT(!bw::ShouldSuppressCaptureFKey(true, WM_KEYDOWN, VK_F12 + 1, noAlt));
+        EXPECT(!bw::ShouldSuppressCaptureFKey(true, WM_CHAR, VK_F8, noAlt));
+        EXPECT(!bw::ShouldSuppressCaptureFKey(true, WM_MOUSEMOVE, VK_F8, noAlt));
+    }
+
+    // 3. ShouldTriggerCaptureSpawnKey: non-autorepeat edge trigger, Alt+F4 exclusion, custom keys.
+    {
+        const LPARAM fresh = 0;
+        const LPARAM repeat = static_cast<LPARAM>(1u << 30);
+        const LPARAM altDown = static_cast<LPARAM>(1u << 29);
+
+        EXPECT(bw::ShouldTriggerCaptureSpawnKey(true, VK_F8, WM_KEYDOWN, VK_F8, fresh));
+        EXPECT(bw::ShouldTriggerCaptureSpawnKey(true, VK_F8, WM_SYSKEYDOWN, VK_F8, fresh));
+        EXPECT(!bw::ShouldTriggerCaptureSpawnKey(true, VK_F8, WM_KEYDOWN, VK_F8, repeat));
+        EXPECT(!bw::ShouldTriggerCaptureSpawnKey(true, VK_F8, WM_KEYUP, VK_F8, fresh));
+        EXPECT(!bw::ShouldTriggerCaptureSpawnKey(true, VK_F8, WM_SYSKEYUP, VK_F8, fresh));
+        EXPECT(!bw::ShouldTriggerCaptureSpawnKey(true, VK_F8, WM_KEYDOWN, VK_F9, fresh));
+        EXPECT(!bw::ShouldTriggerCaptureSpawnKey(false, VK_F8, WM_KEYDOWN, VK_F8, fresh));
+        EXPECT(!bw::ShouldTriggerCaptureSpawnKey(true, VK_F4, WM_SYSKEYDOWN, VK_F4, altDown));
+        EXPECT(bw::ShouldTriggerCaptureSpawnKey(true, 'K', WM_KEYDOWN, 'K', fresh));
+    }
+
+    // 4. 19-vehicle table, strict exclusions (2, 7, 10, 22), cycle wrap, no-advance on fail, reset.
+    {
+        EXPECT(bw::kCaptureVehicleCount == 19u);
+        EXPECT(bw::kCaptureVehicles.size() == 19u);
+
+        const uint32_t expectedIds[19] = {
+            0u, 1u, 3u, 4u, 5u, 6u, 8u, 9u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u
+        };
+        std::set<uint32_t> seenIds;
+        for (size_t i = 0u; i < bw::kCaptureVehicleCount; ++i) {
+            EXPECT(bw::kCaptureVehicles[i].templateId == expectedIds[i]);
+            EXPECT(bw::kCaptureVehicles[i].name != nullptr && bw::kCaptureVehicles[i].name[0] != '\0');
+            EXPECT(std::string(bw::kCaptureVehicles[i].name).find("\xE2\x80\x94") == std::string::npos);
+            EXPECT(seenIds.insert(bw::kCaptureVehicles[i].templateId).second);
+        }
+        // Strictly exclude aircraft (2, 10, 22) and motorcycle (7).
+        EXPECT(seenIds.find(2u) == seenIds.end());
+        EXPECT(seenIds.find(7u) == seenIds.end());
+        EXPECT(seenIds.find(10u) == seenIds.end());
+        EXPECT(seenIds.find(22u) == seenIds.end());
+
+        bw::CaptureVehicleCycle cycle{};
+        EXPECT(cycle.CurrentIndex() == 0u);
+        EXPECT(cycle.Current().templateId == 0u);
+
+        // Failed spawn must NOT advance index.
+        cycle.RecordSpawnResult(false);
+        EXPECT(cycle.CurrentIndex() == 0u);
+        EXPECT(cycle.Current().templateId == 0u);
+
+        // Full 19-vehicle traversal wraps cleanly back to 0.
+        for (size_t i = 0u; i < bw::kCaptureVehicleCount; ++i) {
+            EXPECT(cycle.CurrentIndex() == i);
+            EXPECT(cycle.Current().templateId == expectedIds[i]);
+            cycle.RecordSpawnResult(false);
+            EXPECT(cycle.CurrentIndex() == i);
+            cycle.RecordSpawnResult(true);
+        }
+        EXPECT(cycle.CurrentIndex() == 0u);
+        EXPECT(cycle.Current().templateId == 0u);
+
+        // Advance partway then reset (mission lifecycle change).
+        cycle.RecordSpawnResult(true);
+        cycle.RecordSpawnResult(true);
+        cycle.RecordSpawnResult(true);
+        EXPECT(cycle.CurrentIndex() == 3u);
+        EXPECT(cycle.Current().templateId == 4u); // BTR-80
+        cycle.Reset();
+        EXPECT(cycle.CurrentIndex() == 0u);
+        EXPECT(cycle.Current().templateId == 0u); // Hummer
+    }
+
+    // 5. ExtractGroundPickPoint: first hitObj == nullptr wins, ignores objects & invalid inputs.
+    {
+        int fakeUnit = 1;
+        int fakeBuilding = 2;
+        const bw::PickEntry mixed[4] = {
+            {10.0f, 20.0f, 1.0f, &fakeUnit},
+            {15.0f, 25.0f, 2.0f, &fakeBuilding},
+            {123.5f, 456.25f, 3.0f, nullptr},
+            {999.0f, 888.0f, 4.0f, nullptr},
+        };
+        float gx = -1.0f, gy = -1.0f;
+        EXPECT(bw::ExtractGroundPickPoint(mixed, mixed + 4, gx, gy));
+        EXPECT(std::fabs(gx - 123.5f) < 1e-5f);
+        EXPECT(std::fabs(gy - 456.25f) < 1e-5f);
+
+        // Only objects hit -> returns false.
+        const bw::PickEntry objectsOnly[2] = {
+            {10.0f, 20.0f, 1.0f, &fakeUnit},
+            {15.0f, 25.0f, 2.0f, &fakeBuilding},
+        };
+        EXPECT(!bw::ExtractGroundPickPoint(objectsOnly, objectsOnly + 2, gx, gy));
+
+        // Non-finite ground hit skipped in favor of next finite ground hit.
+        const bw::PickEntry nanThenGood[2] = {
+            {std::numeric_limits<float>::quiet_NaN(), 20.0f, 0.0f, nullptr},
+            {77.0f, 88.0f, 1.0f, nullptr},
+        };
+        EXPECT(bw::ExtractGroundPickPoint(nanThenGood, nanThenGood + 2, gx, gy));
+        EXPECT(std::fabs(gx - 77.0f) < 1e-5f && std::fabs(gy - 88.0f) < 1e-5f);
+
+        // Null / empty / inverted / misaligned pointers rejected cleanly.
+        EXPECT(!bw::ExtractGroundPickPoint(nullptr, mixed + 1, gx, gy));
+        EXPECT(!bw::ExtractGroundPickPoint(mixed, nullptr, gx, gy));
+        EXPECT(!bw::ExtractGroundPickPoint(mixed, mixed, gx, gy));
+        EXPECT(!bw::ExtractGroundPickPoint(mixed + 2, mixed + 1, gx, gy));
+        const auto* misalignedEnd = reinterpret_cast<const bw::PickEntry*>(
+            reinterpret_cast<const uint8_t*>(mixed) + 5u);
+        EXPECT(!bw::ExtractGroundPickPoint(mixed, misalignedEnd, gx, gy));
+    }
+
+    // 6. ClientCursorToDesignSpace conversion (stock 800x600 and widescreen).
+    {
+        float dx = 0.0f, dy = 0.0f;
+        EXPECT(bw::ClientCursorToDesignSpace(960, 540, 1920, 1080, 1066.6667f, 600.0f, dx, dy));
+        EXPECT(std::fabs(dx - 533.33335f) < 1e-3f);
+        EXPECT(std::fabs(dy - 300.0f) < 1e-3f);
+
+        EXPECT(bw::ClientCursorToDesignSpace(400, 300, 800, 600, 800.0f, 600.0f, dx, dy));
+        EXPECT(std::fabs(dx - 400.0f) < 1e-5f);
+        EXPECT(std::fabs(dy - 300.0f) < 1e-5f);
+
+        // Out-of-bounds and invalid dimensions rejected cleanly.
+        EXPECT(!bw::ClientCursorToDesignSpace(-1, 100, 1920, 1080, 800.0f, 600.0f, dx, dy));
+        EXPECT(!bw::ClientCursorToDesignSpace(1920, 100, 1920, 1080, 800.0f, 600.0f, dx, dy));
+        EXPECT(!bw::ClientCursorToDesignSpace(100, -1, 1920, 1080, 800.0f, 600.0f, dx, dy));
+        EXPECT(!bw::ClientCursorToDesignSpace(100, 1080, 1920, 1080, 800.0f, 600.0f, dx, dy));
+        EXPECT(!bw::ClientCursorToDesignSpace(0, 0, 0, 600, 800.0f, 600.0f, dx, dy));
+        EXPECT(!bw::ClientCursorToDesignSpace(0, 0, 800, 600, 0.0f, 600.0f, dx, dy));
+    }
+
+    // 7. Disabled config prevents installation cleanly.
+    {
+        bw::Config disabledCapture{};
+        disabledCapture.enabled = true;
+        disabledCapture.captureEnabled = false;
+        EXPECT(!bw::InstallCaptureDevPatch(disabledCapture));
+
+        bw::Config disabledAll{};
+        disabledAll.enabled = false;
+        disabledAll.captureEnabled = true;
+        EXPECT(!bw::InstallCaptureDevPatch(disabledAll));
+    }
+}
+#endif // BW_ENABLE_CAPTURE_AB
+
 void TestOfflinePeAoBVerification() {
     VerifyRetailBinarySignatures(L"BW_SOA_RU_EXE", "RU v1.1.2.178", false);
     VerifyRetailBinarySignatures(L"BW_SOA_EN_EXE", "EN v1.1.2.178", true);
@@ -11962,6 +12323,9 @@ int main() {
     TestGrassBridgeLogic();
     TestStage6PbrBridgeAndConfig();
     TestStage56BlastCutoutLogic();
+#ifdef BW_ENABLE_CAPTURE_AB
+    TestCaptureDevLogic();
+#endif
     TestLodPatchLogic();
     TestWidescreenCoreLogic();
     TestWidescreenUiLogic();

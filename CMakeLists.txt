@@ -92,6 +92,9 @@ add_library(bw_common STATIC
 )
 target_include_directories(bw_common PUBLIC src)
 target_link_libraries(bw_common PUBLIC minhook)
+if(BW_ENABLE_CAPTURE_AB)
+    target_compile_definitions(bw_common PUBLIC BW_ENABLE_CAPTURE_AB=1)
+endif()
 bw_configure_target(bw_common)
 
 # ---------------------------------------------------------------------------
@@ -158,6 +161,12 @@ add_library(bw_hook_core STATIC
 )
 target_include_directories(bw_hook_core PUBLIC src)
 target_link_libraries(bw_hook_core PUBLIC bw_common user32 advapi32)
+if(BW_ENABLE_CAPTURE_AB)
+    target_sources(bw_hook_core PRIVATE
+        src/hook/patch_capture_dev.h
+        src/hook/patch_capture_dev.cpp
+    )
+endif()
 bw_configure_target(bw_hook_core)
 
 # ---------------------------------------------------------------------------
@@ -232,7 +241,6 @@ if(BW_ENABLE_CAPTURE_AB)
         src/dx7/dx7_capture.cpp
     )
     target_link_libraries(bw_dx7_core PUBLIC windowscodecs ole32)
-    target_compile_definitions(bw_dx7_core PUBLIC BW_ENABLE_CAPTURE_AB=1)
 endif()
 bw_configure_target(bw_dx7_core)
 

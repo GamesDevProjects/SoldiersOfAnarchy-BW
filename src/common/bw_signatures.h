@@ -930,6 +930,68 @@ inline constexpr SignatureSpec kMissionSave{
     "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 4C 53 56 57 8B F1 33 DB 8D 4C 24 10 89 5C 24 60"
 };
 
+// Capture-mode dev spawner & ground picker signatures (verified 1:1 unique RU + EN v1.1.2.178):
+// - kObjLibCreateObject: CY2KKIObjectLibrary::CreateObject (0x5AA090 RU == EN)
+// - kObjLibRemoveObject: CY2KKIObjectLibrary::RemoveObject (0x5AAEE0 RU == EN)
+// - kObjSetFlagF0: CY2KKIBasicObject::SetFlagF0 (0x57C100 RU == EN)
+// - kObjCheckCollision: CY2KKIBasicObject::CheckCollision (0x57A1A0 RU == EN)
+// - kRetailOperatorDeleteSite: call to retail operator delete at +0x05 (0x5660C9 -> 0x7565C0 RU / 0x756600 EN)
+// - kMinimapRefresh1: MinimapMgr refresh pass 1 (0x6E3AE0 RU / 0x6E3B20 EN)
+// - kMinimapRefresh2: MinimapMgr refresh pass 2 (0x6E3B40 RU / 0x6E3B80 EN)
+// - kWorldPickR1Site: g_world slot imm32 at +0x13 (0x880F88 RU / 0x880F98 EN) & PickR1 E8 call at +0x19 (0x6861F0 RU == EN)
+inline constexpr SignatureSpec kObjLibCreateObject{
+    "OBJ_LIB_CREATE_OBJECT",
+    ".text",
+    "53 8B 5C 24 08 56 57 8B F9 53 8B 4F 18 E8 ?? ?? ?? ?? 8B F0 85 F6 75 3A"
+};
+
+inline constexpr SignatureSpec kObjLibRemoveObject{
+    "OBJ_LIB_REMOVE_OBJECT",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 10 55 8B 6C 24 24 56 8B F1 55 89 74 24 0C E8 ?? ?? ?? ?? 84 C0 75 75"
+};
+
+inline constexpr SignatureSpec kObjSetFlagF0{
+    "OBJ_SET_FLAG_F0",
+    ".text",
+    "8A 44 24 04 88 81 F0 00 00 00 C2 04 00"
+};
+
+inline constexpr SignatureSpec kObjCheckCollision{
+    "OBJ_CHECK_COLLISION",
+    ".text",
+    "56 8B F1 8B 06 FF 90 30 01 00 00 6A 00 8B CE E8 ?? ?? ?? ?? 84 C0 75 3C 6A 04"
+};
+
+inline constexpr SignatureSpec kRetailOperatorDeleteSite{
+    "RETAIL_OPERATOR_DELETE_SITE",
+    ".text",
+    "8B 54 24 14 52 E8 ?? ?? ?? ?? 8B 4C 24 24 83 C4 04 64 89 0D 00 00 00 00 5F 5E 5B 83 C4 20 C2 0C 00"
+};
+inline constexpr uintptr_t kRetailOperatorDeleteCallOffset = 0x05u;
+inline constexpr uintptr_t kRetailOperatorDeleteNextOffset = 0x0Au;
+
+inline constexpr SignatureSpec kMinimapRefresh1{
+    "MINIMAP_REFRESH_1",
+    ".text",
+    "8D 41 34 56 50 E8 ?? ?? ?? ?? 8B F0 85 F6 7D 3D F6 05 ?? ?? ?? ?? 01"
+};
+
+inline constexpr SignatureSpec kMinimapRefresh2{
+    "MINIMAP_REFRESH_2",
+    ".text",
+    "51 53 55 56 57 8B F9 8B 4F 60 89 7C 24 10 8B 77 64 8D 57 5C 8B C6 3B C6 74 28"
+};
+
+inline constexpr SignatureSpec kWorldPickR1Site{
+    "WORLD_PICK_R1_SITE",
+    ".text",
+    "8B 54 24 34 8B 44 24 30 8D 4C 24 10 89 5C 24 28 51 8B 0D ?? ?? ?? ?? 52 50 E8 ?? ?? ?? ??"
+};
+inline constexpr uintptr_t kWorldPickR1WorldSlotImmOffset = 0x13u;
+inline constexpr uintptr_t kWorldPickR1CallOffset = 0x19u;
+inline constexpr uintptr_t kWorldPickR1NextOffset = 0x1Eu;
+
 // Decodes the 32-bit global CY2KKIObjectLibrary* slot VA from a kObjectLibrarySlot match.
 inline std::optional<uint32_t> DecodeObjectLibrarySlotVa(
     const uint8_t* matchBytes,
@@ -969,9 +1031,77 @@ inline std::optional<uint32_t> DecodePlayerLibrarySlotVa(
     return slotVa;
 }
 
+// Decodes retail operator delete target VA from a kRetailOperatorDeleteSite match.
+inline std::optional<uint32_t> DecodeRetailOperatorDeleteVa(
+    const uint8_t* matchBytes,
+    size_t maxBytes,
+    uint32_t siteVa
+) noexcept {
+    if (!matchBytes || maxBytes < kRetailOperatorDeleteNextOffset) {
+        return std::nullopt;
+    }
+    if (matchBytes[0] != 0x8Bu || matchBytes[1] != 0x54u ||
+        matchBytes[2] != 0x24u || matchBytes[3] != 0x14u ||
+        matchBytes[4] != 0x52u || matchBytes[kRetailOperatorDeleteCallOffset] != 0xE8u) {
+        return std::nullopt;
+    }
+    int32_t rel32 = 0;
+    std::memcpy(&rel32, matchBytes + kRetailOperatorDeleteCallOffset + 1u, sizeof(rel32));
+    const int64_t nextVa =
+        static_cast<int64_t>(siteVa) + static_cast<int64_t>(kRetailOperatorDeleteNextOffset);
+    const uint32_t targetVa = static_cast<uint32_t>(nextVa + static_cast<int64_t>(rel32));
+    if (targetVa == 0u) {
+        return std::nullopt;
+    }
+    return targetVa;
+}
+
+// Decodes the 32-bit global g_world* slot VA from a kWorldPickR1Site match.
+inline std::optional<uint32_t> DecodeWorldGlobalSlotVa(
+    const uint8_t* matchBytes,
+    size_t maxBytes
+) noexcept {
+    if (!matchBytes || maxBytes < kWorldPickR1WorldSlotImmOffset + sizeof(uint32_t)) {
+        return std::nullopt;
+    }
+    if (matchBytes[0x10u] != 0x51u || matchBytes[0x11u] != 0x8Bu || matchBytes[0x12u] != 0x0Du) {
+        return std::nullopt;
+    }
+    uint32_t slotVa = 0u;
+    std::memcpy(&slotVa, matchBytes + kWorldPickR1WorldSlotImmOffset, sizeof(slotVa));
+    if (slotVa == 0u) {
+        return std::nullopt;
+    }
+    return slotVa;
+}
+
+// Decodes PickR1 target VA from a kWorldPickR1Site match.
+inline std::optional<uint32_t> DecodeWorldPickR1Va(
+    const uint8_t* matchBytes,
+    size_t maxBytes,
+    uint32_t siteVa
+) noexcept {
+    if (!matchBytes || maxBytes < kWorldPickR1NextOffset) {
+        return std::nullopt;
+    }
+    if (matchBytes[0x17u] != 0x52u || matchBytes[0x18u] != 0x50u ||
+        matchBytes[kWorldPickR1CallOffset] != 0xE8u) {
+        return std::nullopt;
+    }
+    int32_t rel32 = 0;
+    std::memcpy(&rel32, matchBytes + kWorldPickR1CallOffset + 1u, sizeof(rel32));
+    const int64_t nextVa =
+        static_cast<int64_t>(siteVa) + static_cast<int64_t>(kWorldPickR1NextOffset);
+    const uint32_t targetVa = static_cast<uint32_t>(nextVa + static_cast<int64_t>(rel32));
+    if (targetVa == 0u) {
+        return std::nullopt;
+    }
+    return targetVa;
+}
+
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 131> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 139> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -1103,6 +1233,14 @@ inline constexpr std::array<SignatureSpec, 131> kAllSignatures{{
     kFxFire01Tick,
     kMissionLoad,
     kMissionSave,
+    kObjLibCreateObject,
+    kObjLibRemoveObject,
+    kObjSetFlagF0,
+    kObjCheckCollision,
+    kRetailOperatorDeleteSite,
+    kMinimapRefresh1,
+    kMinimapRefresh2,
+    kWorldPickR1Site,
 }};
 
 } // namespace bw::sig

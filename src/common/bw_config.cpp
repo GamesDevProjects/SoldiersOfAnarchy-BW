@@ -127,6 +127,10 @@ constexpr float kGraphicsDynamicLightIntensityMin = 0.0f;
 constexpr float kGraphicsDynamicLightIntensityMax = 2.5f;
 constexpr int kControlsLootKeyMin = 1;
 constexpr int kControlsLootKeyMax = 254;
+#ifdef BW_ENABLE_CAPTURE_AB
+constexpr int kCaptureKeyMin = 1;
+constexpr int kCaptureKeyMax = 254;
+#endif
 constexpr float kTerrainGrassBlastRadiusScaleMin = 0.25f;
 constexpr float kTerrainGrassBlastRadiusScaleMax = 3.0f;
 
@@ -466,6 +470,14 @@ Config ParseConfigText(const std::string& text) {
             } else if (key == "blastdebuglog") {
                 cfg.terrain.blastDebugLog = ParseBool(val, cfg.terrain.blastDebugLog);
             }
+#ifdef BW_ENABLE_CAPTURE_AB
+        } else if (section == "capture") {
+            if (key == "enabled") {
+                cfg.captureEnabled = ParseBool(val, cfg.captureEnabled);
+            } else if (key == "spawnvehiclekey") {
+                cfg.captureSpawnVehicleKey = ParseInt(val, cfg.captureSpawnVehicleKey);
+            }
+#endif
         }
     }
 
@@ -479,6 +491,9 @@ Config ParseConfigText(const std::string& text) {
     SanitizeControlsConfig(cfg.controls);
     SanitizePathfindingConfig(cfg.pathfinding);
     SanitizeTerrainConfig(cfg.terrain);
+#ifdef BW_ENABLE_CAPTURE_AB
+    cfg.captureSpawnVehicleKey = std::clamp(cfg.captureSpawnVehicleKey, kCaptureKeyMin, kCaptureKeyMax);
+#endif
     return cfg;
 }
 

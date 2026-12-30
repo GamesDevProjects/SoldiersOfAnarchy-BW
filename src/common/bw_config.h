@@ -100,6 +100,10 @@ struct Config {
     ControlsConfig controls{};
     PathfindingConfig pathfinding{};
     TerrainConfig terrain{};
+#ifdef BW_ENABLE_CAPTURE_AB
+    bool captureEnabled = false;
+    int captureSpawnVehicleKey = 119;   // VK_F8 (0x77), clamped 1..254
+#endif
     bool logVerbose = false;
 };
 
