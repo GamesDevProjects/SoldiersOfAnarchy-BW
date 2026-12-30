@@ -76,52 +76,159 @@ void AssignValidatedPath(const std::string& raw, std::string& target) {
     }
 }
 
+const CharMaterialManifestEntry* FindRefTarget(
+    const CharManifestData& data,
+    bool isNormalChannel,
+    uint8_t scopeRigId,
+    uint8_t scopeSlot,
+    uint32_t refHash,
+    uint64_t selfNodeKey,
+    uint64_t& outTargetNodeKey
+) noexcept {
+    const CharMaterialManifestEntry* selfFallback = nullptr;
+
+    auto hasChannel = [isNormalChannel](const CharMaterialManifestEntry& entry) noexcept -> bool {
+        return isNormalChannel
+            ? (!entry.normalPath.empty() || entry.normalRefHash != 0u)
+            : (!entry.ormPath.empty() || entry.ormRefHash != 0u);
+    };
+
+    auto tryScoped = [&](uint8_t r, uint8_t s) -> const CharMaterialManifestEntry* {
+        const uint64_t k = MakeScopedCharMaterialKey(r, s, refHash);
+        const auto it = data.scopedMaterials.find(k);
+        if (it == data.scopedMaterials.end()) {
+            return nullptr;
+        }
+        if (k == selfNodeKey) {
+            selfFallback = &it->second;
+            return nullptr;
+        }
+        if (!hasChannel(it->second)) {
+            return nullptr;
+        }
+        outTargetNodeKey = k;
+        return &it->second;
+    };
+
+    if (scopeRigId < kBwCharRigCount) {
+        if (scopeSlot < kBwCharMaxMaterialSlots) {
+            if (const CharMaterialManifestEntry* found = tryScoped(scopeRigId, scopeSlot)) {
+                return found;
+            }
+        }
+        if (const CharMaterialManifestEntry* found = tryScoped(scopeRigId, kCharMatAnySlot)) {
+            return found;
+        }
+    }
+
+    const uint64_t flatKey = MakeScopedCharMaterialKey(kCharMatAnyRig, kCharMatAnySlot, refHash);
+    const auto flatIt = data.materials.find(refHash);
+    if (flatIt != data.materials.end()) {
+        outTargetNodeKey = flatKey;
+        return &flatIt->second;
+    }
+
+    if (selfFallback != nullptr) {
+        outTargetNodeKey = selfNodeKey;
+        return selfFallback;
+    }
+    return nullptr;
+}
+
 void ResolveSharedChannelRefs(
     CharManifestData& data,
     bool isNormalChannel
 ) {
     // Resolve against the immutable direct-path view first so output is independent of hash bucket order.
-    std::unordered_map<uint32_t, std::string> resolvedPaths;
-    resolvedPaths.reserve(data.materials.size());
+    std::unordered_map<uint32_t, std::string> resolvedFlat;
+    resolvedFlat.reserve(data.materials.size());
+    std::unordered_map<uint64_t, std::string> resolvedScoped;
+    resolvedScoped.reserve(data.scopedMaterials.size());
 
-    for (const auto& [hash, mat] : data.materials) {
+    auto resolveEntry = [&](
+        uint64_t startNodeKey,
+        const CharMaterialManifestEntry& mat,
+        std::string& outPath
+    ) -> bool {
         const std::string& directPath = isNormalChannel ? mat.normalPath : mat.ormPath;
         const uint32_t startRefHash = isNormalChannel ? mat.normalRefHash : mat.ormRefHash;
         if (!directPath.empty() || startRefHash == 0u) {
-            continue;
+            return false;
         }
 
-        std::unordered_set<uint32_t> visited;
-        visited.insert(hash);
+        std::unordered_set<uint64_t> visited;
+        visited.insert(startNodeKey);
 
+        uint64_t curNodeKey = startNodeKey;
+        uint8_t curRigId = mat.rigId;
+        uint8_t curSlot = mat.slot;
         uint32_t curRef = startRefHash;
+
         for (size_t depth = 0u; depth < kMaxRefResolutionDepth && curRef != 0u; ++depth) {
-            if (!visited.insert(curRef).second) {
+            uint64_t targetNodeKey = 0u;
+            const CharMaterialManifestEntry* target = FindRefTarget(
+                data,
+                isNormalChannel,
+                curRigId,
+                curSlot,
+                curRef,
+                curNodeKey,
+                targetNodeKey
+            );
+            if (!target) {
+                break;
+            }
+            if (!visited.insert(targetNodeKey).second) {
                 ++data.rejectedCycles;
                 break;
             }
-            const auto it = data.materials.find(curRef);
-            if (it == data.materials.end()) {
-                break;
-            }
-            const CharMaterialManifestEntry& target = it->second;
-            const std::string& targetPath = isNormalChannel ? target.normalPath : target.ormPath;
+            const std::string& targetPath = isNormalChannel ? target->normalPath : target->ormPath;
             if (!targetPath.empty()) {
-                resolvedPaths.emplace(hash, targetPath);
+                outPath = targetPath;
                 if (isNormalChannel) {
                     ++data.resolvedNormalRefs;
                 } else {
                     ++data.resolvedOrmRefs;
                 }
-                break;
+                return true;
             }
-            curRef = isNormalChannel ? target.normalRefHash : target.ormRefHash;
+            curNodeKey = targetNodeKey;
+            curRigId = target->rigId;
+            curSlot = target->slot;
+            curRef = isNormalChannel ? target->normalRefHash : target->ormRefHash;
+        }
+        return false;
+    };
+
+    for (const auto& [hash, mat] : data.materials) {
+        const uint64_t startKey = MakeScopedCharMaterialKey(kCharMatAnyRig, kCharMatAnySlot, hash);
+        std::string resolvedPath;
+        if (resolveEntry(startKey, mat, resolvedPath)) {
+            resolvedFlat.emplace(hash, std::move(resolvedPath));
         }
     }
 
-    for (auto& [hash, path] : resolvedPaths) {
+    for (const auto& [scopedKey, mat] : data.scopedMaterials) {
+        std::string resolvedPath;
+        if (resolveEntry(scopedKey, mat, resolvedPath)) {
+            resolvedScoped.emplace(scopedKey, std::move(resolvedPath));
+        }
+    }
+
+    for (auto& [hash, path] : resolvedFlat) {
         auto it = data.materials.find(hash);
         if (it != data.materials.end()) {
+            if (isNormalChannel) {
+                it->second.normalPath = std::move(path);
+            } else {
+                it->second.ormPath = std::move(path);
+            }
+        }
+    }
+
+    for (auto& [scopedKey, path] : resolvedScoped) {
+        auto it = data.scopedMaterials.find(scopedKey);
+        if (it != data.scopedMaterials.end()) {
             if (isNormalChannel) {
                 it->second.normalPath = std::move(path);
             } else {
@@ -175,6 +282,76 @@ const char* CharRigName(uint32_t rigId) noexcept {
         case static_cast<uint32_t>(BwCharRigId::Monk):         return "monk";
         case static_cast<uint32_t>(BwCharRigId::UnbornKnight): return "unbornknight";
         default:                                               return "";
+    }
+}
+
+bool TryParseCharMaterialSlotName(std::string_view name, uint8_t& outSlot) noexcept {
+    std::string lower;
+    lower.reserve(name.size());
+    for (char ch : name) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<unsigned char>(c - 'A' + 'a');
+        }
+        lower.push_back(static_cast<char>(c));
+    }
+
+    if (lower == "body") {
+        outSlot = static_cast<uint8_t>(BwCharMaterialSlot::Body);
+        return true;
+    }
+    if (lower == "head") {
+        outSlot = static_cast<uint8_t>(BwCharMaterialSlot::Head);
+        return true;
+    }
+    if (lower == "beret") {
+        outSlot = static_cast<uint8_t>(BwCharMaterialSlot::Beret);
+        return true;
+    }
+    if (lower == "nvg") {
+        outSlot = static_cast<uint8_t>(BwCharMaterialSlot::Nvg);
+        return true;
+    }
+    if (lower == "longhair") {
+        outSlot = static_cast<uint8_t>(BwCharMaterialSlot::LongHair);
+        return true;
+    }
+    if (lower == "beard") {
+        outSlot = static_cast<uint8_t>(BwCharMaterialSlot::Beard);
+        return true;
+    }
+    if (lower == "coat") {
+        outSlot = static_cast<uint8_t>(BwCharMaterialSlot::Coat);
+        return true;
+    }
+    if (lower == "cowl") {
+        outSlot = static_cast<uint8_t>(BwCharMaterialSlot::Cowl);
+        return true;
+    }
+    if (lower == "glasses") {
+        outSlot = static_cast<uint8_t>(BwCharMaterialSlot::Glasses);
+        return true;
+    }
+    if (lower == "weaponbuiltin") {
+        outSlot = static_cast<uint8_t>(BwCharMaterialSlot::WeaponBuiltin);
+        return true;
+    }
+    return false;
+}
+
+const char* CharMaterialSlotName(uint8_t slot) noexcept {
+    switch (slot) {
+        case static_cast<uint8_t>(BwCharMaterialSlot::Body):          return "body";
+        case static_cast<uint8_t>(BwCharMaterialSlot::Head):          return "head";
+        case static_cast<uint8_t>(BwCharMaterialSlot::Beret):         return "beret";
+        case static_cast<uint8_t>(BwCharMaterialSlot::Nvg):           return "nvg";
+        case static_cast<uint8_t>(BwCharMaterialSlot::LongHair):      return "longhair";
+        case static_cast<uint8_t>(BwCharMaterialSlot::Beard):         return "beard";
+        case static_cast<uint8_t>(BwCharMaterialSlot::Coat):          return "coat";
+        case static_cast<uint8_t>(BwCharMaterialSlot::Cowl):          return "cowl";
+        case static_cast<uint8_t>(BwCharMaterialSlot::Glasses):       return "glasses";
+        case static_cast<uint8_t>(BwCharMaterialSlot::WeaponBuiltin): return "weaponbuiltin";
+        default:                                                      return "";
     }
 }
 
@@ -252,6 +429,10 @@ size_t CharManifestData::GetDefinedRigCount() const noexcept {
     return count;
 }
 
+size_t CharManifestData::GetMaterialCount() const noexcept {
+    return materials.size() + scopedMaterials.size();
+}
+
 const CharRigManifestEntry* CharManifestData::FindRig(uint32_t rigId) const noexcept {
     if (rigId >= kBwCharRigCount || !rigs[rigId].defined) {
         return nullptr;
@@ -270,8 +451,39 @@ const CharMaterialManifestEntry* CharManifestData::FindMaterial(uint32_t keyHash
     return &it->second;
 }
 
+const CharMaterialManifestEntry* CharManifestData::FindMaterial(
+    uint8_t rigId,
+    uint8_t slot,
+    uint32_t keyHash
+) const noexcept {
+    if (keyHash == 0u) {
+        return nullptr;
+    }
+    if (rigId < kBwCharRigCount) {
+        if (slot < kBwCharMaxMaterialSlots) {
+            const auto itSlot = scopedMaterials.find(MakeScopedCharMaterialKey(rigId, slot, keyHash));
+            if (itSlot != scopedMaterials.end()) {
+                return &itSlot->second;
+            }
+        }
+        const auto itRig = scopedMaterials.find(MakeScopedCharMaterialKey(rigId, kCharMatAnySlot, keyHash));
+        if (itRig != scopedMaterials.end()) {
+            return &itRig->second;
+        }
+    }
+    return FindMaterial(keyHash);
+}
+
 const CharMaterialManifestEntry* CharManifestData::FindMaterialByKey(std::string_view key) const noexcept {
     return FindMaterial(CharKeyHash(key));
+}
+
+const CharMaterialManifestEntry* CharManifestData::FindMaterialByKey(
+    uint8_t rigId,
+    uint8_t slot,
+    std::string_view key
+) const noexcept {
+    return FindMaterial(rigId, slot, CharKeyHash(key));
 }
 
 CharManifestData ParseCharManifestText(const std::string& text) {
@@ -327,7 +539,16 @@ CharManifestData ParseCharManifestText(const std::string& text) {
                 !curMat.ormPath.empty() ||
                 curMat.ormRefHash != 0u;
             if (curMat.keyHash != 0u && hasAnyContent) {
-                data.materials[curMat.keyHash] = std::move(curMat);
+                if (curMat.rigId == kCharMatAnyRig && curMat.slot == kCharMatAnySlot) {
+                    data.materials[curMat.keyHash] = std::move(curMat);
+                } else {
+                    const uint64_t scopedKey = MakeScopedCharMaterialKey(
+                        curMat.rigId,
+                        curMat.slot,
+                        curMat.keyHash
+                    );
+                    data.scopedMaterials[scopedKey] = std::move(curMat);
+                }
             }
         }
         sectionKind = SectionKind::None;
@@ -379,11 +600,77 @@ CharManifestData ParseCharManifestText(const std::string& text) {
                     curRig.rigName = CharRigName(rigId);
                 }
             } else if (secLow.size() > kMatPrefixLen && secLow.compare(0u, kMatPrefixLen, kMatPrefix) == 0) {
-                const std::string matKey = Trim(sec.substr(kMatPrefixLen));
-                if (CharKeyHash(matKey) != 0u) {
-                    sectionKind = SectionKind::Material;
-                    curMat = CharMaterialManifestEntry{};
-                    curMat.key = matKey;
+                const std::string spec = Trim(sec.substr(kMatPrefixLen));
+                const size_t colonPos = spec.find(':');
+                if (colonPos == std::string::npos) {
+                    if (CharKeyHash(spec) != 0u) {
+                        sectionKind = SectionKind::Material;
+                        curMat = CharMaterialManifestEntry{};
+                        curMat.key = spec;
+                        curMat.rigId = kCharMatAnyRig;
+                        curMat.slot = kCharMatAnySlot;
+                    }
+                } else {
+                    const std::string scope = ToLower(Trim(spec.substr(0u, colonPos)));
+                    const std::string rawKey = Trim(spec.substr(colonPos + 1u));
+                    const uint32_t parsedKeyHash = CharKeyHash(rawKey);
+
+                    uint8_t parsedRigId = kCharMatAnyRig;
+                    uint8_t parsedSlot = kCharMatAnySlot;
+                    bool scopeValid = false;
+
+                    if (parsedKeyHash == 0u) {
+                        BW_LOG_WARN(
+                            "Characters: ignoring scoped material section '[%s]' with empty key.",
+                            sec.c_str()
+                        );
+                    } else {
+                        const size_t dotPos = scope.find('.');
+                        if (dotPos == std::string::npos) {
+                            uint32_t rigId32 = 0u;
+                            if (TryParseCharRigName(scope, rigId32)) {
+                                parsedRigId = static_cast<uint8_t>(rigId32);
+                                parsedSlot = kCharMatAnySlot;
+                                scopeValid = true;
+                            } else {
+                                BW_LOG_WARN(
+                                    "Characters: ignoring material section '[%s]' with unknown rig scope '%s'.",
+                                    sec.c_str(),
+                                    scope.c_str()
+                                );
+                            }
+                        } else {
+                            const std::string rigPart = Trim(scope.substr(0u, dotPos));
+                            const std::string slotPart = Trim(scope.substr(dotPos + 1u));
+                            uint32_t rigId32 = 0u;
+                            uint8_t slotId = kCharMatAnySlot;
+                            if (!TryParseCharRigName(rigPart, rigId32)) {
+                                BW_LOG_WARN(
+                                    "Characters: ignoring material section '[%s]' with unknown rig scope '%s'.",
+                                    sec.c_str(),
+                                    rigPart.c_str()
+                                );
+                            } else if (!TryParseCharMaterialSlotName(slotPart, slotId)) {
+                                BW_LOG_WARN(
+                                    "Characters: ignoring material section '[%s]' with unknown slot scope '%s'.",
+                                    sec.c_str(),
+                                    slotPart.c_str()
+                                );
+                            } else {
+                                parsedRigId = static_cast<uint8_t>(rigId32);
+                                parsedSlot = slotId;
+                                scopeValid = true;
+                            }
+                        }
+                    }
+
+                    if (scopeValid) {
+                        sectionKind = SectionKind::Material;
+                        curMat = CharMaterialManifestEntry{};
+                        curMat.key = rawKey;
+                        curMat.rigId = parsedRigId;
+                        curMat.slot = parsedSlot;
+                    }
                 }
             }
             continue;
@@ -474,7 +761,8 @@ bool Dx7CharManifest::LoadFromPath(const std::wstring& manifestPath) {
 
 bool Dx7CharManifest::ReloadLocked() {
     if (manifestPath_.empty()) {
-        const bool hadData = hasFile_ || data_.HasAnyEnabledRig() || !data_.materials.empty();
+        const bool hadData = hasFile_ || data_.HasAnyEnabledRig() ||
+                             !data_.materials.empty() || !data_.scopedMaterials.empty();
         hasFile_ = false;
         loadedOnce_ = true;
         lastWriteTime_ = {};
@@ -527,7 +815,7 @@ bool Dx7CharManifest::ReloadLocked() {
     BW_LOG_INFO(
         "Characters: loaded %u rig(s) and %u material(s) from character manifest.",
         static_cast<unsigned>(data_.GetDefinedRigCount()),
-        static_cast<unsigned>(data_.materials.size())
+        static_cast<unsigned>(data_.GetMaterialCount())
     );
     return true;
 }
@@ -560,7 +848,7 @@ size_t Dx7CharManifest::GetRigCount() const noexcept {
 
 size_t Dx7CharManifest::GetMaterialCount() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
-    return data_.materials.size();
+    return data_.GetMaterialCount();
 }
 
 uint32_t Dx7CharManifest::GetRejectedCycleCount() const noexcept {
@@ -590,8 +878,33 @@ bool Dx7CharManifest::FindMaterial(uint32_t keyHash, CharMaterialManifestEntry& 
     return true;
 }
 
+bool Dx7CharManifest::FindMaterial(
+    uint8_t rigId,
+    uint8_t slot,
+    uint32_t keyHash,
+    CharMaterialManifestEntry& outMaterial
+) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const CharMaterialManifestEntry* found = data_.FindMaterial(rigId, slot, keyHash);
+    if (!found) {
+        outMaterial = CharMaterialManifestEntry{};
+        return false;
+    }
+    outMaterial = *found;
+    return true;
+}
+
 bool Dx7CharManifest::FindMaterialByKey(std::string_view key, CharMaterialManifestEntry& outMaterial) const {
     return FindMaterial(CharKeyHash(key), outMaterial);
+}
+
+bool Dx7CharManifest::FindMaterialByKey(
+    uint8_t rigId,
+    uint8_t slot,
+    std::string_view key,
+    CharMaterialManifestEntry& outMaterial
+) const {
+    return FindMaterial(rigId, slot, CharKeyHash(key), outMaterial);
 }
 
 void Dx7CharManifest::Reset() noexcept {

@@ -1006,7 +1006,14 @@ bool Dx7SkinnedCharPass::ResolveMaterialForSlot(
 ) const {
     outViews = ResolvedCharMaterialViews{};
 
+    const uint8_t rigId = (qc.desc.rigId < kBwCharRigCount)
+        ? static_cast<uint8_t>(qc.desc.rigId)
+        : kCharMatAnyRig;
+
     auto lookupKeyForSlot = [&](uint32_t slot, CharMaterialManifestEntry& outMat) -> bool {
+        const uint8_t slotId = (slot < kBwCharMaxMaterialSlots)
+            ? static_cast<uint8_t>(slot)
+            : kCharMatAnySlot;
         uint32_t primaryHash = 0u;
         uint32_t fallbackHash = 0u;
         uint32_t altFallbackHash = 0u;
@@ -1058,13 +1065,13 @@ bool Dx7SkinnedCharPass::ResolveMaterialForSlot(
                 fallbackHash = qc.rig.defaultBodyMatHash;
                 break;
         }
-        if (primaryHash != 0u && manifest_.FindMaterial(primaryHash, outMat)) {
+        if (primaryHash != 0u && manifest_.FindMaterial(rigId, slotId, primaryHash, outMat)) {
             return true;
         }
-        if (fallbackHash != 0u && manifest_.FindMaterial(fallbackHash, outMat)) {
+        if (fallbackHash != 0u && manifest_.FindMaterial(rigId, slotId, fallbackHash, outMat)) {
             return true;
         }
-        if (altFallbackHash != 0u && manifest_.FindMaterial(altFallbackHash, outMat)) {
+        if (altFallbackHash != 0u && manifest_.FindMaterial(rigId, slotId, altFallbackHash, outMat)) {
             return true;
         }
         return false;

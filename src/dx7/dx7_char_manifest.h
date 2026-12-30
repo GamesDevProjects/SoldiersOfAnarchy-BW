@@ -14,11 +14,30 @@
 namespace bw::dx7 {
 
 inline constexpr uint64_t kCharManifestHotReloadIntervalMs = 500u;
+inline constexpr uint8_t kCharMatAnyRig = 0xFFu;
+inline constexpr uint8_t kCharMatAnySlot = 0xFFu;
 
 // Maps combat rig name ("con_mann", "con_frau", "nitro_man", "monk", "unbornknight")
 // case-insensitively to its rigId [0..4].
 bool TryParseCharRigName(std::string_view name, uint32_t& outRigId) noexcept;
 const char* CharRigName(uint32_t rigId) noexcept;
+
+// Maps character material slot name ("body", "head", "beret", "nvg", "longhair",
+// "beard", "coat", "cowl", "glasses", "weaponbuiltin") case-insensitively to
+// its BwCharMaterialSlot value [0..9].
+bool TryParseCharMaterialSlotName(std::string_view name, uint8_t& outSlot) noexcept;
+const char* CharMaterialSlotName(uint8_t slot) noexcept;
+
+// Packs (rigId, slot, keyHash) into a unique 64-bit lookup key for scoped materials.
+constexpr uint64_t MakeScopedCharMaterialKey(
+    uint8_t rigId,
+    uint8_t slot,
+    uint32_t keyHash
+) noexcept {
+    return (static_cast<uint64_t>(rigId) << 40u) |
+           (static_cast<uint64_t>(slot) << 32u) |
+           static_cast<uint64_t>(keyHash);
+}
 
 struct CharRigManifestEntry {
     bool defined = false;
@@ -43,6 +62,8 @@ struct CharRigManifestEntry {
 struct CharMaterialManifestEntry {
     std::string key;
     uint32_t keyHash = 0u; // bw::CharKeyHash(key)
+    uint8_t rigId = kCharMatAnyRig;
+    uint8_t slot = kCharMatAnySlot;
     std::string albedoPath;
     std::string normalPath;    // direct normal or resolved via normal_ref
     std::string normalRefKey;  // raw normal_ref key when specified
@@ -58,15 +79,27 @@ struct CharMaterialManifestEntry {
 struct CharManifestData {
     std::array<CharRigManifestEntry, kBwCharRigCount> rigs{};
     std::unordered_map<uint32_t, CharMaterialManifestEntry> materials;
+    std::unordered_map<uint64_t, CharMaterialManifestEntry> scopedMaterials;
     uint32_t resolvedNormalRefs = 0u;
     uint32_t resolvedOrmRefs = 0u;
     uint32_t rejectedCycles = 0u;
 
     bool HasAnyEnabledRig() const noexcept;
     size_t GetDefinedRigCount() const noexcept;
+    size_t GetMaterialCount() const noexcept;
     const CharRigManifestEntry* FindRig(uint32_t rigId) const noexcept;
     const CharMaterialManifestEntry* FindMaterial(uint32_t keyHash) const noexcept;
+    const CharMaterialManifestEntry* FindMaterial(
+        uint8_t rigId,
+        uint8_t slot,
+        uint32_t keyHash
+    ) const noexcept;
     const CharMaterialManifestEntry* FindMaterialByKey(std::string_view key) const noexcept;
+    const CharMaterialManifestEntry* FindMaterialByKey(
+        uint8_t rigId,
+        uint8_t slot,
+        std::string_view key
+    ) const noexcept;
 };
 
 // Pure logical path validator (normalizes '\' -> '/', rejects traversal '..', drive letters,
@@ -111,7 +144,19 @@ public:
 
     bool FindRig(uint32_t rigId, CharRigManifestEntry& outRig) const;
     bool FindMaterial(uint32_t keyHash, CharMaterialManifestEntry& outMaterial) const;
+    bool FindMaterial(
+        uint8_t rigId,
+        uint8_t slot,
+        uint32_t keyHash,
+        CharMaterialManifestEntry& outMaterial
+    ) const;
     bool FindMaterialByKey(std::string_view key, CharMaterialManifestEntry& outMaterial) const;
+    bool FindMaterialByKey(
+        uint8_t rigId,
+        uint8_t slot,
+        std::string_view key,
+        CharMaterialManifestEntry& outMaterial
+    ) const;
 
     void Reset() noexcept;
 

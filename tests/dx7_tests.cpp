@@ -28191,6 +28191,674 @@ void TestStage8InstancedWeaponMirroredDedupAndBunkerWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestStage8CharManifestScopedMaterialsWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // 1. Material slot name parsing (all 10 slots case-insensitively + invalid rejection).
+    {
+        uint8_t slot = 99u;
+        EXPECT(TryParseCharMaterialSlotName("body", slot) && slot == static_cast<uint8_t>(bw::BwCharMaterialSlot::Body));
+        EXPECT(TryParseCharMaterialSlotName("HEAD", slot) && slot == static_cast<uint8_t>(bw::BwCharMaterialSlot::Head));
+        EXPECT(TryParseCharMaterialSlotName("Beret", slot) && slot == static_cast<uint8_t>(bw::BwCharMaterialSlot::Beret));
+        EXPECT(TryParseCharMaterialSlotName("NVG", slot) && slot == static_cast<uint8_t>(bw::BwCharMaterialSlot::Nvg));
+        EXPECT(TryParseCharMaterialSlotName("LongHair", slot) && slot == static_cast<uint8_t>(bw::BwCharMaterialSlot::LongHair));
+        EXPECT(TryParseCharMaterialSlotName("beard", slot) && slot == static_cast<uint8_t>(bw::BwCharMaterialSlot::Beard));
+        EXPECT(TryParseCharMaterialSlotName("Coat", slot) && slot == static_cast<uint8_t>(bw::BwCharMaterialSlot::Coat));
+        EXPECT(TryParseCharMaterialSlotName("COWL", slot) && slot == static_cast<uint8_t>(bw::BwCharMaterialSlot::Cowl));
+        EXPECT(TryParseCharMaterialSlotName("Glasses", slot) && slot == static_cast<uint8_t>(bw::BwCharMaterialSlot::Glasses));
+        EXPECT(TryParseCharMaterialSlotName("WeaponBuiltin", slot) && slot == static_cast<uint8_t>(bw::BwCharMaterialSlot::WeaponBuiltin));
+        EXPECT(!TryParseCharMaterialSlotName("", slot));
+        EXPECT(!TryParseCharMaterialSlotName("helmet", slot));
+        EXPECT(!TryParseCharMaterialSlotName("body.extra", slot));
+        EXPECT(std::string(CharMaterialSlotName(0u)) == "body");
+        EXPECT(std::string(CharMaterialSlotName(7u)) == "cowl");
+        EXPECT(std::string(CharMaterialSlotName(9u)) == "weaponbuiltin");
+        EXPECT(std::string(CharMaterialSlotName(99u)).empty());
+    }
+
+    // 2. Pure manifest parsing & lookup: con_frau rig override, monk.cowl slot override,
+    //    unbornknight.head slot override, 3-tier priority, normal_ref/orm_ref inheritance
+    //    (same scope -> rig-wide -> flat + cycles + depth limit), and invalid scope resilience.
+    {
+        const uint8_t kMann = static_cast<uint8_t>(bw::BwCharRigId::ConMann);
+        const uint8_t kFrau = static_cast<uint8_t>(bw::BwCharRigId::ConFrau);
+        const uint8_t kMonk = static_cast<uint8_t>(bw::BwCharRigId::Monk);
+        const uint8_t kKnight = static_cast<uint8_t>(bw::BwCharRigId::UnbornKnight);
+
+        const uint8_t kBody = static_cast<uint8_t>(bw::BwCharMaterialSlot::Body);
+        const uint8_t kHead = static_cast<uint8_t>(bw::BwCharMaterialSlot::Head);
+        const uint8_t kCowl = static_cast<uint8_t>(bw::BwCharMaterialSlot::Cowl);
+
+        const std::string manifestText =
+            "; Scoped character material manifest test\n"
+            "[mat.female_body_shared]\n"
+            "normal = characters/con_frau/female_body_n.dds\n"
+            "orm = characters/con_frau/female_body_orm.dds\n"
+            "\n"
+            "; Use case 1: con_frau rig-scoped override of civilian_5\n"
+            "[mat.civilian_5]\n"
+            "albedo = characters/con_mann/civilian_5_male.dds\n"
+            "normal = characters/con_mann/male_body_n.dds\n"
+            "orm = characters/con_mann/male_body_orm.dds\n"
+            "\n"
+            "[mat.con_frau:civilian_5.png]\n"
+            "albedo = characters/con_frau/civilian_5_female.dds\n"
+            "normal_ref = female_body_shared\n"
+            "orm_ref = female_body_shared\n"
+            "roughness = 0.72\n"
+            "\n"
+            "; Use case 2: monk.cowl slot-scoped override of monk_red\n"
+            "[mat.monk_cowl_shared]\n"
+            "normal = characters/monk/monk_cowl_n.dds\n"
+            "\n"
+            "[mat.monk_red]\n"
+            "albedo = characters/monk/monk_red_robe.dds\n"
+            "normal = characters/monk/monk_robe_n.dds\n"
+            "orm = characters/monk/monk_robe_orm.dds\n"
+            "\n"
+            "[mat.monk.cowl:monk_red]\n"
+            "albedo = characters/monk/monk_red_cowl.dds\n"
+            "normal_ref = monk_cowl_shared\n"
+            "orm_ref = monk_red\n"
+            "\n"
+            "; Use case 3: unbornknight.head slot-scoped override of knight_l_black (mixed case + ext)\n"
+            "[mat.knight_l_black]\n"
+            "albedo = characters/unborn/knight_l_black_body.dds\n"
+            "normal = characters/unborn/knight_body_n.dds\n"
+            "orm = characters/unborn/knight_body_orm.dds\n"
+            "\n"
+            "[mat.UNBORNKNIGHT.HEAD:knight_l_black.dds]\n"
+            "albedo = characters/unborn/knight_l_black_head.dds\n"
+            "normal_ref = knight_l_black\n"
+            "orm_ref = knight_l_black\n"
+            "metallic = 0.92\n"
+            "\n"
+            "; 3-tier lookup priority & ref-scope priority\n"
+            "[mat.ref_tpl]\n"
+            "normal = characters/ref/flat_n.dds\n"
+            "orm = characters/ref/flat_orm.dds\n"
+            "\n"
+            "[mat.con_frau:ref_tpl]\n"
+            "normal = characters/ref/frau_rig_n.dds\n"
+            "\n"
+            "[mat.con_frau.head:ref_tpl]\n"
+            "normal = characters/ref/frau_head_n.dds\n"
+            "\n"
+            "[mat.priority_key]\n"
+            "albedo = characters/prio/flat.dds\n"
+            "normal_ref = ref_tpl\n"
+            "orm_ref = ref_tpl\n"
+            "\n"
+            "[mat.con_frau:priority_key]\n"
+            "albedo = characters/prio/frau_rig.dds\n"
+            "normal_ref = ref_tpl\n"
+            "orm_ref = ref_tpl\n"
+            "\n"
+            "[mat.con_frau.head:priority_key]\n"
+            "albedo = characters/prio/frau_head.dds\n"
+            "normal_ref = ref_tpl\n"
+            "orm_ref = ref_tpl\n"
+            "\n"
+            "; Scoped self-cycle (no wider scope) and scoped 2-cycle must be rejected cleanly\n"
+            "[mat.con_frau:scoped_self]\n"
+            "albedo = characters/bad/ss.dds\n"
+            "normal_ref = scoped_self\n"
+            "\n"
+            "[mat.monk.cowl:sc_a]\n"
+            "albedo = characters/bad/sca.dds\n"
+            "normal_ref = sc_b\n"
+            "\n"
+            "[mat.monk.cowl:sc_b]\n"
+            "albedo = characters/bad/scb.dds\n"
+            "normal_ref = sc_a\n"
+            "\n"
+            "; Invalid scopes must be ignored safely without overwriting flat or valid scoped entries\n"
+            "[mat.unknown_rig:civilian_5]\n"
+            "albedo = characters/evil/overwrite_flat.dds\n"
+            "\n"
+            "[mat.con_frau.unknown_slot:civilian_5]\n"
+            "albedo = characters/evil/overwrite_frau.dds\n"
+            "\n"
+            "[mat.con_frau.body.extra:civilian_5]\n"
+            "albedo = characters/evil/overwrite_extra_dot.dds\n"
+            "\n"
+            "[mat.:civilian_5]\n"
+            "albedo = characters/evil/empty_scope.dds\n"
+            "\n"
+            "[mat.con_frau:]\n"
+            "albedo = characters/evil/empty_key.dds\n"
+            "\n"
+            "[mat.con_frau.:civilian_5]\n"
+            "albedo = characters/evil/empty_slot.dds\n"
+            "\n"
+            "[mat..body:civilian_5]\n"
+            "albedo = characters/evil/empty_rig.dds\n";
+
+        const CharManifestData data = ParseCharManifestText(manifestText);
+
+        // Flat lookup remains 100% backwards-compatible and untouched by invalid scopes.
+        const CharMaterialManifestEntry* flatCiv5 = data.FindMaterialByKey("civilian_5");
+        EXPECT(flatCiv5 != nullptr && flatCiv5->albedoPath == "characters/con_mann/civilian_5_male.dds");
+        EXPECT(flatCiv5 != nullptr && flatCiv5->normalPath == "characters/con_mann/male_body_n.dds");
+
+        // Use case 1: con_mann -> flat civilian_5; con_frau -> rig-scoped civilian_5 + flat normal/orm_ref.
+        const CharMaterialManifestEntry* mannCiv5 = data.FindMaterialByKey(kMann, kBody, "characters\\human\\civilian_5.png");
+        EXPECT(mannCiv5 != nullptr && mannCiv5->albedoPath == "characters/con_mann/civilian_5_male.dds");
+        const CharMaterialManifestEntry* frauCiv5 = data.FindMaterialByKey(kFrau, kBody, "characters\\human\\civilian_5.png");
+        EXPECT(frauCiv5 != nullptr);
+        if (frauCiv5) {
+            EXPECT(frauCiv5->albedoPath == "characters/con_frau/civilian_5_female.dds");
+            EXPECT(frauCiv5->normalPath == "characters/con_frau/female_body_n.dds");
+            EXPECT(frauCiv5->ormPath == "characters/con_frau/female_body_orm.dds");
+            EXPECT(std::fabs(frauCiv5->roughness - 0.72f) < 1e-5f);
+        }
+
+        // Use case 2: monk Body -> flat monk_red; monk Cowl -> slot-scoped monk.cowl:monk_red.
+        const CharMaterialManifestEntry* monkBody = data.FindMaterialByKey(kMonk, kBody, "monk_red");
+        EXPECT(monkBody != nullptr && monkBody->albedoPath == "characters/monk/monk_red_robe.dds");
+        const CharMaterialManifestEntry* monkCowl = data.FindMaterialByKey(kMonk, kCowl, "monk_red.png");
+        EXPECT(monkCowl != nullptr);
+        if (monkCowl) {
+            EXPECT(monkCowl->albedoPath == "characters/monk/monk_red_cowl.dds");
+            EXPECT(monkCowl->normalPath == "characters/monk/monk_cowl_n.dds");
+            EXPECT(monkCowl->ormPath == "characters/monk/monk_robe_orm.dds");
+        }
+        const CharMaterialManifestEntry* otherCowl = data.FindMaterialByKey(kMann, kCowl, "monk_red");
+        EXPECT(otherCowl != nullptr && otherCowl->albedoPath == "characters/monk/monk_red_robe.dds");
+
+        // Use case 3: unbornknight Body -> flat knight_l_black; unbornknight Head -> slot-scoped head.
+        const CharMaterialManifestEntry* knightBody = data.FindMaterialByKey(kKnight, kBody, "knight_l_black");
+        EXPECT(knightBody != nullptr && knightBody->albedoPath == "characters/unborn/knight_l_black_body.dds");
+        const CharMaterialManifestEntry* knightHead = data.FindMaterialByKey(kKnight, kHead, "knight_l_black");
+        EXPECT(knightHead != nullptr);
+        if (knightHead) {
+            EXPECT(knightHead->albedoPath == "characters/unborn/knight_l_black_head.dds");
+            EXPECT(knightHead->normalPath == "characters/unborn/knight_body_n.dds");
+            EXPECT(knightHead->ormPath == "characters/unborn/knight_body_orm.dds");
+            EXPECT(std::fabs(knightHead->metallic - 0.92f) < 1e-5f);
+        }
+
+        // 3-tier lookup priority + ref scope priority (same scope -> rig-wide -> flat).
+        const CharMaterialManifestEntry* prioFlat = data.FindMaterialByKey(kMann, kHead, "priority_key");
+        EXPECT(prioFlat != nullptr &&
+               prioFlat->albedoPath == "characters/prio/flat.dds" &&
+               prioFlat->normalPath == "characters/ref/flat_n.dds" &&
+               prioFlat->ormPath == "characters/ref/flat_orm.dds");
+
+        const CharMaterialManifestEntry* prioRig = data.FindMaterialByKey(kFrau, kBody, "priority_key");
+        EXPECT(prioRig != nullptr &&
+               prioRig->albedoPath == "characters/prio/frau_rig.dds" &&
+               prioRig->normalPath == "characters/ref/frau_rig_n.dds" &&
+               prioRig->ormPath == "characters/ref/flat_orm.dds");
+
+        const CharMaterialManifestEntry* prioSlot = data.FindMaterialByKey(kFrau, kHead, "priority_key");
+        EXPECT(prioSlot != nullptr &&
+               prioSlot->albedoPath == "characters/prio/frau_head.dds" &&
+               prioSlot->normalPath == "characters/ref/frau_head_n.dds" &&
+               prioSlot->ormPath == "characters/ref/flat_orm.dds");
+
+        // Any-rig / any-slot sentinel queries behave cleanly.
+        const CharMaterialManifestEntry* prioAnySlot = data.FindMaterialByKey(kFrau, kCharMatAnySlot, "priority_key");
+        EXPECT(prioAnySlot != nullptr && prioAnySlot->albedoPath == "characters/prio/frau_rig.dds");
+        const CharMaterialManifestEntry* prioAnyRig = data.FindMaterialByKey(kCharMatAnyRig, kHead, "priority_key");
+        EXPECT(prioAnyRig != nullptr && prioAnyRig->albedoPath == "characters/prio/flat.dds");
+
+        // Scoped cycles cleanly rejected.
+        const CharMaterialManifestEntry* scopedSelf = data.FindMaterialByKey(kFrau, kBody, "scoped_self");
+        EXPECT(scopedSelf != nullptr && scopedSelf->normalPath.empty());
+        const CharMaterialManifestEntry* scA = data.FindMaterialByKey(kMonk, kCowl, "sc_a");
+        const CharMaterialManifestEntry* scB = data.FindMaterialByKey(kMonk, kCowl, "sc_b");
+        EXPECT(scA != nullptr && scA->normalPath.empty());
+        EXPECT(scB != nullptr && scB->normalPath.empty());
+        EXPECT(data.rejectedCycles >= 3u);
+
+        // Depth > 16 chain terminates safely without resolving past max depth.
+        {
+            std::string deepChain;
+            for (int i = 0; i < 18; ++i) {
+                deepChain += "[mat.con_frau:d" + std::to_string(i) + "]\n";
+                deepChain += "albedo = characters/d/a.dds\n";
+                deepChain += "normal_ref = d" + std::to_string(i + 1) + "\n";
+            }
+            deepChain += "[mat.d18]\nnormal = characters/d/end_n.dds\n";
+            const CharManifestData deepData = ParseCharManifestText(deepChain);
+            const CharMaterialManifestEntry* d0 = deepData.FindMaterialByKey(kFrau, kBody, "d0");
+            const CharMaterialManifestEntry* d2 = deepData.FindMaterialByKey(kFrau, kBody, "d2");
+            EXPECT(d0 != nullptr && d0->normalPath.empty());
+            EXPECT(d2 != nullptr && d2->normalPath == "characters/d/end_n.dds");
+        }
+    }
+
+    // 3. End-to-end WARP test of Dx7SkinnedCharPass::ResolveMaterialForSlot for all 3 use cases
+    //    plus default_body_mat / default_head_mat scoped fallback.
+    const int64_t baselineDev = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    const auto tempDir = MakeUniqueTempDir(L"s8_mat_scope_warp");
+    const auto charDir = tempDir / L"bw_assets" / L"characters";
+    std::error_code ec;
+    std::filesystem::create_directories(charDir, ec);
+
+    auto writeBytes = [](const std::filesystem::path& p, const void* data, size_t size) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    };
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    const auto greenPng = makeSolidPng(8u, 8u, 30u, 220u, 40u, 255u);
+    const auto bluePng  = makeSolidPng(8u, 8u, 35u, 70u, 235u, 255u);
+    const auto redPng   = makeSolidPng(8u, 8u, 235u, 35u, 35u, 255u);
+    const auto flatNormPng = makeSolidPng(8u, 8u, 128u, 128u, 255u, 255u);
+    const auto matteOrmPng = makeSolidPng(8u, 8u, 255u, 230u, 0u, 255u);
+
+    writeBytes(charDir / L"green.png", greenPng.data(), greenPng.size());
+    writeBytes(charDir / L"blue.png", bluePng.data(), bluePng.size());
+    writeBytes(charDir / L"red.png", redPng.data(), redPng.size());
+    writeBytes(charDir / L"flat_n.png", flatNormPng.data(), flatNormPng.size());
+    writeBytes(charDir / L"matte_orm.png", matteOrmPng.data(), matteOrmPng.size());
+
+    auto serializeBwMesh = [](const bw::BwSkinnedMesh& mesh) -> std::vector<uint8_t> {
+        bw::BwSkinnedMeshHeader hdr{};
+        hdr.magic = bw::kBwSkinnedMeshMagic;
+        hdr.version = bw::kBwSkinnedMeshVersion;
+        hdr.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
+        hdr.indexCount = static_cast<uint32_t>(mesh.indices.size());
+        hdr.submeshCount = static_cast<uint32_t>(mesh.submeshes.size());
+        hdr.boneCount = static_cast<uint32_t>(mesh.bones.size());
+        hdr.socketCount = static_cast<uint32_t>(mesh.sockets.size());
+
+        std::vector<uint8_t> out;
+        auto append = [&](const void* ptr, size_t bytes) {
+            const auto* b = static_cast<const uint8_t*>(ptr);
+            out.insert(out.end(), b, b + bytes);
+        };
+        append(&hdr, sizeof(hdr));
+        append(mesh.vertices.data(), mesh.vertices.size() * sizeof(bw::BwSkinnedVertex));
+        append(mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
+        append(mesh.submeshes.data(), mesh.submeshes.size() * sizeof(bw::BwSkinnedSubmesh));
+        append(mesh.bones.data(), mesh.bones.size() * sizeof(bw::BwSkeletonBone));
+        return out;
+    };
+
+    auto makeRootSkeleton = [](bw::BwSkinnedMesh& mesh) {
+        bw::BwSkeletonBone b0{};
+        b0.parentIndex = -1;
+        const bw::BwMat4 id = bw::BwMat4Identity();
+        std::memcpy(b0.invBindMatrix, id.m, sizeof(id.m));
+        b0.bindRot[3] = 1.0f;
+        b0.bindScale[0] = b0.bindScale[1] = b0.bindScale[2] = 1.0f;
+        b0.nameHash = bw::CharKeyHash("root");
+        mesh.bones = {b0};
+    };
+
+    auto addQuadSubmesh = [](
+        bw::BwSkinnedMesh& mesh,
+        float x0, float x1,
+        float z0, float z1,
+        uint32_t materialSlot
+    ) {
+        const uint32_t fv = static_cast<uint32_t>(mesh.vertices.size());
+        const uint32_t startIdx = static_cast<uint32_t>(mesh.indices.size());
+        const float pts[4][3] = {
+            {x0, -0.5f, z0}, {x1, -0.5f, z0}, {x1, -0.5f, z1}, {x0, -0.5f, z1}
+        };
+        const float uvs[4][2] = {{0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}};
+        for (int k = 0; k < 4; ++k) {
+            bw::BwSkinnedVertex v{};
+            v.pos[0] = pts[k][0]; v.pos[1] = pts[k][1]; v.pos[2] = pts[k][2];
+            v.normal[0] = 0.0f; v.normal[1] = -1.0f; v.normal[2] = 0.0f;
+            v.tangent[0] = 1.0f; v.tangent[1] = 0.0f; v.tangent[2] = 0.0f; v.tangent[3] = 1.0f;
+            v.uv[0] = uvs[k][0]; v.uv[1] = uvs[k][1];
+            v.joints[0] = 0u;
+            v.weights[0] = 255u;
+            mesh.vertices.push_back(v);
+        }
+        mesh.indices.push_back(fv + 0u);
+        mesh.indices.push_back(fv + 1u);
+        mesh.indices.push_back(fv + 2u);
+        mesh.indices.push_back(fv + 0u);
+        mesh.indices.push_back(fv + 2u);
+        mesh.indices.push_back(fv + 3u);
+
+        bw::BwSkinnedSubmesh sub{};
+        sub.indexOffset = startIdx;
+        sub.indexCount = 6u;
+        sub.materialSlot = materialSlot;
+        mesh.submeshes.push_back(sub);
+    };
+
+    // Single-slot Body quad (lower half Z=[0.2..1.4]).
+    bw::BwSkinnedMesh bodyOnlyMesh{};
+    makeRootSkeleton(bodyOnlyMesh);
+    addQuadSubmesh(bodyOnlyMesh, -1.0f, 1.0f, 0.2f, 1.4f, static_cast<uint32_t>(bw::BwCharMaterialSlot::Body));
+    const auto bodyOnlyBytes = serializeBwMesh(bodyOnlyMesh);
+    writeBytes(charDir / L"body_only.bwmesh", bodyOnlyBytes.data(), bodyOnlyBytes.size());
+
+    // Cowl attachment quad (upper half Z=[1.6..2.8], Slot 7 Cowl).
+    bw::BwSkinnedMesh cowlMesh{};
+    makeRootSkeleton(cowlMesh);
+    addQuadSubmesh(cowlMesh, -1.0f, 1.0f, 1.6f, 2.8f, static_cast<uint32_t>(bw::BwCharMaterialSlot::Cowl));
+    const auto cowlBytes = serializeBwMesh(cowlMesh);
+    writeBytes(charDir / L"cowl_only.bwmesh", cowlBytes.data(), cowlBytes.size());
+
+    // Dual-submesh Knight mesh (lower Z=[0.2..1.4] = Body, upper Z=[1.6..2.8] = Head).
+    bw::BwSkinnedMesh knightMesh{};
+    makeRootSkeleton(knightMesh);
+    addQuadSubmesh(knightMesh, -1.0f, 1.0f, 0.2f, 1.4f, static_cast<uint32_t>(bw::BwCharMaterialSlot::Body));
+    addQuadSubmesh(knightMesh, -1.0f, 1.0f, 1.6f, 2.8f, static_cast<uint32_t>(bw::BwCharMaterialSlot::Head));
+    const auto knightBytes = serializeBwMesh(knightMesh);
+    writeBytes(charDir / L"knight_body_head.bwmesh", knightBytes.data(), knightBytes.size());
+
+    const std::string warpManifest =
+        "[rig.con_mann]\n"
+        "mesh = characters/body_only.bwmesh\n"
+        "default_body_mat = civilian_5\n"
+        "\n"
+        "[rig.con_frau]\n"
+        "mesh = characters/body_only.bwmesh\n"
+        "default_body_mat = civilian_5\n"
+        "\n"
+        "[rig.monk]\n"
+        "mesh = characters/body_only.bwmesh\n"
+        "attach_cowl = characters/cowl_only.bwmesh\n"
+        "default_body_mat = monk_red\n"
+        "\n"
+        "[rig.unbornknight]\n"
+        "mesh = characters/knight_body_head.bwmesh\n"
+        "default_body_mat = knight_l_black\n"
+        "default_head_mat = knight_l_black\n"
+        "\n"
+        "[mat.shared_pbr]\n"
+        "normal = characters/flat_n.png\n"
+        "orm = characters/matte_orm.png\n"
+        "\n"
+        "[mat.civilian_5]\n"
+        "albedo = characters/green.png\n"
+        "normal_ref = shared_pbr\n"
+        "orm_ref = shared_pbr\n"
+        "\n"
+        "[mat.con_frau:civilian_5]\n"
+        "albedo = characters/blue.png\n"
+        "normal_ref = shared_pbr\n"
+        "orm_ref = shared_pbr\n"
+        "\n"
+        "[mat.monk_red]\n"
+        "albedo = characters/green.png\n"
+        "normal_ref = shared_pbr\n"
+        "\n"
+        "[mat.monk.cowl:monk_red]\n"
+        "albedo = characters/red.png\n"
+        "normal_ref = shared_pbr\n"
+        "\n"
+        "[mat.knight_l_black]\n"
+        "albedo = characters/green.png\n"
+        "normal_ref = shared_pbr\n"
+        "\n"
+        "[mat.unbornknight.head:knight_l_black]\n"
+        "albedo = characters/red.png\n"
+        "normal_ref = shared_pbr\n";
+    writeBytes(charDir / L"manifest.ini", warpManifest.data(), warpManifest.size());
+
+    {
+        constexpr uint32_t kW = 96u;
+        constexpr uint32_t kH = 96u;
+        using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+        using BwMat4 = bw::dx7::D3DMATRIX;
+        using BwVp7 = bw::dx7::D3DVIEWPORT7;
+        using BwLight7 = bw::dx7::D3DLIGHT7;
+
+        bw::dx7::IDirectDraw7* dd7Iface = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7Iface), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        auto* dd = static_cast<Dx7DirectDraw*>(dd7Iface);
+        EXPECT(dd != nullptr);
+
+        D3D11BackendOptions bopts{};
+        bopts.forceWarp = true;
+        dd->ConfigureD3D11Backend(bopts);
+        D3D11Backend* backend = dd->EnsureD3D11Backend();
+        EXPECT(backend != nullptr);
+        backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+        ShadowsConfig scfg{};
+        scfg.enabled = false;
+        backend->SetShadowsConfigOverride(true, scfg);
+
+        GraphicsConfig gcfg{};
+        gcfg.hdContent = true;
+        gcfg.ssao = false;
+        gcfg.fxaa = false;
+        gcfg.dynamicLights = false;
+        gcfg.adaptiveFog = false;
+        backend->SetGraphicsConfigOverride(true, gcfg);
+
+        TerrainConfig tcfg{};
+        tcfg.grassQuality = 0u;
+        tcfg.microDetail = false;
+        backend->SetTerrainConfigOverride(true, tcfg);
+
+        bw::dx7::DDSURFACEDESC2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.dwWidth = kW;
+        rtDesc.dwHeight = kH;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+        BwSurf7* mainRt = nullptr;
+        EXPECT(dd7Iface->CreateSurface(&rtDesc, &mainRt, nullptr) == kDD_OK);
+
+        bw::dx7::DDSURFACEDESC2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.dwWidth = kW;
+        zDesc.dwHeight = kH;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+        BwSurf7* zBuf = nullptr;
+        EXPECT(dd7Iface->CreateSurface(&zDesc, &zBuf, nullptr) == kDD_OK);
+        EXPECT(mainRt->AddAttachedSurface(zBuf) == kDD_OK);
+
+        bw::dx7::IDirect3D7* d3d7 = nullptr;
+        EXPECT(dd7Iface->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d7)) == kDD_OK);
+        bw::dx7::IDirect3DDevice7* devIface = nullptr;
+        EXPECT(d3d7->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &devIface) == kD3D_OK);
+
+        auto makeLookAtZUp = [](float ex, float ey, float ez, float tx, float ty, float tz) -> BwMat4 {
+            float zx = tx - ex, zy = ty - ey, zz = tz - ez;
+            const float zInv = 1.0f / std::sqrt(zx * zx + zy * zy + zz * zz);
+            zx *= zInv; zy *= zInv; zz *= zInv;
+            float xx = -zy, xy = zx, xz = 0.0f;
+            const float xInv = 1.0f / std::sqrt(xx * xx + xy * xy + xz * xz);
+            xx *= xInv; xy *= xInv; xz *= xInv;
+            const float yx = zy * xz - zz * xy;
+            const float yy = zz * xx - zx * xz;
+            const float yz = zx * xy - zy * xx;
+            BwMat4 m = MakeIdentityD3DMatrix();
+            m.m[0][0] = xx; m.m[0][1] = yx; m.m[0][2] = zx;
+            m.m[1][0] = xy; m.m[1][1] = yy; m.m[1][2] = zy;
+            m.m[2][0] = xz; m.m[2][1] = yz; m.m[2][2] = zz;
+            m.m[3][0] = -(ex * xx + ey * xy + ez * xz);
+            m.m[3][1] = -(ex * yx + ey * yy + ez * yz);
+            m.m[3][2] = -(ex * zx + ey * zy + ez * zz);
+            return m;
+        };
+
+        BwMat4 idMat = MakeIdentityD3DMatrix();
+        BwMat4 view = makeLookAtZUp(0.0f, -6.5f, 1.5f, 0.0f, 0.0f, 1.5f);
+        BwMat4 proj{};
+        const float yScale = 1.0f / std::tan(3.14159265f / 6.0f);
+        const float zNear = 0.5f;
+        const float zFar = 100.0f;
+        proj.m[0][0] = yScale;
+        proj.m[1][1] = yScale;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+        const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        auto renderChar = [&](const BwSkinnedCharDrawDesc& desc) -> std::vector<uint8_t> {
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->SetViewport(const_cast<BwVp7*>(&vp)) == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat) == kD3D_OK);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view) == kD3D_OK);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, 1u) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, 1u) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF606060u) == kD3D_OK);
+
+            BwLight7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.95f, 0.95f, 0.95f, 1.0f};
+            sun.dcvAmbient = {0.35f, 0.35f, 0.35f, 1.0f};
+            sun.dvDirection = {0.0f, 1.0f, -0.2f};
+            EXPECT(devIface->SetLight(0u, &sun) == kD3D_OK);
+            EXPECT(devIface->LightEnable(0u, 1) == kD3D_OK);
+
+            EXPECT(SubmitBridgeSkinnedChar(&desc));
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+
+            std::vector<uint8_t> rgba;
+            uint32_t rw = 0u, rh = 0u;
+            ID3D11Texture2D* tex = Dx7Surface::FromInterface(mainRt)->GetGpuTexture();
+            EXPECT(tex != nullptr);
+            if (tex) {
+                EXPECT(backend->ReadbackTexture2D(tex, 0u, rgba, rw, rh));
+                EXPECT(rw == kW && rh == kH);
+            }
+            return rgba;
+        };
+
+        auto countColorBand = [&](
+            const std::vector<uint8_t>& rgba,
+            uint32_t y0,
+            uint32_t y1,
+            int channel
+        ) -> uint32_t {
+            uint32_t count = 0u;
+            for (uint32_t y = y0; y < y1; ++y) {
+                for (uint32_t x = 0u; x < kW; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                    const int c[3] = {rgba[idx + 0u], rgba[idx + 1u], rgba[idx + 2u]};
+                    const int o1 = c[(channel + 1) % 3];
+                    const int o2 = c[(channel + 2) % 3];
+                    if (c[channel] > 80 && c[channel] > o1 + 40 && c[channel] > o2 + 40) {
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        };
+
+        auto makeDesc = [&](uint32_t rigId, uint32_t bodyHash, uint32_t headHash, uint32_t attachFlags) {
+            BwSkinnedCharDrawDesc d{};
+            d.structSize = sizeof(BwSkinnedCharDrawDesc);
+            d.entityKey = 0x5000ull + rigId;
+            d.rigId = rigId;
+            std::memcpy(d.worldMatrix, &idMat, sizeof(d.worldMatrix));
+            d.bodyTexHash = bodyHash;
+            d.headTexHash = headHash;
+            d.attachFlags = attachFlags;
+            d.fadeAlpha = 1.0f;
+            d.tintRgb = 0x00FFFFFFu;
+            return d;
+        };
+
+        // (a) con_mann vs con_frau both requesting civilian_5: con_mann -> green, con_frau -> blue.
+        {
+            const auto imgMann = renderChar(makeDesc(
+                static_cast<uint32_t>(bw::BwCharRigId::ConMann),
+                bw::CharKeyHash("civilian_5"), 0u, 0u));
+            EXPECT(countColorBand(imgMann, kH / 2u, kH, 1) > 150u); // green body
+            EXPECT(countColorBand(imgMann, kH / 2u, kH, 2) == 0u);
+
+            const auto imgFrau = renderChar(makeDesc(
+                static_cast<uint32_t>(bw::BwCharRigId::ConFrau),
+                bw::CharKeyHash("civilian_5"), 0u, 0u));
+            EXPECT(countColorBand(imgFrau, kH / 2u, kH, 2) > 150u); // blue female override
+            EXPECT(countColorBand(imgFrau, kH / 2u, kH, 1) == 0u);
+
+            // default_body_mat fallback on con_frau (bodyTexHash == 0) also resolves [mat.con_frau:civilian_5].
+            const auto imgFrauDefault = renderChar(makeDesc(
+                static_cast<uint32_t>(bw::BwCharRigId::ConFrau), 0u, 0u, 0u));
+            EXPECT(countColorBand(imgFrauDefault, kH / 2u, kH, 2) > 150u);
+            EXPECT(countColorBand(imgFrauDefault, kH / 2u, kH, 1) == 0u);
+        }
+
+        // (b) monk with bodyTexHash = monk_red + BW_CHAR_ATTACH_COWL:
+        //     lower Body submesh -> green ([mat.monk_red]), upper Cowl attachment -> red ([mat.monk.cowl:monk_red]).
+        {
+            const auto imgMonk = renderChar(makeDesc(
+                static_cast<uint32_t>(bw::BwCharRigId::Monk),
+                bw::CharKeyHash("monk_red"), 0u, BW_CHAR_ATTACH_COWL));
+            EXPECT(countColorBand(imgMonk, kH / 2u, kH, 1) > 150u); // green robe body
+            EXPECT(countColorBand(imgMonk, kH / 2u, kH, 0) == 0u);
+            EXPECT(countColorBand(imgMonk, 0u, kH / 2u, 0) > 150u); // red cowl
+            EXPECT(countColorBand(imgMonk, 0u, kH / 2u, 1) == 0u);
+        }
+
+        // (c) unbornknight with bodyTexHash = knight_l_black and headTexHash = knight_l_black
+        //     (and also default_head_mat fallback when headTexHash == 0):
+        //     lower Body submesh -> green ([mat.knight_l_black]), upper Head submesh -> red ([mat.unbornknight.head:knight_l_black]).
+        {
+            const auto imgKnightExplicit = renderChar(makeDesc(
+                static_cast<uint32_t>(bw::BwCharRigId::UnbornKnight),
+                bw::CharKeyHash("knight_l_black"),
+                bw::CharKeyHash("knight_l_black"),
+                0u));
+            EXPECT(countColorBand(imgKnightExplicit, kH / 2u, kH, 1) > 150u); // green armor body
+            EXPECT(countColorBand(imgKnightExplicit, kH / 2u, kH, 0) == 0u);
+            EXPECT(countColorBand(imgKnightExplicit, 0u, kH / 2u, 0) > 150u); // red helmet head
+            EXPECT(countColorBand(imgKnightExplicit, 0u, kH / 2u, 1) == 0u);
+
+            const auto imgKnightDefaultHead = renderChar(makeDesc(
+                static_cast<uint32_t>(bw::BwCharRigId::UnbornKnight),
+                bw::CharKeyHash("knight_l_black"),
+                0u,
+                0u));
+            EXPECT(countColorBand(imgKnightDefaultHead, kH / 2u, kH, 1) > 150u);
+            EXPECT(countColorBand(imgKnightDefaultHead, 0u, kH / 2u, 0) > 150u);
+        }
+
+        backend->SetAssetBaseDirOverride(false, L"");
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+        backend->SetTerrainConfigOverride(false, TerrainConfig{});
+
+        if (devIface) devIface->Release();
+        if (zBuf) zBuf->Release();
+        if (mainRt) mainRt->Release();
+        if (d3d7) d3d7->Release();
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+        dd->Release();
+    }
+
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDev);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -28270,6 +28938,7 @@ int main() {
     TestStage7BacklitSunsetFoliageAndBarkWarp();
     TestStage7PerLevelAssetCacheClearWarp();
     TestStage8CharManifestAndPoseIntegration();
+    TestStage8CharManifestScopedMaterialsWarp();
     TestStage8SkinnedCharRendererWarp();
     TestStage8NegativeDetWindingAndBitangentWarp();
     TestStage8InstancedWeaponMirroredDedupAndBunkerWarp();
