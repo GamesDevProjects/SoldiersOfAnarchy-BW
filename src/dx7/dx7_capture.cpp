@@ -582,6 +582,55 @@ void FinalizeDualFfmpegProcesses(
 } // namespace
 
 // ---------------------------------------------------------------------------
+// Capture Help Overlay Key Formatting & Content Helpers
+// ---------------------------------------------------------------------------
+
+std::wstring FormatCaptureVirtualKeyLabel(int vk) {
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        return L"F" + std::to_wstring((vk - VK_F1) + 1);
+    }
+    if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z')) {
+        return std::wstring(1u, static_cast<wchar_t>(vk));
+    }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        return L"Num" + std::to_wstring(vk - VK_NUMPAD0);
+    }
+    switch (vk) {
+        case VK_INSERT:   return L"Insert";
+        case VK_DELETE:   return L"Delete";
+        case VK_HOME:     return L"Home";
+        case VK_END:      return L"End";
+        case VK_PRIOR:    return L"PageUp";
+        case VK_NEXT:     return L"PageDown";
+        case VK_TAB:      return L"Tab";
+        case VK_SPACE:    return L"Space";
+        case VK_RETURN:   return L"Enter";
+        case VK_ESCAPE:   return L"Esc";
+        case VK_BACK:     return L"Backspace";
+        case VK_PAUSE:    return L"Pause";
+        case VK_SNAPSHOT: return L"PrintScreen";
+        case VK_SCROLL:   return L"ScrollLock";
+        case VK_OEM_3:    return L"~";
+        default:          break;
+    }
+    return L"VK_" + std::to_wstring(vk);
+}
+
+CaptureHelpOverlayContent BuildCaptureHelpOverlayLines(const Dx7CaptureConfig& cfg) {
+    CaptureHelpOverlayContent content{};
+    content.title = L"CAPTURE MODE HOTKEYS";
+    content.rows = {
+        {FormatCaptureVirtualKeyLabel(cfg.helpKey) + L" (hold)", L"Show this capture hotkey help"},
+        {FormatCaptureVirtualKeyLabel(cfg.spawnVehicleKey), L"Spawn next vehicle at cursor (19 cyclic, SP mission)"},
+        {FormatCaptureVirtualKeyLabel(cfg.toggleVanillaKey), L"Toggle live Vanilla / BW preview"},
+        {FormatCaptureVirtualKeyLabel(cfg.screenshotKey), L"Capture Before / After 4K PNG pair"},
+        {FormatCaptureVirtualKeyLabel(cfg.videoKey), L"Start / Stop synchronized A/B MP4 recording"},
+    };
+    content.footer = L"F1-F12 game actions are suppressed in Capture mode (Alt+F4 works).";
+    return content;
+}
+
+// ---------------------------------------------------------------------------
 // Pure Video Dimension & FFmpeg Command-Line Helpers
 // ---------------------------------------------------------------------------
 
@@ -977,6 +1026,7 @@ Dx7CaptureController::~Dx7CaptureController() {
 
 void Dx7CaptureController::PollHotkeys(const Dx7CaptureConfig& cfg) noexcept {
     if (!cfg.enabled) {
+        helpOverlayHeld_.store(false, std::memory_order_release);
         prevToggleDown_ = false;
         prevScreenshotDown_ = false;
         prevVideoDown_ = false;
@@ -994,12 +1044,17 @@ void Dx7CaptureController::PollHotkeys(const Dx7CaptureConfig& cfg) noexcept {
     const bool videoDown = (GetAsyncKeyState(cfg.videoKey) & 0x8000) != 0;
 
     if (fg == nullptr || fgPid != GetCurrentProcessId()) {
-        // Track key states without triggering so returning focus while holding a key never misfires.
+        // Hide level-triggered help overlay immediately on focus loss, and track edge-triggered
+        // key states without triggering so returning focus while holding a key never misfires.
+        helpOverlayHeld_.store(false, std::memory_order_release);
         prevToggleDown_ = toggleDown;
         prevScreenshotDown_ = shotDown;
         prevVideoDown_ = videoDown;
         return;
     }
+
+    const bool helpDown = (GetAsyncKeyState(cfg.helpKey) & 0x8000) != 0;
+    helpOverlayHeld_.store(helpDown, std::memory_order_release);
 
     if (toggleDown && !prevToggleDown_) {
         const bool next = !liveVanillaPreview_.load(std::memory_order_acquire);
@@ -1026,6 +1081,10 @@ void Dx7CaptureController::OnVideoToggleHotkeyPressed() noexcept {
     BW_LOG_INFO("Capture: Dual video toggle requested");
 }
 
+bool Dx7CaptureController::IsHelpOverlayVisible(const Dx7CaptureConfig& cfg) const noexcept {
+    return cfg.enabled && helpOverlayHeld_.load(std::memory_order_acquire);
+}
+
 bool Dx7CaptureController::IsLiveVanillaPreview(const Dx7CaptureConfig& cfg) const noexcept {
     return cfg.enabled && liveVanillaPreview_.load(std::memory_order_acquire);
 }
@@ -1044,6 +1103,10 @@ bool Dx7CaptureController::HasPendingDualPassCapture(const Dx7CaptureConfig& cfg
     }
     return pendingScreenshot_.load(std::memory_order_acquire) ||
            videoRecording_.load(std::memory_order_acquire);
+}
+
+void Dx7CaptureController::SetHelpOverlayHeld(bool held) noexcept {
+    helpOverlayHeld_.store(held, std::memory_order_release);
 }
 
 void Dx7CaptureController::SetLiveVanillaPreview(bool enabled) noexcept {
@@ -1450,6 +1513,7 @@ void Dx7CaptureController::WaitForPendingWrites() {
 }
 
 void Dx7CaptureController::Shutdown() {
+    helpOverlayHeld_.store(false, std::memory_order_release);
     StopVideoRecording(nullptr);
 
     std::thread toJoin;

@@ -642,6 +642,9 @@ private:
     void ReleaseCsmResources() noexcept;
 #ifdef BW_ENABLE_CAPTURE_AB
     void DrawCaptureStatusDotIfNeeded() noexcept;
+    bool EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, uint32_t targetHeight);
+    void ReleaseCaptureHelpOverlayTexture() noexcept;
+    void DrawCaptureHelpOverlayIfNeeded() noexcept;
     bool DownsampleTextureToRtvLocked(
         ID3D11Texture2D* srcTex,
         ID3D11RenderTargetView* dstRtv,
@@ -808,6 +811,14 @@ private:
     ID3D11Texture2D* captureRingStagingB_[kCaptureAsyncRingSize]{};
     bool captureRingHasData_[kCaptureAsyncRingSize]{};
     uint32_t captureRingWriteSlot_ = 0u;
+
+    // Capture-mode F1-hold hotkey help overlay texture cache (internal; never touches g_liveGpuResourceCount).
+    ID3D11Texture2D* captureHelpOverlayTex_ = nullptr;
+    ID3D11ShaderResourceView* captureHelpOverlaySrv_ = nullptr;
+    uint32_t captureHelpOverlayTargetHeight_ = 0u;
+    uint64_t captureHelpOverlayKeysHash_ = 0u;
+    uint32_t captureHelpOverlayTexW_ = 0u;
+    uint32_t captureHelpOverlayTexH_ = 0u;
 #endif
 
     bool overrideShadowsConfig_ = false;

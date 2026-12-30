@@ -12692,12 +12692,17 @@ void TestCaptureConfigIniParsingAndClamping() {
     EXPECT(!defCfg.capture.enabled);
     EXPECT(defCfg.capture.outputDir == L"captures");
     EXPECT(defCfg.capture.ffmpegPath == L"ffmpeg.exe");
+    EXPECT(defCfg.capture.helpKey == VK_F1);
+    EXPECT(defCfg.capture.spawnVehicleKey == VK_F8);
     EXPECT(defCfg.capture.toggleVanillaKey == 120);
     EXPECT(defCfg.capture.screenshotKey == 121);
     EXPECT(defCfg.capture.videoKey == 122);
     EXPECT(defCfg.capture.videoHeight == 1440);
     EXPECT(defCfg.capture.videoFps == 60);
-    EXPECT(!ContainsEmDash(FormatDx7ConfigSummary(defCfg)));
+    const std::string defSummary = FormatDx7ConfigSummary(defCfg);
+    EXPECT(!ContainsEmDash(defSummary));
+    EXPECT(defSummary.find("HelpKey=112") != std::string::npos);
+    EXPECT(defSummary.find("SpawnKey=119") != std::string::npos);
 
     // 2. Explicit valid values.
     const std::string customIni =
@@ -12705,6 +12710,8 @@ void TestCaptureConfigIniParsingAndClamping() {
         "Enabled=1\n"
         "OutputDir=my_shots\\ab\n"
         "FfmpegPath=\"C:\\Tools\\ffmpeg\\bin\\ffmpeg.exe\"\n"
+        "HelpKey=113\n"
+        "SpawnVehicleKey=117\n"
         "ToggleVanillaKey=119\n"
         "ScreenshotKey=123\n"
         "VideoKey=118\n"
@@ -12714,6 +12721,8 @@ void TestCaptureConfigIniParsingAndClamping() {
     EXPECT(customCfg.capture.enabled);
     EXPECT(customCfg.capture.outputDir == L"my_shots\\ab");
     EXPECT(customCfg.capture.ffmpegPath == L"C:\\Tools\\ffmpeg\\bin\\ffmpeg.exe");
+    EXPECT(customCfg.capture.helpKey == 113);
+    EXPECT(customCfg.capture.spawnVehicleKey == 117);
     EXPECT(customCfg.capture.toggleVanillaKey == 119);
     EXPECT(customCfg.capture.screenshotKey == 123);
     EXPECT(customCfg.capture.videoKey == 118);
@@ -12724,6 +12733,8 @@ void TestCaptureConfigIniParsingAndClamping() {
     const std::string lowIni =
         "[Capture]\n"
         "Enabled=true\n"
+        "HelpKey=0\n"
+        "SpawnVehicleKey=-5\n"
         "ToggleVanillaKey=0\n"
         "ScreenshotKey=-10\n"
         "VideoKey=0\n"
@@ -12731,6 +12742,8 @@ void TestCaptureConfigIniParsingAndClamping() {
         "VideoFps=5\n";
     const Dx7Config lowCfg = ParseDx7ConfigText(lowIni);
     EXPECT(lowCfg.capture.enabled);
+    EXPECT(lowCfg.capture.helpKey == 1);
+    EXPECT(lowCfg.capture.spawnVehicleKey == 1);
     EXPECT(lowCfg.capture.toggleVanillaKey == 1);
     EXPECT(lowCfg.capture.screenshotKey == 1);
     EXPECT(lowCfg.capture.videoKey == 1);
@@ -12739,12 +12752,16 @@ void TestCaptureConfigIniParsingAndClamping() {
 
     const std::string highIni =
         "[Capture]\n"
+        "HelpKey=400\n"
+        "SpawnVehicleKey=255\n"
         "ToggleVanillaKey=999\n"
         "ScreenshotKey=300\n"
         "VideoKey=512\n"
         "VideoHeight=4320\n"
         "VideoFps=240\n";
     const Dx7Config highCfg = ParseDx7ConfigText(highIni);
+    EXPECT(highCfg.capture.helpKey == 254);
+    EXPECT(highCfg.capture.spawnVehicleKey == 254);
     EXPECT(highCfg.capture.toggleVanillaKey == 254);
     EXPECT(highCfg.capture.screenshotKey == 254);
     EXPECT(highCfg.capture.videoKey == 254);
@@ -14005,6 +14022,319 @@ void TestCaptureDownsampleAndAsyncStagingRingWarp() {
     }
     dd->Release();
     ResetBridgeState();
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
+void TestCaptureHelpOverlayHelpersAndVisibility() {
+    using namespace bw::dx7;
+
+    // 1. Virtual-key label formatting.
+    EXPECT(FormatCaptureVirtualKeyLabel(VK_F1) == L"F1");
+    EXPECT(FormatCaptureVirtualKeyLabel(VK_F8) == L"F8");
+    EXPECT(FormatCaptureVirtualKeyLabel(VK_F9) == L"F9");
+    EXPECT(FormatCaptureVirtualKeyLabel(VK_F10) == L"F10");
+    EXPECT(FormatCaptureVirtualKeyLabel(VK_F11) == L"F11");
+    EXPECT(FormatCaptureVirtualKeyLabel(VK_F12) == L"F12");
+    EXPECT(FormatCaptureVirtualKeyLabel(VK_INSERT) == L"Insert");
+    EXPECT(FormatCaptureVirtualKeyLabel(VK_HOME) == L"Home");
+    EXPECT(FormatCaptureVirtualKeyLabel(VK_DELETE) == L"Delete");
+    EXPECT(FormatCaptureVirtualKeyLabel('A') == L"A");
+    EXPECT(FormatCaptureVirtualKeyLabel('Z') == L"Z");
+    EXPECT(FormatCaptureVirtualKeyLabel('0') == L"0");
+    EXPECT(FormatCaptureVirtualKeyLabel('9') == L"9");
+    EXPECT(FormatCaptureVirtualKeyLabel(VK_NUMPAD5) == L"Num5");
+    EXPECT(FormatCaptureVirtualKeyLabel(193) == L"VK_193");
+
+    // 2. Default Capture help overlay lines and zero em dashes.
+    Dx7CaptureConfig defCfg{};
+    const CaptureHelpOverlayContent defContent = BuildCaptureHelpOverlayLines(defCfg);
+    EXPECT(!defContent.title.empty());
+    EXPECT(defContent.title.find(L'\u2014') == std::wstring::npos);
+    EXPECT(defContent.rows.size() == 5u);
+    if (defContent.rows.size() == 5u) {
+        EXPECT(defContent.rows[0].keyLabel == L"F1 (hold)");
+        EXPECT(defContent.rows[1].keyLabel == L"F8");
+        EXPECT(defContent.rows[2].keyLabel == L"F9");
+        EXPECT(defContent.rows[3].keyLabel == L"F10");
+        EXPECT(defContent.rows[4].keyLabel == L"F11");
+        for (const auto& row : defContent.rows) {
+            EXPECT(!row.description.empty());
+            EXPECT(row.keyLabel.find(L'\u2014') == std::wstring::npos);
+            EXPECT(row.description.find(L'\u2014') == std::wstring::npos);
+        }
+    }
+    EXPECT(defContent.footer.find(L"F1-F12") != std::wstring::npos);
+    EXPECT(defContent.footer.find(L'\u2014') == std::wstring::npos);
+
+    // 3. Rebound key labels propagate dynamically.
+    Dx7CaptureConfig customCfg{};
+    customCfg.helpKey = VK_F2;
+    customCfg.spawnVehicleKey = VK_F7;
+    customCfg.toggleVanillaKey = VK_INSERT;
+    customCfg.screenshotKey = 'P';
+    customCfg.videoKey = 'V';
+    const CaptureHelpOverlayContent customContent = BuildCaptureHelpOverlayLines(customCfg);
+    EXPECT(customContent.rows.size() == 5u);
+    if (customContent.rows.size() == 5u) {
+        EXPECT(customContent.rows[0].keyLabel == L"F2 (hold)");
+        EXPECT(customContent.rows[1].keyLabel == L"F7");
+        EXPECT(customContent.rows[2].keyLabel == L"Insert");
+        EXPECT(customContent.rows[3].keyLabel == L"P");
+        EXPECT(customContent.rows[4].keyLabel == L"V");
+    }
+
+    // 4. Level-triggered visibility gating (enabled vs disabled, held vs released).
+    Dx7CaptureController ctrl;
+    Dx7CaptureConfig disabledCfg{};
+    disabledCfg.enabled = false;
+    Dx7CaptureConfig enabledCfg{};
+    enabledCfg.enabled = true;
+
+    EXPECT(!ctrl.IsHelpOverlayVisible(disabledCfg));
+    EXPECT(!ctrl.IsHelpOverlayVisible(enabledCfg));
+
+    ctrl.SetHelpOverlayHeld(true);
+    EXPECT(!ctrl.IsHelpOverlayVisible(disabledCfg));
+    EXPECT(ctrl.IsHelpOverlayVisible(enabledCfg));
+
+    ctrl.SetHelpOverlayHeld(false);
+    EXPECT(!ctrl.IsHelpOverlayVisible(enabledCfg));
+
+    // PollHotkeys when Capture.Enabled=0 must immediately clear a held overlay state.
+    ctrl.SetHelpOverlayHeld(true);
+    EXPECT(ctrl.IsHelpOverlayVisible(enabledCfg));
+    ctrl.PollHotkeys(disabledCfg);
+    EXPECT(!ctrl.IsHelpOverlayVisible(enabledCfg));
+}
+
+void TestCaptureHelpOverlayWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    const std::filesystem::path tempDir = MakeUniqueTempDir(L"help_overlay_warp");
+
+    ResetBridgeState();
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"BwDx7CaptureHelpOverlayTestWnd";
+    RegisterClassW(&wc);
+    constexpr uint32_t kW = 512u;
+    constexpr uint32_t kH = 320u;
+    HWND hwnd = CreateWindowExW(
+        0u,
+        wc.lpszClassName,
+        L"CaptureHelpOverlayTest",
+        WS_POPUP,
+        0, 0, static_cast<int>(kW), static_cast<int>(kH),
+        nullptr, nullptr, wc.hInstance, nullptr
+    );
+    EXPECT(hwnd != nullptr);
+
+    IDirectDraw7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    if (!ddImpl || !hwnd) {
+        if (dd) dd->Release();
+        if (hwnd) DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        std::error_code ec;
+        std::filesystem::remove_all(tempDir, ec);
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    if (backend) {
+        EXPECT(backend->EnsureSwapChain(hwnd, kW, kH, false));
+    }
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    DDSURFACEDESC2 rtDesc{};
+    rtDesc.dwSize = sizeof(rtDesc);
+    rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+    rtDesc.dwWidth = kW;
+    rtDesc.dwHeight = kH;
+    rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+
+    IDirectDrawSurface7* mainRtIface = nullptr;
+    EXPECT(dd->CreateSurface(&rtDesc, &mainRtIface, nullptr) == kDD_OK);
+    auto* mainRt = Dx7Surface::FromInterface(mainRtIface);
+
+    DDSURFACEDESC2 zDesc{};
+    zDesc.dwSize = sizeof(zDesc);
+    zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+    zDesc.dwWidth = kW;
+    zDesc.dwHeight = kH;
+    zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+
+    IDirectDrawSurface7* mainZIface = nullptr;
+    EXPECT(dd->CreateSurface(&zDesc, &mainZIface, nullptr) == kDD_OK);
+    EXPECT(mainRtIface && mainZIface && mainRtIface->AddAttachedSurface(mainZIface) == kDD_OK);
+
+    IDirect3DDevice7* devIface = nullptr;
+    EXPECT(d3d && mainRtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRtIface, &devIface) == kD3D_OK);
+
+    if (backend && devIface && mainRt) {
+        // Known solid sky-blue background (R=0x20, G=0x50, B=0x80) so dark plaque and bright
+        // warm/white glyphs both produce unambiguous pixel delta against background.
+        constexpr DWORD kBgArgb = 0xFF205080u;
+        constexpr uint8_t kBgR = 0x20u;
+        constexpr uint8_t kBgG = 0x50u;
+        constexpr uint8_t kBgB = 0x80u;
+
+        auto countNonBackgroundPixels = [&](const std::vector<uint8_t>& img) -> uint32_t {
+            uint32_t count = 0u;
+            const size_t n = img.size() / 4u;
+            for (size_t i = 0u; i < n; ++i) {
+                const uint8_t r = img[i * 4u + 0u];
+                const uint8_t g = img[i * 4u + 1u];
+                const uint8_t b = img[i * 4u + 2u];
+                if (std::abs(static_cast<int>(r) - static_cast<int>(kBgR)) > 8 ||
+                    std::abs(static_cast<int>(g) - static_cast<int>(kBgG)) > 8 ||
+                    std::abs(static_cast<int>(b) - static_cast<int>(kBgB)) > 8) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        auto countBrightGlyphPixels = [&](const std::vector<uint8_t>& img) -> uint32_t {
+            uint32_t count = 0u;
+            const size_t n = img.size() / 4u;
+            for (size_t i = 0u; i < n; ++i) {
+                const uint8_t r = img[i * 4u + 0u];
+                const uint8_t g = img[i * 4u + 1u];
+                if (r > 140u && g > 140u) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        Dx7CaptureConfig capCfg{};
+        capCfg.enabled = true;
+        capCfg.outputDir = tempDir.wstring();
+        backend->SetCaptureConfigOverride(true, capCfg);
+
+        const D3DVIEWPORT7 mainVp{0u, 0u, kW, kH, 0.0f, 1.0f};
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+        devIface->SetViewport(const_cast<D3DVIEWPORT7*>(&mainVp));
+
+        // 1. Request WorldEnd PNG capture and hold F1 (helpOverlayHeld=true) across WorldEnd + PresentSurface.
+        // SetHelpOverlayHeld(true) is applied after BeginScene() so PollHotkeys() in BeginScene() does not
+        // overwrite the synthetic hold state in a headless non-foreground test process.
+        backend->GetCaptureController().RequestScreenshot();
+        EXPECT(devIface->BeginScene() == kD3D_OK);
+        backend->GetCaptureController().SetHelpOverlayHeld(true);
+        EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, kBgArgb, 1.0f, 0u) == kD3D_OK);
+        MarkBridgeWorldGeometryEnd();
+        MarkBridgeWorldEnd();
+        EXPECT(devIface->EndScene() == kD3D_OK);
+
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+
+        // Verify backbuffer displays visible overlay plaque + bright text glyphs.
+        std::vector<uint8_t> presentedHeld;
+        uint32_t pw = 0u, ph = 0u;
+        EXPECT(backend->ReadbackSwapChainBackBuffer(presentedHeld, pw, ph));
+        EXPECT(pw == kW && ph == kH);
+        if (presentedHeld.size() == kW * kH * 4u) {
+            EXPECT(countNonBackgroundPixels(presentedHeld) >= 10000u);
+            EXPECT(countBrightGlyphPixels(presentedHeld) >= 200u);
+        }
+
+        // Verify mainRt itself and BOTH WorldEnd Pass A/B PNG captures remain 100% uncontaminated.
+        std::vector<uint8_t> rtImg;
+        uint32_t rtw = 0u, rth = 0u;
+        EXPECT(backend->ReadbackTexture2D(mainRt->GetGpuTexture(), 0u, rtImg, rtw, rth));
+        EXPECT(rtw == kW && rth == kH);
+        if (rtImg.size() == kW * kH * 4u) {
+            EXPECT(countNonBackgroundPixels(rtImg) == 0u);
+        }
+
+        backend->GetCaptureController().WaitForPendingWrites();
+        std::wstring vanillaPngPath;
+        std::wstring bwPngPath;
+        backend->GetCaptureController().GetLastSavedScreenshotPaths(vanillaPngPath, bwPngPath);
+        EXPECT(!vanillaPngPath.empty() && std::filesystem::exists(vanillaPngPath));
+        EXPECT(!bwPngPath.empty() && std::filesystem::exists(bwPngPath));
+
+        std::vector<uint8_t> vanillaImg;
+        std::vector<uint8_t> bwImg;
+        uint32_t vw = 0u, vh = 0u, bww = 0u, bwh = 0u;
+        EXPECT(ReadPngToRgba8Wic(vanillaPngPath, vanillaImg, vw, vh));
+        EXPECT(ReadPngToRgba8Wic(bwPngPath, bwImg, bww, bwh));
+        EXPECT(vw == kW && vh == kH && bww == kW && bwh == kH);
+        if (vanillaImg.size() == kW * kH * 4u && bwImg.size() == kW * kH * 4u) {
+            EXPECT(countNonBackgroundPixels(vanillaImg) == 0u);
+            EXPECT(countNonBackgroundPixels(bwImg) == 0u);
+        }
+
+        // 2. Rebind keys while held -> cache rebuilds cleanly and remains visible.
+        capCfg.helpKey = VK_F2;
+        capCfg.spawnVehicleKey = VK_F7;
+        backend->SetCaptureConfigOverride(true, capCfg);
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+        std::vector<uint8_t> presentedRebound;
+        EXPECT(backend->ReadbackSwapChainBackBuffer(presentedRebound, pw, ph));
+        if (presentedRebound.size() == kW * kH * 4u) {
+            EXPECT(countNonBackgroundPixels(presentedRebound) >= 10000u);
+            EXPECT(countBrightGlyphPixels(presentedRebound) >= 200u);
+        }
+
+        // 3. Release F1 (helpOverlayHeld=false) -> overlay disappears immediately on the next frame.
+        backend->GetCaptureController().SetHelpOverlayHeld(false);
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+        std::vector<uint8_t> presentedReleased;
+        EXPECT(backend->ReadbackSwapChainBackBuffer(presentedReleased, pw, ph));
+        EXPECT(pw == kW && ph == kH);
+        if (presentedReleased.size() == kW * kH * 4u) {
+            EXPECT(countNonBackgroundPixels(presentedReleased) == 0u);
+        }
+
+        // 4. Capture.Enabled=0 suppresses overlay even if helpOverlayHeld is set.
+        capCfg.enabled = false;
+        backend->SetCaptureConfigOverride(true, capCfg);
+        backend->GetCaptureController().SetHelpOverlayHeld(true);
+        EXPECT(backend->PresentSurface(mainRt, nullptr, nullptr) == kDD_OK);
+        std::vector<uint8_t> presentedDisabled;
+        EXPECT(backend->ReadbackSwapChainBackBuffer(presentedDisabled, pw, ph));
+        if (presentedDisabled.size() == kW * kH * 4u) {
+            EXPECT(countNonBackgroundPixels(presentedDisabled) == 0u);
+        }
+
+        backend->GetCaptureController().SetHelpOverlayHeld(false);
+        backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (mainZIface) mainZIface->Release();
+    if (mainRtIface) mainRtIface->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    DestroyWindow(hwnd);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    ResetBridgeState();
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
     EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
@@ -24302,6 +24632,8 @@ int main() {
     TestCapturePairedFrameQueueBackpressure();
     TestCaptureF10MenuNonCarryoverAndMissionF11GatingWarp();
     TestCaptureDownsampleAndAsyncStagingRingWarp();
+    TestCaptureHelpOverlayHelpersAndVisibility();
+    TestCaptureHelpOverlayWarp();
 #endif
     TestPauseBannerAndTacticalOverlayWarp();
     TestStage5GpuGrassHelpersAndWarp();

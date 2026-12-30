@@ -286,6 +286,8 @@ void SanitizeDx7Config(Dx7Config& cfg) {
     if (cfg.capture.ffmpegPath.empty()) {
         cfg.capture.ffmpegPath = L"ffmpeg.exe";
     }
+    cfg.capture.helpKey = std::clamp(cfg.capture.helpKey, 1, 254);
+    cfg.capture.spawnVehicleKey = std::clamp(cfg.capture.spawnVehicleKey, 1, 254);
     cfg.capture.toggleVanillaKey = std::clamp(cfg.capture.toggleVanillaKey, 1, 254);
     cfg.capture.screenshotKey = std::clamp(cfg.capture.screenshotKey, 1, 254);
     cfg.capture.videoKey = std::clamp(cfg.capture.videoKey, 1, 254);
@@ -458,6 +460,10 @@ Dx7Config ParseDx7ConfigText(const std::string& text) {
                 cfg.capture.outputDir = ParseWidePath(val, cfg.capture.outputDir);
             } else if (key == "ffmpegpath") {
                 cfg.capture.ffmpegPath = ParseWidePath(val, cfg.capture.ffmpegPath);
+            } else if (key == "helpkey") {
+                cfg.capture.helpKey = ParseInt(val, cfg.capture.helpKey);
+            } else if (key == "spawnvehiclekey") {
+                cfg.capture.spawnVehicleKey = ParseInt(val, cfg.capture.spawnVehicleKey);
             } else if (key == "togglevanillakey") {
                 cfg.capture.toggleVanillaKey = ParseInt(val, cfg.capture.toggleVanillaKey);
             } else if (key == "screenshotkey") {
@@ -498,7 +504,7 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         "BlastCut=%d, Scorch=%.2f) "
 #ifdef BW_ENABLE_CAPTURE_AB
         "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d) "
-        "Capture(Enabled=%d, ToggleKey=%d, ShotKey=%d, VideoKey=%d, Video=%dp@%dfps)",
+        "Capture(Enabled=%d, HelpKey=%d, SpawnKey=%d, ToggleKey=%d, ShotKey=%d, VideoKey=%d, Video=%dp@%dfps)",
 #else
         "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d)",
 #endif
@@ -539,6 +545,8 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
 #ifdef BW_ENABLE_CAPTURE_AB
         ,
         cfg.capture.enabled ? 1 : 0,
+        cfg.capture.helpKey,
+        cfg.capture.spawnVehicleKey,
         cfg.capture.toggleVanillaKey,
         cfg.capture.screenshotKey,
         cfg.capture.videoKey,

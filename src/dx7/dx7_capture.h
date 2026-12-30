@@ -53,6 +53,25 @@ struct PairedFrameQueueStats {
     uint64_t droppedPairs = 0u;
 };
 
+struct CaptureHelpOverlayRow {
+    std::wstring keyLabel;
+    std::wstring description;
+};
+
+struct CaptureHelpOverlayContent {
+    std::wstring title;
+    std::vector<CaptureHelpOverlayRow> rows;
+    std::wstring footer;
+};
+
+// Formats a Win32 virtual-key code into a crisp display label for the F1-hold help overlay
+// (F1..F24, A..Z, 0..9, Insert/Home/Delete/etc., fallback VK_<n>).
+std::wstring FormatCaptureVirtualKeyLabel(int vk);
+
+// Builds the title, structured hotkey table, and footer for the Capture-mode F1-hold help plaque
+// dynamically from the active Dx7CaptureConfig key bindings (zero em dashes).
+CaptureHelpOverlayContent BuildCaptureHelpOverlayLines(const Dx7CaptureConfig& cfg);
+
 // Computes aspect-preserving even video capture dimensions (>= 2) required by H.264 yuv420p.
 // When srcH <= targetMaxHeight, keeps srcW x srcH rounded down to even (>= 2) without upscaling.
 // Otherwise scales proportionally to targetMaxHeight and rounds both dimensions to even (>= 2).
@@ -169,12 +188,14 @@ public:
     // and the current foreground window belongs to this process.
     void PollHotkeys(const Dx7CaptureConfig& cfg) noexcept;
 
+    bool IsHelpOverlayVisible(const Dx7CaptureConfig& cfg) const noexcept;
     bool IsLiveVanillaPreview(const Dx7CaptureConfig& cfg) const noexcept;
     bool IsVideoRecording(const Dx7CaptureConfig& cfg) const noexcept;
     bool HasPendingScreenshot(const Dx7CaptureConfig& cfg) const noexcept;
     bool HasPendingDualPassCapture(const Dx7CaptureConfig& cfg) const noexcept;
 
     // Programmatic state/trigger helpers (for hotkeys, scene gating, and unit tests).
+    void SetHelpOverlayHeld(bool held) noexcept;
     void SetLiveVanillaPreview(bool enabled) noexcept;
     void RequestScreenshot() noexcept;
     void ClearPendingScreenshot() noexcept;
@@ -259,6 +280,7 @@ private:
     bool prevScreenshotDown_ = false;
     bool prevVideoDown_ = false;
 
+    std::atomic<bool> helpOverlayHeld_{false};
     std::atomic<bool> liveVanillaPreview_{false};
     std::atomic<bool> pendingScreenshot_{false};
     std::atomic<bool> pendingVideoToggle_{false};

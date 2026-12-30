@@ -502,6 +502,7 @@ void D3D11Backend::Shutdown() {
     blastMask_.ReleaseGpuResources();
     blastMaskCbActive_ = false;
 #ifdef BW_ENABLE_CAPTURE_AB
+    ReleaseCaptureHelpOverlayTexture();
     ReleaseCaptureAsyncRing();
     ReleaseCaptureScratchTargets();
 #endif
@@ -1182,6 +1183,497 @@ void D3D11Backend::DrawCaptureStatusDotIfNeeded() noexcept {
         /*clearStencil=*/false,
         0u
     );
+}
+
+void D3D11Backend::ReleaseCaptureHelpOverlayTexture() noexcept {
+    SafeRelease(captureHelpOverlaySrv_);
+    SafeRelease(captureHelpOverlayTex_);
+    captureHelpOverlayTargetHeight_ = 0u;
+    captureHelpOverlayKeysHash_ = 0u;
+    captureHelpOverlayTexW_ = 0u;
+    captureHelpOverlayTexH_ = 0u;
+}
+
+bool D3D11Backend::EnsureCaptureHelpOverlayTexture(const Dx7CaptureConfig& cfg, uint32_t targetHeight) {
+    const uint32_t quantizedHeight = std::clamp(targetHeight, 480u, 4320u);
+
+    uint64_t keysHash = 14695981039346656037ull;
+    const int keys[5] = {
+        cfg.helpKey,
+        cfg.spawnVehicleKey,
+        cfg.toggleVanillaKey,
+        cfg.screenshotKey,
+        cfg.videoKey,
+    };
+    for (int k : keys) {
+        const uint32_t u = static_cast<uint32_t>(k);
+        for (int b = 0; b < 4; ++b) {
+            keysHash ^= static_cast<uint64_t>((u >> (b * 8)) & 0xFFu);
+            keysHash *= 1099511628211ull;
+        }
+    }
+
+    if (captureHelpOverlayTex_ && captureHelpOverlaySrv_ &&
+        captureHelpOverlayTargetHeight_ == quantizedHeight &&
+        captureHelpOverlayKeysHash_ == keysHash) {
+        return true;
+    }
+
+    ReleaseCaptureHelpOverlayTexture();
+    if (!device_) {
+        return false;
+    }
+
+    const CaptureHelpOverlayContent content = BuildCaptureHelpOverlayLines(cfg);
+    const float scale = std::clamp(static_cast<float>(quantizedHeight) / 1080.0f, 0.70f, 2.25f);
+    const int titleFontPx = std::clamp(static_cast<int>(std::lround(22.0f * scale)), 16, 52);
+    const int keyFontPx = std::clamp(static_cast<int>(std::lround(17.0f * scale)), 13, 40);
+    const int descFontPx = std::clamp(static_cast<int>(std::lround(17.0f * scale)), 13, 40);
+    const int footerFontPx = std::clamp(static_cast<int>(std::lround(14.0f * scale)), 11, 34);
+
+    HDC memDc = CreateCompatibleDC(nullptr);
+    if (!memDc) {
+        return false;
+    }
+
+    auto createUiFont = [](int px, int weight) -> HFONT {
+        HFONT f = CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            weight,
+            FALSE,
+            FALSE,
+            FALSE,
+            DEFAULT_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            DEFAULT_PITCH | FF_SWISS,
+            L"Segoe UI"
+        );
+        if (!f) {
+            f = CreateFontW(
+                -px, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Arial"
+            );
+        }
+        return f;
+    };
+
+    HFONT titleFont = createUiFont(titleFontPx, FW_BOLD);
+    HFONT keyFont = createUiFont(keyFontPx, FW_BOLD);
+    HFONT descFont = createUiFont(descFontPx, FW_SEMIBOLD);
+    HFONT footerFont = createUiFont(footerFontPx, FW_NORMAL);
+    if (!titleFont || !keyFont || !descFont || !footerFont) {
+        if (footerFont) DeleteObject(footerFont);
+        if (descFont) DeleteObject(descFont);
+        if (keyFont) DeleteObject(keyFont);
+        if (titleFont) DeleteObject(titleFont);
+        DeleteDC(memDc);
+        return false;
+    }
+
+    HGDIOBJ origFont = SelectObject(memDc, titleFont);
+    auto measureText = [&](HFONT font, const std::wstring& text) -> SIZE {
+        SIZE sz{};
+        if (!text.empty()) {
+            SelectObject(memDc, font);
+            GetTextExtentPoint32W(memDc, text.c_str(), static_cast<int>(text.size()), &sz);
+        }
+        return sz;
+    };
+
+    const SIZE titleSz = measureText(titleFont, content.title);
+    int maxKeyW = 0;
+    int maxKeyH = 0;
+    int maxDescW = 0;
+    int maxDescH = 0;
+    for (const auto& row : content.rows) {
+        const SIZE kSz = measureText(keyFont, row.keyLabel);
+        const SIZE dSz = measureText(descFont, row.description);
+        maxKeyW = std::max(maxKeyW, static_cast<int>(kSz.cx));
+        maxKeyH = std::max(maxKeyH, static_cast<int>(kSz.cy));
+        maxDescW = std::max(maxDescW, static_cast<int>(dSz.cx));
+        maxDescH = std::max(maxDescH, static_cast<int>(dSz.cy));
+    }
+    const SIZE footerSz = measureText(footerFont, content.footer);
+
+    const int outerPadX = std::max(18, static_cast<int>(std::lround(24.0f * scale)));
+    const int outerPadY = std::max(14, static_cast<int>(std::lround(18.0f * scale)));
+    const int badgePadX = std::max(8, static_cast<int>(std::lround(11.0f * scale)));
+    const int badgePadY = std::max(3, static_cast<int>(std::lround(5.0f * scale)));
+    const int keyColW = maxKeyW + badgePadX * 2;
+    const int colGap = std::max(12, static_cast<int>(std::lround(16.0f * scale)));
+    const int rowHeight = std::max(maxKeyH + badgePadY * 2, maxDescH + badgePadY * 2);
+    const int rowGap = std::max(6, static_cast<int>(std::lround(8.0f * scale)));
+    const int headerGap = std::max(10, static_cast<int>(std::lround(14.0f * scale)));
+    const int footerGap = std::max(10, static_cast<int>(std::lround(14.0f * scale)));
+
+    const int rowCount = static_cast<int>(content.rows.size());
+    const int rowsTotalH = (rowCount > 0) ? (rowCount * rowHeight + (rowCount - 1) * rowGap) : 0;
+    const int innerW = std::max({
+        static_cast<int>(titleSz.cx),
+        keyColW + colGap + maxDescW,
+        static_cast<int>(footerSz.cx),
+    });
+    const int texW = std::max(200, innerW + outerPadX * 2);
+    const int texH = std::max(
+        120,
+        outerPadY + static_cast<int>(titleSz.cy) + headerGap + rowsTotalH + footerGap +
+            static_cast<int>(footerSz.cy) + outerPadY
+    );
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = texW;
+    bmi.bmiHeader.biHeight = -texH; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* dibBits = nullptr;
+    HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0u);
+    if (!dib || !dibBits) {
+        SelectObject(memDc, origFont);
+        DeleteObject(footerFont);
+        DeleteObject(descFont);
+        DeleteObject(keyFont);
+        DeleteObject(titleFont);
+        DeleteDC(memDc);
+        return false;
+    }
+
+    HGDIOBJ origBmp = SelectObject(memDc, dib);
+    const size_t pixelCount = static_cast<size_t>(texW) * static_cast<size_t>(texH);
+    const size_t dibByteSize = pixelCount * 4u;
+
+    SetBkMode(memDc, TRANSPARENT);
+    SetTextColor(memDc, RGB(255, 255, 255));
+
+    const int titleY = outerPadY;
+    const int rowsStartY = titleY + static_cast<int>(titleSz.cy) + headerGap;
+    const int footerY = rowsStartY + rowsTotalH + footerGap;
+    const int topDividerY = titleY + static_cast<int>(titleSz.cy) + headerGap / 2;
+    const int bottomDividerY = rowsStartY + rowsTotalH + footerGap / 2;
+
+    std::vector<RECT> badgeRects;
+    badgeRects.reserve(content.rows.size());
+    for (int i = 0; i < rowCount; ++i) {
+        const int ry = rowsStartY + i * (rowHeight + rowGap);
+        badgeRects.push_back(RECT{outerPadX, ry, outerPadX + keyColW, ry + rowHeight});
+    }
+
+    auto extractCoverage = [&](std::vector<uint8_t>& outCov) {
+        GdiFlush();
+        outCov.resize(pixelCount);
+        const auto* bgra = static_cast<const uint8_t*>(dibBits);
+        for (size_t idx = 0u; idx < pixelCount; ++idx) {
+            const uint8_t b = bgra[idx * 4u + 0u];
+            const uint8_t g = bgra[idx * 4u + 1u];
+            const uint8_t r = bgra[idx * 4u + 2u];
+            outCov[idx] = std::max({r, g, b});
+        }
+    };
+
+    // Pass 1: Header title + key badge labels (warm tactical amber).
+    std::memset(dibBits, 0, dibByteSize);
+    SelectObject(memDc, titleFont);
+    RECT titleRc{outerPadX, titleY, texW - outerPadX, titleY + static_cast<int>(titleSz.cy) + 2};
+    DrawTextW(
+        memDc,
+        content.title.c_str(),
+        static_cast<int>(content.title.size()),
+        &titleRc,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+    );
+    SelectObject(memDc, keyFont);
+    for (int i = 0; i < rowCount; ++i) {
+        RECT keyRc = badgeRects[static_cast<size_t>(i)];
+        DrawTextW(
+            memDc,
+            content.rows[static_cast<size_t>(i)].keyLabel.c_str(),
+            static_cast<int>(content.rows[static_cast<size_t>(i)].keyLabel.size()),
+            &keyRc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+        );
+    }
+    std::vector<uint8_t> amberCov;
+    extractCoverage(amberCov);
+
+    // Pass 2: Hotkey descriptions (crisp off-white).
+    std::memset(dibBits, 0, dibByteSize);
+    SelectObject(memDc, descFont);
+    for (int i = 0; i < rowCount; ++i) {
+        const int ry = rowsStartY + i * (rowHeight + rowGap);
+        RECT descRc{outerPadX + keyColW + colGap, ry, texW - outerPadX, ry + rowHeight};
+        DrawTextW(
+            memDc,
+            content.rows[static_cast<size_t>(i)].description.c_str(),
+            static_cast<int>(content.rows[static_cast<size_t>(i)].description.size()),
+            &descRc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+        );
+    }
+    std::vector<uint8_t> whiteCov;
+    extractCoverage(whiteCov);
+
+    // Pass 3: Footer note (muted slate).
+    std::memset(dibBits, 0, dibByteSize);
+    SelectObject(memDc, footerFont);
+    RECT footerRc{outerPadX, footerY, texW - outerPadX, footerY + static_cast<int>(footerSz.cy) + 2};
+    DrawTextW(
+        memDc,
+        content.footer.c_str(),
+        static_cast<int>(content.footer.size()),
+        &footerRc,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+    );
+    std::vector<uint8_t> footerCov;
+    extractCoverage(footerCov);
+
+    SelectObject(memDc, origBmp);
+    SelectObject(memDc, origFont);
+    DeleteObject(dib);
+    DeleteObject(footerFont);
+    DeleteObject(descFont);
+    DeleteObject(keyFont);
+    DeleteObject(titleFont);
+    DeleteDC(memDc);
+
+    std::vector<uint8_t> rgba(pixelCount * 4u, 0u);
+    const float radius = std::max(6.0f, 8.0f * scale);
+    const float borderPx = std::max(1.0f, std::round(1.35f * scale));
+    const float badgeRadius = std::max(3.0f, 4.0f * scale);
+    const float badgeBorderPx = std::max(1.0f, std::round(1.0f * scale));
+    const int dividerHalfH = (scale >= 1.5f) ? 1 : 0;
+    const int shadowOff = std::max(1, static_cast<int>(std::lround(1.4f * scale)));
+    const float halfW = 0.5f * static_cast<float>(texW);
+    const float halfH = 0.5f * static_cast<float>(texH);
+
+    auto blendOver = [](float dst[4], const float src[4]) noexcept {
+        const float sa = std::clamp(src[3], 0.0f, 1.0f);
+        const float da = std::clamp(dst[3], 0.0f, 1.0f);
+        const float outA = sa + da * (1.0f - sa);
+        if (outA <= 1.0e-5f) {
+            dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
+            return;
+        }
+        const float invOutA = 1.0f / outA;
+        dst[0] = (src[0] * sa + dst[0] * da * (1.0f - sa)) * invOutA;
+        dst[1] = (src[1] * sa + dst[1] * da * (1.0f - sa)) * invOutA;
+        dst[2] = (src[2] * sa + dst[2] * da * (1.0f - sa)) * invOutA;
+        dst[3] = outA;
+    };
+
+    auto roundedRectSdf = [](float px, float py, float cx, float cy, float hw, float hh, float r) noexcept -> float {
+        const float qx = std::fabs(px - cx) - (hw - r);
+        const float qy = std::fabs(py - cy) - (hh - r);
+        const float ox = std::max(qx, 0.0f);
+        const float oy = std::max(qy, 0.0f);
+        return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+    };
+
+    for (int y = 0; y < texH; ++y) {
+        const RECT* activeBadge = nullptr;
+        for (const RECT& rc : badgeRects) {
+            if (y >= rc.top - 1 && y <= rc.bottom + 1) {
+                activeBadge = &rc;
+                break;
+            }
+        }
+        const bool onDividerY =
+            (std::abs(y - topDividerY) <= dividerHalfH) ||
+            (std::abs(y - bottomDividerY) <= dividerHalfH);
+
+        for (int x = 0; x < texW; ++x) {
+            const float fx = static_cast<float>(x) + 0.5f;
+            const float fy = static_cast<float>(y) + 0.5f;
+            const float dist = roundedRectSdf(fx, fy, halfW, halfH, halfW - 1.0f, halfH - 1.0f, radius);
+
+            float out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            // 1. Dark military translucent plaque + warm hairline border.
+            const float plaqueCov = std::clamp(0.5f - dist, 0.0f, 1.0f);
+            if (plaqueCov > 0.0f) {
+                const float bg[4] = {10.0f / 255.0f, 14.0f / 255.0f, 19.0f / 255.0f, 0.86f * plaqueCov};
+                blendOver(out, bg);
+                if (dist > -borderPx - 0.5f) {
+                    const float innerEdge = std::clamp(dist + borderPx + 0.5f, 0.0f, 1.0f);
+                    const float brd[4] = {228.0f / 255.0f, 198.0f / 255.0f, 128.0f / 255.0f, plaqueCov * innerEdge * 0.58f};
+                    blendOver(out, brd);
+                }
+
+                // 2. Subtle horizontal header/footer hairline dividers.
+                if (onDividerY && x >= outerPadX && x < texW - outerPadX) {
+                    const float div[4] = {228.0f / 255.0f, 198.0f / 255.0f, 128.0f / 255.0f, 0.30f * plaqueCov};
+                    blendOver(out, div);
+                }
+
+                // 3. Key badge pill behind column 1 labels.
+                if (activeBadge && x >= activeBadge->left - 1 && x <= activeBadge->right + 1) {
+                    const float bcx = 0.5f * static_cast<float>(activeBadge->left + activeBadge->right);
+                    const float bcy = 0.5f * static_cast<float>(activeBadge->top + activeBadge->bottom);
+                    const float bhw = 0.5f * static_cast<float>(activeBadge->right - activeBadge->left);
+                    const float bhh = 0.5f * static_cast<float>(activeBadge->bottom - activeBadge->top);
+                    const float bDist = roundedRectSdf(fx, fy, bcx, bcy, bhw, bhh, badgeRadius);
+                    const float bCov = std::clamp(0.5f - bDist, 0.0f, 1.0f);
+                    if (bCov > 0.0f) {
+                        const float pill[4] = {30.0f / 255.0f, 38.0f / 255.0f, 47.0f / 255.0f, 0.90f * bCov};
+                        blendOver(out, pill);
+                        if (bDist > -badgeBorderPx - 0.5f) {
+                            const float bEdge = std::clamp(bDist + badgeBorderPx + 0.5f, 0.0f, 1.0f);
+                            const float bBrd[4] = {228.0f / 255.0f, 198.0f / 255.0f, 128.0f / 255.0f, bCov * bEdge * 0.45f};
+                            blendOver(out, bBrd);
+                        }
+                    }
+                }
+            }
+
+            // 4. Soft dark drop-shadow behind all glyphs.
+            uint8_t maxShadowByte = 0u;
+            for (int sy = -1; sy <= 1; ++sy) {
+                const int yy = y - shadowOff + sy;
+                if (yy < 0 || yy >= texH) continue;
+                const size_t rowBase = static_cast<size_t>(yy) * static_cast<size_t>(texW);
+                for (int sx = -1; sx <= 1; ++sx) {
+                    const int xx = x - shadowOff + sx;
+                    if (xx < 0 || xx >= texW) continue;
+                    const size_t sIdx = rowBase + static_cast<size_t>(xx);
+                    const uint8_t m = std::max({amberCov[sIdx], whiteCov[sIdx], footerCov[sIdx]});
+                    if (m > maxShadowByte) maxShadowByte = m;
+                }
+            }
+            if (maxShadowByte > 0u) {
+                const float shCov = static_cast<float>(maxShadowByte) / 255.0f;
+                const float sh[4] = {3.0f / 255.0f, 5.0f / 255.0f, 7.0f / 255.0f, 0.85f * shCov};
+                blendOver(out, sh);
+            }
+
+            // 5. Crisp foreground glyphs (amber title/keys, off-white descriptions, muted footer).
+            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(texW) + static_cast<size_t>(x);
+            if (footerCov[idx] > 0u) {
+                const float fg[4] = {184.0f / 255.0f, 194.0f / 255.0f, 206.0f / 255.0f, static_cast<float>(footerCov[idx]) / 255.0f};
+                blendOver(out, fg);
+            }
+            if (whiteCov[idx] > 0u) {
+                const float fg[4] = {238.0f / 255.0f, 243.0f / 255.0f, 248.0f / 255.0f, static_cast<float>(whiteCov[idx]) / 255.0f};
+                blendOver(out, fg);
+            }
+            if (amberCov[idx] > 0u) {
+                const float fg[4] = {248.0f / 255.0f, 224.0f / 255.0f, 156.0f / 255.0f, static_cast<float>(amberCov[idx]) / 255.0f};
+                blendOver(out, fg);
+            }
+
+            const size_t dstIdx = idx * 4u;
+            rgba[dstIdx + 0u] = static_cast<uint8_t>(std::lround(std::clamp(out[0], 0.0f, 1.0f) * 255.0f));
+            rgba[dstIdx + 1u] = static_cast<uint8_t>(std::lround(std::clamp(out[1], 0.0f, 1.0f) * 255.0f));
+            rgba[dstIdx + 2u] = static_cast<uint8_t>(std::lround(std::clamp(out[2], 0.0f, 1.0f) * 255.0f));
+            rgba[dstIdx + 3u] = static_cast<uint8_t>(std::lround(std::clamp(out[3], 0.0f, 1.0f) * 255.0f));
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = static_cast<UINT>(texW);
+    texDesc.Height = static_cast<UINT>(texH);
+    texDesc.MipLevels = 1u;
+    texDesc.ArraySize = 1u;
+    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texDesc.SampleDesc.Count = 1u;
+    texDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA initData{};
+    initData.pSysMem = rgba.data();
+    initData.SysMemPitch = static_cast<UINT>(texW) * 4u;
+
+    HRESULT hr = device_->CreateTexture2D(&texDesc, &initData, &captureHelpOverlayTex_);
+    if (FAILED(hr) || !captureHelpOverlayTex_) {
+        CheckDeviceRemoved(hr);
+        return false;
+    }
+
+    hr = device_->CreateShaderResourceView(captureHelpOverlayTex_, nullptr, &captureHelpOverlaySrv_);
+    if (FAILED(hr) || !captureHelpOverlaySrv_) {
+        CheckDeviceRemoved(hr);
+        ReleaseCaptureHelpOverlayTexture();
+        return false;
+    }
+
+    captureHelpOverlayTargetHeight_ = quantizedHeight;
+    captureHelpOverlayKeysHash_ = keysHash;
+    captureHelpOverlayTexW_ = static_cast<uint32_t>(texW);
+    captureHelpOverlayTexH_ = static_cast<uint32_t>(texH);
+    return true;
+}
+
+void D3D11Backend::DrawCaptureHelpOverlayIfNeeded() noexcept {
+    try {
+        const Dx7CaptureConfig capCfg = GetEffectiveCaptureConfig();
+        if (!captureController_.IsHelpOverlayVisible(capCfg)) {
+            return;
+        }
+        if (!IsInitialized() || IsDeviceLost() || !backBufferRtv_ ||
+            !presentVs_ || !pauseBannerPs_ || !presentCb_ || !pauseBannerCb_ ||
+            !presentRs_ || !presentDss_ || !pauseBannerBs_ || !linearSampler_ ||
+            swapChainWidth_ == 0u || swapChainHeight_ == 0u) {
+            return;
+        }
+
+        if (!EnsureCaptureHelpOverlayTexture(capCfg, swapChainHeight_) || !captureHelpOverlaySrv_) {
+            return;
+        }
+
+        const float maxW = std::max(1.0f, static_cast<float>(swapChainWidth_) * 0.92f);
+        const float maxH = std::max(1.0f, static_cast<float>(swapChainHeight_) * 0.92f);
+        float drawW = static_cast<float>(captureHelpOverlayTexW_);
+        float drawH = static_cast<float>(captureHelpOverlayTexH_);
+        if (drawW > maxW || drawH > maxH) {
+            const float fit = std::min(maxW / drawW, maxH / drawH);
+            drawW = std::max(1.0f, std::floor(drawW * fit));
+            drawH = std::max(1.0f, std::floor(drawH * fit));
+        }
+        const float vpX = std::floor(0.5f * (static_cast<float>(swapChainWidth_) - drawW));
+        const float vpY = std::floor(0.5f * (static_cast<float>(swapChainHeight_) - drawH));
+
+        const PresentConstantData uvCb{0.0f, 0.0f, 1.0f, 1.0f};
+        const PauseBannerConstantData alphaCb{1.0f, 0.0f, 0.0f, 0.0f};
+        context_->UpdateSubresource(presentCb_, 0u, nullptr, &uvCb, 0u, 0u);
+        context_->UpdateSubresource(pauseBannerCb_, 0u, nullptr, &alphaCb, 0u, 0u);
+
+        D3D11_VIEWPORT vp{};
+        vp.TopLeftX = vpX;
+        vp.TopLeftY = vpY;
+        vp.Width = drawW;
+        vp.Height = drawH;
+        vp.MinDepth = 0.0f;
+        vp.MaxDepth = 1.0f;
+
+        const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        context_->OMSetRenderTargets(1u, &backBufferRtv_, nullptr);
+        context_->RSSetViewports(1u, &vp);
+        context_->RSSetState(presentRs_);
+        context_->OMSetDepthStencilState(presentDss_, 0u);
+        context_->OMSetBlendState(pauseBannerBs_, blendFactor, 0xFFFFFFFFu);
+        context_->IASetInputLayout(nullptr);
+        context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context_->VSSetShader(presentVs_, nullptr, 0u);
+        context_->VSSetConstantBuffers(0u, 1u, &presentCb_);
+        context_->PSSetShader(pauseBannerPs_, nullptr, 0u);
+        context_->PSSetConstantBuffers(1u, 1u, &pauseBannerCb_);
+        context_->PSSetSamplers(0u, 1u, &linearSampler_);
+        context_->PSSetShaderResources(0u, 1u, &captureHelpOverlaySrv_);
+
+        context_->Draw(3u, 0u);
+
+        ID3D11Buffer* nullCb = nullptr;
+        context_->PSSetConstantBuffers(1u, 1u, &nullCb);
+        UnbindPipelineViews();
+    } catch (...) {
+        // Never allow exceptions across noexcept presentation boundary.
+    }
 }
 #endif // BW_ENABLE_CAPTURE_AB
 
@@ -2141,6 +2633,7 @@ void D3D11Backend::ReleasePostProcessTargets() noexcept {
 void D3D11Backend::ReleasePostProcessPipeline() {
     ReleasePostProcessTargets();
 #ifdef BW_ENABLE_CAPTURE_AB
+    ReleaseCaptureHelpOverlayTexture();
     SafeRelease(captureDownCb_);
     SafeRelease(captureDownPs_);
     SafeRelease(captureDownVs_);
@@ -5285,8 +5778,10 @@ HRESULT D3D11Backend::PresentSurface(
 
 #ifdef BW_ENABLE_CAPTURE_AB
         // Render post-HUD corner status dot (red = recording, amber = F9 vanilla preview)
-        // strictly on the final presented backbuffer so it never enters captured frames.
+        // and optional F1-hold hotkey help plaque strictly on the final presented backbuffer
+        // so they never enter captured PNGs or MP4 frames.
         DrawCaptureStatusDotIfNeeded();
+        DrawCaptureHelpOverlayIfNeeded();
 #endif
 
         const UINT syncInterval = GetEffectiveVSync() ? 1u : 0u;

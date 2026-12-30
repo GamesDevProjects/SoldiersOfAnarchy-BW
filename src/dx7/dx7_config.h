@@ -58,6 +58,8 @@ struct Dx7CaptureConfig {
     bool enabled = false;
     std::wstring outputDir = L"captures";
     std::wstring ffmpegPath = L"ffmpeg.exe";
+    int helpKey = VK_F1;                // 112, clamped 1..254
+    int spawnVehicleKey = VK_F8;        // 119, clamped 1..254
     int toggleVanillaKey = VK_F9;       // 120, clamped 1..254
     int screenshotKey = VK_F10;         // 121, clamped 1..254
     int videoKey = VK_F11;              // 122, clamped 1..254
