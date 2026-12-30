@@ -679,6 +679,8 @@ Dx7Direct3DDevice::~Dx7Direct3DDevice() {
     hasFlushedThisScene_ = false;
     csmRenderedThisScene_ = false;
     SetBridgeCsmReady(false);
+    SetBridgeDualPassRecording(false);
+    SetBridgeCharVanillaTag(0u);
     stateBlocks_.Reset();
     ReleaseLiveTextures(liveState_);
 
@@ -825,9 +827,24 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
         BeginBridgeFrame();
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
         D3D11Backend* backend = ddraw_ ? ddraw_->GetD3D11Backend() : nullptr;
+#ifdef BW_ENABLE_CAPTURE_AB
+        if (backend != nullptr) {
+            backend->GetCaptureController().PollHotkeys(backend->GetEffectiveCaptureConfig());
+        }
+#endif
         if (backend != nullptr) {
             backend->BeginSkinnedCharFrame();
         }
+        bool dualPassRecording = false;
+#ifdef BW_ENABLE_CAPTURE_AB
+        if (backend != nullptr && !backend->IsDeviceLost()) {
+            const Dx7CaptureConfig capCfg = backend->GetEffectiveCaptureConfig();
+            if (capCfg.enabled && !backend->GetCaptureController().IsLiveVanillaPreview(capCfg)) {
+                dualPassRecording = true;
+            }
+        }
+#endif
+        SetBridgeDualPassRecording(dualPassRecording);
         if (ConsumePendingBridgeAssetCacheClear() && backend != nullptr) {
             backend->ClearAssetCaches();
         }
@@ -837,9 +854,6 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
             !backend->AreShadowShadersReady() ||
             !backend->GetEffectiveShadowsConfig().enabled;
 #ifdef BW_ENABLE_CAPTURE_AB
-        if (backend != nullptr) {
-            backend->GetCaptureController().PollHotkeys(backend->GetEffectiveCaptureConfig());
-        }
         if (IsLiveVanillaPreviewActive(backend)) {
             shadowsUnavailable = true;
         }
@@ -1021,8 +1035,12 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
     finalizeMainSceneCaptureGuards();
 #endif
 
-    if (renderTarget_ == mainBackbuffer_ && backend != nullptr) {
-        backend->ClearQueuedSkinnedChars();
+    if (renderTarget_ == mainBackbuffer_) {
+        SetBridgeDualPassRecording(false);
+        SetBridgeCharVanillaTag(0u);
+        if (backend != nullptr) {
+            backend->ClearQueuedSkinnedChars();
+        }
     }
 
     inScene_ = false;
@@ -2398,6 +2416,16 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     bool instancedOpaqueFlushed = false;
     bool instancedFoliageFlushed = false;
     bool skinnedCharsFlushed = false;
+    const bool skipSkinnedCharVanillaDraws =
+        !vanillaOverride &&
+        mutateSceneState &&
+        bwReplayCtx != nullptr &&
+        bwReplayCtx->isWorldFlush &&
+        bwReplayCtx->graphicsCfg.hdContent &&
+        colorTargetSurface != nullptr &&
+        colorTargetSurface == mainBackbuffer_ &&
+        backend->AreSkinnedCharShadersReady() &&
+        backend->HasQueuedSkinnedChars();
 
     auto flushSkinnedChars = [&]() noexcept {
         if (skinnedCharsFlushed ||
@@ -2750,6 +2778,9 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
                 continue;
             }
             const RecordedDrawData& draw = recordedDraws_[cmd.payloadIndex];
+            if (skipSkinnedCharVanillaDraws && draw.isSkinnedCharVanillaDraw) {
+                continue;
+            }
             const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
                 recordedArena_.data() + draw.vertexOffset
             );
@@ -2998,7 +3029,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         instancedPreScanned = true;
         for (size_t di = 0u; di < recordedDraws_.size(); ++di) {
             const RecordedDrawData& draw = recordedDraws_[di];
-            if (draw.isTransformed2D || draw.isTerrainDraw || draw.modelTagHash == 0u) {
+            if (draw.isTransformed2D || draw.isTerrainDraw || draw.isSkinnedCharVanillaDraw || draw.modelTagHash == 0u) {
                 continue;
             }
             std::string texKey;
@@ -3067,6 +3098,9 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                     }
                     const RecordedDrawData& draw = recordedDraws_[di];
                     if (!draw.isCasterCandidate) {
+                        continue;
+                    }
+                    if (hasQueuedSkinnedChars && draw.isSkinnedCharVanillaDraw) {
                         continue;
                     }
                     const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
@@ -3449,6 +3483,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         rec.indexOffset = idxOffset;
         rec.indexCount = (submitIndices != nullptr) ? submitIndexCount : 0u;
         rec.modelTagHash = GetBridgeModelTag();
+        rec.isSkinnedCharVanillaDraw = IsBridgeCharVanillaTagActive();
         rec.isTerrainDraw = isTerrainDraw;
         rec.isCasterCandidate = isCasterCandidate;
         rec.isTransformed2D = layout.isTransformed;

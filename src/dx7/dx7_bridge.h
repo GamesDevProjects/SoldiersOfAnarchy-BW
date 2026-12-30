@@ -135,6 +135,13 @@ void SetSkinnedCharCallbacks(
 ) noexcept;
 void ClearSkinnedCharCallbacks(void* expectedCtx) noexcept;
 
+// Stage 8 dual-pass vanilla character draw tag and recording-mode query (ABI v8).
+// Cleared on BeginBridgeFrame() and ResetBridgeState().
+void SetBridgeCharVanillaTag(uint32_t enabled) noexcept;
+bool IsBridgeCharVanillaTagActive() noexcept;
+void SetBridgeDualPassRecording(bool active) noexcept;
+bool IsBridgeDualPassRecording() noexcept;
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept;
 BwDx7PauseBannerState GetBridgePauseBanner() noexcept;
 std::vector<BwDx7DynamicLight> CopyBridgeSubmittedLights();

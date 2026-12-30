@@ -239,6 +239,12 @@ Dx7BridgeDispatch ResolveDx7BridgeExportsWithLookup(
             dispatch.evalCharSocket = reinterpret_cast<dx7_bridge::EvalCharSocketFn>(
                 lookup(ddrawModule, dx7_bridge::kExportEvalCharSocket));
         }
+        if (dx7_bridge::IsStage8CharTagBridgeAbiCompatible(abiVersion)) {
+            dispatch.setCharVanillaTag = reinterpret_cast<dx7_bridge::SetCharVanillaTagFn>(
+                lookup(ddrawModule, dx7_bridge::kExportSetCharVanillaTag));
+            dispatch.isDualPassRecording = reinterpret_cast<dx7_bridge::IsDualPassRecordingFn>(
+                lookup(ddrawModule, dx7_bridge::kExportIsDualPassRecording));
+        }
     } else if (dispatch.HasAnyExport() || getAbiVersion != nullptr) {
         BW_LOG_WARN(
             "RenderPass: ddraw.dll bridge ABI version %u < %u; disabling Stage 4 bridge exports while keeping Stage 1-3 active.",
@@ -291,6 +297,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() const noexcept {
                 fnClearAssetCaches_.store(nullptr, std::memory_order_release);
                 fnSubmitSkinnedChar_.store(nullptr, std::memory_order_release);
                 fnEvalCharSocket_.store(nullptr, std::memory_order_release);
+                fnSetCharVanillaTag_.store(nullptr, std::memory_order_release);
+                fnIsDualPassRecording_.store(nullptr, std::memory_order_release);
                 cachedModule_.store(nullptr, std::memory_order_release);
             }
         }
@@ -322,6 +330,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() const noexcept {
             fnClearAssetCaches_.store(resolved.clearAssetCaches, std::memory_order_release);
             fnSubmitSkinnedChar_.store(resolved.submitSkinnedChar, std::memory_order_release);
             fnEvalCharSocket_.store(resolved.evalCharSocket, std::memory_order_release);
+            fnSetCharVanillaTag_.store(resolved.setCharVanillaTag, std::memory_order_release);
+            fnIsDualPassRecording_.store(resolved.isDualPassRecording, std::memory_order_release);
             resolveCount_.fetch_add(1u, std::memory_order_relaxed);
             cachedModule_.store(cur, std::memory_order_release);
         }
@@ -349,6 +359,8 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() const noexcept {
         fnClearAssetCaches_.load(std::memory_order_acquire),
         fnSubmitSkinnedChar_.load(std::memory_order_acquire),
         fnEvalCharSocket_.load(std::memory_order_acquire),
+        fnSetCharVanillaTag_.load(std::memory_order_acquire),
+        fnIsDualPassRecording_.load(std::memory_order_acquire),
     };
 }
 
@@ -375,11 +387,14 @@ void RenderPassBridgeClient::Reset() noexcept {
     fnClearAssetCaches_.store(nullptr, std::memory_order_release);
     fnSubmitSkinnedChar_.store(nullptr, std::memory_order_release);
     fnEvalCharSocket_.store(nullptr, std::memory_order_release);
+    fnSetCharVanillaTag_.store(nullptr, std::memory_order_release);
+    fnIsDualPassRecording_.store(nullptr, std::memory_order_release);
     cachedModule_.store(nullptr, std::memory_order_release);
     resolveCount_.store(0u, std::memory_order_release);
     currentSceneMode_.store(static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown), std::memory_order_release);
     currentPassTag_.store(static_cast<uint32_t>(dx7_bridge::PassTag::Default), std::memory_order_release);
     currentModelTag_.store(0u, std::memory_order_release);
+    currentCharVanillaTag_.store(false, std::memory_order_release);
     worldGeometryEndFired_.store(false, std::memory_order_release);
     worldEndFired_.store(false, std::memory_order_release);
 }
@@ -633,6 +648,31 @@ bool RenderPassBridgeClient::EvalCharSocket(
     return d.evalCharSocket
         ? (d.evalCharSocket(entityKey, rigId, animStemHash, floatFrame, socketId, outMatrix16) != 0)
         : false;
+}
+
+bool RenderPassBridgeClient::PushCharVanillaTag(bool enabled) noexcept {
+    const bool prev = currentCharVanillaTag_.exchange(enabled, std::memory_order_acq_rel);
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.setCharVanillaTag) {
+        d.setCharVanillaTag(enabled ? 1u : 0u);
+    }
+    return prev;
+}
+
+void RenderPassBridgeClient::RestoreCharVanillaTag(bool previous) noexcept {
+    currentCharVanillaTag_.store(previous, std::memory_order_release);
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.setCharVanillaTag) {
+        d.setCharVanillaTag(previous ? 1u : 0u);
+    }
+}
+
+bool RenderPassBridgeClient::IsDualPassRecording() const noexcept {
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (!d.setCharVanillaTag || !d.isDualPassRecording) {
+        return false;
+    }
+    return d.isDualPassRecording() != 0u;
 }
 
 dx7_bridge::SceneMode RenderPassBridgeClient::CurrentSceneMode() const noexcept {

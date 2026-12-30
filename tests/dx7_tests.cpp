@@ -1200,6 +1200,10 @@ void TestDdrawDllExports() {
         GetProcAddress(mod, bw::dx7_bridge::kExportSubmitSkinnedChar));
     const auto pEvalCharSocket = reinterpret_cast<bw::dx7_bridge::EvalCharSocketFn>(
         GetProcAddress(mod, bw::dx7_bridge::kExportEvalCharSocket));
+    const auto pSetCharVanillaTag = reinterpret_cast<bw::dx7_bridge::SetCharVanillaTagFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSetCharVanillaTag));
+    const auto pIsDualPassRecording = reinterpret_cast<bw::dx7_bridge::IsDualPassRecordingFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportIsDualPassRecording));
     EXPECT(pCreate != nullptr);
     EXPECT(pCreateEx != nullptr);
     EXPECT(pEnumExA != nullptr);
@@ -1225,13 +1229,15 @@ void TestDdrawDllExports() {
     EXPECT(pClearAssetCaches != nullptr);
     EXPECT(pSubmitSkinnedChar != nullptr);
     EXPECT(pEvalCharSocket != nullptr);
+    EXPECT(pSetCharVanillaTag != nullptr);
+    EXPECT(pIsDualPassRecording != nullptr);
 
     // Bridge exports must operate lock-free before DirectDraw initialization and report 0 when CSM is not ready.
     if (pSetSceneMode && pSetPassTag && pIsCsmActive && pShouldSkipShadowRtt &&
         pMarkWorldGeoEnd && pMarkWorldEnd && pSubmitLight && pSubmitLootMarkers &&
         pSetSimTime && pSubmitGrassBenders && pSetMapBounds && pSubmitBlastStamps &&
         pClearBlastMask && pSaveBlastMask && pLoadBlastMask && pClearAssetCaches &&
-        pSubmitSkinnedChar && pEvalCharSocket) {
+        pSubmitSkinnedChar && pEvalCharSocket && pSetCharVanillaTag && pIsDualPassRecording) {
         BwSkinnedCharDrawDesc emptyChar{};
         emptyChar.structSize = sizeof(BwSkinnedCharDrawDesc);
         float sockMat[16]{};
@@ -1239,6 +1245,9 @@ void TestDdrawDllExports() {
         EXPECT(pSubmitSkinnedChar(&emptyChar) == 0);
         EXPECT(pEvalCharSocket(1ull, 0u, 1u, 0.0f, 0u, sockMat) == 0);
         EXPECT(pEvalCharSocket(1ull, 0u, 1u, 0.0f, 0u, nullptr) == 0);
+        pSetCharVanillaTag(1u);
+        pSetCharVanillaTag(0u);
+        EXPECT(pIsDualPassRecording() == 0u);
         pSetSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
         pSetPassTag(static_cast<uint32_t>(bw::dx7_bridge::PassTag::LandscapeTerrain));
         EXPECT(pIsCsmActive() == 0u);
@@ -26613,12 +26622,31 @@ void TestStage8SkinnedCharRendererWarp() {
             backend->ClearQueuedSkinnedChars();
         }
 
-        // 8. HdContent=0, Live F9 Vanilla Preview, and Capture A/B Pass A Bypass:
+        // 8. HdContent=0, Live F9 Vanilla Preview, Zero-Lock-Contention Fast Reject, and Dual-Pass Vanilla Char Tagging:
         {
-            // HdContent=0 -> Submit and Eval return false, 0 draws emitted.
+            // HdContent=0 -> Submit and Eval fast-reject before acquiring contextMutex_, 0 draws emitted.
             GraphicsConfig hdOff = gcfg;
             hdOff.hdContent = false;
             backend->SetGraphicsConfigOverride(true, hdOff);
+            EXPECT(!backend->IsSkinnedCharFastPathAllowed());
+
+            // Prove zero contextMutex_ contention on another thread while main thread holds contextMutex_.
+            {
+                auto ctxLock = backend->AcquireContextLock();
+                std::atomic<bool> submitRes{true};
+                std::atomic<bool> evalRes{true};
+                std::thread worker([&]() {
+                    float sockTmp[16]{};
+                    submitRes.store(backend->SubmitSkinnedChar(&descBind), std::memory_order_release);
+                    evalRes.store(
+                        backend->EvalCharSocket(0x1001ull, 0u, clipIdleHash, 0.0f, 0u, sockTmp),
+                        std::memory_order_release
+                    );
+                });
+                worker.join();
+                EXPECT(!submitRes.load(std::memory_order_acquire));
+                EXPECT(!evalRes.load(std::memory_order_acquire));
+            }
 
             const D3D11SurfaceSyncStats statsBeforeOff = backend->GetStats();
             bool okOff = true;
@@ -26630,16 +26658,36 @@ void TestStage8SkinnedCharRendererWarp() {
             EXPECT(countGreenPixels(offRgba, 0u, kW, 0u, kH) == 0u);
 
             backend->SetGraphicsConfigOverride(true, gcfg);
+            EXPECT(backend->IsSkinnedCharFastPathAllowed());
         }
 
 #ifdef BW_ENABLE_CAPTURE_AB
         {
-            // Live F9 Vanilla preview bypass -> Submit and Eval return false, 0 draws emitted.
+            // Live F9 Vanilla preview bypass -> Submit and Eval fast-reject before acquiring contextMutex_, 0 draws emitted.
             Dx7CaptureConfig capCfg{};
             capCfg.enabled = true;
             capCfg.outputDir = (tempDir / L"caps").wstring();
             backend->SetCaptureConfigOverride(true, capCfg);
             backend->GetCaptureController().SetLiveVanillaPreview(true);
+            EXPECT(!backend->IsSkinnedCharFastPathAllowed());
+
+            // Prove zero contextMutex_ contention under live F9 Vanilla preview while main thread holds contextMutex_.
+            {
+                auto ctxLock = backend->AcquireContextLock();
+                std::atomic<bool> submitRes{true};
+                std::atomic<bool> evalRes{true};
+                std::thread worker([&]() {
+                    float sockTmp[16]{};
+                    submitRes.store(backend->SubmitSkinnedChar(&descBind), std::memory_order_release);
+                    evalRes.store(
+                        backend->EvalCharSocket(0x1001ull, 0u, clipIdleHash, 0.0f, 0u, sockTmp),
+                        std::memory_order_release
+                    );
+                });
+                worker.join();
+                EXPECT(!submitRes.load(std::memory_order_acquire));
+                EXPECT(!evalRes.load(std::memory_order_acquire));
+            }
 
             const D3D11SurfaceSyncStats statsBeforeF9 = backend->GetStats();
             bool okF9 = true;
@@ -26652,6 +26700,7 @@ void TestStage8SkinnedCharRendererWarp() {
 
             // Dual-pass Capture A/B: Pass A (Vanilla scratch) has 0 skinned char pixels while Pass B has full char.
             backend->GetCaptureController().SetLiveVanillaPreview(false);
+            EXPECT(backend->IsSkinnedCharFastPathAllowed());
             backend->GetCaptureController().RequestScreenshot();
             bool okCap = false;
             const auto passBRgba = renderScene(SceneMode::Mission, /*drawGround=*/true, &descBind, &okCap);
@@ -26665,6 +26714,118 @@ void TestStage8SkinnedCharRendererWarp() {
                 uint32_t pw = 0u, ph = 0u;
                 EXPECT(backend->ReadbackTexture2D(passATex, 0u, passARgba, pw, ph));
                 EXPECT(countGreenPixels(passARgba, 0u, kW, 0u, kH) == 0u);
+            }
+
+            // Dual-pass Capture A/B with tagged vanilla character draw (isSkinnedCharVanillaDraw=true)
+            // + untagged weapon draw + Stage 8 HD character:
+            //   - Pass A (vanillaOverride=true) renders tagged vanilla character (blue) + weapon (yellow), 0 HD green.
+            //   - Pass B (HD) SKIPS tagged vanilla character (0 blue) in both color and CSM, renders weapon (yellow) + HD char (green).
+            {
+                auto countBluePixels = [&](const std::vector<uint8_t>& rgba) -> uint32_t {
+                    uint32_t c = 0u;
+                    for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+                        const int r = rgba[i + 0u];
+                        const int g = rgba[i + 1u];
+                        const int b = rgba[i + 2u];
+                        if (b > r + 40 && b > g + 40 && b > 100) {
+                            ++c;
+                        }
+                    }
+                    return c;
+                };
+                auto countYellowPixels = [&](const std::vector<uint8_t>& rgba) -> uint32_t {
+                    uint32_t c = 0u;
+                    for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+                        const int r = rgba[i + 0u];
+                        const int g = rgba[i + 1u];
+                        const int b = rgba[i + 2u];
+                        if (r > 130 && g > 130 && b < 80) {
+                            ++c;
+                        }
+                    }
+                    return c;
+                };
+
+                // Non-overlapping blue quad on left (tagged vanilla char) and yellow quad on right (untagged weapon).
+                const GroundV vanillaCharQuad[6] = {
+                    {-3.2f, 0.0f, 0.4f, 0.0f, -1.0f, 0.0f, 0xFF1030FFu},
+                    {-1.7f, 0.0f, 0.4f, 0.0f, -1.0f, 0.0f, 0xFF1030FFu},
+                    {-1.7f, 0.0f, 2.4f, 0.0f, -1.0f, 0.0f, 0xFF1030FFu},
+                    {-3.2f, 0.0f, 0.4f, 0.0f, -1.0f, 0.0f, 0xFF1030FFu},
+                    {-1.7f, 0.0f, 2.4f, 0.0f, -1.0f, 0.0f, 0xFF1030FFu},
+                    {-3.2f, 0.0f, 2.4f, 0.0f, -1.0f, 0.0f, 0xFF1030FFu},
+                };
+                const GroundV weaponQuad[6] = {
+                    { 1.7f, 0.0f, 0.7f, 0.0f, -1.0f, 0.0f, 0xFFFFEE10u},
+                    { 3.0f, 0.0f, 0.7f, 0.0f, -1.0f, 0.0f, 0xFFFFEE10u},
+                    { 3.0f, 0.0f, 2.0f, 0.0f, -1.0f, 0.0f, 0xFFFFEE10u},
+                    { 1.7f, 0.0f, 0.7f, 0.0f, -1.0f, 0.0f, 0xFFFFEE10u},
+                    { 3.0f, 0.0f, 2.0f, 0.0f, -1.0f, 0.0f, 0xFFFFEE10u},
+                    { 1.7f, 0.0f, 2.0f, 0.0f, -1.0f, 0.0f, 0xFFFFEE10u},
+                };
+
+                backend->GetCaptureController().RequestScreenshot();
+                const D3D11SurfaceSyncStats statsBeforeTag = backend->GetStats();
+
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(IsBridgeDualPassRecording());
+                EXPECT(devIface->SetViewport(const_cast<BwVp7*>(&vp)) == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF0A1018u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat) == kD3D_OK);
+                EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view) == kD3D_OK);
+                EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj) == kD3D_OK);
+                EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+                EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, 1u) == kD3D_OK);
+                EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+                EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, 0u) == kD3D_OK);
+                EXPECT(devIface->SetTexture(0u, nullptr) == kD3D_OK);
+                EXPECT(devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_SELECTARG1) == kD3D_OK);
+                EXPECT(devIface->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_DIFFUSE) == kD3D_OK);
+
+                // Submit HD skinned char + tagged vanilla char quad + untagged weapon quad.
+                EXPECT(SubmitBridgeSkinnedChar(&descBind));
+                SetBridgeCharVanillaTag(1u);
+                EXPECT(IsBridgeCharVanillaTagActive());
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x052u, const_cast<GroundV*>(vanillaCharQuad), 6u, 0u) == kD3D_OK);
+                SetBridgeCharVanillaTag(0u);
+                EXPECT(!IsBridgeCharVanillaTagActive());
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x052u, const_cast<GroundV*>(weaponQuad), 6u, 0u) == kD3D_OK);
+
+                MarkBridgeWorldGeometryEnd();
+                MarkBridgeWorldEnd();
+                EXPECT(devIface->EndScene() == kD3D_OK);
+                EXPECT(!IsBridgeDualPassRecording());
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+
+                const D3D11SurfaceSyncStats statsAfterTag = backend->GetStats();
+                // CSM Pass 1 should cast ONLY the untagged weapon (1 caster * 3 cascades = 3), skipping tagged vanilla char!
+                EXPECT(statsAfterTag.csmCasterDraws - statsBeforeTag.csmCasterDraws == 3u);
+                EXPECT(statsAfterTag.skinnedCharCsmDraws > statsBeforeTag.skinnedCharCsmDraws);
+
+                std::vector<uint8_t> passBTagRgba;
+                uint32_t bwW = 0u, bwH = 0u;
+                ID3D11Texture2D* mainTex = Dx7Surface::FromInterface(mainRt)->GetGpuTexture();
+                EXPECT(mainTex != nullptr);
+                if (mainTex) {
+                    EXPECT(backend->ReadbackTexture2D(mainTex, 0u, passBTagRgba, bwW, bwH));
+                    EXPECT(countBluePixels(passBTagRgba) == 0u);
+                    EXPECT(countYellowPixels(passBTagRgba) > 20u);
+                    EXPECT(countGreenPixels(passBTagRgba, 44u, 84u, 20u, 110u) > 60u);
+                }
+
+                ID3D11Texture2D* passATagTex = backend->GetCaptureScratchColorTexture();
+                EXPECT(passATagTex != nullptr);
+                if (passATagTex) {
+                    std::vector<uint8_t> passATagRgba;
+                    uint32_t vanW = 0u, vanH = 0u;
+                    EXPECT(backend->ReadbackTexture2D(passATagTex, 0u, passATagRgba, vanW, vanH));
+                    EXPECT(countBluePixels(passATagRgba) > 40u);
+                    EXPECT(countYellowPixels(passATagRgba) > 20u);
+                    EXPECT(countGreenPixels(passATagRgba, 0u, kW, 0u, kH) == 0u);
+                }
             }
 
             backend->GetCaptureController().Shutdown();

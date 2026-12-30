@@ -99,6 +99,7 @@ using C3dNodeAnimEvaluateFn = void(__thiscall*)(void* anim, uint32_t timeMs);
 
 struct CharSuppressTlsState {
     bool suppress = false;
+    bool tagOnly = false;
     const void* weaponSocket1 = nullptr;
     const void* weaponSocket2 = nullptr;
 };
@@ -724,7 +725,12 @@ HRESULT __fastcall HookedY2kItemRender(void* item, void* /*edx*/) {
         hasEntry2 ? &entry2 : nullptr
     );
 
-    ScopedCharVanillaMeshSuppress suppressScope(extracted.weaponSocket1, extracted.weaponSocket2);
+    const bool tagInsteadOfSuppress = bridge.IsDualPassRecording();
+    ScopedCharVanillaMeshSuppress suppressScope(
+        extracted.weaponSocket1,
+        extracted.weaponSocket2,
+        tagInsteadOfSuppress
+    );
     return orig(item);
 }
 
@@ -733,7 +739,7 @@ HRESULT __fastcall HookedC3dNodeRender(void* node, void* /*edx*/) {
     if (!orig) {
         return E_FAIL;
     }
-    if (!IsCharVanillaMeshSuppressed()) {
+    if (!IsCharVanillaMeshSuppressed() && !IsCharVanillaMeshTagging()) {
         return orig(node);
     }
     if (IsCurrentCharWeaponSocketNode(node)) {
@@ -928,6 +934,10 @@ bool IsCharVanillaMeshSuppressed() noexcept {
     return t_suppressState.suppress;
 }
 
+bool IsCharVanillaMeshTagging() noexcept {
+    return t_suppressState.tagOnly;
+}
+
 bool IsCurrentCharWeaponSocketNode(const void* node) noexcept {
     return node != nullptr &&
            (node == t_suppressState.weaponSocket1 || node == t_suppressState.weaponSocket2);
@@ -935,29 +945,36 @@ bool IsCurrentCharWeaponSocketNode(const void* node) noexcept {
 
 ScopedCharVanillaMeshSuppress::ScopedCharVanillaMeshSuppress(
     const void* weaponSocket1,
-    const void* weaponSocket2
+    const void* weaponSocket2,
+    bool tagInsteadOfSuppress
 ) noexcept
     : prevSuppress_(t_suppressState.suppress),
+      prevTagOnly_(t_suppressState.tagOnly),
       prevSocket1_(t_suppressState.weaponSocket1),
       prevSocket2_(t_suppressState.weaponSocket2) {
-    t_suppressState.suppress = true;
+    t_suppressState.suppress = !tagInsteadOfSuppress;
+    t_suppressState.tagOnly = tagInsteadOfSuppress;
     t_suppressState.weaponSocket1 = weaponSocket1;
     t_suppressState.weaponSocket2 = weaponSocket2;
 }
 
 ScopedCharVanillaMeshSuppress::~ScopedCharVanillaMeshSuppress() noexcept {
     t_suppressState.suppress = prevSuppress_;
+    t_suppressState.tagOnly = prevTagOnly_;
     t_suppressState.weaponSocket1 = prevSocket1_;
     t_suppressState.weaponSocket2 = prevSocket2_;
 }
 
 ScopedCharVanillaMeshUnsuppress::ScopedCharVanillaMeshUnsuppress() noexcept
-    : prevSuppress_(t_suppressState.suppress) {
+    : prevSuppress_(t_suppressState.suppress),
+      prevTagOnly_(t_suppressState.tagOnly) {
     t_suppressState.suppress = false;
+    t_suppressState.tagOnly = false;
 }
 
 ScopedCharVanillaMeshUnsuppress::~ScopedCharVanillaMeshUnsuppress() noexcept {
     t_suppressState.suppress = prevSuppress_;
+    t_suppressState.tagOnly = prevTagOnly_;
 }
 
 void ClearSkinnedCharSocketCache() noexcept {
@@ -975,6 +992,10 @@ void ClearSkinnedCharSocketCache() noexcept {
 
 bool InstallSkinnedCharPatch(const Config& cfg) {
     if (!cfg.enabled) {
+        return false;
+    }
+    if (!cfg.graphics.hdContent) {
+        BW_LOG_INFO("SkinnedChar: skipping install because [Graphics] HdContent=0.");
         return false;
     }
 

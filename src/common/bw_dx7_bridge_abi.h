@@ -135,7 +135,8 @@ inline constexpr uint32_t kBwDx7BridgeAbiVersionStage6 = 4u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage56 = 5u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionCacheClear = 6u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage8 = 7u;
-inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage8;
+inline constexpr uint32_t kBwDx7BridgeAbiVersionStage8CharTag = 8u;
+inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage8CharTag;
 
 inline constexpr uint32_t kDynamicLightTypePoint = 0u;
 inline constexpr uint32_t kDynamicLightTypeSpot = 1u;
@@ -199,6 +200,8 @@ inline constexpr const char* kExportLoadBlastMask = "bw_dx7_load_blast_mask";
 inline constexpr const char* kExportClearAssetCaches = "bw_dx7_clear_asset_caches";
 inline constexpr const char* kExportSubmitSkinnedChar = "bw_dx7_submit_skinned_char";
 inline constexpr const char* kExportEvalCharSocket = "bw_dx7_eval_char_socket";
+inline constexpr const char* kExportSetCharVanillaTag = "bw_dx7_set_char_vanilla_tag";
+inline constexpr const char* kExportIsDualPassRecording = "bw_dx7_is_dual_pass_recording";
 
 // Win32 x86 __stdcall (WINAPI) function pointer typedefs for dynamic GetProcAddress resolution.
 using GetAbiVersionFn = uint32_t(WINAPI*)(void);
@@ -236,6 +239,8 @@ using EvalCharSocketFn = int(WINAPI*)(
     uint32_t socketId,
     float outMatrix16[16]
 );
+using SetCharVanillaTagFn = void(WINAPI*)(uint32_t enabled);
+using IsDualPassRecordingFn = uint32_t(WINAPI*)(void);
 
 constexpr bool IsStage4BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage4;
@@ -259,6 +264,10 @@ constexpr bool IsCacheClearBridgeAbiCompatible(uint32_t abiVersion) noexcept {
 
 constexpr bool IsStage8BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage8;
+}
+
+constexpr bool IsStage8CharTagBridgeAbiCompatible(uint32_t abiVersion) noexcept {
+    return abiVersion >= kBwDx7BridgeAbiVersionStage8CharTag;
 }
 
 // Deterministic 32-bit FNV-1a lowercase ASCII hash for model tags (0 = untagged / wildcard).

@@ -5604,10 +5604,11 @@ void TestRenderPassPatchLogic() {
     using namespace bw::dx7_bridge;
 
     // 1. ABI enum sanitization & version compatibility helper.
-    EXPECT(kBwDx7BridgeAbiVersion == 7u);
+    EXPECT(kBwDx7BridgeAbiVersion == 8u);
     EXPECT(kBwDx7BridgeAbiVersionStage56 == 5u);
     EXPECT(kBwDx7BridgeAbiVersionCacheClear == 6u);
     EXPECT(kBwDx7BridgeAbiVersionStage8 == 7u);
+    EXPECT(kBwDx7BridgeAbiVersionStage8CharTag == 8u);
     EXPECT(!IsStage4BridgeAbiCompatible(0u));
     EXPECT(!IsStage4BridgeAbiCompatible(1u));
     EXPECT(IsStage4BridgeAbiCompatible(2u));
@@ -5640,6 +5641,12 @@ void TestRenderPassPatchLogic() {
     EXPECT(IsStage8BridgeAbiCompatible(7u));
     EXPECT(IsStage8BridgeAbiCompatible(kBwDx7BridgeAbiVersion));
     EXPECT(IsStage8BridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
+    EXPECT(!IsStage8CharTagBridgeAbiCompatible(0u));
+    EXPECT(!IsStage8CharTagBridgeAbiCompatible(6u));
+    EXPECT(!IsStage8CharTagBridgeAbiCompatible(7u));
+    EXPECT(IsStage8CharTagBridgeAbiCompatible(8u));
+    EXPECT(IsStage8CharTagBridgeAbiCompatible(kBwDx7BridgeAbiVersion));
+    EXPECT(IsStage8CharTagBridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
 
     static_assert(sizeof(BwDx7BlastStamp) == 24, "BwDx7BlastStamp size");
     static_assert(std::is_trivially_copyable_v<BwDx7BlastStamp>, "BwDx7BlastStamp POD");
@@ -6036,6 +6043,8 @@ void TestRenderPassPatchLogic() {
                         EXPECT(resolved.clearAssetCaches != nullptr);
                         EXPECT(resolved.submitSkinnedChar != nullptr);
                         EXPECT(resolved.evalCharSocket != nullptr);
+                        EXPECT(resolved.setCharVanillaTag != nullptr);
+                        EXPECT(resolved.isDualPassRecording != nullptr);
                         FreeLibrary(ddrawMod);
                     }
                 }
@@ -11937,30 +11946,37 @@ void TestStage6PbrBridgeAndConfig() {
                bw::ComputeDiff3dModelTagHash("Objects\\Units\\Ural\\ural_h.diff3d"));
     }
 
-    // 3. Bridge ABI v7 compatibility predicates, ResolveDx7BridgeExports v4/v5/v6/v7 gating,
+    // 3. Bridge ABI v8 compatibility predicates, ResolveDx7BridgeExports v4/v5/v6/v7/v8 gating,
     //    RenderPassBridgeClient Stage 5.6 + cache-clear + Stage 8 forwarding, and mission-exit trigger predicate.
     {
         using namespace bw::dx7_bridge;
-        EXPECT(kBwDx7BridgeAbiVersion == 7u);
+        EXPECT(kBwDx7BridgeAbiVersion == 8u);
         EXPECT(!IsStage6BridgeAbiCompatible(3u));
         EXPECT(IsStage6BridgeAbiCompatible(4u));
         EXPECT(IsStage6BridgeAbiCompatible(5u));
         EXPECT(IsStage6BridgeAbiCompatible(6u));
         EXPECT(IsStage6BridgeAbiCompatible(7u));
-        EXPECT(IsStage5BridgeAbiCompatible(7u));
-        EXPECT(IsStage4BridgeAbiCompatible(7u));
+        EXPECT(IsStage6BridgeAbiCompatible(8u));
+        EXPECT(IsStage5BridgeAbiCompatible(8u));
+        EXPECT(IsStage4BridgeAbiCompatible(8u));
         EXPECT(!IsStage56BridgeAbiCompatible(4u));
         EXPECT(IsStage56BridgeAbiCompatible(5u));
         EXPECT(IsStage56BridgeAbiCompatible(6u));
         EXPECT(IsStage56BridgeAbiCompatible(7u));
+        EXPECT(IsStage56BridgeAbiCompatible(8u));
         EXPECT(!IsCacheClearBridgeAbiCompatible(5u));
         EXPECT(IsCacheClearBridgeAbiCompatible(6u));
         EXPECT(IsCacheClearBridgeAbiCompatible(7u));
+        EXPECT(IsCacheClearBridgeAbiCompatible(8u));
         EXPECT(!IsStage8BridgeAbiCompatible(5u));
         EXPECT(!IsStage8BridgeAbiCompatible(6u));
         EXPECT(IsStage8BridgeAbiCompatible(7u));
+        EXPECT(IsStage8BridgeAbiCompatible(8u));
+        EXPECT(!IsStage8CharTagBridgeAbiCompatible(6u));
+        EXPECT(!IsStage8CharTagBridgeAbiCompatible(7u));
+        EXPECT(IsStage8CharTagBridgeAbiCompatible(8u));
 
-        // Exercise ResolveDx7BridgeExportsWithLookup gating for ABI v4 vs v5 vs v6 vs v7.
+        // Exercise ResolveDx7BridgeExportsWithLookup gating for ABI v4 vs v5 vs v6 vs v7 vs v8.
         struct AbiGateMock {
             uint32_t reportedAbi = 0u;
             float lastW = 0.0f;
@@ -11973,6 +11989,9 @@ void TestStage6PbrBridgeAndConfig() {
             uint64_t lastCharEntityKey = 0u;
             uint32_t evalSocketCalls = 0u;
             uint32_t lastSocketId = 0u;
+            uint32_t setCharTagCalls = 0u;
+            uint32_t lastCharTag = 0u;
+            uint32_t dualPassRecRet = 0u;
             int submitCharRet = 1;
             int evalSocketRet = 1;
             std::wstring lastSavePath;
@@ -12035,6 +12054,14 @@ void TestStage6PbrBridgeAndConfig() {
                 return s_abi.evalSocketRet;
             }
 
+            static void WINAPI OnSetCharVanillaTag(uint32_t enabled) {
+                ++s_abi.setCharTagCalls;
+                s_abi.lastCharTag = enabled;
+            }
+            static uint32_t WINAPI OnIsDualPassRecording() {
+                return s_abi.dualPassRecRet;
+            }
+
             static FARPROC Lookup(HMODULE, const char* name) noexcept {
                 if (std::strcmp(name, kExportGetAbiVersion) == 0) return reinterpret_cast<FARPROC>(&GetAbi);
                 if (std::strcmp(name, kExportSetSceneMode) == 0) return reinterpret_cast<FARPROC>(&DummyScene);
@@ -12058,12 +12085,15 @@ void TestStage6PbrBridgeAndConfig() {
                 if (std::strcmp(name, kExportClearAssetCaches) == 0) return reinterpret_cast<FARPROC>(&OnClearAssetCaches);
                 if (std::strcmp(name, kExportSubmitSkinnedChar) == 0) return reinterpret_cast<FARPROC>(&OnSubmitSkinnedChar);
                 if (std::strcmp(name, kExportEvalCharSocket) == 0) return reinterpret_cast<FARPROC>(&OnEvalCharSocket);
+                if (std::strcmp(name, kExportSetCharVanillaTag) == 0) return reinterpret_cast<FARPROC>(&OnSetCharVanillaTag);
+                if (std::strcmp(name, kExportIsDualPassRecording) == 0) return reinterpret_cast<FARPROC>(&OnIsDualPassRecording);
                 return nullptr;
             }
             static HMODULE QueryV4() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5604u)); }
             static HMODULE QueryV5() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5605u)); }
             static HMODULE QueryV6() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5606u)); }
             static HMODULE QueryV7() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5607u)); }
+            static HMODULE QueryV8() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5608u)); }
             static bw::Dx7BridgeDispatch ResolveViaLookup(HMODULE m) noexcept {
                 return bw::ResolveDx7BridgeExportsWithLookup(m, &Lookup);
             }
@@ -12166,14 +12196,21 @@ void TestStage6PbrBridgeAndConfig() {
         EXPECT(!constV6Client.EvalCharSocket(0xCAFEBABEull, 0u, 123u, 0.5f, 0u, sockMat));
         EXPECT(s_abi.submitCharCalls == 0u && s_abi.evalSocketCalls == 0u);
 
-        // ABI v7: Stage 8 exports resolve and dispatch with structSize / null validation.
+        // ABI v7: Stage 8 exports resolve and dispatch with structSize / null validation,
+        // while ABI v8 dual-pass vanilla char tag exports stay gated off (nullptr).
         s_abi.reportedAbi = 7u;
         const bw::Dx7BridgeDispatch d7 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
         EXPECT(d7.clearAssetCaches != nullptr);
         EXPECT(d7.submitSkinnedChar != nullptr);
         EXPECT(d7.evalCharSocket != nullptr);
+        EXPECT(d7.setCharVanillaTag == nullptr);
+        EXPECT(d7.isDualPassRecording == nullptr);
 
         bw::RenderPassBridgeClient v7Client(&AbiGateFns::QueryV7, &AbiGateFns::ResolveViaLookup);
+        EXPECT(!v7Client.IsDualPassRecording());
+        EXPECT(!v7Client.PushCharVanillaTag(true));
+        v7Client.RestoreCharVanillaTag(false);
+        EXPECT(s_abi.setCharTagCalls == 0u);
         EXPECT(!v7Client.SubmitSkinnedChar(nullptr));
         BwSkinnedCharDrawDesc badDesc = charDesc;
         badDesc.structSize = 16u;
@@ -12193,6 +12230,27 @@ void TestStage6PbrBridgeAndConfig() {
         s_abi.evalSocketRet = 0;
         EXPECT(!v7Client.SubmitSkinnedChar(&charDesc));
         EXPECT(!v7Client.EvalCharSocket(0xCAFEBABEull, 0u, 123u, 0.5f, 0u, sockMat));
+
+        // ABI v8: bw_dx7_set_char_vanilla_tag & bw_dx7_is_dual_pass_recording resolve and dispatch.
+        s_abi.reportedAbi = 8u;
+        const bw::Dx7BridgeDispatch d8 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
+        EXPECT(d8.setCharVanillaTag != nullptr);
+        EXPECT(d8.isDualPassRecording != nullptr);
+
+        bw::RenderPassBridgeClient v8Client(&AbiGateFns::QueryV8, &AbiGateFns::ResolveViaLookup);
+        s_abi.dualPassRecRet = 0u;
+        EXPECT(!v8Client.IsDualPassRecording());
+        s_abi.dualPassRecRet = 1u;
+        EXPECT(v8Client.IsDualPassRecording());
+        const bool prevTag = v8Client.PushCharVanillaTag(true);
+        EXPECT(!prevTag);
+        EXPECT(s_abi.setCharTagCalls == 1u && s_abi.lastCharTag == 1u);
+        const bool prevNested = v8Client.PushCharVanillaTag(true);
+        EXPECT(prevNested);
+        v8Client.RestoreCharVanillaTag(prevNested);
+        EXPECT(s_abi.lastCharTag == 1u);
+        v8Client.RestoreCharVanillaTag(prevTag);
+        EXPECT(s_abi.lastCharTag == 0u);
 
         // 4. Mission-exit trigger predicate for per-level D3D11 asset cache clearing.
         void* const m1 = reinterpret_cast<void*>(static_cast<uintptr_t>(0x10010u));
@@ -13827,8 +13885,29 @@ void TestStage8SkinnedCharHooksAndHelpers() {
 
         // Fully restored after exit.
         EXPECT(!bw::IsCharVanillaMeshSuppressed());
+        EXPECT(!bw::IsCharVanillaMeshTagging());
         EXPECT(!bw::IsCurrentCharWeaponSocketNode(&fakeOuterSock));
         EXPECT(!bw::IsCurrentCharWeaponSocketNode(&fakeSock1));
+
+        // Dual-pass tagging mode: IsCharVanillaMeshTagging() is true while IsCharVanillaMeshSuppressed()
+        // stays false, and ScopedCharVanillaMeshUnsuppress lifts tagging for weapon sockets.
+        {
+            bw::ScopedCharVanillaMeshSuppress tagScope(&fakeSock1, &fakeSock2, /*tagInsteadOfSuppress=*/true);
+            EXPECT(!bw::IsCharVanillaMeshSuppressed());
+            EXPECT(bw::IsCharVanillaMeshTagging());
+            EXPECT(bw::IsCurrentCharWeaponSocketNode(&fakeSock1));
+            EXPECT(bw::IsCurrentCharWeaponSocketNode(&fakeSock2));
+            EXPECT(!bw::IsCurrentCharWeaponSocketNode(&fakeOther));
+            {
+                bw::ScopedCharVanillaMeshUnsuppress weaponExempt;
+                EXPECT(!bw::IsCharVanillaMeshSuppressed());
+                EXPECT(!bw::IsCharVanillaMeshTagging());
+            }
+            EXPECT(!bw::IsCharVanillaMeshSuppressed());
+            EXPECT(bw::IsCharVanillaMeshTagging());
+        }
+        EXPECT(!bw::IsCharVanillaMeshSuppressed());
+        EXPECT(!bw::IsCharVanillaMeshTagging());
     }
 
     // 8. Pure DecodeCharTexTableVa decoder validation & disabled config guard.
@@ -13854,7 +13933,20 @@ void TestStage8SkinnedCharHooksAndHelpers() {
 
         bw::Config disabledCfg{};
         disabledCfg.enabled = false;
+        disabledCfg.graphics.hdContent = true;
+        EXPECT(!bw::ShouldInstallSkinnedCharPatch(disabledCfg));
         EXPECT(!bw::InstallSkinnedCharPatch(disabledCfg));
+
+        bw::Config hdOffCfg{};
+        hdOffCfg.enabled = true;
+        hdOffCfg.graphics.hdContent = false;
+        EXPECT(!bw::ShouldInstallSkinnedCharPatch(hdOffCfg));
+        EXPECT(!bw::InstallSkinnedCharPatch(hdOffCfg));
+
+        bw::Config hdOnCfg{};
+        hdOnCfg.enabled = true;
+        hdOnCfg.graphics.hdContent = true;
+        EXPECT(bw::ShouldInstallSkinnedCharPatch(hdOnCfg));
     }
 
     // 9. Weapon socket node name verification (defense-in-depth against non-weapon C3DNode reuse).

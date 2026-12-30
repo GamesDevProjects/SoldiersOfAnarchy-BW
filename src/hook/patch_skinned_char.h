@@ -107,14 +107,20 @@ private:
     float currentDeltaSec_ = 0.0f;
 };
 
-// Thread-local vanilla character submesh suppression state shared with HookedMeshRender.
+// Thread-local vanilla character submesh suppression / dual-pass tagging state shared with HookedMeshRender.
 bool IsCharVanillaMeshSuppressed() noexcept;
+bool IsCharVanillaMeshTagging() noexcept;
 bool IsCurrentCharWeaponSocketNode(const void* node) noexcept;
 
-// RAII guard suppressing vanilla character C3DMesh draws while exempting dmyw_001/dmyw_002 subtrees.
+// RAII guard suppressing (or tagging for dual-pass capture) vanilla character C3DMesh draws
+// while exempting dmyw_001/dmyw_002 subtrees.
 class ScopedCharVanillaMeshSuppress final {
 public:
-    ScopedCharVanillaMeshSuppress(const void* weaponSocket1, const void* weaponSocket2) noexcept;
+    ScopedCharVanillaMeshSuppress(
+        const void* weaponSocket1,
+        const void* weaponSocket2,
+        bool tagInsteadOfSuppress = false
+    ) noexcept;
     ~ScopedCharVanillaMeshSuppress() noexcept;
 
     ScopedCharVanillaMeshSuppress(const ScopedCharVanillaMeshSuppress&) = delete;
@@ -122,11 +128,12 @@ public:
 
 private:
     bool prevSuppress_ = false;
+    bool prevTagOnly_ = false;
     const void* prevSocket1_ = nullptr;
     const void* prevSocket2_ = nullptr;
 };
 
-// RAII guard temporarily lifting vanilla mesh suppression inside a weapon socket subtree.
+// RAII guard temporarily lifting vanilla mesh suppression and tagging inside a weapon socket subtree.
 class ScopedCharVanillaMeshUnsuppress final {
 public:
     ScopedCharVanillaMeshUnsuppress() noexcept;
@@ -137,10 +144,16 @@ public:
 
 private:
     bool prevSuppress_ = false;
+    bool prevTagOnly_ = false;
 };
 
 // Clears the live C3DNode* weapon socket override map (safe on mission/bunker transitions & shutdown).
 void ClearSkinnedCharSocketCache() noexcept;
+
+// Pure install-gating predicate for Stage 8 character hooks (requires both Enabled=1 and HdContent=1).
+constexpr bool ShouldInstallSkinnedCharPatch(const Config& cfg) noexcept {
+    return cfg.enabled && cfg.graphics.hdContent;
+}
 
 // Installs Stage 8 CY2KItem::Render, C3DNode::Render, and C3DNodeAnim::Evaluate hooks.
 bool InstallSkinnedCharPatch(const Config& cfg);

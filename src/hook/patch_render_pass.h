@@ -34,6 +34,8 @@ struct Dx7BridgeDispatch {
     dx7_bridge::ClearAssetCachesFn clearAssetCaches = nullptr;
     dx7_bridge::SubmitSkinnedCharFn submitSkinnedChar = nullptr;
     dx7_bridge::EvalCharSocketFn evalCharSocket = nullptr;
+    dx7_bridge::SetCharVanillaTagFn setCharVanillaTag = nullptr;
+    dx7_bridge::IsDualPassRecordingFn isDualPassRecording = nullptr;
 
     bool HasAnyExport() const noexcept {
         return setSceneMode != nullptr ||
@@ -56,7 +58,9 @@ struct Dx7BridgeDispatch {
                loadBlastMask != nullptr ||
                clearAssetCaches != nullptr ||
                submitSkinnedChar != nullptr ||
-               evalCharSocket != nullptr;
+               evalCharSocket != nullptr ||
+               setCharVanillaTag != nullptr ||
+               isDualPassRecording != nullptr;
     }
 };
 
@@ -149,6 +153,11 @@ public:
         float outMatrix16[16]
     ) const noexcept;
 
+    // Stage 8 dual-pass vanilla character draw tag & recording query (null-safe on ABI <= v7).
+    bool PushCharVanillaTag(bool enabled) noexcept;
+    void RestoreCharVanillaTag(bool previous) noexcept;
+    bool IsDualPassRecording() const noexcept;
+
     dx7_bridge::SceneMode CurrentSceneMode() const noexcept;
     dx7_bridge::PassTag CurrentPassTag() const noexcept;
     bool HasWorldGeometryEndFired() const noexcept;
@@ -182,11 +191,14 @@ private:
     mutable std::atomic<dx7_bridge::ClearAssetCachesFn> fnClearAssetCaches_{nullptr};
     mutable std::atomic<dx7_bridge::SubmitSkinnedCharFn> fnSubmitSkinnedChar_{nullptr};
     mutable std::atomic<dx7_bridge::EvalCharSocketFn> fnEvalCharSocket_{nullptr};
+    mutable std::atomic<dx7_bridge::SetCharVanillaTagFn> fnSetCharVanillaTag_{nullptr};
+    mutable std::atomic<dx7_bridge::IsDualPassRecordingFn> fnIsDualPassRecording_{nullptr};
     mutable std::atomic<uint32_t> resolveCount_{0u};
 
     std::atomic<uint32_t> currentSceneMode_{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};
     std::atomic<uint32_t> currentPassTag_{static_cast<uint32_t>(dx7_bridge::PassTag::Default)};
     std::atomic<uint32_t> currentModelTag_{0u};
+    std::atomic<bool> currentCharVanillaTag_{false};
     std::atomic<bool> worldGeometryEndFired_{false};
     std::atomic<bool> worldEndFired_{false};
 };

@@ -489,6 +489,7 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
         }
         blastMaskCbActive_ = false;
         SetBlastPersistenceCallbacks(this, &D3D11Backend::OnBridgeBlastSave, &D3D11Backend::OnBridgeBlastLoad);
+        RefreshSkinnedCharFastFlagsLocked();
 
         BW_LOG_INFO(
             "D3D11 backend ready: adapter='%s', driver=%s, featureLevel=%s, debugLayer=%d, multithread=%d",
@@ -511,8 +512,10 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
 }
 
 void D3D11Backend::Shutdown() {
-    // Unregister Stage 8 bridge callbacks BEFORE acquiring contextMutex_ so any in-flight
-    // bridge call completes cleanly without lock-order inversion.
+    // Disarm lock-free Stage 8 fast-path and unregister bridge callbacks BEFORE acquiring
+    // contextMutex_ so any in-flight bridge call completes cleanly without lock-order inversion.
+    skinnedCharReadyFast_.store(false, std::memory_order_release);
+    SetBridgeDualPassRecording(false);
     ClearSkinnedCharCallbacks(this);
 
 #ifdef BW_ENABLE_CAPTURE_AB
@@ -661,6 +664,7 @@ void D3D11Backend::SetGraphicsConfigOverride(bool enabled, const GraphicsConfig&
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     overrideGraphicsConfig_ = enabled;
     graphicsConfigOverride_ = cfg;
+    RefreshSkinnedCharFastFlagsLocked();
 }
 
 GraphicsConfig D3D11Backend::GetEffectiveGraphicsConfig() const noexcept {
@@ -693,6 +697,7 @@ void D3D11Backend::SetCaptureConfigOverride(bool enabled, const Dx7CaptureConfig
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     overrideCaptureConfig_ = enabled;
     captureConfigOverride_ = cfg;
+    RefreshSkinnedCharFastFlagsLocked();
 }
 
 Dx7CaptureConfig D3D11Backend::GetEffectiveCaptureConfig() const noexcept {
@@ -4903,8 +4908,47 @@ bool D3D11Backend::OnBridgeEvalCharSocket(
         : false;
 }
 
+void D3D11Backend::RefreshSkinnedCharFastFlagsLocked() noexcept {
+    const bool hdContent = overrideGraphicsConfig_
+        ? graphicsConfigOverride_.hdContent
+        : GetDx7Config().graphics.hdContent;
+    hdContentEnabledFast_.store(hdContent, std::memory_order_release);
+#ifdef BW_ENABLE_CAPTURE_AB
+    const bool capEnabled = overrideCaptureConfig_
+        ? captureConfigOverride_.enabled
+        : GetDx7Config().capture.enabled;
+    captureEnabledFast_.store(capEnabled, std::memory_order_release);
+#endif
+    const bool ready = (device_ != nullptr && context_ != nullptr && skinnedCharPass_.IsReady());
+    skinnedCharReadyFast_.store(ready, std::memory_order_release);
+}
+
+bool D3D11Backend::IsSkinnedCharFastPathAllowed() const noexcept {
+    if (!skinnedCharReadyFast_.load(std::memory_order_acquire) ||
+        deviceLost_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!hdContentEnabledFast_.load(std::memory_order_acquire)) {
+        return false;
+    }
+#ifdef BW_ENABLE_CAPTURE_AB
+    if (captureEnabledFast_.load(std::memory_order_acquire)) {
+        Dx7CaptureConfig fastCfg{};
+        fastCfg.enabled = true;
+        if (captureController_.IsLiveVanillaPreview(fastCfg)) {
+            return false;
+        }
+    }
+#endif
+    if (GetBridgeSceneMode() == dx7_bridge::SceneMode::Start) {
+        return false;
+    }
+    return true;
+}
+
 void D3D11Backend::BeginSkinnedCharFrame() noexcept {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    RefreshSkinnedCharFastFlagsLocked();
     skinnedCharPass_.BeginFrame();
 }
 
@@ -4919,6 +4963,9 @@ bool D3D11Backend::HasQueuedSkinnedChars() const noexcept {
 }
 
 bool D3D11Backend::IsSkinnedCharActiveOrQueued() noexcept {
+    if (!IsSkinnedCharFastPathAllowed()) {
+        return false;
+    }
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost() || !skinnedCharPass_.IsReady()) {
         return false;
@@ -4936,6 +4983,9 @@ bool D3D11Backend::IsSkinnedCharActiveOrQueued() noexcept {
 
 bool D3D11Backend::SubmitSkinnedChar(const BwSkinnedCharDrawDesc* desc) {
     if (!desc || desc->structSize != sizeof(BwSkinnedCharDrawDesc)) {
+        return false;
+    }
+    if (!IsSkinnedCharFastPathAllowed()) {
         return false;
     }
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
@@ -4965,6 +5015,9 @@ bool D3D11Backend::EvalCharSocket(
     float outMatrix16[16]
 ) {
     if (!outMatrix16 || !std::isfinite(floatFrame)) {
+        return false;
+    }
+    if (!IsSkinnedCharFastPathAllowed()) {
         return false;
     }
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);

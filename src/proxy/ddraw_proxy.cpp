@@ -161,6 +161,14 @@ extern "C" int WINAPI bw_dx7_eval_char_socket(
     ) ? 1 : 0;
 }
 
+extern "C" void WINAPI bw_dx7_set_char_vanilla_tag(uint32_t enabled) {
+    bw::dx7::SetBridgeCharVanillaTag(enabled);
+}
+
+extern "C" uint32_t WINAPI bw_dx7_is_dual_pass_recording(void) {
+    return bw::dx7::IsBridgeDualPassRecording() ? 1u : 0u;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);

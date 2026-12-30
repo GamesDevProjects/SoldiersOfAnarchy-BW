@@ -37,6 +37,8 @@ std::atomic<uint32_t> g_pauseBannerActive{0u};
 std::atomic<uint32_t> g_pauseBannerLanguage{dx7_bridge::kPauseBannerLangEn};
 std::atomic<float> g_simTimeSec{0.0f};
 std::atomic<uint32_t> g_modelTagHash{0u};
+std::atomic<bool> g_charVanillaTag{false};
+std::atomic<bool> g_dualPassRecording{false};
 
 std::mutex g_boundaryCbMutex;
 BridgeBoundaryCallback g_boundaryCb = nullptr;
@@ -169,6 +171,8 @@ bool ShouldSkipStockShadowRtt() {
 void BeginBridgeFrame() noexcept {
     g_worldGeometryEndMarked.store(false, std::memory_order_release);
     g_worldEndMarked.store(false, std::memory_order_release);
+    g_charVanillaTag.store(false, std::memory_order_release);
+    g_dualPassRecording.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_stage4DataMutex);
     g_submittedLights.clear();
     g_submittedLootMarkers.clear();
@@ -558,6 +562,22 @@ void ClearSkinnedCharCallbacks(void* expectedCtx) noexcept {
     }
 }
 
+void SetBridgeCharVanillaTag(uint32_t enabled) noexcept {
+    g_charVanillaTag.store(enabled != 0u, std::memory_order_release);
+}
+
+bool IsBridgeCharVanillaTagActive() noexcept {
+    return g_charVanillaTag.load(std::memory_order_acquire);
+}
+
+void SetBridgeDualPassRecording(bool active) noexcept {
+    g_dualPassRecording.store(active, std::memory_order_release);
+}
+
+bool IsBridgeDualPassRecording() noexcept {
+    return g_dualPassRecording.load(std::memory_order_acquire);
+}
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept {
     BridgeFrameMarkers out{};
     out.worldGeometryEndMarked = g_worldGeometryEndMarked.load(std::memory_order_acquire);
@@ -621,6 +641,8 @@ void ResetBridgeState() noexcept {
     g_pauseBannerLanguage.store(dx7_bridge::kPauseBannerLangEn, std::memory_order_release);
     g_simTimeSec.store(0.0f, std::memory_order_release);
     g_modelTagHash.store(0u, std::memory_order_release);
+    g_charVanillaTag.store(false, std::memory_order_release);
+    g_dualPassRecording.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_stage4DataMutex);
         g_submittedLights.clear();

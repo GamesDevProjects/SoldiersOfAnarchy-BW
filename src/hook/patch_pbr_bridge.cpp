@@ -195,13 +195,20 @@ HRESULT __fastcall HookedMeshRender(void* self, void* /*edx*/) {
         return E_FAIL;
     }
     const uint32_t tag = LookupMeshTag(self);
-    if (tag == 0u) {
+    const bool tagCharVanilla = IsCharVanillaMeshTagging();
+    if (tag == 0u && !tagCharVanilla) {
         return orig(self);
     }
     RenderPassBridgeClient& client = GetRenderPassBridgeClient();
-    const uint32_t prev = client.PushModelTag(tag);
+    const uint32_t prevModelTag = (tag != 0u) ? client.PushModelTag(tag) : 0u;
+    const bool prevCharVanillaTag = tagCharVanilla ? client.PushCharVanillaTag(true) : false;
     const HRESULT hr = orig(self);
-    client.RestoreModelTag(prev);
+    if (tagCharVanilla) {
+        client.RestoreCharVanillaTag(prevCharVanillaTag);
+    }
+    if (tag != 0u) {
+        client.RestoreModelTag(prevModelTag);
+    }
     return hr;
 }
 

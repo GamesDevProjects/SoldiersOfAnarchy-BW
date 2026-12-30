@@ -533,10 +533,11 @@ public:
         bool& outShouldSkip
     );
 
-    // Stage 8 GPU-skinned PBR combat character pass helpers & Bridge ABI v7 targets.
+    // Stage 8 GPU-skinned PBR combat character pass helpers & Bridge ABI v7/v8 targets.
     void BeginSkinnedCharFrame() noexcept;
     void ClearQueuedSkinnedChars() noexcept;
     bool HasQueuedSkinnedChars() const noexcept;
+    bool IsSkinnedCharFastPathAllowed() const noexcept;
     bool IsSkinnedCharActiveOrQueued() noexcept;
     bool SubmitSkinnedChar(const BwSkinnedCharDrawDesc* desc);
     bool EvalCharSocket(
@@ -708,6 +709,7 @@ private:
     bool CreateBackBufferRtv();
     void CheckDeviceRemoved(HRESULT hr) noexcept;
     void PacePresentFrame(int maxFps) noexcept;
+    void RefreshSkinnedCharFastFlagsLocked() noexcept;
     static bool OnBridgeBlastSave(void* ctx, const wchar_t* path);
     static bool OnBridgeBlastLoad(void* ctx, const wchar_t* path);
     static bool OnBridgeSubmitSkinnedChar(void* ctx, const BwSkinnedCharDrawDesc* desc);
@@ -906,6 +908,11 @@ private:
 
     mutable std::atomic<bool> deviceLost_{false};
     std::atomic<bool> forceDepthSrvFailureForTest_{false};
+    std::atomic<bool> skinnedCharReadyFast_{false};
+    std::atomic<bool> hdContentEnabledFast_{true};
+#ifdef BW_ENABLE_CAPTURE_AB
+    std::atomic<bool> captureEnabledFast_{false};
+#endif
     std::atomic<DWORD> renderThreadId_{0u};
     bool multithreadProtected_ = false;
     uint32_t lastPresentSyncInterval_ = 0;

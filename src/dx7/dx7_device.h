@@ -153,6 +153,7 @@ private:
         uint32_t indexOffset = 0u;
         uint32_t indexCount = 0u;
         uint32_t modelTagHash = 0u;
+        bool isSkinnedCharVanillaDraw = false;
         bool isTerrainDraw = false;
         bool isCasterCandidate = false;
         bool isTransformed2D = false;
