@@ -11,16 +11,16 @@
 namespace bw {
 
 // Verified CY2KKIObjectLibrary / object offsets for grass & bush bending (identical in RU & EN v1.1.2.178).
-// Partition verified from CY2KKIObjectLibrary::RegisterObject (0x005AA570):
-//   +0x30 / +0x34: std::list<Obj*>   (RetailVisibilityList) — all vehicles & helicopters (typeId == 4)
-//   +0x6C / +0x70: std::vector<Obj*> — loot/crates/mines ONLY (typeId 5, 10, 11, 12, 16, 17)
-//   +0x88 / +0x8C: std::vector<Obj*> — infantry & humanoid special (typeId == 0, 13)
-inline constexpr size_t kGrassObjLibVehicleListOffset    = 0x30u; // RetailVisibilityList {head +0x30, size +0x34}
-inline constexpr size_t kGrassObjLibInfantryBeginOffset  = 0x88u;
-inline constexpr size_t kGrassObjLibInfantryEndOffset    = 0x8Cu;
+// Partition verified from CY2KKIObjectLibrary::RegisterObject (0x005AA570) and retail constructors:
+//   +0x30 / +0x34: std::list<Obj*>   (RetailVisibilityList) - all infantry (CY2KKIChar, typeId == 4)
+//   +0x6C / +0x70: std::vector<Obj*> - loot/crates/mines ONLY (typeId 5, 10, 11, 12, 16, 17)
+//   +0x88 / +0x8C: std::vector<Obj*> - vehicles & helicopters (CY2KKIUnit, typeId == 0) + airstrike jets (typeId == 13)
+inline constexpr size_t kGrassObjLibInfantryListOffset   = 0x30u; // RetailVisibilityList {head +0x30, size +0x34}
+inline constexpr size_t kGrassObjLibVehicleVecBeginOffset = 0x88u;
+inline constexpr size_t kGrassObjLibVehicleVecEndOffset   = 0x8Cu;
 
-inline constexpr size_t kGrassObjClassIdOffset           = 0x04u; // uint32_t factory classId (0..22)
-inline constexpr size_t kGrassObjTypeIdOffset            = 0x08u; // uint32_t 0 = infantry, 4 = vehicle/heli/jet, 13 = humanoid special
+inline constexpr size_t kGrassObjClassIdOffset           = 0x04u; // uint32_t factory classId (0..22 vehicles/helis/jets, 0xBBC char)
+inline constexpr size_t kGrassObjTypeIdOffset            = 0x08u; // uint32_t 0 = vehicle/heli (CY2KKIUnit), 4 = infantry (CY2KKIChar), 13 = airstrike jet (0x743950)
 inline constexpr size_t kGrassObjDeadFlagOffset          = 0x50u; // uint8_t  0 = alive
 inline constexpr size_t kGrassObjPosXOffset              = 0x54u; // float
 inline constexpr size_t kGrassObjPosYOffset              = 0x58u; // float
@@ -39,9 +39,9 @@ inline constexpr size_t kGrassRotorMaxRpmOffset          = 0x08u;
 inline constexpr size_t kGrassRotorCurrentSpeedOffset    = 0x10u;
 inline constexpr float  kGrassRotorSpeedCapMultiplier    = 1.25f;
 
-inline constexpr uint32_t kGrassUnitTypeInfantry         = 0u;
-inline constexpr uint32_t kGrassUnitTypeVehicle          = 4u;
-inline constexpr uint32_t kGrassUnitTypeSpecial          = 13u; // 0x0D humanoid special
+inline constexpr uint32_t kGrassUnitTypeVehicle          = 0u;  // CY2KKIUnit (vehicles & helicopters)
+inline constexpr uint32_t kGrassUnitTypeInfantry         = 4u;  // CY2KKIChar (infantry)
+inline constexpr uint32_t kGrassUnitTypeJet              = 13u; // 0x0D airstrike jet (0x743950), skipped
 
 // Verified CY2KKIUnit classIds from factory 0x005AC400 & data/ObjData/Units.olb (RU == EN).
 inline constexpr uint32_t kGrassVehClassHummer           = 0u;
@@ -113,12 +113,14 @@ private:
 };
 
 // Pure read-only SEH-guarded collector harvesting:
-//   - Moving infantry (typeId 0/13 from [lib+0x88/+0x8C], active != 0 && dead == 0, [unit+0x310] > 0)
-//     -> 1 Rustle bender (no flattening).
-//   - Ground vehicles (typeId 4 from RetailVisibilityList [lib+0x30/+0x34], excluding airstrike jets)
+//   - Ground vehicles (typeId == 0 from std::vector<Obj*> [lib+0x88/+0x8C], skipping airstrike jets
+//     typeId == 13 and classId 2/10/22)
 //     -> 2 lengthwise hull Push benders along (sin(yaw), cos(yaw)).
-//   - Helicopters (classId 8/9/11/12, Y2KKIUnitHeli)
+//   - Helicopters (typeId == 0, classId 8/9/11/12, Y2KKIUnitHeli, from [lib+0x88/+0x8C])
 //     -> 4-phase fuselage Push + ground-projected coaxial rotor Push & Rustle using landscapeWorld heightmap.
+//   - Moving infantry (typeId == 4 from RetailVisibilityList [lib+0x30/+0x34], active != 0 && dead == 0,
+//     [unit+0x310] > 0)
+//     -> 1 Rustle bender (no flattening).
 uint32_t CollectGrassBenders(
     const void* objectLibrary,
     BwDx7GrassBender* outBenders,

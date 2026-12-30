@@ -174,33 +174,37 @@ float ReadHeliRotorRpmNorm(const uint8_t* heliBytes) noexcept {
     return std::clamp(currentSpeed / maxSpeed, 0.0f, 1.0f);
 }
 
-void CollectVehicleListBenders(
+void CollectVehicleVectorBenders(
     const uint8_t* libBytes,
     const void* landscapeWorld,
     BwDx7GrassBender* outBenders,
     uint32_t& outCount,
     uint32_t cap
 ) noexcept {
-    const RetailVisibilityList vehList =
-        ReadPodField<RetailVisibilityList>(libBytes, kGrassObjLibVehicleListOffset);
-    if (!vehList.head || vehList.size == 0u || vehList.size > kGrassMaxObjectLibraryEntries) {
+    const uintptr_t beginAddr = ReadPodField<uintptr_t>(libBytes, kGrassObjLibVehicleVecBeginOffset);
+    const uintptr_t endAddr = ReadPodField<uintptr_t>(libBytes, kGrassObjLibVehicleVecEndOffset);
+
+    if (beginAddr == 0u || endAddr <= beginAddr) {
+        return;
+    }
+    if ((beginAddr % sizeof(void*)) != 0u) {
+        return;
+    }
+    const uintptr_t span = endAddr - beginAddr;
+    if ((span % sizeof(void*)) != 0u) {
         return;
     }
 
-    const uint32_t startOutCount = outCount;
-    const RetailVisibilityNode* prev = vehList.head;
-    const RetailVisibilityNode* cur = vehList.head->next;
-    bool listValid = true;
+    const size_t objCount = span / sizeof(void*);
+    if (objCount == 0u || objCount > kGrassMaxObjectLibraryEntries) {
+        return;
+    }
 
-    for (uint32_t i = 0u; i < vehList.size; ++i) {
-        if (!cur || cur == vehList.head || cur->prev != prev) {
-            listValid = false;
-            break;
-        }
-        const void* const obj = cur->value;
-        prev = cur;
-        cur = cur->next;
-        if (!obj || outCount >= cap) {
+    const auto* const objects = reinterpret_cast<const void* const*>(beginAddr);
+
+    for (size_t i = 0u; i < objCount && outCount < cap; ++i) {
+        const void* const obj = objects[i];
+        if (!obj) {
             continue;
         }
 
@@ -211,6 +215,7 @@ void CollectVehicleListBenders(
             continue;
         }
 
+        // Accept CY2KKIUnit / Y2KKIUnitHeli (typeId == 0); skip airstrike jets (typeId == 13) and other types.
         const uint32_t typeId = ReadPodField<uint32_t>(objBytes, kGrassObjTypeIdOffset);
         if (typeId != kGrassUnitTypeVehicle) {
             continue;
@@ -296,47 +301,38 @@ void CollectVehicleListBenders(
             }
         }
     }
-
-    // Require full circular sentinel-list structural integrity before keeping emitted benders.
-    if (!listValid || cur != vehList.head || vehList.head->prev != prev) {
-        outCount = startOutCount;
-    }
 }
 
-void CollectInfantryVectorBenders(
+void CollectInfantryListBenders(
     const uint8_t* libBytes,
     BwDx7GrassBender* outBenders,
     uint32_t& outCount,
     uint32_t cap
 ) noexcept {
-    const uintptr_t beginAddr = ReadPodField<uintptr_t>(libBytes, kGrassObjLibInfantryBeginOffset);
-    const uintptr_t endAddr = ReadPodField<uintptr_t>(libBytes, kGrassObjLibInfantryEndOffset);
-
-    if (beginAddr == 0u || endAddr <= beginAddr) {
-        return;
-    }
-    if ((beginAddr % sizeof(void*)) != 0u) {
-        return;
-    }
-    const uintptr_t span = endAddr - beginAddr;
-    if ((span % sizeof(void*)) != 0u) {
+    const RetailVisibilityList infList =
+        ReadPodField<RetailVisibilityList>(libBytes, kGrassObjLibInfantryListOffset);
+    if (!infList.head || infList.size == 0u || infList.size > kGrassMaxObjectLibraryEntries) {
         return;
     }
 
-    const size_t objCount = span / sizeof(void*);
-    if (objCount == 0u || objCount > kGrassMaxObjectLibraryEntries) {
-        return;
-    }
+    const uint32_t startOutCount = outCount;
+    const RetailVisibilityNode* prev = infList.head;
+    const RetailVisibilityNode* cur = infList.head->next;
+    bool listValid = true;
 
-    const auto* const objects = reinterpret_cast<const void* const*>(beginAddr);
-
-    for (size_t i = 0u; i < objCount && outCount < cap; ++i) {
-        const void* const obj = objects[i];
-        if (!obj) {
+    for (uint32_t i = 0u; i < infList.size; ++i) {
+        if (!cur || cur == infList.head || cur->prev != prev) {
+            listValid = false;
+            break;
+        }
+        const void* const obj = cur->value;
+        prev = cur;
+        cur = cur->next;
+        if (!obj || outCount >= cap) {
             continue;
         }
-        const auto* const objBytes = static_cast<const uint8_t*>(obj);
 
+        const auto* const objBytes = static_cast<const uint8_t*>(obj);
         const uint8_t activeFlag = ReadPodField<uint8_t>(objBytes, kGrassObjActiveFlagOffset);
         const uint8_t deadFlag = ReadPodField<uint8_t>(objBytes, kGrassObjDeadFlagOffset);
         if (activeFlag == 0u || deadFlag != 0u) {
@@ -344,7 +340,7 @@ void CollectInfantryVectorBenders(
         }
 
         const uint32_t typeId = ReadPodField<uint32_t>(objBytes, kGrassObjTypeIdOffset);
-        if (typeId != kGrassUnitTypeInfantry && typeId != kGrassUnitTypeSpecial) {
+        if (typeId != kGrassUnitTypeInfantry) {
             continue;
         }
 
@@ -369,6 +365,11 @@ void CollectInfantryVectorBenders(
             dx7_bridge::kGrassBenderFlagRustle
         );
     }
+
+    // Require full circular sentinel-list structural integrity before keeping emitted benders.
+    if (!listValid || cur != infList.head || infList.head->prev != prev) {
+        outCount = startOutCount;
+    }
 }
 
 uint32_t CollectGrassBendersUnchecked(
@@ -385,9 +386,9 @@ uint32_t CollectGrassBendersUnchecked(
     const auto* const libBytes = static_cast<const uint8_t*>(objectLibrary);
     uint32_t outCount = 0u;
 
-    CollectVehicleListBenders(libBytes, landscapeWorld, outBenders, outCount, cap);
+    CollectVehicleVectorBenders(libBytes, landscapeWorld, outBenders, outCount, cap);
     if (outCount < cap) {
-        CollectInfantryVectorBenders(libBytes, outBenders, outCount, cap);
+        CollectInfantryListBenders(libBytes, outBenders, outCount, cap);
     }
     return outCount;
 }

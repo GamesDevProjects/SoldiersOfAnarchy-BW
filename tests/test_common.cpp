@@ -11543,8 +11543,9 @@ void TestGrassBridgeLogic() {
         EXPECT(std::fabs(clock.GetSeconds() - 0.50f) < 1e-3f);
     }
 
-    // 3. CollectGrassBenders Stage 5.7: infantry vector (+0x88/+0x8C, moving-only Rustle),
-    //    vehicle list (+0x30/+0x34, 2-point ground Push, jet skip, 4-phase helicopter downwash),
+    // 3. CollectGrassBenders Stage 5.7: vehicle/heli vector (+0x88/+0x8C, typeId == 0, 2-point ground Push,
+    //    airstrike jet typeId == 13 & classId 2/10/22 skip, 4-phase helicopter downwash),
+    //    infantry RetailVisibilityList (+0x30/+0x34, typeId == 4, moving-only Rustle, circular integrity rollback),
     //    and bad-data / SEH rejection.
     {
         struct FakeObj {
@@ -11588,10 +11589,18 @@ void TestGrassBridgeLogic() {
             std::memcpy(r.bytes + bw::kGrassRotorCurrentSpeedOffset, &currentSpeed, sizeof(currentSpeed));
         };
 
-        // Helper to build a valid circular sentinel-headed MSVC6 std::list at lib+0x30.
-        auto attachVehicleList = [](FakeObjLib& lib, bw::RetailVisibilityNode& head,
-                                    std::vector<bw::RetailVisibilityNode>& nodes,
-                                    const std::vector<const void*>& ptrs) {
+        // Helper to attach a std::vector<Obj*> span at lib+0x88/+0x8C (vehicles, helicopters, jets).
+        auto attachVehicleVector = [](FakeObjLib& lib, const std::vector<const void*>& ptrs) {
+            const uintptr_t beginAddr = reinterpret_cast<uintptr_t>(ptrs.data());
+            const uintptr_t endAddr = reinterpret_cast<uintptr_t>(ptrs.data() + ptrs.size());
+            std::memcpy(lib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &beginAddr, sizeof(beginAddr));
+            std::memcpy(lib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &endAddr, sizeof(endAddr));
+        };
+
+        // Helper to build a valid circular sentinel-headed MSVC6 std::list at lib+0x30 (infantry).
+        auto attachInfantryList = [](FakeObjLib& lib, bw::RetailVisibilityNode& head,
+                                     std::vector<bw::RetailVisibilityNode>& nodes,
+                                     const std::vector<const void*>& ptrs) {
             nodes.resize(ptrs.size());
             head.next = &head;
             head.prev = &head;
@@ -11608,7 +11617,7 @@ void TestGrassBridgeLogic() {
             bw::RetailVisibilityList list{};
             list.head = &head;
             list.size = static_cast<uint32_t>(ptrs.size());
-            std::memcpy(lib.bytes + bw::kGrassObjLibVehicleListOffset, &list, sizeof(list));
+            std::memcpy(lib.bytes + bw::kGrassObjLibInfantryListOffset, &list, sizeof(list));
         };
 
         // Flat heightmap world at groundZ = 10.0f (raw int16 = 2560).
@@ -11623,66 +11632,81 @@ void TestGrassBridgeLogic() {
         const float nanVal = std::numeric_limits<float>::quiet_NaN();
         const float infVal = std::numeric_limits<float>::infinity();
         constexpr float kHalfPi = 1.57079632679f;
+        constexpr uint32_t kRetailCharClassId = 0xBBCu;
+
+        // Verify real retail typeId constants explicitly.
+        EXPECT(bw::kGrassUnitTypeVehicle == 0u);
+        EXPECT(bw::kGrassUnitTypeInfantry == 4u);
+        EXPECT(bw::kGrassUnitTypeJet == 13u);
 
         FakeObj movingInfantry{};
         FakeObj stationaryInfantry{};
-        FakeObj movingSpecial{};
+        FakeObj movingInfantry2{};
         FakeObj deadInfantry{};
         FakeObj nanInfantry{};
         FakeObj hummer{};
         FakeObj eagleJet{};
+        FakeObj floggerJetType0{};
+        FakeObj jetTypeNonJetClass{};
         FakeObj inactiveVehicle{};
         FakeObj infVehicle{};
         FakeObj groundItem{};
 
-        initObj(movingInfantry,     0u, bw::kGrassUnitTypeInfantry, 1u, 0u, 10.0f, 20.0f, 1.5f);
+        initObj(movingInfantry,     kRetailCharClassId, bw::kGrassUnitTypeInfantry, 1u, 0u, 10.0f, 20.0f, 1.5f);
         setInfantryMoving(movingInfantry, 1);
-        initObj(stationaryInfantry, 0u, bw::kGrassUnitTypeInfantry, 1u, 0u, 12.0f, 22.0f, 1.5f);
+        initObj(stationaryInfantry, kRetailCharClassId, bw::kGrassUnitTypeInfantry, 1u, 0u, 12.0f, 22.0f, 1.5f);
         setInfantryMoving(stationaryInfantry, 0);
-        initObj(movingSpecial,      0u, bw::kGrassUnitTypeSpecial,  1u, 0u, 14.0f, 24.0f, 1.5f);
-        setInfantryMoving(movingSpecial, 2);
-        initObj(deadInfantry,       0u, bw::kGrassUnitTypeInfantry, 1u, 1u, 11.0f, 21.0f, 1.0f);
+        initObj(movingInfantry2,    kRetailCharClassId, bw::kGrassUnitTypeInfantry, 1u, 0u, 14.0f, 24.0f, 1.5f);
+        setInfantryMoving(movingInfantry2, 2);
+        initObj(deadInfantry,       kRetailCharClassId, bw::kGrassUnitTypeInfantry, 1u, 1u, 11.0f, 21.0f, 1.0f);
         setInfantryMoving(deadInfantry, 1);
-        initObj(nanInfantry,        0u, bw::kGrassUnitTypeInfantry, 1u, 0u, nanVal, 20.0f, 1.0f);
+        initObj(nanInfantry,        kRetailCharClassId, bw::kGrassUnitTypeInfantry, 1u, 0u, nanVal, 20.0f, 1.0f);
         setInfantryMoving(nanInfantry, 1);
 
-        initObj(hummer,             bw::kGrassVehClassHummer,   bw::kGrassUnitTypeVehicle, 1u, 0u, 30.0f, 40.0f, 2.0f, kHalfPi, 1.0f);
-        initObj(eagleJet,           bw::kGrassVehClassEagleJet, bw::kGrassUnitTypeVehicle, 1u, 0u, 35.0f, 45.0f, 50.0f, 0.0f, 1.0f);
-        initObj(inactiveVehicle,    bw::kGrassVehClassHummer,   bw::kGrassUnitTypeVehicle, 0u, 0u, 31.0f, 41.0f, 1.0f);
-        initObj(infVehicle,         bw::kGrassVehClassHummer,   bw::kGrassUnitTypeVehicle, 1u, 0u, 10.0f, infVal, 1.0f);
+        initObj(hummer,             bw::kGrassVehClassHummer,     bw::kGrassUnitTypeVehicle, 1u, 0u, 30.0f, 40.0f, 2.0f, kHalfPi, 1.0f);
+        initObj(eagleJet,           bw::kGrassVehClassEagleJet,   bw::kGrassUnitTypeJet,     1u, 0u, 35.0f, 45.0f, 50.0f, 0.0f, 1.0f);
+        initObj(floggerJetType0,    bw::kGrassVehClassFloggerJet, bw::kGrassUnitTypeVehicle, 1u, 0u, 36.0f, 46.0f, 50.0f, 0.0f, 1.0f);
+        initObj(jetTypeNonJetClass, bw::kGrassVehClassHummer,     bw::kGrassUnitTypeJet,     1u, 0u, 37.0f, 47.0f, 50.0f, 0.0f, 1.0f);
+        setInfantryMoving(jetTypeNonJetClass, 1); // ensure typeId == 13 is skipped even if encountered in infantry list
+        initObj(inactiveVehicle,    bw::kGrassVehClassHummer,     bw::kGrassUnitTypeVehicle, 0u, 0u, 31.0f, 41.0f, 1.0f);
+        initObj(infVehicle,         bw::kGrassVehClassHummer,     bw::kGrassUnitTypeVehicle, 1u, 0u, 10.0f, infVal, 1.0f);
         initObj(groundItem,         0u, bw::kLootObjTypeGroundItem, 1u, 0u, 15.0f, 25.0f, 1.0f);
 
+        std::vector<const void*> vehPtrs = {
+            nullptr,
+            &inactiveVehicle,
+            &eagleJet,
+            &floggerJetType0,
+            &jetTypeNonJetClass,
+            &groundItem,
+            &hummer,
+            &infVehicle,
+        };
         std::vector<const void*> infPtrs = {
             nullptr,
             &deadInfantry,
             &stationaryInfantry,
             &movingInfantry,
             &groundItem,
+            &jetTypeNonJetClass,
             &nanInfantry,
-            &movingSpecial,
-        };
-        std::vector<const void*> vehPtrs = {
-            nullptr,
-            &inactiveVehicle,
-            &eagleJet,
-            &hummer,
-            &infVehicle,
+            &movingInfantry2,
         };
 
         FakeObjLib lib{};
-        bw::RetailVisibilityNode vehHead{};
-        std::vector<bw::RetailVisibilityNode> vehNodes;
-        attachVehicleList(lib, vehHead, vehNodes, vehPtrs);
+        attachVehicleVector(lib, vehPtrs);
+        bw::RetailVisibilityNode infHead{};
+        std::vector<bw::RetailVisibilityNode> infNodes;
+        attachInfantryList(lib, infHead, infNodes, infPtrs);
 
-        const uintptr_t beginAddr = reinterpret_cast<uintptr_t>(infPtrs.data());
-        const uintptr_t endAddr = reinterpret_cast<uintptr_t>(infPtrs.data() + infPtrs.size());
-        std::memcpy(lib.bytes + bw::kGrassObjLibInfantryBeginOffset, &beginAddr, sizeof(beginAddr));
-        std::memcpy(lib.bytes + bw::kGrassObjLibInfantryEndOffset, &endAddr, sizeof(endAddr));
+        const uintptr_t beginAddr = reinterpret_cast<uintptr_t>(vehPtrs.data());
+        const uintptr_t endAddr = reinterpret_cast<uintptr_t>(vehPtrs.data() + vehPtrs.size());
 
         BwDx7GrassBender out[16]{};
         const uint32_t count = bw::CollectGrassBenders(&lib, out, 16u, &flatWorld);
-        // Expected: 2 Hummer hull Push points + 1 movingInfantry Rustle + 1 movingSpecial Rustle = 4.
-        // Stationary infantry, eagle jet, dead/inactive/NaN/Inf/loot are all skipped.
+        // Expected: 2 Hummer hull Push points (from +0x88/+0x8C vector) + 2 moving infantry Rustle points
+        // (from +0x30/+0x34 list) = 4. Stationary infantry, airstrike jets (typeId == 13 & classId 2/10/22),
+        // dead/inactive/NaN/Inf/loot are all skipped.
         EXPECT(count == 4u);
         if (count == 4u) {
             // Hummer yaw = pi/2 -> fwd = (sin(pi/2), cos(pi/2)) = (1, 0), halfOffset = 1.45, radius = 1.65.
@@ -11698,27 +11722,26 @@ void TestGrassBridgeLogic() {
             EXPECT(std::fabs(out[1].radius - 1.65f) < 1e-4f);
             EXPECT(out[1].flags == kGrassBenderFlagPush);
 
-            // Moving infantry (typeId 0) -> Rustle only.
+            // Moving infantry #1 (typeId 4, movingState == 1) -> Rustle only.
             EXPECT(std::fabs(out[2].pos[0] - 10.0f) < 1e-4f);
             EXPECT(std::fabs(out[2].pos[1] - 20.0f) < 1e-4f);
             EXPECT(std::fabs(out[2].radius - bw::kGrassBenderInfantryRadius) < 1e-4f);
             EXPECT(std::fabs(out[2].strength - bw::kGrassBenderInfantryStrength) < 1e-4f);
             EXPECT(out[2].flags == kGrassBenderFlagRustle);
 
-            // Moving humanoid special (typeId 13) -> unified with infantry Rustle.
+            // Moving infantry #2 (typeId 4, movingState == 2) -> Rustle only.
             EXPECT(std::fabs(out[3].pos[0] - 14.0f) < 1e-4f);
             EXPECT(std::fabs(out[3].pos[1] - 24.0f) < 1e-4f);
             EXPECT(out[3].flags == kGrassBenderFlagRustle);
         }
 
-        // Helicopter 4-phase downwash verification (Hind Mi-24 over flatWorld groundZ = 10.0f).
+        // Helicopter 4-phase downwash verification (Hind Mi-24 in +0x88/+0x8C vector over flatWorld groundZ = 10.0f).
         {
             FakeObj hind{};
             FakeRotor rotor{};
             FakeObjLib heliLib{};
-            bw::RetailVisibilityNode hHead{};
-            std::vector<bw::RetailVisibilityNode> hNodes;
-            attachVehicleList(heliLib, hHead, hNodes, {&hind});
+            std::vector<const void*> heliPtrs = {&hind};
+            attachVehicleVector(heliLib, heliPtrs);
 
             // Phase 1: Engines off on ground (alt = 0, rpm = 0) -> 2 hull Push points only.
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.0f, 0.0f, 1.0f);
@@ -11789,16 +11812,20 @@ void TestGrassBridgeLogic() {
             EXPECT(bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld) == 0u);
         }
 
-        // Output cap respected (small maxBenders and kMaxSubmittedGrassBenders).
+        // Output cap respected (small maxBenders and kMaxSubmittedGrassBenders on both vehicle vector & infantry list).
         EXPECT(bw::CollectGrassBenders(&lib, out, 2u, &flatWorld) == 2u);
-        std::vector<const void*> manyPtrs(300u, &movingInfantry);
-        const uintptr_t manyBegin = reinterpret_cast<uintptr_t>(manyPtrs.data());
-        const uintptr_t manyEnd = reinterpret_cast<uintptr_t>(manyPtrs.data() + manyPtrs.size());
-        FakeObjLib manyLib{};
-        std::memcpy(manyLib.bytes + bw::kGrassObjLibInfantryBeginOffset, &manyBegin, sizeof(manyBegin));
-        std::memcpy(manyLib.bytes + bw::kGrassObjLibInfantryEndOffset, &manyEnd, sizeof(manyEnd));
+        std::vector<const void*> manyVehPtrs(300u, &hummer);
+        FakeObjLib manyVehLib{};
+        attachVehicleVector(manyVehLib, manyVehPtrs);
         std::vector<BwDx7GrassBender> manyOut(300u);
-        EXPECT(bw::CollectGrassBenders(&manyLib, manyOut.data(), 300u) == kMaxSubmittedGrassBenders);
+        EXPECT(bw::CollectGrassBenders(&manyVehLib, manyOut.data(), 300u) == kMaxSubmittedGrassBenders);
+
+        std::vector<const void*> manyInfPtrs(300u, &movingInfantry);
+        FakeObjLib manyInfLib{};
+        bw::RetailVisibilityNode manyInfHead{};
+        std::vector<bw::RetailVisibilityNode> manyInfNodes;
+        attachInfantryList(manyInfLib, manyInfHead, manyInfNodes, manyInfPtrs);
+        EXPECT(bw::CollectGrassBenders(&manyInfLib, manyOut.data(), 300u) == kMaxSubmittedGrassBenders);
 
         // Corrupt / malformed vector & list bounds rejected cleanly.
         EXPECT(bw::CollectGrassBenders(nullptr, out, 16u) == 0u);
@@ -11807,33 +11834,36 @@ void TestGrassBridgeLogic() {
 
         FakeObjLib badLib{};
         // Inverted begin > end.
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryBeginOffset, &endAddr, sizeof(endAddr));
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryEndOffset, &beginAddr, sizeof(beginAddr));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &endAddr, sizeof(endAddr));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &beginAddr, sizeof(beginAddr));
         EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
 
         // Misaligned begin.
         const uintptr_t misalignedBegin = beginAddr + 1u;
         const uintptr_t misalignedEnd = endAddr + 1u;
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryBeginOffset, &misalignedBegin, sizeof(misalignedBegin));
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryEndOffset, &misalignedEnd, sizeof(misalignedEnd));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &misalignedBegin, sizeof(misalignedBegin));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &misalignedEnd, sizeof(misalignedEnd));
         EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
 
         // Unaligned span.
         const uintptr_t badSpanEnd = beginAddr + 6u;
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryBeginOffset, &beginAddr, sizeof(beginAddr));
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryEndOffset, &badSpanEnd, sizeof(badSpanEnd));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &beginAddr, sizeof(beginAddr));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &badSpanEnd, sizeof(badSpanEnd));
         EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
 
         // Oversized vector (> kGrassMaxObjectLibraryEntries).
         const uintptr_t hugeEnd = beginAddr + (bw::kGrassMaxObjectLibraryEntries + 1u) * sizeof(void*);
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryBeginOffset, &beginAddr, sizeof(beginAddr));
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryEndOffset, &hugeEnd, sizeof(hugeEnd));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &beginAddr, sizeof(beginAddr));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &hugeEnd, sizeof(hugeEnd));
         EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
 
-        // Broken vehicle list tail backlink (valid node 0 followed by broken node 1) rolls back
-        // ALL vehicle benders from the corrupted list while leaving valid infantry intact.
+        // Broken infantry list tail backlink (valid node 0 followed by broken node 1) rolls back
+        // ALL infantry benders from the corrupted list while leaving valid vehicles from +0x88/+0x8C intact.
         {
             FakeObjLib badListLib{};
+            std::vector<const void*> oneVehPtr = {&hummer};
+            attachVehicleVector(badListLib, oneVehPtr);
+
             bw::RetailVisibilityNode brokenHead{};
             bw::RetailVisibilityNode goodNode{};
             bw::RetailVisibilityNode brokenTail{};
@@ -11841,25 +11871,26 @@ void TestGrassBridgeLogic() {
             brokenHead.prev = &brokenTail;
             goodNode.prev = &brokenHead;
             goodNode.next = &brokenTail;
-            goodNode.value = &hummer;
+            goodNode.value = &movingInfantry;
             brokenTail.prev = nullptr; // corrupted backlink on node 1!
             brokenTail.next = &brokenHead;
-            brokenTail.value = &hummer;
+            brokenTail.value = &movingInfantry2;
             bw::RetailVisibilityList badList{&brokenHead, 2u};
-            std::memcpy(badListLib.bytes + bw::kGrassObjLibVehicleListOffset, &badList, sizeof(badList));
-            // Also attach valid movingInfantry vector -> should still collect 1 infantry, 0 from corrupt list.
-            const void* oneInfPtr[1] = {&movingInfantry};
-            const uintptr_t oneBegin = reinterpret_cast<uintptr_t>(oneInfPtr);
-            const uintptr_t oneEnd = reinterpret_cast<uintptr_t>(oneInfPtr + 1);
-            std::memcpy(badListLib.bytes + bw::kGrassObjLibInfantryBeginOffset, &oneBegin, sizeof(oneBegin));
-            std::memcpy(badListLib.bytes + bw::kGrassObjLibInfantryEndOffset, &oneEnd, sizeof(oneEnd));
-            EXPECT(bw::CollectGrassBenders(&badListLib, out, 16u) == 1u);
-            EXPECT(out[0].flags == kGrassBenderFlagRustle);
+            std::memcpy(badListLib.bytes + bw::kGrassObjLibInfantryListOffset, &badList, sizeof(badList));
+
+            // Should keep 2 Hummer Push benders and roll back the corrupted infantry list.
+            EXPECT(bw::CollectGrassBenders(&badListLib, out, 16u) == 2u);
+            EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
+
+            // Even when cap == 3 is reached on goodNode, tail corruption on node 1 must still be detected and rolled back.
+            EXPECT(bw::CollectGrassBenders(&badListLib, out, 3u) == 2u);
+            EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
 
             // Also verify non-circular tail (cur != head at end of size) rolls back cleanly.
             brokenTail.prev = &goodNode;
             brokenTail.next = &goodNode; // cycle instead of returning to head!
-            EXPECT(bw::CollectGrassBenders(&badListLib, out, 16u) == 1u);
+            EXPECT(bw::CollectGrassBenders(&badListLib, out, 16u) == 2u);
+            EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
         }
 
         // Non-finite yaw/scale on a valid ground vehicle gracefully fall back to yaw=0, scale=1.
@@ -11867,9 +11898,8 @@ void TestGrassBridgeLogic() {
             FakeObj nanYawVeh{};
             initObj(nanYawVeh, bw::kGrassVehClassHummer, bw::kGrassUnitTypeVehicle, 1u, 0u, 20.0f, 30.0f, 1.0f, nanVal, infVal);
             FakeObjLib nanVehLib{};
-            bw::RetailVisibilityNode nHead{};
-            std::vector<bw::RetailVisibilityNode> nNodes;
-            attachVehicleList(nanVehLib, nHead, nNodes, {&nanYawVeh});
+            std::vector<const void*> nanVehPtrs = {&nanYawVeh};
+            attachVehicleVector(nanVehLib, nanVehPtrs);
             const uint32_t cn = bw::CollectGrassBenders(&nanVehLib, out, 16u);
             EXPECT(cn == 2u);
             if (cn == 2u) {
@@ -11881,22 +11911,31 @@ void TestGrassBridgeLogic() {
             }
         }
 
-        // SEH safety: unreadable objectLibrary, unreadable vector buffer, and unreadable object entry.
+        // SEH safety: unreadable objectLibrary, unreadable vector buffer, unreadable object entry,
+        // and unreadable infantry list head.
         const void* const badLibPtr = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x100u));
         EXPECT(bw::CollectGrassBenders(badLibPtr, out, 16u) == 0u);
 
         std::memset(badLib.bytes, 0, sizeof(badLib.bytes));
         const uintptr_t unmappedBegin = 0x1000u;
         const uintptr_t unmappedEnd = unmappedBegin + 4u * sizeof(void*);
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryBeginOffset, &unmappedBegin, sizeof(unmappedBegin));
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryEndOffset, &unmappedEnd, sizeof(unmappedEnd));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &unmappedBegin, sizeof(unmappedBegin));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &unmappedEnd, sizeof(unmappedEnd));
         EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
 
-        const void* corruptEntryPtrs[2] = { &movingInfantry, reinterpret_cast<const void*>(static_cast<uintptr_t>(0x200u)) };
+        const void* corruptEntryPtrs[2] = { &hummer, reinterpret_cast<const void*>(static_cast<uintptr_t>(0x200u)) };
         const uintptr_t corruptBegin = reinterpret_cast<uintptr_t>(corruptEntryPtrs);
         const uintptr_t corruptEnd = reinterpret_cast<uintptr_t>(corruptEntryPtrs + 2);
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryBeginOffset, &corruptBegin, sizeof(corruptBegin));
-        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryEndOffset, &corruptEnd, sizeof(corruptEnd));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &corruptBegin, sizeof(corruptBegin));
+        std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &corruptEnd, sizeof(corruptEnd));
+        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+
+        std::memset(badLib.bytes, 0, sizeof(badLib.bytes));
+        const bw::RetailVisibilityList unmappedList{
+            reinterpret_cast<const bw::RetailVisibilityNode*>(static_cast<uintptr_t>(0x1000u)),
+            1u
+        };
+        std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryListOffset, &unmappedList, sizeof(unmappedList));
         EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
     }
 
