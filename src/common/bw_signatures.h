@@ -1034,6 +1034,82 @@ inline constexpr uintptr_t kCharTexLoadTextureTableDispOffset = 0x20u;
 inline constexpr uint32_t kCharTexTableEntryCount = 192u;
 inline constexpr uint32_t kCharTexTableEntryStride = 0x11Cu;
 
+// CDXFont / CUICaption glyph-atlas growth UV-invariance & 4K cap signatures (RU == EN v1.1.2.178):
+// - kDxFontAllocAtlasSlot: CDXFont::AllocAtlasSlot (0x006332F0; 0x400 caps at +0x64 and +0xA0)
+// - kDxFontGrowAtlas: CDXFont::GrowAtlas (0x00633570)
+// - kUiCaptionDtor: CUICaption::~CUICaption (0x00698A00)
+// - kUiCaptionFormatText: CUICaption::FormatText (0x00698C40)
+// - kUiCaptionRender: CUICaption::Render (0x00699250)
+inline constexpr SignatureSpec kDxFontAllocAtlasSlot{
+    "DXFONT_ALLOC_ATLAS_SLOT",
+    ".text",
+    "8B 44 24 04 53 8B 5C 24 10 55 8B 6C 24 10 56 57 8B F1 53 33 FF 8B 4E 10 8B 56 0C 55 50 8B 46 08"
+};
+inline constexpr uintptr_t kDxFontAllocAtlasCap1Offset = 0x64u;
+inline constexpr uintptr_t kDxFontAllocAtlasCap2Offset = 0xA0u;
+
+inline constexpr SignatureSpec kDxFontGrowAtlas{
+    "DXFONT_GROW_ATLAS",
+    ".text",
+    "83 EC 20 53 55 8B E9 56 57 33 FF 8B 45 0C 33 DB 83 F8 08 89 7C 24 14 89 7C 24 18 B9 01 00 00 00"
+};
+
+inline constexpr SignatureSpec kUiCaptionDtor{
+    "UI_CAPTION_DTOR",
+    ".text",
+    "6A FF 68 ?? E6 7A 00 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 51 53 56 8B F1 89 74 24 08 C7 06 90 1F 7D 00"
+};
+
+inline constexpr SignatureSpec kUiCaptionFormatText{
+    "UI_CAPTION_FORMAT_TEXT",
+    ".text",
+    "83 EC 24 55 8B E9 8A 45 58 84 C0 0F 84 F9 01 00 00 8B 85 28 01 00 00 85 C0 75 05 B8 54 65 7B 00"
+};
+
+inline constexpr SignatureSpec kUiCaptionRender{
+    "UI_CAPTION_RENDER",
+    ".text",
+    "83 EC 30 53 8B D9 8B 4C 24 38 8B C1 8B 10 89 54 24 24 8B 50 04 89 54 24 28 8B 50 08 89 54 24 2C"
+};
+
+// DirectSound SFX master volume (VolSound) hooks (RU == EN v1.1.2.178):
+// - kSoundBufferCtor: CSoundBuffer::ctor (0x006A78E0)
+// - kSoundBufferRelease: CSoundBuffer::Release (0x006A79D0)
+// - kSoundBufferSetVolume: CSoundBuffer::SetVolume (0x006A7BA0)
+// - kOptionsSetVolume: COptions::SetVolume (0x006C7D20)
+// - kOptionsSoundSlider: OptionsPanel::OnSoundSliderChanged (0x00506430; A1 [g_appGlobal] at +0x01)
+inline constexpr SignatureSpec kSoundBufferCtor{
+    "SOUND_BUFFER_CTOR",
+    ".text",
+    "8A 44 24 14 8B 54 24 08 56 8B F1 8B 4C 24 08 88 46 1C 8B 44 24 10 C7 06 84 28 7D 00 89 4E 14 89"
+};
+
+inline constexpr SignatureSpec kSoundBufferRelease{
+    "SOUND_BUFFER_RELEASE",
+    ".text",
+    "56 57 8B F1 E8 87 FF FF FF 8B F8 8B 46 08 85 C0 74 0D 8B 08 50 FF 51 08 C7 46 08 00 00 00 00 8B"
+};
+
+inline constexpr SignatureSpec kSoundBufferSetVolume{
+    "SOUND_BUFFER_SET_VOLUME",
+    ".text",
+    "8A 41 1D 8B 54 24 04 84 C0 89 51 18 74 05 33 C0 C2 04 00 8B 41 08 56 52 50 8B 08 FF 51 3C 8B F0"
+};
+
+inline constexpr SignatureSpec kOptionsSetVolume{
+    "OPTIONS_SET_VOLUME",
+    ".text",
+    "8B 44 24 04 83 E8 00 74 1D 48 74 10 48 75 1E 8B 44 24 08 89 81 80 00 00 00 C2 08 00 8B 54 24 08"
+};
+
+inline constexpr SignatureSpec kOptionsSoundSlider{
+    "OPTIONS_SOUND_SLIDER",
+    ".text",
+    "51 A1 ?? 5B 87 00 53 56 8B F1 8B 98 B4 00 00 00 57 8D 8E DC 25 00 00 E8 14 F6 FE FF D9 5C 24 0C"
+};
+inline constexpr uintptr_t kOptionsSoundSliderAppMovOpcodeOffset = 0x01u;
+inline constexpr uintptr_t kOptionsSoundSliderAppSlotDispOffset = 0x02u;
+
 // Decodes the 32-bit global CY2KKIObjectLibrary* slot VA from a kObjectLibrarySlot match.
 inline std::optional<uint32_t> DecodeObjectLibrarySlotVa(
     const uint8_t* matchBytes,
@@ -1163,7 +1239,7 @@ inline std::optional<uint32_t> DecodeCharTexTableVa(
 
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 144> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 154> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -1308,6 +1384,16 @@ inline constexpr std::array<SignatureSpec, 144> kAllSignatures{{
     kC3dNodeDtor,
     kC3dNodeAnimEvaluate,
     kCharTexLoadTexture,
+    kDxFontAllocAtlasSlot,
+    kDxFontGrowAtlas,
+    kUiCaptionDtor,
+    kUiCaptionFormatText,
+    kUiCaptionRender,
+    kSoundBufferCtor,
+    kSoundBufferRelease,
+    kSoundBufferSetVolume,
+    kOptionsSetVolume,
+    kOptionsSoundSlider,
 }};
 
 } // namespace bw::sig

@@ -17,6 +17,7 @@
 #include "hook/patch_lod.h"
 #include "hook/patch_loot_highlight.h"
 #include "hook/patch_missing_sounds.h"
+#include "hook/patch_sound_volume.h"
 #include "hook/patch_mission5b_voice.h"
 #include "hook/patch_modern_controls.h"
 #include "hook/patch_pathfinding_movescript.h"
@@ -321,6 +322,7 @@ void Runtime::Initialize() {
     InstallDdrawFramePatch(g_config);
     InstallSkipIntroPatch(g_config);
     InstallMissingSoundsPatch(g_config);
+    InstallSoundVolumePatch(g_config);
     InstallMission5bVoicePatch(g_config);
     InstallInputGuardPatch(g_config);
     InstallModernControlsPatch(g_config);
@@ -337,6 +339,7 @@ void Runtime::Initialize() {
     InstallPathfindingRouterPatch(g_config);
     InstallPathfindingMoveScriptPatch(g_config);
     InstallFontGlyphSpacingFix();
+    InstallFontAtlasFix();
     const bool widescreenCoreInstalled = InstallWidescreenCorePatch(g_config);
     if (ShouldInstallWidescreenDependents(g_config, widescreenCoreInstalled)) {
         InstallWidescreenUiPatch(g_config);
@@ -369,6 +372,7 @@ void Runtime::Shutdown() {
     UninstallWidescreenLayoutPatch();
     UninstallWidescreenUiPatch();
     UninstallWidescreenCorePatch();
+    UninstallFontAtlasFix();
     UninstallFontGlyphSpacingFix();
     UninstallPathfindingMoveScriptPatch();
     UninstallPathfindingRouterPatch();
@@ -385,6 +389,7 @@ void Runtime::Shutdown() {
     UninstallModernControlsPatch();
     UninstallInputGuardPatch();
     UninstallMission5bVoicePatch();
+    UninstallSoundVolumePatch();
     UninstallMissingSoundsPatch();
     UninstallSkipIntroPatch();
     UninstallDdrawFramePatch();

@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #pragma intrinsic(_ReturnAddress)
@@ -33,6 +35,11 @@ constexpr uint8_t kModFld = 0x05u;   // D9 05: fld dword ptr [disp32]
 using InitializeFontsFn = HRESULT(__thiscall*)(void* app, void* fontManager);
 using EventDispatcherFn = HRESULT(__thiscall*)(void* self, uint32_t eventType, void* eventData);
 using BinkPlayerRenderFn = HRESULT(__thiscall*)(void* self);
+using DxFontGrowAtlasFn = HRESULT(__thiscall*)(void* fontManager);
+using DxFontAllocAtlasSlotFn = HRESULT(__thiscall*)(void* fontManager, int32_t cellSize, void* outX, void* outY);
+using UiCaptionDtorFn = void(__thiscall*)(void* caption);
+using UiCaptionFormatTextFn = HRESULT(__thiscall*)(void* caption);
+using UiCaptionRenderFn = HRESULT(__thiscall*)(void* caption, void* clipRect);
 using CreateFontAFn = HFONT(WINAPI*)(
     int cHeight,
     int cWidth,
@@ -315,6 +322,221 @@ std::atomic<bool> g_fontGlyphFixInstalled{false};
 uintptr_t g_fontGlyphFixAddr = 0;
 std::array<uint8_t, kFontGlyphXOriginPatchSize> g_fontGlyphFixOrigBytes{};
 
+// CDXFont / CUICaption glyph-atlas growth UV-invariance & 4K cap state (RU == EN v1.1.2.178):
+// - [CDXFont + 0x0C] = int32_t atlasSize (starts at 512, doubles on GrowAtlas)
+// - [CDXFont + 0x14] = IDirectDrawSurface7* atlasTexture (nullptr until CreateAtlasTexture)
+// - [CUICaption + 0xB8] = CDXFont* fontManager
+// - [CUICaption + 0x138] = GlyphQuad* begin, [+0x13C] = GlyphQuad* end (stride 0x20)
+constexpr size_t kDxFontAtlasSizeOffset = 0x0Cu;
+constexpr size_t kDxFontAtlasTexOffset = 0x14u;
+constexpr size_t kUiCaptionVisibleOffset = 0x58u;
+constexpr size_t kUiCaptionFontOffset = 0xB8u;
+constexpr size_t kUiCaptionQuadsBeginOffset = 0x138u;
+constexpr size_t kUiCaptionQuadsEndOffset = 0x13Cu;
+constexpr int32_t kFontAtlasPreSizeTarget = 2048;
+constexpr int32_t kFontAtlasLazyPreGrowMinCell = 32;
+constexpr uint32_t kStockAtlasMaxCmpImm = 0x00000400u;   // <= 1024 -> max 2048x2048
+constexpr uint32_t kPatchedAtlasMaxCmpImm = 0x00000800u; // <= 2048 -> max 4096x4096
+
+std::atomic<bool> g_fontAtlasFixInstalled{false};
+std::atomic<DxFontGrowAtlasFn> g_dxFontGrowAtlasFn{nullptr};
+uintptr_t g_atlasCapImm1Addr = 0;
+uintptr_t g_atlasCapImm2Addr = 0;
+bool g_atlasCapsPatched = false;
+
+void* g_dxFontAllocSlotTarget = nullptr;
+void* g_uiCaptionDtorTarget = nullptr;
+void* g_uiCaptionFormatTarget = nullptr;
+void* g_uiCaptionRenderTarget = nullptr;
+std::atomic<DxFontAllocAtlasSlotFn> g_origDxFontAllocSlot{nullptr};
+std::atomic<UiCaptionDtorFn> g_origUiCaptionDtor{nullptr};
+std::atomic<UiCaptionFormatTextFn> g_origUiCaptionFormat{nullptr};
+std::atomic<UiCaptionRenderFn> g_origUiCaptionRender{nullptr};
+
+std::mutex g_captionAtlasMutex;
+std::unordered_map<const void*, int32_t> g_captionAtlasSize;
+
+bool SafeReadCaptionFontAndAtlasSize(const void* caption, void*& outFont, int32_t& outAtlasSize) noexcept {
+    outFont = nullptr;
+    outAtlasSize = 0;
+    if (!caption) {
+        return false;
+    }
+    __try {
+        const auto* const capBytes = static_cast<const uint8_t*>(caption);
+        std::memcpy(&outFont, capBytes + kUiCaptionFontOffset, sizeof(outFont));
+        if (!outFont) {
+            return false;
+        }
+        const auto* const fontBytes = static_cast<const uint8_t*>(outFont);
+        std::memcpy(&outAtlasSize, fontBytes + kDxFontAtlasSizeOffset, sizeof(outAtlasSize));
+        return outAtlasSize > 0 && outAtlasSize <= 16384;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outFont = nullptr;
+        outAtlasSize = 0;
+        return false;
+    }
+}
+
+bool SafeRescaleCaptionQuadsFromInstance(void* caption, int32_t recordedSize, int32_t currentSize) noexcept {
+    if (!caption || recordedSize <= 0 || currentSize <= recordedSize) {
+        return false;
+    }
+    __try {
+        const auto* const capBytes = static_cast<const uint8_t*>(caption);
+        uint8_t* quadsBegin = nullptr;
+        uint8_t* quadsEnd = nullptr;
+        std::memcpy(&quadsBegin, capBytes + kUiCaptionQuadsBeginOffset, sizeof(quadsBegin));
+        std::memcpy(&quadsEnd, capBytes + kUiCaptionQuadsEndOffset, sizeof(quadsEnd));
+        return RescaleCaptionGlyphQuads(quadsBegin, quadsEnd, recordedSize, currentSize);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void SafePreGrowFontAtlas(void* fontManager, int32_t targetSize) noexcept {
+    DxFontGrowAtlasFn growFn = g_dxFontGrowAtlasFn.load(std::memory_order_acquire);
+    if (!growFn || !fontManager || targetSize <= 512) {
+        return;
+    }
+    __try {
+        const auto* const fontBytes = static_cast<const uint8_t*>(fontManager);
+        void* texPtr = nullptr;
+        std::memcpy(&texPtr, fontBytes + kDxFontAtlasTexOffset, sizeof(texPtr));
+        if (texPtr != nullptr) {
+            // Surface already allocated; do not trigger mid-init Blt unnecessarily.
+            return;
+        }
+        int32_t curSize = 0;
+        std::memcpy(&curSize, fontBytes + kDxFontAtlasSizeOffset, sizeof(curSize));
+        int guard = 0;
+        while (curSize >= 8 && curSize < targetSize && guard < 6) {
+            growFn(fontManager);
+            int32_t nextSize = 0;
+            std::memcpy(&nextSize, fontBytes + kDxFontAtlasSizeOffset, sizeof(nextSize));
+            if (nextSize <= curSize) {
+                break;
+            }
+            curSize = nextSize;
+            ++guard;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // Leave stock atlas size intact on unexpected pointer layout.
+    }
+}
+
+bool SafeReadCaptionVisibleFlag(const void* caption, bool& outVisible) noexcept {
+    outVisible = false;
+    if (!caption) {
+        return false;
+    }
+    __try {
+        outVisible = (static_cast<const uint8_t*>(caption)[kUiCaptionVisibleOffset] != 0u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outVisible = false;
+        return false;
+    }
+}
+
+HRESULT __fastcall HookedDxFontAllocAtlasSlot(
+    void* fontManager,
+    void* /*edx*/,
+    int32_t cellSize,
+    void* outX,
+    void* outY
+) {
+    // Lazy pre-sizing for WidescreenHud=0 high-DPI runs and any secondary CDXFont instance
+    // not passed through HookedInitializeFonts: pre-grow quadtree before first texture allocation.
+    if (fontManager && cellSize >= kFontAtlasLazyPreGrowMinCell) {
+        SafePreGrowFontAtlas(fontManager, kFontAtlasPreSizeTarget);
+    }
+    DxFontAllocAtlasSlotFn orig = g_origDxFontAllocSlot.load(std::memory_order_acquire);
+    return orig ? orig(fontManager, cellSize, outX, outY) : E_FAIL;
+}
+
+void __fastcall HookedUiCaptionDtor(void* caption, void* /*edx*/) {
+    if (caption) {
+        std::lock_guard<std::mutex> lock(g_captionAtlasMutex);
+        g_captionAtlasSize.erase(caption);
+    }
+    UiCaptionDtorFn orig = g_origUiCaptionDtor.load(std::memory_order_acquire);
+    if (orig) {
+        orig(caption);
+    }
+}
+
+HRESULT __fastcall HookedUiCaptionFormatText(void* caption, void* /*edx*/) {
+    UiCaptionFormatTextFn orig = g_origUiCaptionFormat.load(std::memory_order_acquire);
+    if (!orig) {
+        return E_FAIL;
+    }
+
+    // CUICaption::FormatText early-exits without rebuilding quads when [caption+0x58] == 0.
+    // Do not overwrite g_captionAtlasSize[caption] on a no-op call.
+    bool isVisible = false;
+    if (!SafeReadCaptionVisibleFlag(caption, isVisible) || !isVisible) {
+        return orig(caption);
+    }
+
+    void* font = nullptr;
+    int32_t sizeBefore = 0;
+    if (!SafeReadCaptionFontAndAtlasSize(caption, font, sizeBefore)) {
+        return orig(caption);
+    }
+
+    HRESULT hr = S_OK;
+    int32_t sizeAfter = sizeBefore;
+    for (int pass = 0; pass < 4; ++pass) {
+        hr = orig(caption);
+        void* fontAfter = nullptr;
+        if (!SafeReadCaptionFontAndAtlasSize(caption, fontAfter, sizeAfter)) {
+            break;
+        }
+        if (sizeAfter == sizeBefore) {
+            break;
+        }
+        // CDXFont::GrowAtlas ran mid-format: earlier glyphs in this caption hold stale UVs
+        // baked for sizeBefore. Re-run once (all glyphs are now cached, so pass 2 bakes
+        // uniform UVs for sizeAfter with zero GDI/atlas allocation work).
+        sizeBefore = sizeAfter;
+    }
+
+    if (sizeAfter > 0) {
+        std::lock_guard<std::mutex> lock(g_captionAtlasMutex);
+        g_captionAtlasSize[caption] = sizeAfter;
+    }
+    return hr;
+}
+
+HRESULT __fastcall HookedUiCaptionRender(void* caption, void* /*edx*/, void* clipRect) {
+    UiCaptionRenderFn orig = g_origUiCaptionRender.load(std::memory_order_acquire);
+    if (!orig) {
+        return E_FAIL;
+    }
+
+    void* font = nullptr;
+    int32_t curSize = 0;
+    if (SafeReadCaptionFontAndAtlasSize(caption, font, curSize)) {
+        int32_t recordedSize = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_captionAtlasMutex);
+            const auto it = g_captionAtlasSize.find(caption);
+            if (it != g_captionAtlasSize.end()) {
+                recordedSize = it->second;
+            }
+        }
+        if (recordedSize > 0 && curSize > recordedSize) {
+            if (SafeRescaleCaptionQuadsFromInstance(caption, recordedSize, curSize)) {
+                std::lock_guard<std::mutex> lock(g_captionAtlasMutex);
+                g_captionAtlasSize[caption] = curSize;
+            }
+        }
+    }
+
+    return orig(caption, clipRect);
+}
+
 template <typename T>
 T ReadField(const void* base, size_t offset) {
     T val{};
@@ -438,6 +660,16 @@ HRESULT __fastcall HookedInitializeFonts(void* app, void* /*edx*/, void* fontMan
                 static_cast<double>(g_designSpace.h),
                 HudScaleName(scale)
             );
+
+            // Pre-size the shared CDXFont glyph atlas to 2048x2048 at high DPI before the
+            // first texture allocation so mid-mission GrowAtlas hitches are eliminated.
+            if (fontManager && g_designSpace.w > 0.0f && g_designSpace.h > 0.0f) {
+                const float scaleX = static_cast<float>(resolved.width) / g_designSpace.w;
+                const float scaleY = static_cast<float>(resolved.height) / g_designSpace.h;
+                if (std::min(scaleX, scaleY) >= 1.5f) {
+                    SafePreGrowFontAtlas(fontManager, kFontAtlasPreSizeTarget);
+                }
+            }
         }
     }
 
@@ -812,6 +1044,188 @@ void UninstallFontGlyphSpacingFix() {
     if (g_fontGlyphFixAddr != 0) {
         WriteMemory(g_fontGlyphFixAddr, g_fontGlyphFixOrigBytes.data(), g_fontGlyphFixOrigBytes.size());
         g_fontGlyphFixAddr = 0;
+    }
+}
+
+bool RescaleCaptionGlyphQuads(
+    uint8_t* quadsBegin,
+    uint8_t* quadsEnd,
+    int32_t recordedAtlasSize,
+    int32_t currentAtlasSize
+) noexcept {
+    if (!quadsBegin || !quadsEnd || quadsEnd < quadsBegin) {
+        return false;
+    }
+    if (recordedAtlasSize <= 0 || currentAtlasSize <= recordedAtlasSize) {
+        return false;
+    }
+    const size_t byteSpan = static_cast<size_t>(quadsEnd - quadsBegin);
+    if ((byteSpan % kUiCaptionGlyphQuadStride) != 0u) {
+        return false;
+    }
+    const size_t quadCount = byteSpan / kUiCaptionGlyphQuadStride;
+    if (quadCount > 65536u) {
+        return false;
+    }
+    const float uvScale = static_cast<float>(recordedAtlasSize) / static_cast<float>(currentAtlasSize);
+    if (!std::isfinite(uvScale) || uvScale <= 0.0f || uvScale >= 1.0f) {
+        return false;
+    }
+    for (size_t i = 0u; i < quadCount; ++i) {
+        uint8_t* const quad = quadsBegin + i * kUiCaptionGlyphQuadStride;
+        float uv[4]{};
+        std::memcpy(uv, quad + 0x10u, sizeof(uv));
+        uv[0] *= uvScale;
+        uv[1] *= uvScale;
+        uv[2] *= uvScale;
+        uv[3] *= uvScale;
+        std::memcpy(quad + 0x10u, uv, sizeof(uv));
+    }
+    return true;
+}
+
+bool VerifyFontAtlasCapPatchSites(const uint8_t* allocFuncBytes, size_t availableBytes) noexcept {
+    if (!allocFuncBytes || availableBytes < sig::kDxFontAllocAtlasCap2Offset + 8u) {
+        return false;
+    }
+    constexpr uint8_t kExpectedCap1[8] = {0x81u, 0x7Eu, 0x0Cu, 0x00u, 0x04u, 0x00u, 0x00u, 0x7Fu};
+    constexpr uint8_t kExpectedCap2[8] = {0x81u, 0x7Eu, 0x0Cu, 0x00u, 0x04u, 0x00u, 0x00u, 0x7Eu};
+    return std::memcmp(allocFuncBytes + sig::kDxFontAllocAtlasCap1Offset, kExpectedCap1, sizeof(kExpectedCap1)) == 0 &&
+           std::memcmp(allocFuncBytes + sig::kDxFontAllocAtlasCap2Offset, kExpectedCap2, sizeof(kExpectedCap2)) == 0;
+}
+
+bool InstallFontAtlasFix() {
+    bool expected = false;
+    if (!g_fontAtlasFixInstalled.compare_exchange_strong(expected, true)) {
+        return true;
+    }
+
+    void* const exeBase = GetModuleHandleW(nullptr);
+    const auto allocSlotAddr = ScanModuleSectionUnique(
+        exeBase, sig::kDxFontAllocAtlasSlot.section, sig::kDxFontAllocAtlasSlot.pattern);
+    const auto growAtlasAddr = ScanModuleSectionUnique(
+        exeBase, sig::kDxFontGrowAtlas.section, sig::kDxFontGrowAtlas.pattern);
+    const auto captionDtorAddr = ScanModuleSectionUnique(
+        exeBase, sig::kUiCaptionDtor.section, sig::kUiCaptionDtor.pattern);
+    const auto captionFormatAddr = ScanModuleSectionUnique(
+        exeBase, sig::kUiCaptionFormatText.section, sig::kUiCaptionFormatText.pattern);
+    const auto captionRenderAddr = ScanModuleSectionUnique(
+        exeBase, sig::kUiCaptionRender.section, sig::kUiCaptionRender.pattern);
+
+    if (!allocSlotAddr || !growAtlasAddr || !captionDtorAddr || !captionFormatAddr || !captionRenderAddr) {
+        BW_LOG_WARN(
+            "FontAtlasFix: failed to resolve required signatures (Alloc=%d, Grow=%d, Dtor=%d, Format=%d, Render=%d).",
+            allocSlotAddr.has_value() ? 1 : 0,
+            growAtlasAddr.has_value() ? 1 : 0,
+            captionDtorAddr.has_value() ? 1 : 0,
+            captionFormatAddr.has_value() ? 1 : 0,
+            captionRenderAddr.has_value() ? 1 : 0
+        );
+        g_fontAtlasFixInstalled.store(false, std::memory_order_release);
+        return false;
+    }
+
+    g_dxFontGrowAtlasFn.store(reinterpret_cast<DxFontGrowAtlasFn>(*growAtlasAddr), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_captionAtlasMutex);
+        g_captionAtlasSize.clear();
+    }
+
+    // Layer 2 (4K cap): raise AllocAtlasSlot max atlas dimension from 2048x2048 (0x400) to 4096x4096 (0x800).
+    if (VerifyFontAtlasCapPatchSites(
+            reinterpret_cast<const uint8_t*>(*allocSlotAddr),
+            sig::kDxFontAllocAtlasCap2Offset + 8u)) {
+        const uintptr_t imm1 = *allocSlotAddr + sig::kDxFontAllocAtlasCap1Offset + 3u;
+        const uintptr_t imm2 = *allocSlotAddr + sig::kDxFontAllocAtlasCap2Offset + 3u;
+        const uint32_t patchedCap = kPatchedAtlasMaxCmpImm;
+        if (WriteMemory(imm1, &patchedCap, sizeof(patchedCap)) &&
+            WriteMemory(imm2, &patchedCap, sizeof(patchedCap))) {
+            g_atlasCapImm1Addr = imm1;
+            g_atlasCapImm2Addr = imm2;
+            g_atlasCapsPatched = true;
+        }
+    } else {
+        BW_LOG_WARN("FontAtlasFix: AllocAtlasSlot cap byte verification failed at 0x%08X; keeping 2048 cap.",
+                    static_cast<unsigned>(*allocSlotAddr));
+    }
+
+    auto installOne = [](uintptr_t addr, void* detour, void*& targetSlot, auto& origAtomic, const char* label) -> bool {
+        void* const target = reinterpret_cast<void*>(addr);
+        void* orig = nullptr;
+        const MH_STATUS createSt = MH_CreateHook(target, detour, &orig);
+        if (createSt != MH_OK) {
+            BW_LOG_ERROR("FontAtlasFix: MH_CreateHook(%s) failed: %d", label, static_cast<int>(createSt));
+            return false;
+        }
+        targetSlot = target;
+        using FnType = decltype(origAtomic.load());
+        origAtomic.store(reinterpret_cast<FnType>(orig), std::memory_order_release);
+
+        const MH_STATUS enableSt = MH_EnableHook(target);
+        if (enableSt != MH_OK) {
+            BW_LOG_ERROR("FontAtlasFix: MH_EnableHook(%s) failed: %d", label, static_cast<int>(enableSt));
+            MH_RemoveHook(target);
+            targetSlot = nullptr;
+            origAtomic.store(nullptr, std::memory_order_release);
+            return false;
+        }
+        return true;
+    };
+
+    if (!installOne(*allocSlotAddr, reinterpret_cast<void*>(&HookedDxFontAllocAtlasSlot), g_dxFontAllocSlotTarget, g_origDxFontAllocSlot, "CDXFont::AllocAtlasSlot") ||
+        !installOne(*captionDtorAddr, reinterpret_cast<void*>(&HookedUiCaptionDtor), g_uiCaptionDtorTarget, g_origUiCaptionDtor, "CUICaption::~CUICaption") ||
+        !installOne(*captionFormatAddr, reinterpret_cast<void*>(&HookedUiCaptionFormatText), g_uiCaptionFormatTarget, g_origUiCaptionFormat, "CUICaption::FormatText") ||
+        !installOne(*captionRenderAddr, reinterpret_cast<void*>(&HookedUiCaptionRender), g_uiCaptionRenderTarget, g_origUiCaptionRender, "CUICaption::Render")) {
+        UninstallFontAtlasFix();
+        return false;
+    }
+
+    BW_LOG_INFO(
+        "FontAtlasFix: active (Format=0x%08X, Render=0x%08X, Dtor=0x%08X, Grow=0x%08X, Cap4K=%d).",
+        static_cast<unsigned>(*captionFormatAddr),
+        static_cast<unsigned>(*captionRenderAddr),
+        static_cast<unsigned>(*captionDtorAddr),
+        static_cast<unsigned>(*growAtlasAddr),
+        g_atlasCapsPatched ? 1 : 0
+    );
+    return true;
+}
+
+void UninstallFontAtlasFix() {
+    if (!g_fontAtlasFixInstalled.exchange(false)) {
+        return;
+    }
+
+    auto removeOne = [](void*& targetSlot, auto& origAtomic) {
+        if (targetSlot) {
+            MH_DisableHook(targetSlot);
+            MH_RemoveHook(targetSlot);
+            targetSlot = nullptr;
+        }
+        origAtomic.store(nullptr, std::memory_order_release);
+    };
+
+    removeOne(g_uiCaptionRenderTarget, g_origUiCaptionRender);
+    removeOne(g_uiCaptionFormatTarget, g_origUiCaptionFormat);
+    removeOne(g_uiCaptionDtorTarget, g_origUiCaptionDtor);
+    removeOne(g_dxFontAllocSlotTarget, g_origDxFontAllocSlot);
+
+    if (g_atlasCapsPatched) {
+        const uint32_t stockCap = kStockAtlasMaxCmpImm;
+        if (g_atlasCapImm1Addr != 0) {
+            WriteMemory(g_atlasCapImm1Addr, &stockCap, sizeof(stockCap));
+        }
+        if (g_atlasCapImm2Addr != 0) {
+            WriteMemory(g_atlasCapImm2Addr, &stockCap, sizeof(stockCap));
+        }
+    }
+    g_atlasCapsPatched = false;
+    g_atlasCapImm1Addr = 0;
+    g_atlasCapImm2Addr = 0;
+    g_dxFontGrowAtlasFn.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_captionAtlasMutex);
+        g_captionAtlasSize.clear();
     }
 }
 

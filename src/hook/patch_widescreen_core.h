@@ -197,6 +197,30 @@ bool InstallFontGlyphSpacingFix();
 // Restores the original 31 bytes of CDXFont::FormatLine.
 void UninstallFontGlyphSpacingFix();
 
+// Byte stride of each baked CUICaption GlyphQuad ({x0, y0, x1, y1, u0, v0, u1, v1}).
+inline constexpr size_t kUiCaptionGlyphQuadStride = 0x20u;
+
+// Rescales pre-baked normalized [0..1] UVs (+0x10..+0x1C) of every 32-byte GlyphQuad in
+// [quadsBegin, quadsEnd) by (recordedAtlasSize / currentAtlasSize) after CDXFont::GrowAtlas
+// doubles the shared glyph atlas texture and relocates prior glyphs into quadrant 0 [0..0.5].
+bool RescaleCaptionGlyphQuads(
+    uint8_t* quadsBegin,
+    uint8_t* quadsEnd,
+    int32_t recordedAtlasSize,
+    int32_t currentAtlasSize
+) noexcept;
+
+// Validates both stock `cmp dword ptr [esi+0xC], 0x400` cap sites inside CDXFont::AllocAtlasSlot
+// (+0x64 and +0xA0) prior to raising the max atlas limit from 2048x2048 to 4096x4096.
+bool VerifyFontAtlasCapPatchSites(const uint8_t* allocFuncBytes, size_t availableBytes) noexcept;
+
+// Installs the standalone CDXFont / CUICaption glyph-atlas growth UV-invariance fix,
+// pre-sizes the atlas before first high-DPI bake, and raises the 4K cap to 4096x4096.
+bool InstallFontAtlasFix();
+
+// Restores CDXFont::AllocAtlasSlot cap bytes and removes CUICaption hooks.
+void UninstallFontAtlasFix();
+
 // Validates "6A 02" (push D3DCLEAR_ZBUFFER) at RENDER_CLEAR_CALL + 0x11.
 bool VerifyRenderClearPushSite(const uint8_t* pushBytes, size_t availableBytes);
 

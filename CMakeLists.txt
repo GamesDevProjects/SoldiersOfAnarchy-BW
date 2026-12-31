@@ -122,6 +122,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_skip_intro.cpp
     src/hook/patch_missing_sounds.h
     src/hook/patch_missing_sounds.cpp
+    src/hook/patch_sound_volume.h
+    src/hook/patch_sound_volume.cpp
     src/hook/patch_mission5b_voice.h
     src/hook/patch_mission5b_voice.cpp
     src/hook/patch_modern_controls.h

@@ -24,6 +24,7 @@
 #include "hook/patch_lod.h"
 #include "hook/patch_loot_highlight.h"
 #include "hook/patch_missing_sounds.h"
+#include "hook/patch_sound_volume.h"
 #include "hook/patch_mission5b_voice.h"
 #include "hook/patch_modern_controls.h"
 #include "hook/patch_pathfinding_movescript.h"
@@ -14348,6 +14349,63 @@ void TestOfflinePeAoBVerification() {
     }
 }
 
+void TestFontAtlasAndSoundVolumeLogic() {
+    // 1. CUICaption GlyphQuad UV rescaling on CDXFont::GrowAtlas (512->1024, 1024->2048, 512->2048, 2048->4096).
+    {
+        struct FakeGlyphQuad {
+            float x0, y0, x1, y1;
+            float u0, v0, u1, v1;
+        };
+        static_assert(sizeof(FakeGlyphQuad) == bw::kUiCaptionGlyphQuadStride);
+
+        FakeGlyphQuad quads[2]{
+            {10.0f, 20.0f, 30.0f, 40.0f, 0.25f, 0.50f, 0.75f, 1.00f},
+            {32.0f, 20.0f, 52.0f, 40.0f, 0.50f, 0.75f, 1.00f, 1.00f},
+        };
+        auto* begin = reinterpret_cast<uint8_t*>(quads);
+        auto* end = begin + sizeof(quads);
+
+        EXPECT(bw::RescaleCaptionGlyphQuads(begin, end, 512, 1024));
+        EXPECT(std::fabs(quads[0].x0 - 10.0f) < 1e-6f && std::fabs(quads[0].y1 - 40.0f) < 1e-6f);
+        EXPECT(std::fabs(quads[0].u0 - 0.125f) < 1e-6f && std::fabs(quads[0].v0 - 0.25f) < 1e-6f);
+        EXPECT(std::fabs(quads[0].u1 - 0.375f) < 1e-6f && std::fabs(quads[0].v1 - 0.50f) < 1e-6f);
+        EXPECT(std::fabs(quads[1].u0 - 0.25f) < 1e-6f && std::fabs(quads[1].v1 - 0.50f) < 1e-6f);
+
+        // Chained growth 1024 -> 4096 (0.25x):
+        EXPECT(bw::RescaleCaptionGlyphQuads(begin, end, 1024, 4096));
+        EXPECT(std::fabs(quads[0].u1 - 0.09375f) < 1e-6f && std::fabs(quads[1].v1 - 0.125f) < 1e-6f);
+
+        // Reject invalid ranges/sizes:
+        EXPECT(!bw::RescaleCaptionGlyphQuads(begin, end, 1024, 1024));
+        EXPECT(!bw::RescaleCaptionGlyphQuads(begin, end, 2048, 1024));
+        EXPECT(!bw::RescaleCaptionGlyphQuads(begin, end - 4, 512, 1024));
+        EXPECT(!bw::RescaleCaptionGlyphQuads(nullptr, end, 512, 1024));
+    }
+
+    // 2. AllocAtlasSlot 4K cap site byte verification.
+    {
+        std::vector<uint8_t> fakeFunc(bw::sig::kDxFontAllocAtlasCap2Offset + 16u, 0x90u);
+        const uint8_t cap1[8] = {0x81u, 0x7Eu, 0x0Cu, 0x00u, 0x04u, 0x00u, 0x00u, 0x7Fu};
+        const uint8_t cap2[8] = {0x81u, 0x7Eu, 0x0Cu, 0x00u, 0x04u, 0x00u, 0x00u, 0x7Eu};
+        std::memcpy(fakeFunc.data() + bw::sig::kDxFontAllocAtlasCap1Offset, cap1, sizeof(cap1));
+        std::memcpy(fakeFunc.data() + bw::sig::kDxFontAllocAtlasCap2Offset, cap2, sizeof(cap2));
+        EXPECT(bw::VerifyFontAtlasCapPatchSites(fakeFunc.data(), fakeFunc.size()));
+        fakeFunc[bw::sig::kDxFontAllocAtlasCap2Offset + 4u] = 0x08u;
+        EXPECT(!bw::VerifyFontAtlasCapPatchSites(fakeFunc.data(), fakeFunc.size()));
+    }
+
+    // 3. DirectSound SFX master volume combination (VolSound).
+    {
+        EXPECT(bw::CombineSoundVolumeDb(0, 0) == 0);
+        EXPECT(bw::CombineSoundVolumeDb(0, -1000) == -1000);
+        EXPECT(bw::CombineSoundVolumeDb(-500, -1000) == -1500);
+        EXPECT(bw::CombineSoundVolumeDb(0, -10000) == -10000);
+        EXPECT(bw::CombineSoundVolumeDb(-10000, 0) == -10000);
+        EXPECT(bw::CombineSoundVolumeDb(-6000, -6000) == -10000);
+        EXPECT(bw::CombineSoundVolumeDb(100, -500) == -500);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -14387,6 +14445,7 @@ int main() {
     TestStage8CharKeyHashAndBinaryLoaders();
     TestStage8CharPoseEvaluatorAndSockets();
     TestStage8SkinnedCharHooksAndHelpers();
+    TestFontAtlasAndSoundVolumeLogic();
     TestOfflinePeAoBVerification();
 
     if (g_failures > 0) {
