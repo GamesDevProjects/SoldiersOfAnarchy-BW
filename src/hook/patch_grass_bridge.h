@@ -31,13 +31,22 @@ inline constexpr size_t kGrassObjActiveFlagOffset        = 0xB4u; // uint8_t  !=
 
 // Verified subclass POD offsets (identical in RU & EN v1.1.2.178):
 // - Char::IsMoving (vfunc+0x304 @ 0x6FE8B0 RU / 0x6FE8F0 EN): *(int32_t*)(char + 0x310) > 0
-// - Y2KKIUnitHeli (0x744C10 RU / 0x744C50 EN, classId 8/9/11/12): Y2KKIUtil_Rotor* mainRotor at +0x46C
+// - Y2KKIUnitHeli (0x744C10 RU / 0x744C50 EN, classId 8/9/11/12):
+//     +0x46C: Y2KKIUtil_Rotor* mainRotor
+//     +0x4B8: uint32_t flightState (0=grounded, 1=TakeOff, 2=flying, 3=landing)
+//     +0x4BC: float currentRotorHubOffsetZ (live animated rotor hub Z minus obj.z in TakeOff::Tick)
+//     +0x4C0: float startRotorHubOffsetZ (initial grounded rotor hub Z minus obj.z in TakeOff::OnStart)
 // - Y2KKIUtil_Rotor (0x74BA10 RU / 0x74BA50 EN): float maxRpm at +0x08 (cap = maxRpm * 1.25f), float currentSpeed at +0x10
-inline constexpr size_t kGrassCharMovingStateOffset      = 0x310u;
-inline constexpr size_t kGrassHeliMainRotorOffset        = 0x46Cu;
-inline constexpr size_t kGrassRotorMaxRpmOffset          = 0x08u;
-inline constexpr size_t kGrassRotorCurrentSpeedOffset    = 0x10u;
-inline constexpr float  kGrassRotorSpeedCapMultiplier    = 1.25f;
+inline constexpr size_t   kGrassCharMovingStateOffset      = 0x310u;
+inline constexpr size_t   kGrassHeliMainRotorOffset        = 0x46Cu;
+inline constexpr size_t   kGrassHeliFlightStateOffset      = 0x4B8u;
+inline constexpr size_t   kGrassHeliRotorOffsetCurZ        = 0x4BCu;
+inline constexpr size_t   kGrassHeliRotorOffsetStartZ      = 0x4C0u;
+inline constexpr uint32_t kGrassHeliFlightStateTakeOff     = 1u;
+inline constexpr float    kGrassHeliMaxAnimLift            = 20.0f;
+inline constexpr size_t   kGrassRotorMaxRpmOffset          = 0x08u;
+inline constexpr size_t   kGrassRotorCurrentSpeedOffset    = 0x10u;
+inline constexpr float    kGrassRotorSpeedCapMultiplier    = 1.25f;
 
 inline constexpr uint32_t kGrassUnitTypeVehicle          = 0u;  // CY2KKIUnit (vehicles & helicopters)
 inline constexpr uint32_t kGrassUnitTypeInfantry         = 4u;  // CY2KKIChar (infantry)
@@ -72,15 +81,14 @@ inline constexpr float kGrassBenderInfantryRadius        = 1.00f;
 inline constexpr float kGrassBenderInfantryStrength      = 0.90f;
 inline constexpr float kGrassBenderVehicleStrength       = 2.25f;
 
-// Helicopter 4-phase rotor downwash tuning constants (meters / normalized strength).
-inline constexpr float kGrassHeliHullFadeEndAlt          = 1.50f;
-inline constexpr float kGrassHeliPushFadeStartAlt        = 0.50f;
-inline constexpr float kGrassHeliPushFadeEndAlt          = 5.50f;
+// Helicopter 4-phase rotor downwash tuning constants (true SoA world units; cruise height ~= 3.0..3.6).
+inline constexpr float kGrassHeliHullFadeEndAlt          = 0.50f;
+inline constexpr float kGrassHeliPushFadeStartAlt        = 0.15f;
+inline constexpr float kGrassHeliPushFadeEndAlt          = 1.25f;
 inline constexpr float kGrassHeliPushMaxStrength         = 0.60f;
-inline constexpr float kGrassHeliRustleFadeStartAlt      = 15.0f;
-inline constexpr float kGrassHeliRustleFadeEndAlt        = 25.0f;
+inline constexpr float kGrassHeliRustleFadeStartAlt      = 6.00f;
+inline constexpr float kGrassHeliRustleFadeEndAlt        = 11.00f;
 inline constexpr float kGrassHeliRustleMaxStrength       = 1.15f;
-inline constexpr float kGrassHeliRustleRadiusScale       = 1.15f;
 inline constexpr float kGrassHeliMinActiveRpmNorm        = 0.02f;
 
 inline constexpr size_t kGrassMaxObjectLibraryEntries = 65536u;
@@ -115,9 +123,10 @@ private:
 // Pure read-only SEH-guarded collector harvesting:
 //   - Ground vehicles (typeId == 0 from std::vector<Obj*> [lib+0x88/+0x8C], skipping airstrike jets
 //     typeId == 13 and classId 2/10/22)
-//     -> 2 lengthwise hull Push benders along (sin(yaw), cos(yaw)).
+//     -> 1, 2, or 3 hull-calibrated lengthwise Push benders along (sin(yaw), cos(yaw)) with signed centerOffset.
 //   - Helicopters (typeId == 0, classId 8/9/11/12, Y2KKIUnitHeli, from [lib+0x88/+0x8C])
-//     -> 4-phase fuselage Push + ground-projected coaxial rotor Push & Rustle using landscapeWorld heightmap.
+//     -> 4-phase fuselage Push + ground-projected coaxial rotor Push & Rustle using landscapeWorld heightmap
+//        and smooth TakeOff animated rotor-hub lift (+0x4B8/+0x4BC/+0x4C0).
 //   - Moving infantry (typeId == 4 from RetailVisibilityList [lib+0x30/+0x34], active != 0 && dead == 0,
 //     [unit+0x310] > 0)
 //     -> 1 Rustle bender (no flattening).

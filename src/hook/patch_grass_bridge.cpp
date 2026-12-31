@@ -43,9 +43,12 @@ T ReadPodField(const uint8_t* base, size_t offset) noexcept {
 }
 
 struct VehicleGrassFootprint {
-    float hullRadius = 2.25f;
-    float halfOffset = 1.25f;
-    float rotorRadius = 0.0f;
+    uint32_t pointCount = 2u;
+    float hullRadius = 0.900f;
+    float endHalfOffset = 0.500f;
+    float centerOffset = 0.0f;
+    float rotorPushRadius = 0.0f;
+    float rotorRustleRadius = 0.0f;
     bool isJet = false;
     bool isHeli = false;
 };
@@ -56,45 +59,55 @@ constexpr VehicleGrassFootprint ClassifyVehicleClassId(uint32_t classId) noexcep
         case kGrassVehClassFloggerJet:
         case kGrassVehClassFulcrumJet:
         case kGrassVehClassEagleJet:
-            return VehicleGrassFootprint{0.0f, 0.0f, 0.0f, true, false};
+            return VehicleGrassFootprint{0u, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, true, false};
 
-        // Helicopters (Y2KKIUnitHeli 0x744C10 RU / 0x744C50 EN, mainRotor at +0x46C).
-        // Calibrated with halfOffset ~= 0.55..0.60 * hullRadius to eliminate mid-fuselage gaps.
-        case kGrassVehClassHindHeli:
-            return VehicleGrassFootprint{2.40f, 1.40f, 8.00f, false, true};
-        case kGrassVehClassHipHeli:
-            return VehicleGrassFootprint{2.65f, 1.55f, 9.00f, false, true};
-        case kGrassVehClassMd500Heli:
-            return VehicleGrassFootprint{1.65f, 0.90f, 5.00f, false, true};
-        case kGrassVehClassOh58Heli:
-            return VehicleGrassFootprint{1.80f, 1.00f, 6.00f, false, true};
-
-        // Ground vehicles calibrated to retail .diff3D world dimensions (0.005f scale)
-        // with halfOffset ~= 0.55..0.60 * hullRadius so mid-hull and side doors stay bent.
-        case kGrassVehClassBull:
-            return VehicleGrassFootprint{1.25f, 0.65f, 0.0f, false, false};
-        case kGrassVehClassGaz:
-        case kGrassVehClassGaz2:
-        case kGrassVehClassRager:
-            return VehicleGrassFootprint{1.75f, 1.00f, 0.0f, false, false};
+        // Ground vehicles & helicopters calibrated in true SoA world units (0.005f model scale,
+        // excluding headlight cones and open doors), with signed hull centerOffset along fwd=(sin(yaw), cos(yaw)).
+        // Helicopters (Y2KKIUnitHeli 0x744C10 RU / 0x744C50 EN, mainRotor at +0x46C) also specify
+        // separate coaxial rotor Push (~1.1x physical blade R) and Rustle (~1.7x physical blade R) radii.
         case kGrassVehClassHummer:
-        case kGrassVehClassWolf:
-            return VehicleGrassFootprint{2.25f, 1.25f, 0.0f, false, false};
+            return VehicleGrassFootprint{2u, 0.876f, 0.488f, -0.7697f, 0.0f, 0.0f, false, false};
         case kGrassVehClassUral:
-        case kGrassVehClassVulcan:
-            return VehicleGrassFootprint{2.45f, 1.45f, 0.0f, false, false};
+            return VehicleGrassFootprint{3u, 0.891f, 1.024f, -0.9084f, 0.0f, 0.0f, false, false};
         case kGrassVehClass2S3:
+            return VehicleGrassFootprint{3u, 1.104f, 0.858f, +0.0019f, 0.0f, 0.0f, false, false};
         case kGrassVehClassBtr80:
+            return VehicleGrassFootprint{3u, 1.067f, 1.055f, -0.8777f, 0.0f, 0.0f, false, false};
         case kGrassVehClassBm21:
+            return VehicleGrassFootprint{3u, 0.904f, 1.039f, -0.8865f, 0.0f, 0.0f, false, false};
         case kGrassVehClassBmp1:
+            return VehicleGrassFootprint{3u, 1.163f, 0.728f, -0.1883f, 0.0f, 0.0f, false, false};
+        case kGrassVehClassBull:
+            return VehicleGrassFootprint{1u, 0.598f, 0.000f, +0.0716f, 0.0f, 0.0f, false, false};
+        case kGrassVehClassHindHeli:
+            return VehicleGrassFootprint{3u, 1.183f, 1.360f, -0.5739f, 4.263f, 6.589f, false, true};
+        case kGrassVehClassHipHeli:
+            return VehicleGrassFootprint{3u, 1.469f, 1.363f, -0.4116f, 5.306f, 8.200f, false, true};
+        case kGrassVehClassMd500Heli:
+            return VehicleGrassFootprint{2u, 0.711f, 0.408f, -0.0966f, 2.200f, 3.400f, false, true};
+        case kGrassVehClassOh58Heli:
+            return VehicleGrassFootprint{3u, 0.786f, 0.903f, -0.3078f, 3.235f, 4.999f, false, true};
         case kGrassVehClassT80:
+            return VehicleGrassFootprint{3u, 1.037f, 0.931f, +0.1393f, 0.0f, 0.0f, false, false};
         case kGrassVehClassT55:
+            return VehicleGrassFootprint{3u, 1.113f, 0.734f, +0.2187f, 0.0f, 0.0f, false, false};
         case kGrassVehClassShilka:
+            return VehicleGrassFootprint{3u, 1.022f, 0.844f, +0.0026f, 0.0f, 0.0f, false, false};
         case kGrassVehClassM1A1:
-            return VehicleGrassFootprint{2.70f, 1.60f, 0.0f, false, false};
+            return VehicleGrassFootprint{3u, 1.164f, 1.129f, +0.0324f, 0.0f, 0.0f, false, false};
+        case kGrassVehClassVulcan:
+            return VehicleGrassFootprint{2u, 0.974f, 0.460f, -0.0112f, 0.0f, 0.0f, false, false};
+        case kGrassVehClassWolf:
+            return VehicleGrassFootprint{2u, 0.773f, 0.444f, -0.5715f, 0.0f, 0.0f, false, false};
+        case kGrassVehClassGaz:
+            return VehicleGrassFootprint{2u, 0.707f, 0.406f, -0.5732f, 0.0f, 0.0f, false, false};
+        case kGrassVehClassGaz2:
+            return VehicleGrassFootprint{2u, 0.698f, 0.401f, -0.5736f, 0.0f, 0.0f, false, false};
+        case kGrassVehClassRager:
+            return VehicleGrassFootprint{2u, 0.760f, 0.436f, -0.6342f, 0.0f, 0.0f, false, false};
 
         default:
-            return VehicleGrassFootprint{2.25f, 1.25f, 0.0f, false, false};
+            return VehicleGrassFootprint{2u, 0.900f, 0.500f, 0.0f, 0.0f, 0.0f, false, false};
     }
 }
 
@@ -129,7 +142,7 @@ void EmitBender(
     dst.flags = flags;
 }
 
-void EmitTwoHullPoints(
+void EmitHullPoints(
     BwDx7GrassBender* outBenders,
     uint32_t& outCount,
     uint32_t cap,
@@ -137,28 +150,34 @@ void EmitTwoHullPoints(
     float y,
     float z,
     float yawRad,
+    uint32_t pointCount,
     float hullRadius,
-    float halfOffset,
+    float endHalfOffset,
+    float centerOffset,
     float strength
 ) noexcept {
+    if (pointCount == 0u) {
+        return;
+    }
     // Verified from CY2KKIBasicObject yaw matrix (0x00579F1B) + .diff3D local +Y length axis:
-    // longitudinal unit axis in world XY is (sin(yaw), cos(yaw)).
+    // Scale(+0.005s, -0.005s, +0.005s) * Rz(yaw) maps longitudinal axis to fwd = (sin(yaw), cos(yaw)).
     const float safeYaw = std::isfinite(yawRad) ? yawRad : 0.0f;
     const float fwdX = std::sin(safeYaw);
     const float fwdY = std::cos(safeYaw);
-    const float dx = fwdX * halfOffset;
-    const float dy = fwdY * halfOffset;
 
-    EmitBender(
-        outBenders, outCount, cap,
-        x + dx, y + dy, z,
-        hullRadius, strength, dx7_bridge::kGrassBenderFlagPush
-    );
-    EmitBender(
-        outBenders, outCount, cap,
-        x - dx, y - dy, z,
-        hullRadius, strength, dx7_bridge::kGrassBenderFlagPush
-    );
+    for (uint32_t i = 0u; i < pointCount && outCount < cap; ++i) {
+        const float t = (pointCount == 1u)
+            ? 0.0f
+            : (2.0f * static_cast<float>(i) / static_cast<float>(pointCount - 1u) - 1.0f);
+        const float offset = centerOffset + t * endHalfOffset;
+        EmitBender(
+            outBenders, outCount, cap,
+            x + fwdX * offset,
+            y + fwdY * offset,
+            z,
+            hullRadius, strength, dx7_bridge::kGrassBenderFlagPush
+        );
+    }
 }
 
 float ReadHeliRotorRpmNorm(const uint8_t* heliBytes) noexcept {
@@ -240,34 +259,51 @@ void CollectVehicleVectorBenders(
         const float scale = (std::isfinite(rawScale) && rawScale > 0.1f && rawScale < 10.0f) ? rawScale : 1.0f;
         const float yawRad = ReadPodField<float>(objBytes, kGrassObjYawRadiansOffset);
         const float hullRad = fp.hullRadius * scale;
-        const float halfOff = fp.halfOffset * scale;
+        const float endHalfOff = fp.endHalfOffset * scale;
+        const float centerOff = fp.centerOffset * scale;
 
         if (!fp.isHeli) {
-            EmitTwoHullPoints(
+            EmitHullPoints(
                 outBenders, outCount, cap,
-                x, y, z, yawRad, hullRad, halfOff, kGrassBenderVehicleStrength
+                x, y, z, yawRad,
+                fp.pointCount, hullRad, endHalfOff, centerOff, kGrassBenderVehicleStrength
             );
             continue;
         }
 
-        // Helicopter 4-phase downwash model:
-        //   1. Engines off on ground: fuselage 2-point Push (alt 0..1.5 m fade).
+        // Helicopter 4-phase downwash model (true SoA world units; cruise height ~= 3.0..3.6):
+        //   1. Engines off on ground: fuselage 2-3 point Push (alt 0..0.50 fade).
         //   2. Ground spin-up: coaxial ground-projected rotor Push + Rustle ramp with RPM.
-        //   3. Liftoff (first ~1/3 climb): Push smoothly attenuates over alt 0.5..5.5 m.
-        //   4. Low/cruise flight: ground-projected Rustle up to 25 m (smooth fade 15..25 m).
+        //   3. Liftoff (first ~1/3 climb, including TakeOff STARTEN animation via +0x4B8/+0x4BC/+0x4C0):
+        //      Push smoothly attenuates over alt 0.15..1.25.
+        //   4. Cruise/high flight: ground-projected Rustle up to 11.0 (smooth fade 6.0..11.0).
         const float groundZ = (landscapeWorld != nullptr)
             ? SamplePauseTerrainHeight(landscapeWorld, x, y, z)
             : z;
-        const float altitude = std::max(0.0f, z - groundZ);
+        float altitude = std::max(0.0f, z - groundZ);
+        const uint32_t flightState = ReadPodField<uint32_t>(objBytes, kGrassHeliFlightStateOffset);
+        if (flightState == kGrassHeliFlightStateTakeOff) {
+            const float curOff = ReadPodField<float>(objBytes, kGrassHeliRotorOffsetCurZ);
+            const float startOff = ReadPodField<float>(objBytes, kGrassHeliRotorOffsetStartZ);
+            if (std::isfinite(curOff) && std::isfinite(startOff)) {
+                const float animLift = curOff - startOff;
+                if (std::isfinite(animLift) && animLift > 0.0f && animLift < kGrassHeliMaxAnimLift) {
+                    altitude += animLift;
+                }
+            }
+        }
+
         const float rpmNorm = ReadHeliRotorRpmNorm(objBytes);
-        const float rotorRadius = fp.rotorRadius * scale;
+        const float rotorPushTargetRadius = fp.rotorPushRadius * scale;
+        const float rotorRustleTargetRadius = fp.rotorRustleRadius * scale;
 
         if (altitude < kGrassHeliHullFadeEndAlt) {
             const float hullFade = 1.0f - Smoothstep01(0.0f, kGrassHeliHullFadeEndAlt, altitude);
             if (hullFade > 0.01f) {
-                EmitTwoHullPoints(
+                EmitHullPoints(
                     outBenders, outCount, cap,
-                    x, y, groundZ, yawRad, hullRad, halfOff, hullFade * kGrassBenderVehicleStrength
+                    x, y, groundZ, yawRad,
+                    fp.pointCount, hullRad, endHalfOff, centerOff, hullFade * kGrassBenderVehicleStrength
                 );
             }
         }
@@ -277,7 +313,7 @@ void CollectVehicleVectorBenders(
                 const float pushAltFade =
                     1.0f - Smoothstep01(kGrassHeliPushFadeStartAlt, kGrassHeliPushFadeEndAlt, altitude);
                 const float rotorPushStrength = rpmNorm * kGrassHeliPushMaxStrength * pushAltFade;
-                const float rotorPushRadius = hullRad + (rotorRadius - hullRad) * rpmNorm;
+                const float rotorPushRadius = hullRad + (rotorPushTargetRadius - hullRad) * rpmNorm;
                 if (rotorPushStrength > 0.01f) {
                     EmitBender(
                         outBenders, outCount, cap,
@@ -291,8 +327,7 @@ void CollectVehicleVectorBenders(
                 const float rustleAltFade =
                     1.0f - Smoothstep01(kGrassHeliRustleFadeStartAlt, kGrassHeliRustleFadeEndAlt, altitude);
                 const float rotorRustleStrength = rpmNorm * kGrassHeliRustleMaxStrength * rustleAltFade;
-                const float targetRustleRadius = rotorRadius * kGrassHeliRustleRadiusScale;
-                const float rotorRustleRadius = hullRad + (targetRustleRadius - hullRad) * rpmNorm;
+                const float rotorRustleRadius = hullRad + (rotorRustleTargetRadius - hullRad) * rpmNorm;
                 if (rotorRustleStrength > 0.01f) {
                     EmitBender(
                         outBenders, outCount, cap,
