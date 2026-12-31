@@ -114,6 +114,7 @@ struct GrassFrameInput {
     ID3D11Buffer* csmTerrainCb = nullptr;
     ID3D11Buffer* dynamicLightsCb = nullptr;
     bool dynamicLightsActive = false;
+    ID3D11Buffer* rotorShadowCb = nullptr;
     ID3D11Buffer* blastMaskCb = nullptr;
     ID3D11ShaderResourceView* blastMaskSrv = nullptr;
     ID3D11SamplerState* blastMaskSamp = nullptr;

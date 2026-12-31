@@ -154,7 +154,8 @@ public:
         ID3D11ShaderResourceView* csmSrv,
         ID3D11SamplerState* csmCmpSampler,
         ID3D11Buffer* dynLightsCb,
-        SkinnedCharStats* ioStats = nullptr
+        SkinnedCharStats* ioStats = nullptr,
+        ID3D11Buffer* rotorShadowCb = nullptr
     );
 
 private:

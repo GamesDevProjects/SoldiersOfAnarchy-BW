@@ -28859,6 +28859,764 @@ void TestStage8CharManifestScopedMaterialsWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestRotorShadowHelpers() {
+    using namespace bw::dx7;
+    using bw::dx7::D3DMATRIX;
+
+    // 1. IsMainRotorDiscTextureKey: exact case-insensitive match for mainroto.tga / oh58_rotor.tga only.
+    EXPECT(IsMainRotorDiscTextureKey("mainroto.tga"));
+    EXPECT(IsMainRotorDiscTextureKey("MAINROTO.TGA"));
+    EXPECT(IsMainRotorDiscTextureKey("MainRoto.Tga"));
+    EXPECT(IsMainRotorDiscTextureKey("oh58_rotor.tga"));
+    EXPECT(IsMainRotorDiscTextureKey("OH58_ROTOR.TGA"));
+    EXPECT(IsMainRotorDiscTextureKey("Oh58_Rotor.tga"));
+
+    EXPECT(!IsMainRotorDiscTextureKey("tailrotor.tga"));
+    EXPECT(!IsMainRotorDiscTextureKey("tailrotor_2.tga"));
+    EXPECT(!IsMainRotorDiscTextureKey("TAILROTOR.TGA"));
+    EXPECT(!IsMainRotorDiscTextureKey(""));
+    EXPECT(!IsMainRotorDiscTextureKey("mainrotor.tga"));
+    EXPECT(!IsMainRotorDiscTextureKey("mainroto.tga.bak"));
+    EXPECT(!IsMainRotorDiscTextureKey("textures/mainroto.tga"));
+    EXPECT(!IsMainRotorDiscTextureKey("oh58_rotor"));
+    EXPECT(!IsMainRotorDiscTextureKey("hummer.tga"));
+
+    auto makeVert = [](float x, float y, float z, float u, float v) noexcept -> NormalizedFfpVertex {
+        NormalizedFfpVertex nv{};
+        nv.pos[0] = x;
+        nv.pos[1] = y;
+        nv.pos[2] = z;
+        nv.pos[3] = 1.0f;
+        nv.worldPos[0] = x;
+        nv.worldPos[1] = y;
+        nv.worldPos[2] = z;
+        nv.uv0[0] = u;
+        nv.uv0[1] = v;
+        return nv;
+    };
+
+    auto nearEq = [](float a, float b, float eps = 1.0e-3f) noexcept -> bool {
+        return std::fabs(a - b) <= eps;
+    };
+
+    // 2. Standard XY quad translated to (10, -5, 4) with radius 5.0f.
+    {
+        const float R = 5.0f;
+        const NormalizedFfpVertex quad[4] = {
+            makeVert(-R, -R, 0.0f, 0.0f, 0.0f),
+            makeVert( R, -R, 0.0f, 1.0f, 0.0f),
+            makeVert( R,  R, 0.0f, 1.0f, 1.0f),
+            makeVert(-R,  R, 0.0f, 0.0f, 1.0f),
+        };
+        D3DMATRIX world = MakeIdentityD3DMatrix();
+        world.m[3][0] = 10.0f;
+        world.m[3][1] = -5.0f;
+        world.m[3][2] = 4.0f;
+
+        RotorShadowDisc disc{};
+        EXPECT(ExtractRotorDiscFromDraw(world, quad, 4u, 1.0f, disc));
+        EXPECT(nearEq(disc.center[0], 10.0f));
+        EXPECT(nearEq(disc.center[1], -5.0f));
+        EXPECT(nearEq(disc.center[2], 4.0f));
+        EXPECT(nearEq(disc.radius, R));
+        EXPECT(nearEq(disc.normal[0], 0.0f));
+        EXPECT(nearEq(disc.normal[1], 0.0f));
+        EXPECT(nearEq(disc.normal[2], 1.0f));
+        EXPECT(nearEq(disc.opacity, 1.0f));
+    }
+
+    // 3. hind_h-style local XZ quad with 10 raised inner hub-cone vertices rotated +90 deg around X into world XY.
+    {
+        const float R = 7.5f;
+        std::vector<NormalizedFfpVertex> verts;
+        // 4 outer corners in local XZ plane (y = 0)
+        verts.push_back(makeVert(-R, 0.0f, -R, 0.0f, 0.0f));
+        verts.push_back(makeVert( R, 0.0f, -R, 1.0f, 0.0f));
+        verts.push_back(makeVert( R, 0.0f,  R, 1.0f, 1.0f));
+        verts.push_back(makeVert(-R, 0.0f,  R, 0.0f, 1.0f));
+        // 10 raised inner hub-cone vertices (max(|u-0.5|, |v-0.5|) < 0.4, raised y = +1.8)
+        for (int i = 0; i < 10; ++i) {
+            const float ang = static_cast<float>(i) * (6.2831853f / 10.0f);
+            const float u = 0.5f + 0.15f * std::cos(ang);
+            const float v = 0.5f + 0.15f * std::sin(ang);
+            verts.push_back(makeVert(1.2f * std::cos(ang), 1.8f, 1.2f * std::sin(ang), u, v));
+        }
+
+        // Row-vector rotation mapping local (x, y, z) -> world (x, -z, y) + (3, 7, 5):
+        // local XZ plane maps to world XY at z = 5, raised local +Y maps to world +Z = 6.8.
+        D3DMATRIX world = MakeIdentityD3DMatrix();
+        world.m[0][0] = 1.0f; world.m[0][1] =  0.0f; world.m[0][2] = 0.0f;
+        world.m[1][0] = 0.0f; world.m[1][1] =  0.0f; world.m[1][2] = 1.0f;
+        world.m[2][0] = 0.0f; world.m[2][1] = -1.0f; world.m[2][2] = 0.0f;
+        world.m[3][0] = 3.0f; world.m[3][1] =  7.0f; world.m[3][2] = 5.0f;
+
+        RotorShadowDisc disc{};
+        EXPECT(ExtractRotorDiscFromDraw(world, verts.data(), static_cast<uint32_t>(verts.size()), 0.75f, disc));
+        // Must ignore the 10 raised inner vertices -> center.z == 5.0f (not pulled up toward 6.8f).
+        EXPECT(nearEq(disc.center[0], 3.0f));
+        EXPECT(nearEq(disc.center[1], 7.0f));
+        EXPECT(nearEq(disc.center[2], 5.0f));
+        EXPECT(nearEq(disc.radius, R));
+        EXPECT(nearEq(disc.normal[0], 0.0f));
+        EXPECT(nearEq(disc.normal[1], 0.0f));
+        EXPECT(nearEq(disc.normal[2], 1.0f));
+        EXPECT(nearEq(disc.opacity, 0.75f));
+    }
+
+    // 4. Pre-rotated ~25 deg md500/oh58 quad spinning 0..360 deg via world: zero radius/center pulsation.
+    {
+        const float R = 4.2f;
+        const float preAngle = 25.0f * (3.14159265f / 180.0f);
+        const float pc = std::cos(preAngle);
+        const float ps = std::sin(preAngle);
+        auto rotPre = [&](float lx, float ly, float u, float v) {
+            return makeVert(lx * pc - ly * ps, lx * ps + ly * pc, 0.0f, u, v);
+        };
+        // 2 triangles (6 vertices, with duplicated diagonal corners)
+        const NormalizedFfpVertex tris[6] = {
+            rotPre(-R, -R, 0.0f, 0.0f),
+            rotPre( R, -R, 1.0f, 0.0f),
+            rotPre( R,  R, 1.0f, 1.0f),
+            rotPre(-R, -R, 0.0f, 0.0f),
+            rotPre( R,  R, 1.0f, 1.0f),
+            rotPre(-R,  R, 0.0f, 1.0f),
+        };
+
+        const float anglesDeg[] = {0.0f, 25.0f, 45.0f, 113.0f, 217.0f, 333.0f};
+        for (float deg : anglesDeg) {
+            const float rad = deg * (3.14159265f / 180.0f);
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            D3DMATRIX world = MakeIdentityD3DMatrix();
+            world.m[0][0] =  c; world.m[0][1] = s;
+            world.m[1][0] = -s; world.m[1][1] = c;
+            world.m[3][0] = -12.5f;
+            world.m[3][1] =  8.25f;
+            world.m[3][2] =  6.5f;
+
+            RotorShadowDisc disc{};
+            EXPECT(ExtractRotorDiscFromDraw(world, tris, 6u, 1.0f, disc));
+            EXPECT(nearEq(disc.center[0], -12.5f));
+            EXPECT(nearEq(disc.center[1], 8.25f));
+            EXPECT(nearEq(disc.center[2], 6.5f));
+            EXPECT(nearEq(disc.radius, R, 1.0e-3f));
+            EXPECT(nearEq(disc.normal[0], 0.0f));
+            EXPECT(nearEq(disc.normal[1], 0.0f));
+            EXPECT(nearEq(disc.normal[2], 1.0f));
+        }
+    }
+
+    // 5. Non-uniform world scale + pitch tilt + inverted winding (normal flipped to N.z >= 0).
+    {
+        const NormalizedFfpVertex quad[4] = {
+            makeVert(-1.0f, -1.0f, 0.0f, 0.0f, 0.0f),
+            makeVert(-1.0f,  1.0f, 0.0f, 1.0f, 0.0f), // swapped U/V winding -> raw cross points -Z
+            makeVert( 1.0f,  1.0f, 0.0f, 1.0f, 1.0f),
+            makeVert( 1.0f, -1.0f, 0.0f, 0.0f, 1.0f),
+        };
+        // Scale X by 3, Y by 5 -> radius = 0.25*(2*3 + 2*5) = 4.0f; then pitch around X by 30 deg.
+        const float pitch = 30.0f * (3.14159265f / 180.0f);
+        const float cp = std::cos(pitch);
+        const float sp = std::sin(pitch);
+        D3DMATRIX scale = MakeIdentityD3DMatrix();
+        scale.m[0][0] = 3.0f;
+        scale.m[1][1] = 5.0f;
+        D3DMATRIX rotX = MakeIdentityD3DMatrix();
+        rotX.m[1][1] =  cp; rotX.m[1][2] = sp;
+        rotX.m[2][1] = -sp; rotX.m[2][2] = cp;
+        D3DMATRIX world = MultiplyD3DMatrix(scale, rotX);
+        world.m[3][2] = 9.0f;
+
+        RotorShadowDisc disc{};
+        EXPECT(ExtractRotorDiscFromDraw(world, quad, 4u, 1.5f, disc));
+        EXPECT(nearEq(disc.radius, 4.0f));
+        EXPECT(nearEq(disc.center[2], 9.0f));
+        EXPECT(disc.normal[2] >= 0.0f);
+        EXPECT(nearEq(disc.normal[0], 0.0f));
+        EXPECT(nearEq(disc.normal[1], -sp));
+        EXPECT(nearEq(disc.normal[2], cp));
+        EXPECT(nearEq(disc.opacity, 1.0f)); // clamped from 1.5f
+    }
+
+    // 6. Singular UV fallback (all UVs = 0) recovers center, inscribed radius, and N.z >= 0.
+    {
+        const float R = 3.5f;
+        const NormalizedFfpVertex quadNoUv[4] = {
+            makeVert(-R, -R, 0.0f, 0.0f, 0.0f),
+            makeVert( R, -R, 0.0f, 0.0f, 0.0f),
+            makeVert( R,  R, 0.0f, 0.0f, 0.0f),
+            makeVert(-R,  R, 0.0f, 0.0f, 0.0f),
+        };
+        D3DMATRIX world = MakeIdentityD3DMatrix();
+        world.m[3][0] = 2.0f;
+        world.m[3][1] = -3.0f;
+        world.m[3][2] = 4.0f;
+
+        RotorShadowDisc disc{};
+        EXPECT(ExtractRotorDiscFromDraw(world, quadNoUv, 4u, 0.5f, disc));
+        EXPECT(nearEq(disc.center[0], 2.0f));
+        EXPECT(nearEq(disc.center[1], -3.0f));
+        EXPECT(nearEq(disc.center[2], 4.0f));
+        EXPECT(nearEq(disc.radius, R, 1.0e-3f));
+        EXPECT(nearEq(disc.normal[0], 0.0f));
+        EXPECT(nearEq(disc.normal[1], 0.0f));
+        EXPECT(nearEq(disc.normal[2], 1.0f));
+        EXPECT(nearEq(disc.opacity, 0.5f));
+    }
+
+    // 7. Fade alpha clamping & degenerate input rejection.
+    {
+        const NormalizedFfpVertex quad[4] = {
+            makeVert(-3.0f, -3.0f, 0.0f, 0.0f, 0.0f),
+            makeVert( 3.0f, -3.0f, 0.0f, 1.0f, 0.0f),
+            makeVert( 3.0f,  3.0f, 0.0f, 1.0f, 1.0f),
+            makeVert(-3.0f,  3.0f, 0.0f, 0.0f, 1.0f),
+        };
+        const D3DMATRIX id = MakeIdentityD3DMatrix();
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        RotorShadowDisc disc{};
+
+        EXPECT(!ExtractRotorDiscFromDraw(id, nullptr, 4u, 1.0f, disc));
+        EXPECT(!ExtractRotorDiscFromDraw(id, quad, 2u, 1.0f, disc));
+        EXPECT(!ExtractRotorDiscFromDraw(id, quad, 4u, 0.0f, disc));
+        EXPECT(!ExtractRotorDiscFromDraw(id, quad, 4u, 0.005f, disc));
+        EXPECT(!ExtractRotorDiscFromDraw(id, quad, 4u, -0.5f, disc));
+        EXPECT(!ExtractRotorDiscFromDraw(id, quad, 4u, kNan, disc));
+
+        D3DMATRIX badWorld = id;
+        badWorld.m[3][0] = kNan;
+        EXPECT(!ExtractRotorDiscFromDraw(badWorld, quad, 4u, 1.0f, disc));
+
+        // Too small (< 0.25f) and too large (> 30.0f) radii rejected.
+        D3DMATRIX tinyWorld = id;
+        tinyWorld.m[0][0] = 0.05f;
+        tinyWorld.m[1][1] = 0.05f;
+        EXPECT(!ExtractRotorDiscFromDraw(tinyWorld, quad, 4u, 1.0f, disc));
+
+        D3DMATRIX hugeWorld = id;
+        hugeWorld.m[0][0] = 15.0f;
+        hugeWorld.m[1][1] = 15.0f;
+        EXPECT(!ExtractRotorDiscFromDraw(hugeWorld, quad, 4u, 1.0f, disc));
+
+        // Collinear vertices rejected.
+        const NormalizedFfpVertex lineVerts[4] = {
+            makeVert(0.0f, 0.0f, 0.0f, 0.0f, 0.0f),
+            makeVert(1.0f, 0.0f, 0.0f, 1.0f, 0.0f),
+            makeVert(2.0f, 0.0f, 0.0f, 1.0f, 1.0f),
+            makeVert(3.0f, 0.0f, 0.0f, 0.0f, 1.0f),
+        };
+        EXPECT(!ExtractRotorDiscFromDraw(id, lineVerts, 4u, 1.0f, disc));
+    }
+
+    // 8. PopulateRotorShadowConstants: NaN/invalid filtering, normal flip, nearest-8 deterministic cap.
+    {
+        RotorShadowConstants cb{};
+        EXPECT(PopulateRotorShadowConstants(nullptr, 0u, nullptr, cb) == 0u);
+        EXPECT(cb.info[0] == 0u);
+
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<RotorShadowDisc> discs;
+        // Add 3 invalid discs
+        discs.push_back(RotorShadowDisc{{kNan, 0.0f, 4.0f}, 4.0f, {0.0f, 0.0f, 1.0f}, 1.0f});
+        discs.push_back(RotorShadowDisc{{0.0f, 0.0f, 4.0f}, 4.0f, {0.0f, 0.0f, 1.0f}, 0.0f});
+        discs.push_back(RotorShadowDisc{{0.0f, 0.0f, 4.0f}, 0.1f, {0.0f, 0.0f, 1.0f}, 1.0f});
+        // Add 12 valid discs at x = 12, 11, ..., 1 (distances 12..1 from origin)
+        for (int i = 12; i >= 1; --i) {
+            RotorShadowDisc d{};
+            d.center[0] = static_cast<float>(i);
+            d.center[1] = 0.0f;
+            d.center[2] = 4.0f;
+            d.radius = 4.0f;
+            // Alternate downward non-unit normal to verify normalization and N.z >= 0 flip.
+            d.normal[0] = 0.0f;
+            d.normal[1] = 0.0f;
+            d.normal[2] = (i % 2 == 0) ? -2.0f : 3.0f;
+            d.opacity = 0.8f;
+            discs.push_back(d);
+        }
+
+        const float camPos[3] = {0.0f, 0.0f, 4.0f};
+        const uint32_t active = PopulateRotorShadowConstants(
+            discs.data(),
+            static_cast<uint32_t>(discs.size()),
+            camPos,
+            cb
+        );
+        EXPECT(active == kMaxRotorShadowDiscs);
+        EXPECT(cb.info[0] == kMaxRotorShadowDiscs);
+        // Nearest 8 should have x = 1, 2, 3, 4, 5, 6, 7, 8 in exact ascending distance order.
+        for (uint32_t i = 0u; i < kMaxRotorShadowDiscs; ++i) {
+            EXPECT(nearEq(cb.discCenterRadius[i][0], static_cast<float>(i + 1u)));
+            EXPECT(nearEq(cb.discCenterRadius[i][3], 4.0f));
+            EXPECT(nearEq(cb.discNormalOpacity[i][2], 1.0f));
+            EXPECT(nearEq(cb.discNormalOpacity[i][3], 0.8f));
+        }
+
+        // With null cameraWorldPos, preserves first 8 valid discs in input order (x = 12..5).
+        RotorShadowConstants cbNoCam{};
+        const uint32_t activeNoCam = PopulateRotorShadowConstants(
+            discs.data(),
+            static_cast<uint32_t>(discs.size()),
+            nullptr,
+            cbNoCam
+        );
+        EXPECT(activeNoCam == kMaxRotorShadowDiscs);
+        for (uint32_t i = 0u; i < kMaxRotorShadowDiscs; ++i) {
+            EXPECT(nearEq(cbNoCam.discCenterRadius[i][0], static_cast<float>(12u - i)));
+        }
+    }
+}
+
+void TestRotorShadowWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+    using bw::dx7::D3DLIGHT7;
+    using bw::dx7::D3DMATERIAL7;
+    using bw::dx7::D3DMATRIX;
+    using bw::dx7::D3DVIEWPORT7;
+    using bw::dx7::DDSURFACEDESC2;
+    using bw::dx7::IDirect3D7;
+    using bw::dx7::IDirect3DDevice7;
+    using bw::dx7::IDirectDraw7;
+    using bw::dx7::IDirectDrawSurface7;
+
+    const int64_t baselineDevs = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurfs = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineVbs = Dx7VertexBuffer::GetLiveVertexBufferCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    ResetBridgeState();
+
+    IDirectDraw7* dd7 = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    if (!dd7) return;
+
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+    D3D11BackendOptions warpOpts{};
+    warpOpts.forceWarp = true;
+    warpOpts.debugLayer = false;
+    warpOpts.overrideVSync = true;
+    warpOpts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(warpOpts);
+
+    IDirect3D7* d3d = nullptr;
+    EXPECT(dd7->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    auto createSurface = [&](uint32_t w, uint32_t h, DWORD caps, PixelFormat fmt) -> IDirectDrawSurface7* {
+        DDSURFACEDESC2 sd{};
+        sd.dwSize = sizeof(sd);
+        sd.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        sd.ddsCaps.dwCaps = caps;
+        sd.dwWidth = w;
+        sd.dwHeight = h;
+        sd.ddpfPixelFormat = MakePixelFormat(fmt);
+        IDirectDrawSurface7* surf = nullptr;
+        EXPECT(dd7->CreateSurface(&sd, &surf, nullptr) == kDD_OK);
+        return surf;
+    };
+
+    auto fillSolidArgb = [](IDirectDrawSurface7* surf, uint32_t argb) {
+        DDSURFACEDESC2 ld{};
+        ld.dwSize = sizeof(ld);
+        EXPECT(surf->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) == kDD_OK);
+        for (DWORD y = 0u; y < ld.dwHeight; ++y) {
+            auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+            for (DWORD x = 0u; x < ld.dwWidth; ++x) {
+                row[x] = argb;
+            }
+        }
+        EXPECT(surf->Unlock(nullptr) == kDD_OK);
+    };
+
+    constexpr uint32_t kW = 128u;
+    constexpr uint32_t kH = 128u;
+
+    IDirectDrawSurface7* mainRt = createSurface(kW, kH, kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE, PixelFormat::A8R8G8B8);
+    IDirectDrawSurface7* mainZ = createSurface(kW, kH, kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY, PixelFormat::Z24);
+    if (mainRt && mainZ) {
+        EXPECT(mainRt->AddAttachedSurface(mainZ) == kDD_OK);
+    }
+
+    IDirect3DDevice7* dev = nullptr;
+    if (d3d && mainRt) {
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &dev) == kD3D_OK);
+    }
+
+    D3D11Backend* backend = ddImpl->GetD3D11Backend();
+    Dx7Direct3DDevice* devImpl = Dx7Direct3DDevice::FromInterface(dev);
+    EXPECT(backend != nullptr && backend->AreShadowShadersReady() && devImpl != nullptr);
+
+    if (dev && devImpl && backend && mainRt) {
+        ShadowsConfig shadowOn{};
+        shadowOn.enabled = true;
+        shadowOn.resolution = 1024u;
+        shadowOn.cascade0Distance = 24.0f;
+        shadowOn.cascade1Distance = 60.0f;
+        shadowOn.cascade2Distance = 140.0f;
+        shadowOn.softness = 0.65f;
+        shadowOn.strength = 0.85f;
+        shadowOn.skipStockShadowRtt = true;
+
+        ShadowsConfig shadowOff = shadowOn;
+        shadowOff.enabled = false;
+
+        TerrainConfig terrainOff{};
+        terrainOff.microDetail = false;
+        terrainOff.grassQuality = 0u;
+        terrainOff.grassBlastCutout = false;
+        terrainOff.terrainScorchStrength = 0.0f;
+        backend->SetTerrainConfigOverride(true, terrainOff);
+
+        GraphicsConfig gfxOff{};
+        gfxOff.hdContent = false;
+        gfxOff.ssao = false;
+        gfxOff.fxaa = false;
+        gfxOff.dynamicLights = false;
+        gfxOff.adaptiveFog = false;
+        backend->SetGraphicsConfigOverride(true, gfxOff);
+
+        // Z-up SoA world camera looking down at (0, 0, 0) from (0, -20, 20).
+        const D3DMATRIX camView = MakeLookAtLhForTest(0.0f, -20.0f, 20.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+        const D3DMATRIX camProj = MakePerspectiveFovLhForTest(1.0471975f, 1.0f, 1.0f, 300.0f);
+        const D3DMATRIX camVP = MultiplyD3DMatrix(camView, camProj);
+        const D3DMATRIX idMat = MakeIdentityD3DMatrix();
+
+        auto worldToMainPixel = [&](float wx, float wy, float wz, uint32_t& outX, uint32_t& outY) {
+            const float cx = wx * camVP.m[0][0] + wy * camVP.m[1][0] + wz * camVP.m[2][0] + camVP.m[3][0];
+            const float cy = wx * camVP.m[0][1] + wy * camVP.m[1][1] + wz * camVP.m[2][1] + camVP.m[3][1];
+            const float cw = wx * camVP.m[0][3] + wy * camVP.m[1][3] + wz * camVP.m[2][3] + camVP.m[3][3];
+            const float ndcX = cx / cw;
+            const float ndcY = cy / cw;
+            outX = static_cast<uint32_t>(std::clamp((ndcX * 0.5f + 0.5f) * static_cast<float>(kW), 0.0f, static_cast<float>(kW - 1u)));
+            outY = static_cast<uint32_t>(std::clamp((0.5f - ndcY * 0.5f) * static_cast<float>(kH), 0.0f, static_cast<float>(kH - 1u)));
+        };
+
+        auto readPixelLuma = [&](float wx, float wy, float wz) -> int {
+            uint32_t px = 0u, py = 0u;
+            worldToMainPixel(wx, wy, wz, px, py);
+            std::vector<uint8_t> rb;
+            uint32_t rw = 0u, rh = 0u;
+            Dx7Surface* impl = Dx7Surface::FromInterface(mainRt);
+            if (!impl || !impl->GetGpuTexture()) return -1;
+            if (!backend->ReadbackTexture2D(impl->GetGpuTexture(), 0u, rb, rw, rh)) return -1;
+            if (px >= rw || py >= rh) return -1;
+            const uint8_t* p = &rb[(py * rw + px) * 4u];
+            return (static_cast<int>(p[0]) + static_cast<int>(p[1]) + static_cast<int>(p[2])) / 3;
+        };
+
+        // Sun shining along (+0.6, 0, -0.8):
+        // A rotor at (-3.0, 0.0, 4.0) projects its shadow center by (+3.0, 0, -4.0) -> (0.0, 0.0, 0.0).
+        // An opaque fuselage at (-1.875, 0.0, 2.5) projects its CSM shadow center by (+1.875, 0, -2.5) -> (0.0, 0.0, 0.0).
+        // An opaque reference caster at (-3.0, +6.0, 4.0) projects its CSM shadow center -> (0.0, +6.0, 0.0).
+        D3DLIGHT7 sunLight{};
+        sunLight.dltType = kD3DLIGHT_DIRECTIONAL;
+        sunLight.dcvDiffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+        sunLight.dcvAmbient = {0.2f, 0.2f, 0.2f, 1.0f};
+        sunLight.dvDirection = {0.6f, 0.0f, -0.8f};
+
+        IDirectDrawSurface7* terrainTex = createSurface(8u, 8u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* mainRotoTex = createSurface(8u, 8u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* oh58RotoTex = createSurface(8u, 8u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* tailRotoTex = createSurface(8u, 8u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+        IDirectDrawSurface7* solidCasterTex = createSurface(8u, 8u, kDDSCAPS_TEXTURE, PixelFormat::A8R8G8B8);
+
+        if (terrainTex && mainRotoTex && oh58RotoTex && tailRotoTex && solidCasterTex) {
+            fillSolidArgb(terrainTex, 0xFFF0F0F0u);
+            fillSolidArgb(mainRotoTex, 0xFFFFFFFFu); // solid opaque alpha to prove Effect 2 CSM skip works!
+            fillSolidArgb(oh58RotoTex, 0xFFFFFFFFu);
+            fillSolidArgb(tailRotoTex, 0xFFFFFFFFu);
+            fillSolidArgb(solidCasterTex, 0xFFC0C0C0u);
+
+            Dx7Surface::FromInterface(mainRotoTex)->SetTextureTag("units/hind/mainroto.tga");
+            Dx7Surface::FromInterface(oh58RotoTex)->SetTextureTag("units/oh58/oh58_rotor.tga");
+            Dx7Surface::FromInterface(tailRotoTex)->SetTextureTag("units/hind/tailrotor.tga");
+            Dx7Surface::FromInterface(solidCasterTex)->SetTextureTag("units/hind/hind_body.tga");
+
+            struct WorldVert {
+                float x, y, z;
+                float nx, ny, nz;
+                DWORD diffuse;
+                float u, v;
+            };
+            static_assert(sizeof(WorldVert) == 36, "0x152 stride");
+
+            // Ground terrain quad at z = 0 spanning [-14, 14] x [-14, 14].
+            const WorldVert groundVerts[4] = {
+                {-14.0f, -14.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                { 14.0f, -14.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                { 14.0f,  14.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+                {-14.0f,  14.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+            };
+            const uint16_t quadIdx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+
+            // Rotor quad in local XY (radius = 2.5f)
+            const float kRotorR = 2.5f;
+            const WorldVert rotorVerts[4] = {
+                {-kRotorR, -kRotorR, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                { kRotorR, -kRotorR, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                { kRotorR,  kRotorR, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+                {-kRotorR,  kRotorR, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+            };
+
+            // Opaque reference / fuselage quad (half-size = 1.6f)
+            const float kFusR = 1.6f;
+            const WorldVert opaqueQuad[4] = {
+                {-kFusR, -kFusR, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                { kFusR, -kFusR, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                { kFusR,  kFusR, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f},
+                {-kFusR,  kFusR, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f},
+            };
+
+            struct RenderOpts {
+                SceneMode sceneMode = SceneMode::Mission;
+                ShadowsConfig shadows{};
+                IDirectDrawSurface7* rotorTex = nullptr;
+                float rotorAlpha = 1.0f;
+                bool rotorEffect2AlphaTest = true;
+                bool drawRefOpaqueCaster = true;
+                bool drawOverlapFuselage = false;
+            };
+
+            auto renderFrame = [&](const RenderOpts& ro) {
+                SetBridgeSceneMode(static_cast<uint32_t>(ro.sceneMode));
+                backend->SetShadowsConfigOverride(true, ro.shadows);
+
+                D3DVIEWPORT7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+                EXPECT(dev->SetViewport(&vp) == kD3D_OK);
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_VIEW, const_cast<D3DMATRIX*>(&camView)) == kD3D_OK);
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, const_cast<D3DMATRIX*>(&camProj)) == kD3D_OK);
+                EXPECT(dev->SetLight(0u, &sunLight) == kD3D_OK);
+                EXPECT(dev->LightEnable(0u, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF333333u) == kD3D_OK);
+
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_MODULATE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_COLORARG2, kD3DTA_DIFFUSE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_ALPHAOP, kD3DTOP_SELECTARG1) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(0u, kD3DTSS_ALPHAARG1, kD3DTA_TEXTURE) == kD3D_OK);
+                EXPECT(dev->SetTextureStageState(1u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+
+                EXPECT(dev->BeginScene() == kD3D_OK);
+                EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF101010u, 1.0f, 0u) == kD3D_OK);
+
+                // Draw ground terrain (unlit white diffuse * bright terrainTex so shadow ratio is exact).
+                D3DMATERIAL7 whiteMat{};
+                whiteMat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+                whiteMat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+                EXPECT(dev->SetMaterial(&whiteMat) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHATESTENABLE, FALSE) == kD3D_OK);
+                EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, const_cast<D3DMATRIX*>(&idMat)) == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, terrainTex) == kD3D_OK);
+                EXPECT(dev->DrawIndexedPrimitive(
+                    kD3DPT_TRIANGLELIST,
+                    0x152u,
+                    const_cast<WorldVert*>(groundVerts),
+                    4u,
+                    const_cast<uint16_t*>(quadIdx),
+                    6u,
+                    0u) == kD3D_OK);
+
+                // Optional opaque reference caster at (-3.0, +6.0, 4.0) -> shadow at (0.0, +6.0, 0.0).
+                if (ro.drawRefOpaqueCaster) {
+                    D3DMATRIX refWorld = MakeIdentityD3DMatrix();
+                    refWorld.m[3][0] = -3.0f;
+                    refWorld.m[3][1] =  6.0f;
+                    refWorld.m[3][2] =  4.0f;
+                    EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, &refWorld) == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, solidCasterTex) == kD3D_OK);
+                    EXPECT(dev->DrawIndexedPrimitive(
+                        kD3DPT_TRIANGLELIST,
+                        0x152u,
+                        const_cast<WorldVert*>(opaqueQuad),
+                        4u,
+                        const_cast<uint16_t*>(quadIdx),
+                        6u,
+                        0u) == kD3D_OK);
+                }
+
+                // Optional opaque fuselage under the rotor at (-1.875, 0.0, 2.5) -> shadow at (0.0, 0.0, 0.0).
+                if (ro.drawOverlapFuselage) {
+                    D3DMATRIX fusWorld = MakeIdentityD3DMatrix();
+                    fusWorld.m[3][0] = -1.875f;
+                    fusWorld.m[3][1] = 0.0f;
+                    fusWorld.m[3][2] = 2.5f;
+                    EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, &fusWorld) == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, solidCasterTex) == kD3D_OK);
+                    EXPECT(dev->DrawIndexedPrimitive(
+                        kD3DPT_TRIANGLELIST,
+                        0x152u,
+                        const_cast<WorldVert*>(opaqueQuad),
+                        4u,
+                        const_cast<uint16_t*>(quadIdx),
+                        6u,
+                        0u) == kD3D_OK);
+                }
+
+                // Optional rotor disc draw at (-3.0, 0.0, 4.0) with retail Effect 2 render states.
+                if (ro.rotorTex != nullptr) {
+                    D3DMATERIAL7 rotorMat{};
+                    rotorMat.diffuse = {1.0f, 1.0f, 1.0f, ro.rotorAlpha};
+                    rotorMat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+                    EXPECT(dev->SetMaterial(&rotorMat) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHABLENDENABLE, TRUE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_SRCBLEND, kD3DBLEND_SRCALPHA) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_DESTBLEND, kD3DBLEND_INVSRCALPHA) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(
+                        kD3DRENDERSTATE_ALPHATESTENABLE,
+                        ro.rotorEffect2AlphaTest ? TRUE : FALSE) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHAFUNC, kD3DCMP_GREATEREQUAL) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ALPHAREF, 1u) == kD3D_OK);
+                    EXPECT(dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE) == kD3D_OK);
+
+                    D3DMATRIX rotWorld = MakeIdentityD3DMatrix();
+                    rotWorld.m[3][0] = -3.0f;
+                    rotWorld.m[3][1] = 0.0f;
+                    rotWorld.m[3][2] = 4.0f;
+                    EXPECT(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, &rotWorld) == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, ro.rotorTex) == kD3D_OK);
+                    EXPECT(dev->DrawIndexedPrimitive(
+                        kD3DPT_TRIANGLELIST,
+                        0x152u,
+                        const_cast<WorldVert*>(rotorVerts),
+                        4u,
+                        const_cast<uint16_t*>(quadIdx),
+                        6u,
+                        0u) == kD3D_OK);
+                }
+
+                EXPECT(dev->EndScene() == kD3D_OK);
+            };
+
+            // (1) mainroto.tga casts pale, sun-projected shadow (darker than sunlit, brighter than opaque CSM)
+            //     and suppresses binary Effect 2 alpha-tested CSM casting.
+            RenderOpts roMain{};
+            roMain.shadows = shadowOn;
+            roMain.rotorTex = mainRotoTex;
+            roMain.rotorAlpha = 1.0f;
+            renderFrame(roMain);
+
+            const int lumaSunlitFar = readPixelLuma(-8.0f, 0.0f, 0.0f);
+            const int lumaUnderRotor = readPixelLuma(-3.0f, 0.0f, 0.0f); // directly beneath rotor (sunlit due to +X sun shift)
+            const int lumaRotorShadow = readPixelLuma(0.0f, 0.0f, 0.0f);  // projected rotor shadow center
+            const int lumaOpaqueCsm = readPixelLuma(0.0f, 6.0f, 0.0f);    // opaque reference CSM shadow
+
+            EXPECT(lumaSunlitFar >= 220);
+            EXPECT(std::abs(lumaUnderRotor - lumaSunlitFar) <= 2); // confirms shift along sunDir, not straight down
+            EXPECT(lumaRotorShadow < lumaSunlitFar - 20);          // clearly visible pale shadow
+            EXPECT(lumaRotorShadow > lumaOpaqueCsm + 35);          // strictly paler than opaque CSM (binary CSM skipped!)
+
+            // Same verification for oh58_rotor.tga.
+            RenderOpts roOh58 = roMain;
+            roOh58.rotorTex = oh58RotoTex;
+            renderFrame(roOh58);
+            const int lumaOh58Shadow = readPixelLuma(0.0f, 0.0f, 0.0f);
+            EXPECT(std::abs(lumaOh58Shadow - lumaRotorShadow) <= 2);
+
+            // (2) Zero double-darkening when an opaque fuselage CSM shadow sits under the rotor.
+            RenderOpts roFusOnly{};
+            roFusOnly.shadows = shadowOn;
+            roFusOnly.rotorTex = nullptr;
+            roFusOnly.drawRefOpaqueCaster = false;
+            roFusOnly.drawOverlapFuselage = true;
+            renderFrame(roFusOnly);
+            const int lumaFusOnly = readPixelLuma(0.0f, 0.0f, 0.0f);
+
+            RenderOpts roFusPlusRotor = roFusOnly;
+            roFusPlusRotor.rotorTex = mainRotoTex;
+            roFusPlusRotor.rotorAlpha = 1.0f;
+            renderFrame(roFusPlusRotor);
+            const int lumaFusPlusRotor = readPixelLuma(0.0f, 0.0f, 0.0f);
+            EXPECT(lumaFusOnly < lumaSunlitFar - 80);
+            EXPECT(std::abs(lumaFusPlusRotor - lumaFusOnly) <= 1);
+
+            // (3) Smooth State 1 fade-in via D3DMATERIAL7::diffuse.a (0.0 -> none, 0.5 -> ~half, 1.0 -> full pale).
+            RenderOpts roAlpha0 = roMain;
+            roAlpha0.rotorAlpha = 0.0f;
+            renderFrame(roAlpha0);
+            const int lumaAlpha0 = readPixelLuma(0.0f, 0.0f, 0.0f);
+            EXPECT(std::abs(lumaAlpha0 - lumaSunlitFar) <= 2); // zero analytic shadow AND binary CSM still skipped!
+
+            RenderOpts roAlphaHalf = roMain;
+            roAlphaHalf.rotorAlpha = 0.5f;
+            renderFrame(roAlphaHalf);
+            const int lumaAlphaHalf = readPixelLuma(0.0f, 0.0f, 0.0f);
+            EXPECT(lumaAlphaHalf < lumaAlpha0 - 8);
+            EXPECT(lumaAlphaHalf > lumaRotorShadow + 8);
+            const int fullDelta = lumaAlpha0 - lumaRotorShadow;
+            const int halfDelta = lumaAlpha0 - lumaAlphaHalf;
+            EXPECT(std::abs(halfDelta * 2 - fullDelta) <= 6);
+
+            // (4a) tailrotor.tga is ignored (non-caster translucent draw -> zero rotor shadow).
+            RenderOpts roTail = roMain;
+            roTail.rotorTex = tailRotoTex;
+            roTail.rotorEffect2AlphaTest = false;
+            renderFrame(roTail);
+            const int lumaTail = readPixelLuma(0.0f, 0.0f, 0.0f);
+            EXPECT(std::abs(lumaTail - lumaSunlitFar) <= 2);
+
+            // (4b) Follow-up frame with NO rotor after an active rotor frame -> zero stale state leak.
+            renderFrame(roMain);
+            EXPECT(readPixelLuma(0.0f, 0.0f, 0.0f) < lumaSunlitFar - 20);
+            RenderOpts roNoRotor = roMain;
+            roNoRotor.rotorTex = nullptr;
+            renderFrame(roNoRotor);
+            EXPECT(std::abs(readPixelLuma(0.0f, 0.0f, 0.0f) - lumaSunlitFar) <= 2);
+
+            // (4c) Shadows=0 -> zero rotor shadow.
+            RenderOpts roShadOff = roMain;
+            roShadOff.shadows = shadowOff;
+            renderFrame(roShadOff);
+            EXPECT(std::abs(readPixelLuma(0.0f, 0.0f, 0.0f) - lumaSunlitFar) <= 2);
+
+            // (4d) SceneMode::Bunker -> zero rotor shadow.
+            RenderOpts roBunker = roMain;
+            roBunker.sceneMode = SceneMode::Bunker;
+            renderFrame(roBunker);
+            EXPECT(std::abs(readPixelLuma(0.0f, 0.0f, 0.0f) - lumaSunlitFar) <= 2);
+
+#ifdef BW_ENABLE_CAPTURE_AB
+            // (4e) vanillaOverride (F9 live Vanilla preview) -> zero rotor shadow.
+            Dx7CaptureConfig capCfg{};
+            capCfg.enabled = true;
+            backend->SetCaptureConfigOverride(true, capCfg);
+            backend->GetCaptureController().SetLiveVanillaPreview(true);
+            renderFrame(roMain);
+            EXPECT(std::abs(readPixelLuma(0.0f, 0.0f, 0.0f) - lumaSunlitFar) <= 2);
+            backend->GetCaptureController().SetLiveVanillaPreview(false);
+            backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+#endif
+        }
+
+        if (solidCasterTex) solidCasterTex->Release();
+        if (tailRotoTex) tailRotoTex->Release();
+        if (oh58RotoTex) oh58RotoTex->Release();
+        if (mainRotoTex) mainRotoTex->Release();
+        if (terrainTex) terrainTex->Release();
+
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetTerrainConfigOverride(false, TerrainConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+    }
+
+    if (dev) dev->Release();
+    if (mainZ) mainZ->Release();
+    if (mainRt) mainRt->Release();
+    if (d3d) d3d->Release();
+    dd7->Release();
+    ResetBridgeState();
+
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDevs);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurfs);
+    EXPECT(Dx7VertexBuffer::GetLiveVertexBufferCount() == baselineVbs);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -28942,6 +29700,8 @@ int main() {
     TestStage8SkinnedCharRendererWarp();
     TestStage8NegativeDetWindingAndBitangentWarp();
     TestStage8InstancedWeaponMirroredDedupAndBunkerWarp();
+    TestRotorShadowHelpers();
+    TestRotorShadowWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

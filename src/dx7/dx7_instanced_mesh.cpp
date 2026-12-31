@@ -1681,7 +1681,7 @@ void Dx7InstancedMeshPass::UnbindMainPass(ID3D11DeviceContext* context) noexcept
     const UINT zeroStrides[2] = {0u, 0u};
     const UINT zeroOffsets[2] = {0u, 0u};
     ID3D11Buffer* nullVsCbs[2] = {nullptr, nullptr};
-    ID3D11Buffer* nullPsCbs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    ID3D11Buffer* nullPsCbs[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     ID3D11ShaderResourceView* nullPsSrvs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     ID3D11SamplerState* nullPsSamps[3] = {nullptr, nullptr, nullptr};
 
@@ -1689,7 +1689,7 @@ void Dx7InstancedMeshPass::UnbindMainPass(ID3D11DeviceContext* context) noexcept
     context->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0u);
     context->IASetInputLayout(nullptr);
     context->VSSetConstantBuffers(0u, 2u, nullVsCbs);
-    context->PSSetConstantBuffers(0u, 5u, nullPsCbs);
+    context->PSSetConstantBuffers(0u, 7u, nullPsCbs);
     context->PSSetShaderResources(0u, 5u, nullPsSrvs);
     context->PSSetSamplers(0u, 3u, nullPsSamps);
     context->VSSetShader(nullptr, nullptr, 0u);
@@ -1827,7 +1827,8 @@ bool Dx7InstancedMeshPass::RenderMainPass(
     ID3D11ShaderResourceView* csmSrv,
     ID3D11SamplerState* csmCmpSampler,
     ID3D11Buffer* dynLightsCb,
-    InstancedMeshStats* ioStats
+    InstancedMeshStats* ioStats,
+    ID3D11Buffer* rotorShadowCb
 ) {
     return RenderMainPass(
         device,
@@ -1838,7 +1839,8 @@ bool Dx7InstancedMeshPass::RenderMainPass(
         csmCmpSampler,
         dynLightsCb,
         ioStats,
-        params.submeshFilter
+        params.submeshFilter,
+        rotorShadowCb
     );
 }
 
@@ -1851,7 +1853,8 @@ bool Dx7InstancedMeshPass::RenderMainPass(
     ID3D11SamplerState* csmCmpSampler,
     ID3D11Buffer* dynLightsCb,
     InstancedMeshStats* ioStats,
-    InstancedMeshSubmeshFilter filter
+    InstancedMeshSubmeshFilter filter,
+    ID3D11Buffer* rotorShadowCb
 ) {
     if (!IsReady() || !device || !context || !params.targetRtv ||
         queuedBatches_.empty() || totalQueuedInstances_ == 0u) {
@@ -1898,8 +1901,8 @@ bool Dx7InstancedMeshPass::RenderMainPass(
     ID3D11Buffer* vsCbs[2] = {frameCb_, bendersCb_};
     context->VSSetConstantBuffers(0u, 2u, vsCbs);
 
-    ID3D11Buffer* psCbs[5] = {frameCb_, nullptr, csmCb, dynLightsCb, matCb_};
-    context->PSSetConstantBuffers(0u, 5u, psCbs);
+    ID3D11Buffer* psCbs[7] = {frameCb_, nullptr, csmCb, dynLightsCb, matCb_, nullptr, rotorShadowCb};
+    context->PSSetConstantBuffers(0u, 7u, psCbs);
 
     ID3D11SamplerState* psSamps[3] = {anisoSampler_, nullptr, bindCsm ? csmCmpSampler : nullptr};
     context->PSSetSamplers(0u, 3u, psSamps);
@@ -1960,7 +1963,8 @@ bool Dx7InstancedMeshPass::RenderSingleImmediate(
     ID3D11SamplerState* csmCmpSampler,
     ID3D11Buffer* dynLightsCb,
     bool& outShouldSkip,
-    InstancedMeshStats* ioStats
+    InstancedMeshStats* ioStats,
+    ID3D11Buffer* rotorShadowCb
 ) {
     outShouldSkip = false;
     if (!IsReady() || !device || !context || !params.targetRtv || modelTagHash == 0u) {
@@ -2049,8 +2053,8 @@ bool Dx7InstancedMeshPass::RenderSingleImmediate(
     ID3D11Buffer* vsCbs[2] = {frameCb_, bendersCb_};
     context->VSSetConstantBuffers(0u, 2u, vsCbs);
 
-    ID3D11Buffer* psCbs[5] = {frameCb_, nullptr, csmCb, dynLightsCb, matCb_};
-    context->PSSetConstantBuffers(0u, 5u, psCbs);
+    ID3D11Buffer* psCbs[7] = {frameCb_, nullptr, csmCb, dynLightsCb, matCb_, nullptr, rotorShadowCb};
+    context->PSSetConstantBuffers(0u, 7u, psCbs);
 
     ID3D11SamplerState* psSamps[3] = {anisoSampler_, nullptr, bindCsm ? csmCmpSampler : nullptr};
     context->PSSetSamplers(0u, 3u, psSamps);

@@ -2460,6 +2460,22 @@ bool D3D11Backend::CreateFfpPipeline() {
         }
     }
 
+    cbDesc.ByteWidth = sizeof(RotorShadowConstants);
+    hr = device_->CreateBuffer(&cbDesc, nullptr, &rotorShadowCb_);
+    if (FAILED(hr) || !rotorShadowCb_) {
+        BW_LOG_ERROR("CreateBuffer(RotorShadowCB) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        return false;
+    }
+    {
+        RotorShadowConstants zeroRotor{};
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context_->Map(rotorShadowCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped)) && mapped.pData) {
+            std::memcpy(mapped.pData, &zeroRotor, sizeof(zeroRotor));
+            context_->Unmap(rotorShadowCb_, 0u);
+        }
+        rotorShadowCbActive_ = false;
+    }
+
     if (!vertexRing_.Initialize(device_, D3D11_BIND_VERTEX_BUFFER, kDefaultVertexRingBytes)) {
         return false;
     }
@@ -2591,6 +2607,8 @@ void D3D11Backend::ReleaseFfpPipeline() {
     stateCache_.Reset();
     indexRing_.Release();
     vertexRing_.Release();
+    SafeRelease(rotorShadowCb_);
+    rotorShadowCbActive_ = false;
     SafeRelease(dynamicLightsCb_);
     SafeRelease(pbrMatCb_);
     SafeRelease(ffpPsCb_);
@@ -3074,6 +3092,44 @@ bool D3D11Backend::UpdateDynamicLightsConstants(const DynamicLightsConstants& dy
     std::memcpy(mapped.pData, &dynCb, sizeof(DynamicLightsConstants));
     context_->Unmap(dynamicLightsCb_, 0u);
     return true;
+}
+
+bool D3D11Backend::UpdateRotorShadowConstants(const RotorShadowConstants& cb) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !rotorShadowCb_) {
+        return false;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT hr = context_->Map(rotorShadowCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        CheckDeviceRemoved(hr);
+        return false;
+    }
+    std::memcpy(mapped.pData, &cb, sizeof(RotorShadowConstants));
+    context_->Unmap(rotorShadowCb_, 0u);
+    rotorShadowCbActive_ = (cb.info[0] > 0u);
+    return true;
+}
+
+void D3D11Backend::ClearRotorShadowConstantsIfActive() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!rotorShadowCbActive_) {
+        return;
+    }
+    if (!IsInitialized() || IsDeviceLost() || !rotorShadowCb_) {
+        rotorShadowCbActive_ = false;
+        return;
+    }
+    RotorShadowConstants zeroCb{};
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT hr = context_->Map(rotorShadowCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        CheckDeviceRemoved(hr);
+        return;
+    }
+    std::memcpy(mapped.pData, &zeroCb, sizeof(RotorShadowConstants));
+    context_->Unmap(rotorShadowCb_, 0u);
+    rotorShadowCbActive_ = false;
 }
 
 bool D3D11Backend::OnBridgeBlastSave(void* ctx, const wchar_t* path) {
@@ -3589,12 +3645,13 @@ bool D3D11Backend::BindFfpPipeline(
         usePbr ? pbrMat->emissiveSrv : nullptr,
         usePbr ? nullptr : blastMask_.GetSrv(),
     };
-    ID3D11Buffer* psCbs[5] = {
+    ID3D11Buffer* psCbs[6] = {
         ffpPsCb_,
         csmTerrainCb_,
         dynamicLightsCb_,
         usePbr ? pbrMatCb_ : nullptr,
         usePbr ? nullptr : blastMask_.GetConstantBuffer(),
+        rotorShadowCb_,
     };
 
     context_->OMSetRenderTargets(1u, &targetRtv, targetDsv);
@@ -3607,7 +3664,7 @@ bool D3D11Backend::BindFfpPipeline(
     context_->VSSetShader(ffpVs_, nullptr, 0u);
     context_->VSSetConstantBuffers(0u, 1u, &ffpVsCb_);
     context_->PSSetShader(usePbr ? pbrPs_ : ffpPs_, nullptr, 0u);
-    context_->PSSetConstantBuffers(1u, 5u, psCbs);
+    context_->PSSetConstantBuffers(1u, 6u, psCbs);
     context_->PSSetSamplers(0u, 4u, samplers);
     context_->PSSetShaderResources(0u, 7u, srvs);
     if (usePbr) {
@@ -3685,10 +3742,10 @@ void D3D11Backend::UnbindPipelineViews() noexcept {
     }
     ID3D11ShaderResourceView* nullSrvs[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     ID3D11SamplerState* nullSamps[4] = {nullptr, nullptr, nullptr, nullptr};
-    ID3D11Buffer* nullPsCbs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    ID3D11Buffer* nullPsCbs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     context_->PSSetShaderResources(0u, 7u, nullSrvs);
     context_->PSSetSamplers(0u, 4u, nullSamps);
-    context_->PSSetConstantBuffers(1u, 5u, nullPsCbs);
+    context_->PSSetConstantBuffers(1u, 6u, nullPsCbs);
     context_->OMSetRenderTargets(0u, nullptr, nullptr);
     context_->VSSetShader(nullptr, nullptr, 0u);
     context_->PSSetShader(nullptr, nullptr, 0u);
@@ -4662,6 +4719,7 @@ bool D3D11Backend::ExecuteGrassPass(const GrassFrameInput& input) {
     localInput.csmCmpSampler = csmReadyForGrass ? csmCmpSampler_ : nullptr;
     localInput.csmTerrainCb = csmTerrainCb_;
     localInput.dynamicLightsCb = dynamicLightsCb_;
+    localInput.rotorShadowCb = rotorShadowCb_;
     if (localInput.blastMaskCb == nullptr) {
         localInput.blastMaskCb = blastMask_.GetConstantBuffer();
     }
@@ -4821,7 +4879,8 @@ bool D3D11Backend::ExecuteInstancedMeshMainPass(
         csmReady ? csmSrv_ : nullptr,
         csmReady ? csmCmpSampler_ : nullptr,
         dynamicLightsCb_,
-        &passStats
+        &passStats,
+        rotorShadowCb_
     );
     UnbindPipelineViews();
 
@@ -4878,7 +4937,8 @@ bool D3D11Backend::TryExecuteInstancedMeshImmediate(
         nullptr,
         nullptr,
         outShouldSkip,
-        &passStats
+        &passStats,
+        rotorShadowCb_
     );
     if (handled) {
         stats_.instancedMeshHidden += passStats.drawsHidden;
@@ -5122,7 +5182,8 @@ bool D3D11Backend::ExecuteSkinnedCharMainPass(
         csmReady ? csmSrv_ : nullptr,
         csmReady ? csmCmpSampler_ : nullptr,
         dynamicLightsCb_,
-        &passStats
+        &passStats,
+        rotorShadowCb_
     );
     UnbindPipelineViews();
 

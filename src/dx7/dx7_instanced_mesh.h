@@ -204,7 +204,8 @@ public:
         ID3D11ShaderResourceView* csmSrv,
         ID3D11SamplerState* csmCmpSampler,
         ID3D11Buffer* dynLightsCb,
-        InstancedMeshStats* ioStats = nullptr
+        InstancedMeshStats* ioStats = nullptr,
+        ID3D11Buffer* rotorShadowCb = nullptr
     );
 
     // Explicit SubmeshFilter overload (reuses already-uploaded instanceVb_ across split passes).
@@ -217,7 +218,8 @@ public:
         ID3D11SamplerState* csmCmpSampler,
         ID3D11Buffer* dynLightsCb,
         InstancedMeshStats* ioStats,
-        InstancedMeshSubmeshFilter filter
+        InstancedMeshSubmeshFilter filter,
+        ID3D11Buffer* rotorShadowCb = nullptr
     );
 
     // Single-instance immediate-mode fallback (used when !ShouldRecordCurrentPass, e.g. Shadows=0).
@@ -240,7 +242,8 @@ public:
         ID3D11SamplerState* csmCmpSampler,
         ID3D11Buffer* dynLightsCb,
         bool& outShouldSkip,
-        InstancedMeshStats* ioStats = nullptr
+        InstancedMeshStats* ioStats = nullptr,
+        ID3D11Buffer* rotorShadowCb = nullptr
     );
 
 private:

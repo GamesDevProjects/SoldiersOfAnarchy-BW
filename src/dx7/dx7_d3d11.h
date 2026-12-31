@@ -193,7 +193,8 @@ public:
     bool ArePresentShadersReady() const noexcept { return presentVs_ != nullptr && presentPs_ != nullptr; }
     bool AreFfpShadersReady() const noexcept {
         return ffpVs_ != nullptr && ffpPs_ != nullptr && ffpInputLayout_ != nullptr &&
-               ffpVsCb_ != nullptr && ffpPsCb_ != nullptr && dynamicLightsCb_ != nullptr;
+               ffpVsCb_ != nullptr && ffpPsCb_ != nullptr && dynamicLightsCb_ != nullptr &&
+               rotorShadowCb_ != nullptr;
     }
     bool ArePbrShadersReady() const noexcept {
         return AreFfpShadersReady() && pbrPs_ != nullptr && pbrMatCb_ != nullptr;
@@ -303,6 +304,10 @@ public:
 
     // Updates DynamicLightsCB (b3) via Map(WRITE_DISCARD).
     bool UpdateDynamicLightsConstants(const DynamicLightsConstants& dynCb);
+
+    // Updates RotorShadowCB (b6) via Map(WRITE_DISCARD) and clears it when inactive.
+    bool UpdateRotorShadowConstants(const RotorShadowConstants& cb);
+    void ClearRotorShadowConstantsIfActive() noexcept;
 
     // Stage 5.6 world-space blast/fire burn mask sync & BlastMaskCB (b5) upload helpers.
     bool DrainAndSyncBlastMask();
@@ -780,6 +785,8 @@ private:
     ID3D11Buffer* ffpPsCb_ = nullptr;
     ID3D11Buffer* pbrMatCb_ = nullptr;
     ID3D11Buffer* dynamicLightsCb_ = nullptr;
+    ID3D11Buffer* rotorShadowCb_ = nullptr;
+    bool rotorShadowCbActive_ = false;
     DynamicUploadRing vertexRing_;
     DynamicUploadRing indexRing_;
     D3D11StateCache stateCache_;

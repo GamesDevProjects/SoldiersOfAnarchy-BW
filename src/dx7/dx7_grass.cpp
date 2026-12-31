@@ -838,8 +838,16 @@ bool Dx7GrassPass::Execute(
     context->VSSetShaderResources(6u, 1u, &input.blastMaskSrv);
     context->VSSetSamplers(3u, 1u, &input.blastMaskSamp);
 
-    ID3D11Buffer* psCbs[4] = {frameCb_, nullptr, input.csmTerrainCb, input.dynamicLightsCb};
-    context->PSSetConstantBuffers(0u, 4u, psCbs);
+    ID3D11Buffer* psCbs[7] = {
+        frameCb_,
+        nullptr,
+        input.csmTerrainCb,
+        input.dynamicLightsCb,
+        nullptr,
+        nullptr,
+        input.rotorShadowCb,
+    };
+    context->PSSetConstantBuffers(0u, 7u, psCbs);
 
     ID3D11ShaderResourceView* psSrvs[2] = {atlasSrv, bindCsm ? input.csmSrv : nullptr};
     ID3D11SamplerState* psSamps[2] = {atlasSrv ? atlasSampler_ : nullptr, bindCsm ? input.csmCmpSampler : nullptr};
@@ -946,7 +954,7 @@ bool Dx7GrassPass::Execute(
     ID3D11ShaderResourceView* nullPsSrvs[3] = {nullptr, nullptr, nullptr};
     ID3D11Buffer* nullVsCbs[2] = {nullptr, nullptr};
     ID3D11Buffer* nullBlastCb = nullptr;
-    ID3D11Buffer* nullPsCbs[4] = {nullptr, nullptr, nullptr, nullptr};
+    ID3D11Buffer* nullPsCbs[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     ID3D11SamplerState* nullVsSampler = nullptr;
     ID3D11SamplerState* nullBlastSamp = nullptr;
     ID3D11SamplerState* nullPsSamps[2] = {nullptr, nullptr};
@@ -955,7 +963,7 @@ bool Dx7GrassPass::Execute(
     context->PSSetShaderResources(0u, 3u, nullPsSrvs);
     context->VSSetConstantBuffers(0u, 2u, nullVsCbs);
     context->VSSetConstantBuffers(5u, 1u, &nullBlastCb);
-    context->PSSetConstantBuffers(0u, 4u, nullPsCbs);
+    context->PSSetConstantBuffers(0u, 7u, nullPsCbs);
     context->VSSetSamplers(0u, 1u, &nullVsSampler);
     context->VSSetSamplers(3u, 1u, &nullBlastSamp);
     context->PSSetSamplers(1u, 2u, nullPsSamps);

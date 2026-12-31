@@ -2093,6 +2093,8 @@ void Dx7Direct3DDevice::ClearRecordedFrame() noexcept {
     recordedClears_.clear();
     recordedCommands_.clear();
     recordedArena_.clear();
+    rotorDiscSkipFlags_.clear();
+    extractedRotors_.clear();
 }
 
 HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
@@ -2410,6 +2412,7 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     }
     if (vanillaOverride) {
         backend->ClearBlastMaskConstantsIfActive();
+        backend->ClearRotorShadowConstantsIfActive();
     }
 
     HRESULT replayHr = kD3D_OK;
@@ -3073,6 +3076,49 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         grassBendersScratch_ = CopyBridgeSubmittedGrassBenders();
     }
 
+    // S2-ROTOR-SHADOW pre-scan before CSM Pass 1: recognize spinning helicopter main-rotor
+    // blur disc quads (mainroto.tga / oh58_rotor.tga) so CSM Pass 1 skips their Effect 2
+    // alpha-tested binary shadow cast while Pass 2 evaluates smooth analytic disc shadows.
+    rotorDiscSkipFlags_.clear();
+    extractedRotors_.clear();
+    if (canRunCsm && !recordedDraws_.empty()) {
+        rotorDiscSkipFlags_.assign(recordedDraws_.size(), 0u);
+        std::string texKey;
+        std::string biome;
+        for (size_t di = 0u; di < recordedDraws_.size(); ++di) {
+            const RecordedDrawData& draw = recordedDraws_[di];
+            if (draw.isTransformed2D || draw.isTerrainDraw || draw.snapTextures[0] == nullptr) {
+                continue;
+            }
+            Dx7Surface* texSurf = Dx7Surface::FromInterface(draw.snapTextures[0]);
+            if (!texSurf || !texSurf->HasTextureTag()) {
+                continue;
+            }
+            texKey.clear();
+            biome.clear();
+            if (!texSurf->GetTextureTag(texKey, biome) || !IsMainRotorDiscTextureKey(texKey)) {
+                continue;
+            }
+
+            rotorDiscSkipFlags_[di] = 1u;
+
+            if (draw.vertexCount >= 3u) {
+                const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
+                    recordedArena_.data() + draw.vertexOffset
+                );
+                RotorShadowDisc disc{};
+                if (ExtractRotorDiscFromDraw(
+                        draw.state.world,
+                        verts,
+                        draw.vertexCount,
+                        draw.state.material.diffuse.a,
+                        disc)) {
+                    extractedRotors_.push_back(disc);
+                }
+            }
+        }
+    }
+
     if (canRunCsm) {
         csmFrame = ComputeCsmCascades(
             capturedCameraView_,
@@ -3094,6 +3140,9 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
 
                 for (size_t di = 0u; di < recordedDraws_.size(); ++di) {
                     if (instancedPreScanned && backend->GetInstancedMeshPass().IsDrawSkipped(di)) {
+                        continue;
+                    }
+                    if (di < rotorDiscSkipFlags_.size() && rotorDiscSkipFlags_[di] != 0u) {
                         continue;
                     }
                     const RecordedDrawData& draw = recordedDraws_[di];
@@ -3244,6 +3293,19 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     }
     (void)backend->UpdateBlastMaskConstants(blastCb);
 
+    if (csmActiveForReplay && !extractedRotors_.empty()) {
+        RotorShadowConstants rotorCb{};
+        (void)PopulateRotorShadowConstants(
+            extractedRotors_.data(),
+            static_cast<uint32_t>(extractedRotors_.size()),
+            csmFrame.cameraWorldPos,
+            rotorCb
+        );
+        (void)backend->UpdateRotorShadowConstants(rotorCb);
+    } else {
+        backend->ClearRotorShadowConstantsIfActive();
+    }
+
     ReplayContext bwReplayCtx{};
     bwReplayCtx.csmFrame = csmActiveForReplay ? &csmFrame : nullptr;
     bwReplayCtx.csmActiveForReplay = csmActiveForReplay;
@@ -3276,6 +3338,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         (void)backend->UpdateDynamicLightsConstants(zeroDyn);
     }
     backend->ClearBlastMaskConstantsIfActive();
+    backend->ClearRotorShadowConstantsIfActive();
 
     if (!hasFlushedThisScene_) {
         lastFlushedWorldGeometryEndCmdIndex_ = worldGeometryEndCmdIndex_;
@@ -3642,6 +3705,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     } else {
         backend->ClearBlastMaskConstantsIfActive();
     }
+    backend->ClearRotorShadowConstantsIfActive();
 
     const uint32_t immModelTagHash = GetBridgeModelTag();
     if (allowPbrImmediate &&

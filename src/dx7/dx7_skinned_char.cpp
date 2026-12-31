@@ -1249,15 +1249,15 @@ void Dx7SkinnedCharPass::UnbindMainPass(ID3D11DeviceContext* context) noexcept {
     ID3D11Buffer* nullVb = nullptr;
     const UINT zeroStride = 0u;
     const UINT zeroOffset = 0u;
-    ID3D11Buffer* nullCbs6[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    ID3D11Buffer* nullCbs7[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     ID3D11ShaderResourceView* nullSrvs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     ID3D11SamplerState* nullSamps[3] = {nullptr, nullptr, nullptr};
 
     context->IASetVertexBuffers(0u, 1u, &nullVb, &zeroStride, &zeroOffset);
     context->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0u);
     context->IASetInputLayout(nullptr);
-    context->VSSetConstantBuffers(0u, 5u, nullCbs6);
-    context->PSSetConstantBuffers(0u, 6u, nullCbs6);
+    context->VSSetConstantBuffers(0u, 5u, nullCbs7);
+    context->PSSetConstantBuffers(0u, 7u, nullCbs7);
     context->PSSetShaderResources(0u, 5u, nullSrvs);
     context->PSSetSamplers(0u, 3u, nullSamps);
     context->VSSetShader(nullptr, nullptr, 0u);
@@ -1352,7 +1352,8 @@ bool Dx7SkinnedCharPass::RenderMainPass(
     ID3D11ShaderResourceView* csmSrv,
     ID3D11SamplerState* csmCmpSampler,
     ID3D11Buffer* dynLightsCb,
-    SkinnedCharStats* ioStats
+    SkinnedCharStats* ioStats,
+    ID3D11Buffer* rotorShadowCb
 ) {
     if (!IsReady() || !device || !context || !params.targetRtv || queuedChars_.empty()) {
         return false;
@@ -1390,8 +1391,8 @@ bool Dx7SkinnedCharPass::RenderMainPass(
     context->VSSetConstantBuffers(0u, 2u, vsCbs01);
     context->VSSetConstantBuffers(4u, 1u, &objectCb_);
 
-    ID3D11Buffer* psCbs[6] = {frameCb_, nullptr, csmCb, dynLightsCb, objectCb_, matCb_};
-    context->PSSetConstantBuffers(0u, 6u, psCbs);
+    ID3D11Buffer* psCbs[7] = {frameCb_, nullptr, csmCb, dynLightsCb, objectCb_, matCb_, rotorShadowCb};
+    context->PSSetConstantBuffers(0u, 7u, psCbs);
 
     context->PSSetSamplers(0u, 1u, &anisoSampler_);
     if (params.csmActive && csmSrv != nullptr && csmCmpSampler != nullptr) {

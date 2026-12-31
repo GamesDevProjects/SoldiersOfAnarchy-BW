@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -126,6 +127,26 @@ struct alignas(16) DynamicLightsConstants {
 };
 static_assert(sizeof(DynamicLightsConstants) == 1568, "DynamicLightsConstants exact size check");
 static_assert(sizeof(DynamicLightsConstants) % 16 == 0, "DynamicLightsConstants must be 16-byte aligned");
+
+inline constexpr uint32_t kMaxRotorShadowDiscs = 8u;
+
+struct RotorShadowDisc {
+    float center[3];
+    float radius;
+    float normal[3];
+    float opacity;
+};
+
+struct alignas(16) RotorShadowConstants {
+    float discCenterRadius[kMaxRotorShadowDiscs][4];  // 128 bytes: xyz = world center, w = radius
+    float discNormalOpacity[kMaxRotorShadowDiscs][4]; // 128 bytes: xyz = unit world normal (N.z >= 0), w = effective opacity [0..1]
+    uint32_t info[4];                                 //  16 bytes: x = activeCount (0..8), y/z/w = reserved 0
+};
+static_assert(sizeof(RotorShadowConstants) == 272, "RotorShadowConstants exact size check");
+static_assert(sizeof(RotorShadowConstants) % 16 == 0, "RotorShadowConstants must be 16-byte aligned");
+static_assert(alignof(RotorShadowConstants) >= 16, "RotorShadowConstants must be 16-byte aligned");
+static_assert(offsetof(RotorShadowConstants, discNormalOpacity) == 128, "RotorShadowConstants::discNormalOpacity offset");
+static_assert(offsetof(RotorShadowConstants, info) == 256, "RotorShadowConstants::info offset");
 
 struct alignas(16) CsmTerrainConstants {
     D3DMATRIX lightViewProj[kCsmCascadeCount]; // 192 bytes: Cascades 0, 1, 2 world -> light clip
@@ -962,6 +983,427 @@ inline uint32_t SelectAndPopulateDynamicLights(
     return count;
 }
 
+// Exact case-insensitive match for spinning helicopter main-rotor blur disc textures only.
+// Explicitly ignores vertical tail rotors (tailrotor.tga, tailrotor_2.tga) and all other textures.
+inline bool IsMainRotorDiscTextureKey(std::string_view texKey) noexcept {
+    auto asciiEqIgnoreCase = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (size_t i = 0u; i < a.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') {
+                ca = static_cast<unsigned char>(ca - 'A' + 'a');
+            }
+            if (cb >= 'A' && cb <= 'Z') {
+                cb = static_cast<unsigned char>(cb - 'A' + 'a');
+            }
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return asciiEqIgnoreCase(texKey, "mainroto.tga") || asciiEqIgnoreCase(texKey, "oh58_rotor.tga");
+}
+
+// Extracts world-space disc center, inscribed radius, upward unit normal (N.z >= 0), and opacity
+// from a spinning main-rotor blur quad draw call. Filters to outer-rim vertices
+// (max(|u - 0.5|, |v - 0.5|) >= 0.4) and fits P(u,v) = C + (u-0.5)*AxisU + (v-0.5)*AxisV
+// in double precision so raised inner hub-cone vertices (hind_h/m), local XZ orientation,
+// pre-rotated quads (md500/oh58), and 0..360 deg spin produce exact rotation-invariant discs.
+inline bool ExtractRotorDiscFromDraw(
+    const D3DMATRIX& world,
+    const NormalizedFfpVertex* verts,
+    uint32_t vertexCount,
+    float materialDiffuseAlpha,
+    RotorShadowDisc& outDisc
+) noexcept {
+    outDisc = RotorShadowDisc{};
+    if (!verts || vertexCount < 3u || !std::isfinite(materialDiffuseAlpha)) {
+        return false;
+    }
+
+    const float opacity = std::clamp(materialDiffuseAlpha, 0.0f, 1.0f);
+    if (opacity <= 0.01f) {
+        return false;
+    }
+
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (!std::isfinite(world.m[r][c])) {
+                return false;
+            }
+        }
+    }
+
+    auto transformWorld = [&](const NormalizedFfpVertex& v, double outPos[3]) noexcept -> bool {
+        const double x = static_cast<double>(v.pos[0]);
+        const double y = static_cast<double>(v.pos[1]);
+        const double z = static_cast<double>(v.pos[2]);
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+            return false;
+        }
+        outPos[0] = x * static_cast<double>(world.m[0][0]) +
+                    y * static_cast<double>(world.m[1][0]) +
+                    z * static_cast<double>(world.m[2][0]) +
+                    static_cast<double>(world.m[3][0]);
+        outPos[1] = x * static_cast<double>(world.m[0][1]) +
+                    y * static_cast<double>(world.m[1][1]) +
+                    z * static_cast<double>(world.m[2][1]) +
+                    static_cast<double>(world.m[3][1]);
+        outPos[2] = x * static_cast<double>(world.m[0][2]) +
+                    y * static_cast<double>(world.m[1][2]) +
+                    z * static_cast<double>(world.m[2][2]) +
+                    static_cast<double>(world.m[3][2]);
+        return std::isfinite(outPos[0]) && std::isfinite(outPos[1]) && std::isfinite(outPos[2]);
+    };
+
+    auto isOuterRim = [](const NormalizedFfpVertex& v) noexcept -> bool {
+        if (!std::isfinite(v.uv0[0]) || !std::isfinite(v.uv0[1])) {
+            return false;
+        }
+        const float du = std::fabs(v.uv0[0] - 0.5f);
+        const float dv = std::fabs(v.uv0[1] - 0.5f);
+        return std::max(du, dv) >= 0.4f;
+    };
+
+    uint32_t finiteCount = 0u;
+    uint32_t outerCount = 0u;
+    for (uint32_t i = 0u; i < vertexCount; ++i) {
+        double wp[3]{};
+        if (!transformWorld(verts[i], wp)) {
+            continue;
+        }
+        ++finiteCount;
+        if (isOuterRim(verts[i])) {
+            ++outerCount;
+        }
+    }
+    if (finiteCount < 3u) {
+        return false;
+    }
+
+    const bool useOuterOnly = (outerCount >= 3u);
+
+    // 3x3 normal equations for P(u,v) = C + du * AxisU + dv * AxisV (du = u - 0.5, dv = v - 0.5).
+    double a00 = 0.0, a01 = 0.0, a02 = 0.0;
+    double a11 = 0.0, a12 = 0.0, a22 = 0.0;
+    double b0[3]{0.0, 0.0, 0.0};
+    double b1[3]{0.0, 0.0, 0.0};
+    double b2[3]{0.0, 0.0, 0.0};
+
+    bool anyBox = false;
+    double minP[3]{0.0, 0.0, 0.0};
+    double maxP[3]{0.0, 0.0, 0.0};
+
+    for (uint32_t i = 0u; i < vertexCount; ++i) {
+        if (useOuterOnly && !isOuterRim(verts[i])) {
+            continue;
+        }
+        double wp[3]{};
+        if (!transformWorld(verts[i], wp)) {
+            continue;
+        }
+        if (!anyBox) {
+            minP[0] = maxP[0] = wp[0];
+            minP[1] = maxP[1] = wp[1];
+            minP[2] = maxP[2] = wp[2];
+            anyBox = true;
+        } else {
+            minP[0] = std::min(minP[0], wp[0]);
+            maxP[0] = std::max(maxP[0], wp[0]);
+            minP[1] = std::min(minP[1], wp[1]);
+            maxP[1] = std::max(maxP[1], wp[1]);
+            minP[2] = std::min(minP[2], wp[2]);
+            maxP[2] = std::max(maxP[2], wp[2]);
+        }
+
+        if (std::isfinite(verts[i].uv0[0]) && std::isfinite(verts[i].uv0[1])) {
+            const double du = static_cast<double>(verts[i].uv0[0]) - 0.5;
+            const double dv = static_cast<double>(verts[i].uv0[1]) - 0.5;
+            a00 += 1.0;
+            a01 += du;
+            a02 += dv;
+            a11 += du * du;
+            a12 += du * dv;
+            a22 += dv * dv;
+            for (int k = 0; k < 3; ++k) {
+                b0[k] += wp[k];
+                b1[k] += du * wp[k];
+                b2[k] += dv * wp[k];
+            }
+        }
+    }
+
+    if (!anyBox) {
+        return false;
+    }
+
+    double center[3]{0.0, 0.0, 0.0};
+    double normal[3]{0.0, 0.0, 0.0};
+    double radius = 0.0;
+    bool solvedUv = false;
+
+    if (a00 >= 3.0) {
+        const double c00 = a11 * a22 - a12 * a12;
+        const double c01 = a02 * a12 - a01 * a22;
+        const double c02 = a01 * a12 - a02 * a11;
+        const double c11 = a00 * a22 - a02 * a02;
+        const double c12 = a01 * a02 - a00 * a12;
+        const double c22 = a00 * a11 - a01 * a01;
+        const double det = a00 * c00 + a01 * c01 + a02 * c02;
+
+        if (std::isfinite(det) && std::fabs(det) > 1.0e-9) {
+            const double invDet = 1.0 / det;
+            double axisU[3]{};
+            double axisV[3]{};
+            for (int k = 0; k < 3; ++k) {
+                center[k] = (c00 * b0[k] + c01 * b1[k] + c02 * b2[k]) * invDet;
+                axisU[k]  = (c01 * b0[k] + c11 * b1[k] + c12 * b2[k]) * invDet;
+                axisV[k]  = (c02 * b0[k] + c12 * b1[k] + c22 * b2[k]) * invDet;
+            }
+            const double lenU = std::sqrt(axisU[0] * axisU[0] + axisU[1] * axisU[1] + axisU[2] * axisU[2]);
+            const double lenV = std::sqrt(axisV[0] * axisV[0] + axisV[1] * axisV[1] + axisV[2] * axisV[2]);
+            const double nx = axisU[1] * axisV[2] - axisU[2] * axisV[1];
+            const double ny = axisU[2] * axisV[0] - axisU[0] * axisV[2];
+            const double nz = axisU[0] * axisV[1] - axisU[1] * axisV[0];
+            const double nLen = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (std::isfinite(lenU) && std::isfinite(lenV) && std::isfinite(nLen) && nLen > 1.0e-6) {
+                radius = 0.25 * (lenU + lenV);
+                normal[0] = nx / nLen;
+                normal[1] = ny / nLen;
+                normal[2] = nz / nLen;
+                solvedUv = true;
+            }
+        }
+    }
+
+    if (!solvedUv) {
+        // Fallback for singular UV systems (e.g. synthetic test quad without varied UVs):
+        // bounding-box midpoint as center, maxDistFromCenter * sqrt(0.5) as inscribed radius,
+        // and dominant plane normal from two non-collinear corner vectors (P_a - C) x (P_b - C).
+        center[0] = 0.5 * (minP[0] + maxP[0]);
+        center[1] = 0.5 * (minP[1] + maxP[1]);
+        center[2] = 0.5 * (minP[2] + maxP[2]);
+
+        double maxDistSq = -1.0;
+        double vecA[3]{0.0, 0.0, 0.0};
+        for (uint32_t i = 0u; i < vertexCount; ++i) {
+            if (useOuterOnly && !isOuterRim(verts[i])) {
+                continue;
+            }
+            double wp[3]{};
+            if (!transformWorld(verts[i], wp)) {
+                continue;
+            }
+            const double dx = wp[0] - center[0];
+            const double dy = wp[1] - center[1];
+            const double dz = wp[2] - center[2];
+            const double dSq = dx * dx + dy * dy + dz * dz;
+            if (dSq > maxDistSq) {
+                maxDistSq = dSq;
+                vecA[0] = dx;
+                vecA[1] = dy;
+                vecA[2] = dz;
+            }
+        }
+        if (!std::isfinite(maxDistSq) || maxDistSq <= 1.0e-8) {
+            return false;
+        }
+        radius = std::sqrt(maxDistSq) * 0.7071067811865475;
+
+        double bestCrossSq = 0.0;
+        double bestN[3]{0.0, 0.0, 0.0};
+        for (uint32_t i = 0u; i < vertexCount; ++i) {
+            if (useOuterOnly && !isOuterRim(verts[i])) {
+                continue;
+            }
+            double wp[3]{};
+            if (!transformWorld(verts[i], wp)) {
+                continue;
+            }
+            const double bx = wp[0] - center[0];
+            const double by = wp[1] - center[1];
+            const double bz = wp[2] - center[2];
+            const double cx = vecA[1] * bz - vecA[2] * by;
+            const double cy = vecA[2] * bx - vecA[0] * bz;
+            const double cz = vecA[0] * by - vecA[1] * bx;
+            const double cSq = cx * cx + cy * cy + cz * cz;
+            if (cSq > bestCrossSq) {
+                bestCrossSq = cSq;
+                bestN[0] = cx;
+                bestN[1] = cy;
+                bestN[2] = cz;
+            }
+        }
+        if (!std::isfinite(bestCrossSq) || bestCrossSq <= 1.0e-10) {
+            return false;
+        }
+        const double invNLen = 1.0 / std::sqrt(bestCrossSq);
+        normal[0] = bestN[0] * invNLen;
+        normal[1] = bestN[1] * invNLen;
+        normal[2] = bestN[2] * invNLen;
+    }
+
+    if (normal[2] < 0.0) {
+        normal[0] = -normal[0];
+        normal[1] = -normal[1];
+        normal[2] = -normal[2];
+    }
+
+    const float fCenter[3] = {
+        static_cast<float>(center[0]),
+        static_cast<float>(center[1]),
+        static_cast<float>(center[2]),
+    };
+    const float fRadius = static_cast<float>(radius);
+    const float fNormal[3] = {
+        static_cast<float>(normal[0]),
+        static_cast<float>(normal[1]),
+        static_cast<float>(normal[2]),
+    };
+    const float nLenSq = fNormal[0] * fNormal[0] + fNormal[1] * fNormal[1] + fNormal[2] * fNormal[2];
+
+    if (!std::isfinite(fCenter[0]) || !std::isfinite(fCenter[1]) || !std::isfinite(fCenter[2]) ||
+        !std::isfinite(fRadius) || fRadius < 0.25f || fRadius > 30.0f ||
+        !std::isfinite(fNormal[0]) || !std::isfinite(fNormal[1]) || !std::isfinite(fNormal[2]) ||
+        !std::isfinite(nLenSq) || nLenSq < 0.5f) {
+        return false;
+    }
+
+    outDisc.center[0] = fCenter[0];
+    outDisc.center[1] = fCenter[1];
+    outDisc.center[2] = fCenter[2];
+    outDisc.radius = fRadius;
+    outDisc.normal[0] = fNormal[0];
+    outDisc.normal[1] = fNormal[1];
+    outDisc.normal[2] = fNormal[2];
+    outDisc.opacity = opacity;
+    return true;
+}
+
+// Populates RotorShadowConstants (PS register b6) with up to kMaxRotorShadowDiscs (8) valid
+// discs. When more than 8 valid discs exist, deterministically selects the 8 nearest to
+// cameraWorldPos (preserving input order when cameraWorldPos is null or distances tie).
+inline uint32_t PopulateRotorShadowConstants(
+    const RotorShadowDisc* discs,
+    uint32_t count,
+    const float cameraWorldPos[3],
+    RotorShadowConstants& outCb
+) noexcept {
+    std::memset(&outCb, 0, sizeof(outCb));
+    if (!discs || count == 0u) {
+        return 0u;
+    }
+
+    const bool hasCam =
+        (cameraWorldPos != nullptr) &&
+        std::isfinite(cameraWorldPos[0]) &&
+        std::isfinite(cameraWorldPos[1]) &&
+        std::isfinite(cameraWorldPos[2]);
+
+    struct SelectedDisc {
+        RotorShadowDisc disc{};
+        float distSq = 0.0f;
+        uint32_t origIdx = 0u;
+    };
+
+    SelectedDisc selected[kMaxRotorShadowDiscs]{};
+    uint32_t selectedCount = 0u;
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        const RotorShadowDisc& d = discs[i];
+        if (!std::isfinite(d.center[0]) || !std::isfinite(d.center[1]) || !std::isfinite(d.center[2]) ||
+            !std::isfinite(d.radius) || d.radius < 0.25f || d.radius > 30.0f ||
+            !std::isfinite(d.normal[0]) || !std::isfinite(d.normal[1]) || !std::isfinite(d.normal[2]) ||
+            !std::isfinite(d.opacity)) {
+            continue;
+        }
+        const float opacity = std::clamp(d.opacity, 0.0f, 1.0f);
+        if (opacity <= 0.01f) {
+            continue;
+        }
+        const float nLenSq = d.normal[0] * d.normal[0] + d.normal[1] * d.normal[1] + d.normal[2] * d.normal[2];
+        if (!std::isfinite(nLenSq) || nLenSq <= 1.0e-8f) {
+            continue;
+        }
+        const float invNLen = 1.0f / std::sqrt(nLenSq);
+        float nx = d.normal[0] * invNLen;
+        float ny = d.normal[1] * invNLen;
+        float nz = d.normal[2] * invNLen;
+        if (nz < 0.0f) {
+            nx = -nx;
+            ny = -ny;
+            nz = -nz;
+        }
+
+        float distSq = 0.0f;
+        if (hasCam) {
+            const float dx = d.center[0] - cameraWorldPos[0];
+            const float dy = d.center[1] - cameraWorldPos[1];
+            const float dz = d.center[2] - cameraWorldPos[2];
+            distSq = dx * dx + dy * dy + dz * dz;
+            if (!std::isfinite(distSq)) {
+                continue;
+            }
+        }
+
+        SelectedDisc cand{};
+        cand.disc.center[0] = d.center[0];
+        cand.disc.center[1] = d.center[1];
+        cand.disc.center[2] = d.center[2];
+        cand.disc.radius = d.radius;
+        cand.disc.normal[0] = nx;
+        cand.disc.normal[1] = ny;
+        cand.disc.normal[2] = nz;
+        cand.disc.opacity = opacity;
+        cand.distSq = distSq;
+        cand.origIdx = i;
+
+        auto comesBefore = [](const SelectedDisc& a, const SelectedDisc& b) noexcept -> bool {
+            if (a.distSq != b.distSq) {
+                return a.distSq < b.distSq;
+            }
+            return a.origIdx < b.origIdx;
+        };
+
+        if (selectedCount < kMaxRotorShadowDiscs) {
+            uint32_t pos = selectedCount;
+            while (pos > 0u && comesBefore(cand, selected[pos - 1u])) {
+                selected[pos] = selected[pos - 1u];
+                --pos;
+            }
+            selected[pos] = cand;
+            ++selectedCount;
+        } else if (comesBefore(cand, selected[kMaxRotorShadowDiscs - 1u])) {
+            uint32_t pos = kMaxRotorShadowDiscs - 1u;
+            while (pos > 0u && comesBefore(cand, selected[pos - 1u])) {
+                selected[pos] = selected[pos - 1u];
+                --pos;
+            }
+            selected[pos] = cand;
+        }
+    }
+
+    for (uint32_t i = 0u; i < selectedCount; ++i) {
+        const RotorShadowDisc& d = selected[i].disc;
+        outCb.discCenterRadius[i][0] = d.center[0];
+        outCb.discCenterRadius[i][1] = d.center[1];
+        outCb.discCenterRadius[i][2] = d.center[2];
+        outCb.discCenterRadius[i][3] = d.radius;
+
+        outCb.discNormalOpacity[i][0] = d.normal[0];
+        outCb.discNormalOpacity[i][1] = d.normal[1];
+        outCb.discNormalOpacity[i][2] = d.normal[2];
+        outCb.discNormalOpacity[i][3] = d.opacity;
+    }
+
+    outCb.info[0] = selectedCount;
+    return selectedCount;
+}
+
 // ---------------------------------------------------------------------------
 // Clean-Room Embedded HLSL Fixed-Function Shaders (SM 4.0: vs_4_0 / ps_4_0)
 // ---------------------------------------------------------------------------
@@ -1157,6 +1599,15 @@ cbuffer BlastMaskCB : register(b5)
 {
     float4 gBlastMapParams; // x = invWorldWidth, y = invWorldHeight, z = terrainScorchStrength, w = asfloat(blastFlags)
     float4 gBlastTune;      // x = 0.68f grass cutout threshold, y = 0.15f grass singe start, z = 0.85f max terrain char blend
+};
+#endif
+
+#ifndef BW_SHADOW_PASS_SHADER
+cbuffer RotorShadowCB : register(b6)
+{
+    float4 gRotorCenterRadius[8];   // xyz = world center, w = radius
+    float4 gRotorNormalOpacity[8];  // xyz = unit world normal, w = opacity [0..1]
+    uint4  gRotorShadowInfo;        // x = activeCount (0..8)
 };
 #endif
 
@@ -1547,6 +1998,64 @@ float SampleCascadePcf9(uint cascadeIdx, float3 worldPos, float3 unitNormal, flo
 #endif
 }
 
+#ifndef BW_SHADOW_PASS_SHADER
+float EvaluateRotorDiscShadows(float3 worldPos, float3 sunDirWorld)
+{
+    uint count = min(gRotorShadowInfo.x, 8u);
+    if (count == 0u)
+    {
+        return 1.0f;
+    }
+
+    float sunLenSq = dot(sunDirWorld, sunDirWorld);
+    if (sunLenSq <= 1.0e-12f)
+    {
+        return 1.0f;
+    }
+    float3 L = -sunDirWorld * rsqrt(sunLenSq);
+
+    float rotorVis = 1.0f;
+    const float kRotorMaxDensity = 0.32f;
+
+    [loop]
+    for (uint ri = 0u; ri < count; ++ri)
+    {
+        float3 center = gRotorCenterRadius[ri].xyz;
+        float radius = gRotorCenterRadius[ri].w;
+        float3 N = gRotorNormalOpacity[ri].xyz;
+        float opacity = gRotorNormalOpacity[ri].w;
+
+        float denom = dot(L, N);
+        if (abs(denom) <= 1.0e-4f)
+        {
+            continue;
+        }
+
+        float t = dot(center - worldPos, N) / denom;
+        if (t <= 0.25f)
+        {
+            continue;
+        }
+
+        float3 hitPos = worldPos + L * t;
+        float rNorm = length(hitPos - center) / max(radius, 1.0e-4f);
+        float penumbra = clamp(0.10f + t * 0.025f, 0.10f, 0.32f);
+        if (rNorm >= 1.0f + penumbra * 0.35f)
+        {
+            continue;
+        }
+
+        float edgeMask = 1.0f - smoothstep(1.0f - penumbra, 1.0f + penumbra * 0.35f, rNorm);
+        float radialWeight = lerp(1.0f, 0.65f, saturate(rNorm));
+        float altFade = 1.0f - smoothstep(14.0f, 32.0f, t) * 0.45f;
+        float discVis = 1.0f - saturate(opacity * kRotorMaxDensity * edgeMask * radialWeight * altFade);
+        rotorVis = min(rotorVis, discVis);
+    }
+
+    return rotorVis;
+}
+#endif
+
 float ComputeCsmVisibility(float3 worldPos, float3 worldNormal, float viewDepth)
 {
     float c0 = gCascadeSplits.x;
@@ -1600,6 +2109,19 @@ float ComputeCsmVisibility(float3 worldPos, float3 worldNormal, float viewDepth)
         float fadeT = saturate((viewDepth - fadeStart) / max(1.0e-4f, c2 - fadeStart));
         vis = lerp(vis, 1.0f, fadeT);
     }
+
+#ifndef BW_SHADOW_PASS_SHADER
+    if (gRotorShadowInfo.x > 0u)
+    {
+        float rotorVis = EvaluateRotorDiscShadows(worldPos, gSunDirWorld.xyz);
+        if (viewDepth > fadeStart)
+        {
+            float fadeT = saturate((viewDepth - fadeStart) / max(1.0e-4f, c2 - fadeStart));
+            rotorVis = lerp(rotorVis, 1.0f, fadeT);
+        }
+        vis = min(vis, rotorVis);
+    }
+#endif
 
     return vis;
 }

@@ -334,6 +334,8 @@ private:
     std::vector<ProjectedPauseMarker> projectedPauseMarkersScratch_;
     std::vector<GrassTerrainDrawInput> grassDrawsScratch_;
     std::vector<BwDx7GrassBender> grassBendersScratch_;
+    std::vector<uint8_t> rotorDiscSkipFlags_;
+    std::vector<RotorShadowDisc> extractedRotors_;
 
     uint64_t processVerticesDraws_ = 0;
     uint64_t recordedFrames_ = 0;
