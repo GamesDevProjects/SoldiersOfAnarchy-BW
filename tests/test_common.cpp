@@ -11583,6 +11583,12 @@ void TestGrassBridgeLogic() {
             std::memcpy(o.bytes + bw::kGrassHeliMainRotorOffset, &rotor, sizeof(rotor));
         };
 
+        auto setHeliFlight = [](FakeObj& o, uint32_t flightState, float curOffZ, float startOffZ) {
+            std::memcpy(o.bytes + bw::kGrassHeliFlightStateOffset, &flightState, sizeof(flightState));
+            std::memcpy(o.bytes + bw::kGrassHeliRotorOffsetCurZ, &curOffZ, sizeof(curOffZ));
+            std::memcpy(o.bytes + bw::kGrassHeliRotorOffsetStartZ, &startOffZ, sizeof(startOffZ));
+        };
+
         auto initRotor = [](FakeRotor& r, float maxRpm, float currentSpeed) {
             std::memset(r.bytes, 0, sizeof(r.bytes));
             std::memcpy(r.bytes + bw::kGrassRotorMaxRpmOffset, &maxRpm, sizeof(maxRpm));
@@ -11709,17 +11715,19 @@ void TestGrassBridgeLogic() {
         // dead/inactive/NaN/Inf/loot are all skipped.
         EXPECT(count == 4u);
         if (count == 4u) {
-            // Hummer yaw = pi/2 -> fwd = (sin(pi/2), cos(pi/2)) = (1, 0), halfOffset = 1.25, radius = 2.25, strength = 2.25.
-            EXPECT(std::fabs(out[0].pos[0] - 31.25f) < 1e-4f);
+            // Hummer yaw = pi/2 -> fwd = (sin(pi/2), cos(pi/2)) = (1, 0),
+            // centerOffset = -0.7697, endHalfOffset = 0.488, hullRadius = 0.876, strength = 2.25.
+            EXPECT(std::fabs(out[0].pos[0] - (30.0f - 0.7697f - 0.488f)) < 1e-4f);
             EXPECT(std::fabs(out[0].pos[1] - 40.00f) < 1e-4f);
             EXPECT(std::fabs(out[0].pos[2] - 2.00f) < 1e-4f);
-            EXPECT(std::fabs(out[0].radius - 2.25f) < 1e-4f);
+            EXPECT(std::fabs(out[0].radius - 0.876f) < 1e-4f);
             EXPECT(std::fabs(out[0].strength - 2.25f) < 1e-4f);
             EXPECT(out[0].flags == kGrassBenderFlagPush);
 
-            EXPECT(std::fabs(out[1].pos[0] - 28.75f) < 1e-4f);
+            EXPECT(std::fabs(out[1].pos[0] - (30.0f - 0.7697f + 0.488f)) < 1e-4f);
             EXPECT(std::fabs(out[1].pos[1] - 40.00f) < 1e-4f);
-            EXPECT(std::fabs(out[1].radius - 2.25f) < 1e-4f);
+            EXPECT(std::fabs(out[1].pos[2] - 2.00f) < 1e-4f);
+            EXPECT(std::fabs(out[1].radius - 0.876f) < 1e-4f);
             EXPECT(std::fabs(out[1].strength - 2.25f) < 1e-4f);
             EXPECT(out[1].flags == kGrassBenderFlagPush);
 
@@ -11736,7 +11744,102 @@ void TestGrassBridgeLogic() {
             EXPECT(out[3].flags == kGrassBenderFlagRustle);
         }
 
-        // Helicopter 4-phase downwash verification (Hind Mi-24 in +0x88/+0x8C vector over flatWorld groundZ = 10.0f).
+        // Per-unit calibrated 1-point (Bull), 2-point (Hummer/Vulcan/Wolf/GAZ/Rager/MD-500),
+        // 3-point (Ural/2S3/BTR-80/BM-21/BMP-1/T-80/T-55/Shilka/M1A1/Hind/Hip/OH-58), and default fallback.
+        {
+            struct ExpectedVehSpec {
+                uint32_t classId;
+                uint32_t pts;
+                float r;
+                float half;
+                float center;
+                float rotorPushR;
+                float rotorRustleR;
+                bool isHeli;
+            };
+            const ExpectedVehSpec specs[] = {
+                {bw::kGrassVehClassHummer,    2u, 0.876f, 0.488f, -0.7697f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassUral,      3u, 0.891f, 1.024f, -0.9084f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClass2S3,       3u, 1.104f, 0.858f, +0.0019f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassBtr80,     3u, 1.067f, 1.055f, -0.8777f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassBm21,      3u, 0.904f, 1.039f, -0.8865f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassBmp1,      3u, 1.163f, 0.728f, -0.1883f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassBull,      1u, 0.598f, 0.000f, +0.0716f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassHindHeli,  3u, 1.183f, 1.360f, -0.5739f, 4.263f, 6.589f, true},
+                {bw::kGrassVehClassHipHeli,   3u, 1.469f, 1.363f, -0.4116f, 5.306f, 8.200f, true},
+                {bw::kGrassVehClassMd500Heli, 2u, 0.711f, 0.408f, -0.0966f, 2.200f, 3.400f, true},
+                {bw::kGrassVehClassOh58Heli,  3u, 0.786f, 0.903f, -0.3078f, 3.235f, 4.999f, true},
+                {bw::kGrassVehClassT80,       3u, 1.037f, 0.931f, +0.1393f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassT55,       3u, 1.113f, 0.734f, +0.2187f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassShilka,    3u, 1.022f, 0.844f, +0.0026f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassM1A1,      3u, 1.164f, 1.129f, +0.0324f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassVulcan,    2u, 0.974f, 0.460f, -0.0112f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassWolf,      2u, 0.773f, 0.444f, -0.5715f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassGaz,       2u, 0.707f, 0.406f, -0.5732f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassGaz2,      2u, 0.698f, 0.401f, -0.5736f, 0.0f,   0.0f,   false},
+                {bw::kGrassVehClassRager,     2u, 0.760f, 0.436f, -0.6342f, 0.0f,   0.0f,   false},
+                {999u,                        2u, 0.900f, 0.500f,  0.0000f, 0.0f,   0.0f,   false},
+            };
+
+            FakeObj unit{};
+            FakeRotor fullRotor{};
+            initRotor(fullRotor, 100.0f, 125.0f);
+            FakeObjLib unitLib{};
+            std::vector<const void*> unitPtrs = {&unit};
+            attachVehicleVector(unitLib, unitPtrs);
+
+            for (const ExpectedVehSpec& s : specs) {
+                initObj(unit, s.classId, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.0f, 0.0f, 1.0f);
+                if (s.isHeli) {
+                    setHeliRotor(unit, &fullRotor);
+                }
+                const uint32_t cn = bw::CollectGrassBenders(&unitLib, out, 16u, &flatWorld);
+                const uint32_t expectedCount = s.isHeli ? (s.pts + 2u) : s.pts;
+                EXPECT(cn == expectedCount);
+                if (cn == expectedCount) {
+                    for (uint32_t i = 0u; i < s.pts; ++i) {
+                        const float t = (s.pts == 1u)
+                            ? 0.0f
+                            : (2.0f * static_cast<float>(i) / static_cast<float>(s.pts - 1u) - 1.0f);
+                        const float expectedY = 8.0f + s.center + t * s.half;
+                        EXPECT(std::fabs(out[i].pos[0] - 8.0f) < 1e-4f);
+                        EXPECT(std::fabs(out[i].pos[1] - expectedY) < 1e-4f);
+                        EXPECT(std::fabs(out[i].pos[2] - 10.0f) < 1e-4f);
+                        EXPECT(std::fabs(out[i].radius - s.r) < 1e-4f);
+                        EXPECT(std::fabs(out[i].strength - bw::kGrassBenderVehicleStrength) < 1e-4f);
+                        EXPECT(out[i].flags == kGrassBenderFlagPush);
+                    }
+                    if (s.isHeli) {
+                        // Coaxial rotor Push & Rustle centered at (8, 8, 10) without fuselage centerOffset.
+                        EXPECT(std::fabs(out[s.pts].pos[0] - 8.0f) < 1e-4f);
+                        EXPECT(std::fabs(out[s.pts].pos[1] - 8.0f) < 1e-4f);
+                        EXPECT(std::fabs(out[s.pts].radius - s.rotorPushR) < 1e-3f);
+                        EXPECT(out[s.pts].flags == kGrassBenderFlagPush);
+                        EXPECT(std::fabs(out[s.pts + 1u].pos[0] - 8.0f) < 1e-4f);
+                        EXPECT(std::fabs(out[s.pts + 1u].pos[1] - 8.0f) < 1e-4f);
+                        EXPECT(std::fabs(out[s.pts + 1u].radius - s.rotorRustleR) < 1e-3f);
+                        EXPECT(out[s.pts + 1u].flags == kGrassBenderFlagRustle);
+                    }
+                }
+            }
+
+            // Explicit rotated 3-point check on T-80 (yaw = pi/2 -> fwd = (1, 0), center = +0.1393, half = 0.931).
+            initObj(unit, bw::kGrassVehClassT80, bw::kGrassUnitTypeVehicle, 1u, 0u, 50.0f, 60.0f, 3.0f, kHalfPi, 1.0f);
+            const uint32_t cT80 = bw::CollectGrassBenders(&unitLib, out, 16u, &flatWorld);
+            EXPECT(cT80 == 3u);
+            if (cT80 == 3u) {
+                EXPECT(std::fabs(out[0].pos[0] - (50.0f + 0.1393f - 0.931f)) < 1e-4f);
+                EXPECT(std::fabs(out[1].pos[0] - (50.0f + 0.1393f)) < 1e-4f);
+                EXPECT(std::fabs(out[2].pos[0] - (50.0f + 0.1393f + 0.931f)) < 1e-4f);
+                EXPECT(std::fabs(out[0].pos[1] - 60.0f) < 1e-4f);
+                EXPECT(std::fabs(out[1].pos[1] - 60.0f) < 1e-4f);
+                EXPECT(std::fabs(out[2].pos[1] - 60.0f) < 1e-4f);
+                EXPECT(std::fabs(out[0].radius - 1.037f) < 1e-4f);
+            }
+        }
+
+        // Helicopter 4-phase downwash & TakeOff smooth visual altitude verification
+        // (Hind Mi-24 in +0x88/+0x8C vector over flatWorld groundZ = 10.0f; world units).
         {
             FakeObj hind{};
             FakeRotor rotor{};
@@ -11744,111 +11847,203 @@ void TestGrassBridgeLogic() {
             std::vector<const void*> heliPtrs = {&hind};
             attachVehicleVector(heliLib, heliPtrs);
 
-            // Phase 1: Engines off on ground (alt = 0, rpm = 0) -> 2 hull Push points only (r=2.40, off=1.40, str=2.25).
+            // Phase 1: Engines off on ground (alt = 0, rpm = 0) -> 3 fuselage hull Push points only
+            // (r=1.183, center=-0.5739, half=1.360, str=2.25).
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.0f, 0.0f, 1.0f);
             initRotor(rotor, 100.0f, 0.0f);
             setHeliRotor(hind, &rotor);
+            setHeliFlight(hind, 0u, 1.5f, 1.5f);
             const uint32_t c1 = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
-            EXPECT(c1 == 2u);
-            if (c1 == 2u) {
-                EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
-                EXPECT(std::fabs(out[0].pos[1] - 9.40f) < 1e-4f);
-                EXPECT(std::fabs(out[1].pos[1] - 6.60f) < 1e-4f);
+            EXPECT(c1 == 3u);
+            if (c1 == 3u) {
+                EXPECT(out[0].flags == kGrassBenderFlagPush &&
+                       out[1].flags == kGrassBenderFlagPush &&
+                       out[2].flags == kGrassBenderFlagPush);
+                EXPECT(std::fabs(out[0].pos[1] - (8.0f - 0.5739f - 1.360f)) < 1e-4f);
+                EXPECT(std::fabs(out[1].pos[1] - (8.0f - 0.5739f)) < 1e-4f);
+                EXPECT(std::fabs(out[2].pos[1] - (8.0f - 0.5739f + 1.360f)) < 1e-4f);
                 EXPECT(std::fabs(out[0].pos[2] - 10.0f) < 1e-4f);
-                EXPECT(std::fabs(out[0].radius - 2.40f) < 1e-4f);
+                EXPECT(std::fabs(out[0].radius - 1.183f) < 1e-4f);
                 EXPECT(std::fabs(out[0].strength - bw::kGrassBenderVehicleStrength) < 1e-4f);
                 EXPECT(std::fabs(out[1].strength - bw::kGrassBenderVehicleStrength) < 1e-4f);
+                EXPECT(std::fabs(out[2].strength - bw::kGrassBenderVehicleStrength) < 1e-4f);
             }
 
             // Phase 2a: Intermediate RPM on ground (speed = 62.5 -> rpmNorm = 0.5)
-            // -> 2 hull Push + 1 rotor Push (halfway radius & strength) + 1 rotor Rustle (halfway radius & strength).
+            // -> 3 hull Push + 1 rotor Push (halfway hull->4.263) + 1 rotor Rustle (halfway hull->6.589).
             initRotor(rotor, 100.0f, 62.5f);
             const uint32_t c2a = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
-            EXPECT(c2a == 4u);
-            if (c2a == 4u) {
-                EXPECT(out[2].flags == kGrassBenderFlagPush);
-                EXPECT(std::fabs(out[2].radius - 5.20f) < 1e-3f); // 2.40 + (8.0 - 2.40) * 0.5
-                EXPECT(std::fabs(out[2].strength - (0.5f * bw::kGrassHeliPushMaxStrength)) < 1e-3f);
-                EXPECT(out[3].flags == kGrassBenderFlagRustle);
-                EXPECT(std::fabs(out[3].radius - 5.80f) < 1e-3f); // 2.40 + (8.0 * 1.15 - 2.40) * 0.5
-                EXPECT(std::fabs(out[3].strength - (0.5f * bw::kGrassHeliRustleMaxStrength)) < 1e-3f);
+            EXPECT(c2a == 5u);
+            if (c2a == 5u) {
+                EXPECT(out[3].flags == kGrassBenderFlagPush);
+                EXPECT(std::fabs(out[3].pos[0] - 8.0f) < 1e-4f && std::fabs(out[3].pos[1] - 8.0f) < 1e-4f);
+                EXPECT(std::fabs(out[3].radius - (1.183f + (4.263f - 1.183f) * 0.5f)) < 1e-3f);
+                EXPECT(std::fabs(out[3].strength - (0.5f * bw::kGrassHeliPushMaxStrength)) < 1e-3f);
+                EXPECT(out[4].flags == kGrassBenderFlagRustle);
+                EXPECT(std::fabs(out[4].pos[0] - 8.0f) < 1e-4f && std::fabs(out[4].pos[1] - 8.0f) < 1e-4f);
+                EXPECT(std::fabs(out[4].radius - (1.183f + (6.589f - 1.183f) * 0.5f)) < 1e-3f);
+                EXPECT(std::fabs(out[4].strength - (0.5f * bw::kGrassHeliRustleMaxStrength)) < 1e-3f);
             }
 
             // Phase 2b: Max RPM on ground (alt = 0, speed = 125 = maxRpm*1.25 -> rpmNorm = 1.0)
-            // -> 2 hull Push + 1 rotor Push (r=8.0, str=0.60) + 1 rotor Rustle (r=9.2, str=1.15).
+            // -> 3 hull Push + 1 rotor Push (r=4.263, str=0.60) + 1 rotor Rustle (r=6.589, str=1.15).
             initRotor(rotor, 100.0f, 125.0f);
             const uint32_t c2 = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
-            EXPECT(c2 == 4u);
-            if (c2 == 4u) {
-                EXPECT(out[2].flags == kGrassBenderFlagPush);
-                EXPECT(std::fabs(out[2].radius - 8.0f) < 1e-3f);
-                EXPECT(std::fabs(out[2].strength - bw::kGrassHeliPushMaxStrength) < 1e-3f);
-                EXPECT(out[3].flags == kGrassBenderFlagRustle);
-                EXPECT(std::fabs(out[3].radius - (8.0f * bw::kGrassHeliRustleRadiusScale)) < 1e-3f);
-                EXPECT(std::fabs(out[3].strength - bw::kGrassHeliRustleMaxStrength) < 1e-3f);
+            EXPECT(c2 == 5u);
+            if (c2 == 5u) {
+                EXPECT(out[3].flags == kGrassBenderFlagPush);
+                EXPECT(std::fabs(out[3].radius - 4.263f) < 1e-3f);
+                EXPECT(std::fabs(out[3].strength - bw::kGrassHeliPushMaxStrength) < 1e-3f);
+                EXPECT(out[4].flags == kGrassBenderFlagRustle);
+                EXPECT(std::fabs(out[4].radius - 6.589f) < 1e-3f);
+                EXPECT(std::fabs(out[4].strength - bw::kGrassHeliRustleMaxStrength) < 1e-3f);
             }
 
-            // Phase 3: Liftoff climb (z = 13.0 -> alt = 3.0m) -> 0 hull, attenuated rotor Push + full rotor Rustle at groundZ=10.
-            initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 13.0f, 0.0f, 1.0f);
+            // Phase 2c (TakeOff smooth visual altitude): obj.z stays at groundZ (10.0) while
+            // flightState == 1 and rotor hub lifts via STARTEN animation (+0x4BC - +0x4C0).
+            // 0) animLift = 1.75 - 1.5 = 0.25 (midpoint of hull fade 0.0..0.50) -> 3 attenuated hull Push
+            //    (strength = 0.5 * VehicleStrength) + slightly attenuated rotor Push + full rotor Rustle.
+            initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.0f, 0.0f, 1.0f);
             setHeliRotor(hind, &rotor);
+            setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 1.75f, 1.5f);
+            const uint32_t cTakeOffEarly = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            EXPECT(cTakeOffEarly == 5u);
+            if (cTakeOffEarly == 5u) {
+                EXPECT(out[0].flags == kGrassBenderFlagPush &&
+                       out[1].flags == kGrassBenderFlagPush &&
+                       out[2].flags == kGrassBenderFlagPush);
+                EXPECT(std::fabs(out[0].strength - (0.5f * bw::kGrassBenderVehicleStrength)) < 1e-3f);
+                EXPECT(out[3].flags == kGrassBenderFlagPush);
+                EXPECT(out[3].strength > 0.5f * bw::kGrassHeliPushMaxStrength &&
+                       out[3].strength < bw::kGrassHeliPushMaxStrength);
+                EXPECT(out[4].flags == kGrassBenderFlagRustle);
+                EXPECT(std::fabs(out[4].strength - bw::kGrassHeliRustleMaxStrength) < 1e-3f);
+            }
+
+            // 1) animLift = 2.2 - 1.5 = 0.70 -> hull gone (>= 0.50), rotor Push attenuated at midpoint
+            //    of 0.15..1.25 (strength = 0.5 * PushMax), rotor Rustle full.
+            setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 2.2f, 1.5f);
+            const uint32_t cTakeOffMid = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            EXPECT(cTakeOffMid == 2u);
+            if (cTakeOffMid == 2u) {
+                EXPECT(out[0].flags == kGrassBenderFlagPush);
+                EXPECT(std::fabs(out[0].pos[0] - 8.0f) < 1e-4f && std::fabs(out[0].pos[1] - 8.0f) < 1e-4f);
+                EXPECT(std::fabs(out[0].pos[2] - 10.0f) < 1e-4f);
+                EXPECT(std::fabs(out[0].radius - 4.263f) < 1e-3f);
+                EXPECT(std::fabs(out[0].strength - (0.5f * bw::kGrassHeliPushMaxStrength)) < 1e-3f);
+                EXPECT(out[1].flags == kGrassBenderFlagRustle);
+                EXPECT(std::fabs(out[1].pos[2] - 10.0f) < 1e-4f);
+                EXPECT(std::fabs(out[1].radius - 6.589f) < 1e-3f);
+                EXPECT(std::fabs(out[1].strength - bw::kGrassHeliRustleMaxStrength) < 1e-3f);
+            }
+
+            // 2) animLift = 3.0 - 1.5 = 1.50 -> rotor Push gone (>= 1.25) BEFORE z jumps, rotor Rustle full.
+            setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 3.0f, 1.5f);
+            const uint32_t cTakeOffHigh = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            EXPECT(cTakeOffHigh == 1u);
+            if (cTakeOffHigh == 1u) {
+                EXPECT(out[0].flags == kGrassBenderFlagRustle);
+                EXPECT(std::fabs(out[0].pos[2] - 10.0f) < 1e-4f);
+                EXPECT(std::fabs(out[0].radius - 6.589f) < 1e-3f);
+                EXPECT(std::fabs(out[0].strength - bw::kGrassHeliRustleMaxStrength) < 1e-3f);
+            }
+
+            // 3) Seamless handoff to flightState == 2 (Move/Wait updates z = groundZ + 3.2):
+            //    stale +0x4BC/+0x4C0 delta is NOT added once flightState != 1 (verified at alt=8.5 where
+            //    erroneously adding +3.0 would exceed the 11.0 ceiling and yield 0 benders).
+            initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 13.2f, 0.0f, 1.0f);
+            setHeliRotor(hind, &rotor);
+            setHeliFlight(hind, 2u, 4.5f, 1.5f);
+            const uint32_t cHandoff = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            EXPECT(cHandoff == 1u);
+            if (cHandoff == 1u) {
+                EXPECT(out[0].flags == kGrassBenderFlagRustle);
+                EXPECT(std::fabs(out[0].strength - bw::kGrassHeliRustleMaxStrength) < 1e-3f);
+            }
+
+            // 4) TakeOff animLift safety guards: NaN, negative, or >= kGrassHeliMaxAnimLift (20.0) are ignored.
+            initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.0f, 0.0f, 1.0f);
+            setHeliRotor(hind, &rotor);
+            setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, nanVal, 1.5f);
+            EXPECT(bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld) == 5u);
+            setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 2.5f, nanVal);
+            EXPECT(bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld) == 5u);
+            setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 1.0f, 1.5f); // negative animLift
+            EXPECT(bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld) == 5u);
+            setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 25.0f, 1.5f); // >= 20.0 max animLift
+            EXPECT(bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld) == 5u);
+
+            // Phase 3: Liftoff climb via z (z = 10.70 -> alt = 0.70) -> 0 hull (>= 0.50),
+            // attenuated rotor Push (midpoint of 0.15..1.25) + full rotor Rustle at groundZ=10.
+            initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.70f, 0.0f, 1.0f);
+            setHeliRotor(hind, &rotor);
+            setHeliFlight(hind, 2u, 1.5f, 1.5f);
             const uint32_t c3 = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
             EXPECT(c3 == 2u);
             if (c3 == 2u) {
                 EXPECT(out[0].flags == kGrassBenderFlagPush);
                 EXPECT(std::fabs(out[0].pos[2] - 10.0f) < 1e-4f);
-                EXPECT(out[0].strength > 0.05f && out[0].strength < bw::kGrassHeliPushMaxStrength);
+                EXPECT(std::fabs(out[0].strength - (0.5f * bw::kGrassHeliPushMaxStrength)) < 1e-3f);
                 EXPECT(out[1].flags == kGrassBenderFlagRustle);
                 EXPECT(std::fabs(out[1].pos[2] - 10.0f) < 1e-4f);
                 EXPECT(std::fabs(out[1].strength - bw::kGrassHeliRustleMaxStrength) < 1e-3f);
             }
 
-            // Phase 4: Cruise low flight (z = 22.0 -> alt = 12.0m) -> ground-projected Rustle only.
-            initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 22.0f, 0.0f, 1.0f);
+            // Phase 4: Cruise flight (z = 13.5 -> alt = 3.5, true cruise 3.0..3.6) -> ground-projected Rustle only.
+            initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 13.5f, 0.0f, 1.0f);
             setHeliRotor(hind, &rotor);
+            setHeliFlight(hind, 2u, 1.5f, 1.5f);
             const uint32_t c4 = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
             EXPECT(c4 == 1u);
             if (c4 == 1u) {
                 EXPECT(out[0].flags == kGrassBenderFlagRustle);
                 EXPECT(std::fabs(out[0].pos[2] - 10.0f) < 1e-4f);
+                EXPECT(std::fabs(out[0].strength - bw::kGrassHeliRustleMaxStrength) < 1e-3f);
             }
 
-            // Phase 4a: Intermediate altitude midpoint (z = 30.0 -> alt = 20.0m, midpoint of 15..25m fade)
-            // -> 1 rotor Rustle with half max strength.
-            initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 30.0f, 0.0f, 1.0f);
+            // Phase 4a: Intermediate altitude midpoint (z = 18.5 -> alt = 8.5, midpoint of 6.0..11.0 fade)
+            // -> 1 rotor Rustle with half max strength (also verifies stale TakeOff delta is ignored in flightState == 2).
+            initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 18.5f, 0.0f, 1.0f);
             setHeliRotor(hind, &rotor);
+            setHeliFlight(hind, 2u, 4.5f, 1.5f);
             const uint32_t c4mid = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
             EXPECT(c4mid == 1u);
             if (c4mid == 1u) {
                 EXPECT(out[0].flags == kGrassBenderFlagRustle);
                 EXPECT(std::fabs(out[0].pos[2] - 10.0f) < 1e-4f);
-                EXPECT(std::fabs(out[0].radius - (8.0f * bw::kGrassHeliRustleRadiusScale)) < 1e-3f);
+                EXPECT(std::fabs(out[0].radius - 6.589f) < 1e-3f);
                 EXPECT(std::fabs(out[0].strength - (0.5f * bw::kGrassHeliRustleMaxStrength)) < 1e-3f);
             }
 
-            // Phase 4b: Above 25m ceiling (z = 36.0 -> alt = 26.0m) -> 0 benders.
-            initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 36.0f, 0.0f, 1.0f);
+            // Phase 4b: Above 11.0 ceiling (z = 21.5 -> alt = 11.5) -> 0 benders.
+            initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 21.5f, 0.0f, 1.0f);
             setHeliRotor(hind, &rotor);
+            setHeliFlight(hind, 2u, 1.5f, 1.5f);
             EXPECT(bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld) == 0u);
 
-            // Edge case: null rotor pointer -> Phase 1 grounded hull Push only (0 rotor Push/Rustle).
+            // Edge case: null rotor pointer -> Phase 1 grounded 3-point hull Push only (0 rotor Push/Rustle).
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.0f, 0.0f, 1.0f);
             setHeliRotor(hind, nullptr);
             const uint32_t cNullRotor = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
-            EXPECT(cNullRotor == 2u);
-            if (cNullRotor == 2u) {
-                EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
-                EXPECT(std::fabs(out[0].radius - 2.40f) < 1e-4f);
+            EXPECT(cNullRotor == 3u);
+            if (cNullRotor == 3u) {
+                EXPECT(out[0].flags == kGrassBenderFlagPush &&
+                       out[1].flags == kGrassBenderFlagPush &&
+                       out[2].flags == kGrassBenderFlagPush);
+                EXPECT(std::fabs(out[0].radius - 1.183f) < 1e-4f);
                 EXPECT(std::fabs(out[0].strength - bw::kGrassBenderVehicleStrength) < 1e-4f);
             }
 
-            // Edge case: rotor with maxRpm == 0 -> Phase 1 grounded hull Push only (0 rotor Push/Rustle).
+            // Edge case: rotor with maxRpm == 0 -> Phase 1 grounded 3-point hull Push only (0 rotor Push/Rustle).
             initRotor(rotor, 0.0f, 125.0f);
             setHeliRotor(hind, &rotor);
             const uint32_t cZeroMaxRpm = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
-            EXPECT(cZeroMaxRpm == 2u);
-            if (cZeroMaxRpm == 2u) {
-                EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
-                EXPECT(std::fabs(out[0].radius - 2.40f) < 1e-4f);
+            EXPECT(cZeroMaxRpm == 3u);
+            if (cZeroMaxRpm == 3u) {
+                EXPECT(out[0].flags == kGrassBenderFlagPush &&
+                       out[1].flags == kGrassBenderFlagPush &&
+                       out[2].flags == kGrassBenderFlagPush);
+                EXPECT(std::fabs(out[0].radius - 1.183f) < 1e-4f);
                 EXPECT(std::fabs(out[0].strength - bw::kGrassBenderVehicleStrength) < 1e-4f);
             }
 
@@ -11857,33 +12052,41 @@ void TestGrassBridgeLogic() {
             initRotor(rotor, 100.0f, 125.0f);
             setHeliRotor(hind, &rotor);
             const uint32_t cNullWorld = bw::CollectGrassBenders(&heliLib, out, 16u, nullptr);
-            EXPECT(cNullWorld == 4u);
-            if (cNullWorld == 4u) {
-                EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
+            EXPECT(cNullWorld == 5u);
+            if (cNullWorld == 5u) {
+                EXPECT(out[0].flags == kGrassBenderFlagPush &&
+                       out[1].flags == kGrassBenderFlagPush &&
+                       out[2].flags == kGrassBenderFlagPush);
                 EXPECT(std::fabs(out[0].pos[2] - 25.0f) < 1e-4f);
                 EXPECT(std::fabs(out[0].strength - bw::kGrassBenderVehicleStrength) < 1e-4f);
-                EXPECT(out[2].flags == kGrassBenderFlagPush);
-                EXPECT(std::fabs(out[2].pos[2] - 25.0f) < 1e-4f);
-                EXPECT(out[3].flags == kGrassBenderFlagRustle);
+                EXPECT(out[3].flags == kGrassBenderFlagPush);
                 EXPECT(std::fabs(out[3].pos[2] - 25.0f) < 1e-4f);
+                EXPECT(out[4].flags == kGrassBenderFlagRustle);
+                EXPECT(std::fabs(out[4].pos[2] - 25.0f) < 1e-4f);
             }
 
-            // Edge case: non-unit helicopter scale (scale == 1.5f) -> scaled hull and rotor radii.
+            // Edge case: non-unit helicopter scale (scale == 1.5f) -> scaled hull points, centerOffset, and rotor radii.
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.0f, 0.0f, 1.5f);
             initRotor(rotor, 100.0f, 125.0f);
             setHeliRotor(hind, &rotor);
             const uint32_t cScaled = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
-            EXPECT(cScaled == 4u);
-            if (cScaled == 4u) {
-                EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
-                EXPECT(std::fabs(out[0].pos[1] - (8.0f + 1.40f * 1.5f)) < 1e-4f);
-                EXPECT(std::fabs(out[1].pos[1] - (8.0f - 1.40f * 1.5f)) < 1e-4f);
-                EXPECT(std::fabs(out[0].radius - (2.40f * 1.5f)) < 1e-4f);
-                EXPECT(std::fabs(out[1].radius - (2.40f * 1.5f)) < 1e-4f);
-                EXPECT(out[2].flags == kGrassBenderFlagPush);
-                EXPECT(std::fabs(out[2].radius - (8.00f * 1.5f)) < 1e-3f);
-                EXPECT(out[3].flags == kGrassBenderFlagRustle);
-                EXPECT(std::fabs(out[3].radius - (8.00f * 1.5f * bw::kGrassHeliRustleRadiusScale)) < 1e-3f);
+            EXPECT(cScaled == 5u);
+            if (cScaled == 5u) {
+                EXPECT(out[0].flags == kGrassBenderFlagPush &&
+                       out[1].flags == kGrassBenderFlagPush &&
+                       out[2].flags == kGrassBenderFlagPush);
+                EXPECT(std::fabs(out[0].pos[1] - (8.0f + (-0.5739f - 1.360f) * 1.5f)) < 1e-4f);
+                EXPECT(std::fabs(out[1].pos[1] - (8.0f + (-0.5739f) * 1.5f)) < 1e-4f);
+                EXPECT(std::fabs(out[2].pos[1] - (8.0f + (-0.5739f + 1.360f) * 1.5f)) < 1e-4f);
+                EXPECT(std::fabs(out[0].radius - (1.183f * 1.5f)) < 1e-4f);
+                EXPECT(std::fabs(out[1].radius - (1.183f * 1.5f)) < 1e-4f);
+                EXPECT(std::fabs(out[2].radius - (1.183f * 1.5f)) < 1e-4f);
+                EXPECT(out[3].flags == kGrassBenderFlagPush);
+                EXPECT(std::fabs(out[3].pos[0] - 8.0f) < 1e-4f && std::fabs(out[3].pos[1] - 8.0f) < 1e-4f);
+                EXPECT(std::fabs(out[3].radius - (4.263f * 1.5f)) < 1e-3f);
+                EXPECT(out[4].flags == kGrassBenderFlagRustle);
+                EXPECT(std::fabs(out[4].pos[0] - 8.0f) < 1e-4f && std::fabs(out[4].pos[1] - 8.0f) < 1e-4f);
+                EXPECT(std::fabs(out[4].radius - (6.589f * 1.5f)) < 1e-3f);
             }
         }
 
@@ -11978,11 +12181,11 @@ void TestGrassBridgeLogic() {
             const uint32_t cn = bw::CollectGrassBenders(&nanVehLib, out, 16u);
             EXPECT(cn == 2u);
             if (cn == 2u) {
-                // yaw fallback 0 -> fwd = (0, 1), scale fallback 1 -> halfOffset = 1.25, radius = 2.25, strength = 2.25.
+                // yaw fallback 0 -> fwd = (0, 1), scale fallback 1 -> Hummer center=-0.7697, half=0.488, r=0.876.
                 EXPECT(std::fabs(out[0].pos[0] - 20.0f) < 1e-4f);
-                EXPECT(std::fabs(out[0].pos[1] - 31.25f) < 1e-4f);
-                EXPECT(std::fabs(out[1].pos[1] - 28.75f) < 1e-4f);
-                EXPECT(std::fabs(out[0].radius - 2.25f) < 1e-4f);
+                EXPECT(std::fabs(out[0].pos[1] - (30.0f - 0.7697f - 0.488f)) < 1e-4f);
+                EXPECT(std::fabs(out[1].pos[1] - (30.0f - 0.7697f + 0.488f)) < 1e-4f);
+                EXPECT(std::fabs(out[0].radius - 0.876f) < 1e-4f);
                 EXPECT(std::fabs(out[0].strength - 2.25f) < 1e-4f);
             }
         }
@@ -12025,7 +12228,7 @@ void TestGrassBridgeLogic() {
             EXPECT(cIsoVeh == 2u);
             if (cIsoVeh == 2u) {
                 EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
-                EXPECT(std::fabs(out[0].radius - 2.25f) < 1e-4f);
+                EXPECT(std::fabs(out[0].radius - 0.876f) < 1e-4f);
                 EXPECT(std::fabs(out[0].strength - 2.25f) < 1e-4f);
             }
 
