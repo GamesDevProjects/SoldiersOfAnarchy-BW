@@ -875,6 +875,14 @@ void BwCharPoseEvaluator::EvaluateLocalPoseLocked(
             );
             for (uint32_t b = 0u; b < boneCount; ++b) {
                 outLocalPose[b] = BlendBoneTransform(cache.blendFromPose[b], targetPose[b], alpha);
+                // Retail soa.exe (Y2KKIChar_Script::StartAnim) atomically stitches rootNode->localMatrix
+                // by (M_van_old - M_van_new) on the exact frame the clip changes. Crossfading Bone 0
+                // (root) translation double-counts the prior clip's root displacement and causes 2-6 m
+                // teleports on stop/shoot/boarding transitions. Snap root translation immediately while
+                // keeping smooth crossfade on root rotation/scale and all child bones (Hips, spine, limbs).
+                if (mesh.bones[b].parentIndex < 0) {
+                    std::memcpy(outLocalPose[b].pos, targetPose[b].pos, sizeof(outLocalPose[b].pos));
+                }
             }
             outCrossfading = true;
             outCrossfadeAlpha = alpha;

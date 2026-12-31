@@ -1034,6 +1034,25 @@ inline constexpr uintptr_t kCharTexLoadTextureTableDispOffset = 0x20u;
 inline constexpr uint32_t kCharTexTableEntryCount = 192u;
 inline constexpr uint32_t kCharTexTableEntryStride = 0x11Cu;
 
+// Vehicle-attached character TempNode_1 lifecycle hooks (Stage 8 boarding & open-vehicle crew):
+// - kCharDetachTempNode: CY2KKIChar::DetachTempNode (0x006FDA20 RU / 0x006FDA60 EN)
+// - kCharAttachTempNode: CY2KKIChar::AttachTempNode (0x006FDA90 RU / 0x006FDAD0 EN)
+inline constexpr SignatureSpec kCharDetachTempNode{
+    "CHAR_DETACH_TEMP_NODE",
+    ".text",
+    "56 57 8B F1 E8 87 5E FF FF 8A 86 0C 03 00 00 8B BE D4 02 00 00 84 C0 8A 86 0D 03 00 00 74 06 84"
+};
+
+inline constexpr SignatureSpec kCharAttachTempNode{
+    "CHAR_ATTACH_TEMP_NODE",
+    ".text",
+    "6A FF 68 ?? 17 7B 00 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 51 53 56 8B F1 33 DB 57 38 9E 0C 03 00 00"
+};
+// Inside kC3dNodeRender (0x0062ACF0): A1 [disp32] at +0x20 loads IDirect3DDevice7* g_d3dDeviceGlobal
+// (0x00875B04 RU / 0x00875B14 EN).
+inline constexpr uintptr_t kC3dNodeRenderD3dDeviceMovOpcodeOffset = 0x20u;
+inline constexpr uintptr_t kC3dNodeRenderD3dDeviceSlotDispOffset = 0x21u;
+
 // CDXFont / CUICaption glyph-atlas growth UV-invariance & 4K cap signatures (RU == EN v1.1.2.178):
 // - kDxFontAllocAtlasSlot: CDXFont::AllocAtlasSlot (0x006332F0; 0x400 caps at +0x64 and +0xA0)
 // - kDxFontGrowAtlas: CDXFont::GrowAtlas (0x00633570)
@@ -1239,7 +1258,7 @@ inline std::optional<uint32_t> DecodeCharTexTableVa(
 
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 154> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 156> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -1384,6 +1403,8 @@ inline constexpr std::array<SignatureSpec, 154> kAllSignatures{{
     kC3dNodeDtor,
     kC3dNodeAnimEvaluate,
     kCharTexLoadTexture,
+    kCharDetachTempNode,
+    kCharAttachTempNode,
     kDxFontAllocAtlasSlot,
     kDxFontGrowAtlas,
     kUiCaptionDtor,

@@ -13901,18 +13901,23 @@ void TestStage8CharPoseEvaluatorAndSockets() {
         EXPECT(eval.GetCachedEntityCount() == 2u);
 
         // Switch Entity A to "pose_b" (root = (20, 4, 0), scale = 2.0) at t = 1.02.
+        // Root bone (parentIndex < 0) translation must snap immediately to targetPose
+        // to match soa.exe's atomic worldMatrix stitch on clip switches (zero 2-6 m teleport),
+        // while root scale/rotation and child bones crossfade smoothly over 100 ms.
         reqA.animStemHash = hPoseB;
         reqA.evalTimeSec = 1.02;
         EXPECT(eval.EvaluatePose(mesh, &bank, reqA, resA));
         EXPECT(resA.crossfading && std::fabs(resA.crossfadeAlpha - 0.0f) < 1e-5f);
-        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[12] - 0.0f) < 1e-5f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[12] - 20.0f) < 1e-4f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[13] - 4.0f) < 1e-4f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[0] - 1.0f) < 1e-4f);
 
         // Halfway through 100 ms crossfade (t = 1.07, dt = 0.05 -> alpha = 0.5).
         reqA.evalTimeSec = 1.07;
         EXPECT(eval.EvaluatePose(mesh, &bank, reqA, resA));
         EXPECT(resA.crossfading && std::fabs(resA.crossfadeAlpha - 0.5f) < 1e-4f);
-        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[12] - 10.0f) < 1e-4f);
-        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[13] - 2.0f) < 1e-4f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[12] - 20.0f) < 1e-4f);
+        EXPECT(std::fabs(resA.modelBoneMatrices[0].m[13] - 4.0f) < 1e-4f);
         EXPECT(std::fabs(resA.modelBoneMatrices[0].m[0] - 1.5f) < 1e-4f); // scale blended 1.0 -> 2.0
 
         // Entity B remains completely unaffected.

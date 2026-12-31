@@ -841,7 +841,7 @@ bool Dx7SkinnedCharPass::SubmitCharacter(
     poseReq.entityKey = desc.entityKey;
     poseReq.animStemHash = desc.animStemHash;
     poseReq.floatFrame = desc.floatFrame;
-    poseReq.loop = true;
+    poseReq.loop = false;
     poseReq.evalTimeSec = evalClockSec_;
 
     BwCharPoseResult poseResult{};
@@ -921,7 +921,7 @@ bool Dx7SkinnedCharPass::EvalCharSocket(
     poseReq.entityKey = entityKey;
     poseReq.animStemHash = animStemHash;
     poseReq.floatFrame = floatFrame;
-    poseReq.loop = true;
+    poseReq.loop = false;
     poseReq.evalTimeSec = evalClockSec_;
 
     BwMat4 socketMat{};
