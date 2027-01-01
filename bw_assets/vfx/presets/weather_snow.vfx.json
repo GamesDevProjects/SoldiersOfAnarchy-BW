@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "weather_snow",
+  "category": "weather",
+  "looping": true,
+  "duration": 6.0,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [0.5, 1.5, 2.8, 4.2],
+  "weatherVolume": {
+    "mode": "snow",
+    "flakeTex": "vfx_weather_snow_sheet",
+    "flakeGrid": [4, 4],
+    "nearCount": 560,
+    "nearBox": [24.0, 24.0, 18.0],
+    "farCount": 760,
+    "farBox": [48.0, 48.0, 22.0],
+    "fallSpeed": [1.85, 3.15],
+    "windScale": 3.8,
+    "flutterAmp": [0.48, 1.05],
+    "flutterFreq": [1.1, 2.3],
+    "flakeSize": [0.13, 0.26],
+    "farFlakeSize": [0.18, 0.34],
+    "nearAlpha": 0.82,
+    "farAlpha": 0.56,
+    "color": [0.86, 0.91, 0.98],
+    "sunWeight": 0.82,
+    "ambientWeight": 0.85,
+    "dynLightWeight": 2.1,
+    "camFadeNear": 2.2,
+    "camFadeSpan": 2.2,
+    "softFadeDist": 0.40
+  },
+  "layers": [
+    {
+      "name": "weather_snow_preload",
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 10,
+      "enabled": false,
+      "timing": { "delay": 0.0, "duration": 6.0, "spawnRate": 0.0 },
+      "spawn": { "shape": "point", "life": 2.0, "size": 0.22 },
+      "material": {
+        "albedoTex": "vfx_weather_snow_sheet",
+        "grid": [4, 4],
+        "softFadeDist": 0.40
+      },
+      "curves": {
+        "alphaOverLife": [[0.0, 0.82], [1.0, 0.82]],
+        "colorOverLife": [[0.0, [0.86, 0.91, 0.98]], [1.0, [0.86, 0.91, 0.98]]]
+      }
+    }
+  ]
+}

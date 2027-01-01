@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "id": "weather_rain",
+  "category": "weather",
+  "looping": true,
+  "duration": 6.0,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [0.5, 1.4, 2.6, 4.0],
+  "weatherVolume": {
+    "mode": "rain",
+    "streakTex": "vfx_weather_rain_streak",
+    "splashTex": "vfx_weather_splash_ring",
+    "nearCount": 560,
+    "nearBox": [26.0, 26.0, 20.0],
+    "farCount": 680,
+    "farBox": [48.0, 48.0, 24.0],
+    "fallSpeed": 22.0,
+    "windScale": 4.8,
+    "streakLength": [1.25, 2.20],
+    "streakWidth": [0.032, 0.052],
+    "nearAlpha": 0.39,
+    "farAlpha": 0.26,
+    "color": [0.84, 0.90, 0.98],
+    "sunWeight": 0.95,
+    "ambientWeight": 0.95,
+    "dynLightWeight": 2.70,
+    "camFadeNear": 2.2,
+    "camFadeSpan": 2.0,
+    "softFadeDist": 0.32,
+    "splashEnabled": true,
+    "splashGridExtent": 22.0,
+    "splashCellSize": 2.3,
+    "splashCycleSec": 0.38,
+    "splashSize": [0.10, 0.44],
+    "splashAlpha": 0.32,
+    "splashProbability": 0.64
+  },
+  "layers": [
+    {
+      "name": "weather_rain_preload",
+      "type": "spark_streak",
+      "blend": "alpha",
+      "sortOrder": 10,
+      "enabled": false,
+      "timing": { "delay": 0.0, "duration": 6.0, "spawnRate": 0.0 },
+      "spawn": { "shape": "point", "life": 1.0, "size": 0.05 },
+      "material": {
+        "albedoTex": "vfx_weather_rain_streak",
+        "grid": [1, 1],
+        "softFadeDist": 0.32
+      },
+      "curves": {
+        "alphaOverLife": [[0.0, 0.44], [1.0, 0.44]],
+        "colorOverLife": [[0.0, [0.84, 0.90, 0.98]], [1.0, [0.84, 0.90, 0.98]]]
+      }
+    },
+    {
+      "name": "weather_splash_preload",
+      "type": "ground_ring",
+      "blend": "alpha",
+      "sortOrder": 5,
+      "enabled": false,
+      "timing": { "delay": 0.0, "duration": 6.0, "spawnRate": 0.0 },
+      "spawn": { "shape": "point", "life": 0.46, "size": 0.78 },
+      "material": {
+        "albedoTex": "vfx_weather_splash_ring",
+        "grid": [1, 1],
+        "softFadeDist": 0.0
+      },
+      "curves": {
+        "alphaOverLife": [[0.0, 0.66], [1.0, 0.0]],
+        "colorOverLife": [[0.0, [0.84, 0.90, 0.98]], [1.0, [0.84, 0.90, 0.98]]]
+      }
+    }
+  ]
+}
