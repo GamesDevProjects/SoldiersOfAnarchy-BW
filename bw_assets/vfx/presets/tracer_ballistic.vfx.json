@@ -1,0 +1,143 @@
+{
+  "schemaVersion": 1,
+  "id": "tracer_ballistic",
+  "category": "tracer",
+  "looping": true,
+  "duration": 1.6,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [
+    0.15,
+    0.4,
+    0.75,
+    1.1
+  ],
+  "emitterMotion": {
+    "mode": "tracer_flight",
+    "speed": 58.0,
+    "startPos": [
+      -14,
+      -2,
+      1.6
+    ],
+    "dir": [
+      1.0,
+      0.14,
+      -0.01
+    ],
+    "loopDist": 30.0
+  },
+  "layers": [
+    {
+      "name": "tracer_core",
+      "enabled": true,
+      "type": "spark_streak",
+      "blend": "additive",
+      "sortOrder": 42,
+      "timing": {
+        "delay": 0.0,
+        "duration": 1.6,
+        "burstCount": 0,
+        "spawnRate": 9.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "alignToForward": true,
+        "radius": 0.06,
+        "zOffset": 0.0,
+        "speed": [
+          52.0,
+          62.0
+        ],
+        "coneAngleDeg": 1.5,
+        "life": 0.45,
+        "size": 0.22,
+        "velocityStretch": 0.095
+      },
+      "physics": {
+        "gravity": -0.6,
+        "drag": 0.0
+      },
+      "material": {
+        "albedoTex": "vfx_tracer_bolt",
+        "grid": [
+          1,
+          1
+        ],
+        "litSmoke": false,
+        "softFadeDist": 0.1,
+        "emissiveBoost": 5.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.9
+          ],
+          [
+            0.15,
+            1.0
+          ],
+          [
+            1.0,
+            0.85
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.9
+          ],
+          [
+            0.1,
+            1.0
+          ],
+          [
+            0.9,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.96,
+              0.75
+            ]
+          ],
+          [
+            0.5,
+            [
+              1.0,
+              0.65,
+              0.2
+            ]
+          ],
+          [
+            1.0,
+            [
+              1.0,
+              0.35,
+              0.06
+            ]
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.85
+          ]
+        ]
+      }
+    }
+  ]
+}

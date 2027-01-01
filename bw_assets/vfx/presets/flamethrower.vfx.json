@@ -1,0 +1,373 @@
+{
+  "schemaVersion": 1,
+  "id": "flamethrower",
+  "category": "fire",
+  "looping": true,
+  "duration": 2.8,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [
+    0.2,
+    0.55,
+    1.1,
+    1.9
+  ],
+  "emitterMotion": {
+    "mode": "sweeping_jet"
+  },
+  "layers": [
+    {
+      "name": "jet_light",
+      "enabled": true,
+      "type": "dynamic_light",
+      "blend": "additive",
+      "sortOrder": 0,
+      "timing": {
+        "delay": 0.0,
+        "duration": 2.8,
+        "burstCount": 0,
+        "spawnRate": 6.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "alignToForward": true,
+        "radius": 0.1,
+        "zOffset": 0.0,
+        "speed": 10.0,
+        "coneAngleDeg": 6.0,
+        "life": 0.35
+      },
+      "curves": {
+        "intensityOverLife": [
+          [
+            0.0,
+            3.2
+          ],
+          [
+            0.4,
+            3.8
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "radiusOverLife": [
+          [
+            0.0,
+            9.0
+          ],
+          [
+            0.5,
+            12.0
+          ],
+          [
+            1.0,
+            6.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.72,
+              0.25
+            ]
+          ],
+          [
+            1.0,
+            [
+              1.0,
+              0.32,
+              0.04
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "flame_stream",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "premul_alpha",
+      "sortOrder": 28,
+      "timing": {
+        "delay": 0.0,
+        "duration": 2.8,
+        "burstCount": 0,
+        "spawnRate": 36.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "alignToForward": true,
+        "radius": 0.12,
+        "zOffset": 0.0,
+        "speed": [
+          12.0,
+          16.5
+        ],
+        "coneAngleDeg": 9.0,
+        "life": [
+          0.55,
+          0.88
+        ],
+        "size": [
+          1.0,
+          1.5
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -90,
+          90
+        ]
+      },
+      "physics": {
+        "gravity": -2.2,
+        "drag": 2.1,
+        "buoyancy": 3.4,
+        "windFactor": 0.35,
+        "turbulenceAmp": 1.1,
+        "turbulenceFreq": 2.4
+      },
+      "material": {
+        "albedoTex": "vfx_explosion_fireball_albedo",
+        "lightmapTex": "vfx_explosion_fireball_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          0,
+          6
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.75,
+        "ambientWeight": 0.45,
+        "dynamicLightWeight": 1.1,
+        "softFadeDist": 0.6,
+        "emissiveBoost": 4.4
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.38
+          ],
+          [
+            0.22,
+            0.95
+          ],
+          [
+            0.65,
+            1.65
+          ],
+          [
+            1.0,
+            2.2
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.08,
+            0.95
+          ],
+          [
+            0.68,
+            0.72
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.25,
+              0.22,
+              0.2
+            ]
+          ],
+          [
+            0.5,
+            [
+              0.16,
+              0.15,
+              0.15
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.12,
+              0.12,
+              0.12
+            ]
+          ]
+        ],
+        "blackbodyTempOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.35,
+            0.88
+          ],
+          [
+            0.7,
+            0.32
+          ],
+          [
+            0.92,
+            0.04
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.4,
+            0.82
+          ],
+          [
+            0.78,
+            0.15
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "burning_droplets",
+      "enabled": true,
+      "type": "spark_streak",
+      "blend": "additive",
+      "sortOrder": 40,
+      "timing": {
+        "delay": 0.0,
+        "duration": 2.8,
+        "burstCount": 0,
+        "spawnRate": 28.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "alignToForward": true,
+        "radius": 0.15,
+        "zOffset": 0.0,
+        "speed": [
+          10.0,
+          17.0
+        ],
+        "coneAngleDeg": 16.0,
+        "life": [
+          0.35,
+          0.72
+        ],
+        "size": [
+          0.07,
+          0.13
+        ],
+        "velocityStretch": 0.045
+      },
+      "physics": {
+        "gravity": -12.0,
+        "drag": 1.6,
+        "terrainBounce": 0.35,
+        "bounceDamping": 0.5
+      },
+      "material": {
+        "albedoTex": "vfx_spark_streak",
+        "grid": [
+          1,
+          1
+        ],
+        "litSmoke": false,
+        "softFadeDist": 0.1,
+        "emissiveBoost": 4.2
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.25
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.7,
+            0.8
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.92,
+              0.65
+            ]
+          ],
+          [
+            0.5,
+            [
+              1.0,
+              0.45,
+              0.1
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.85,
+              0.15,
+              0.02
+            ]
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ]
+      }
+    }
+  ]
+}

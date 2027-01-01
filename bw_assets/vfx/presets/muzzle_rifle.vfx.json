@@ -1,0 +1,394 @@
+{
+  "schemaVersion": 1,
+  "id": "muzzle_rifle",
+  "category": "muzzle",
+  "looping": false,
+  "duration": 0.45,
+  "defaultScale": 1.0,
+  "referenceCamera": "trailer_close",
+  "timelineShots": [
+    0.01,
+    0.03,
+    0.08,
+    0.24
+  ],
+  "layers": [
+    {
+      "name": "muzzle_light",
+      "enabled": true,
+      "type": "dynamic_light",
+      "blend": "additive",
+      "sortOrder": 0,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.06,
+        "burstCount": 1,
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "point",
+        "zOffset": 1.35,
+        "life": 0.06
+      },
+      "curves": {
+        "intensityOverLife": [
+          [
+            0.0,
+            2.8
+          ],
+          [
+            0.35,
+            2.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "radiusOverLife": [
+          [
+            0.0,
+            6.0
+          ],
+          [
+            1.0,
+            3.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.88,
+              0.58
+            ]
+          ],
+          [
+            1.0,
+            [
+              1.0,
+              0.48,
+              0.12
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "muzzle_star",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "additive",
+      "sortOrder": 40,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.05,
+        "burstCount": 2,
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "point",
+        "zOffset": 1.35,
+        "life": [
+          0.04,
+          0.055
+        ],
+        "size": [
+          0.85,
+          1.15
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ]
+      },
+      "material": {
+        "albedoTex": "vfx_muzzle_blast",
+        "grid": [
+          4,
+          4
+        ],
+        "frameStart": [
+          0,
+          7
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": false,
+        "litSmoke": false,
+        "softFadeDist": 0.1,
+        "emissiveBoost": 4.2
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.55
+          ],
+          [
+            0.35,
+            1.0
+          ],
+          [
+            1.0,
+            1.15
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.5,
+            0.85
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.94,
+              0.72
+            ]
+          ],
+          [
+            1.0,
+            [
+              1.0,
+              0.55,
+              0.14
+            ]
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "muzzle_sparks",
+      "enabled": true,
+      "type": "spark_streak",
+      "blend": "additive",
+      "sortOrder": 44,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.18,
+        "burstCount": [
+          4,
+          6
+        ],
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "alignToForward": true,
+        "radius": 0.02,
+        "zOffset": 1.35,
+        "speed": [
+          9.0,
+          16.0
+        ],
+        "coneAngleDeg": 18.0,
+        "life": [
+          0.08,
+          0.16
+        ],
+        "size": [
+          0.04,
+          0.07
+        ],
+        "velocityStretch": 0.04
+      },
+      "physics": {
+        "gravity": -6.0,
+        "drag": 3.5
+      },
+      "material": {
+        "albedoTex": "vfx_spark_streak",
+        "grid": [
+          1,
+          1
+        ],
+        "litSmoke": false,
+        "softFadeDist": 0.05,
+        "emissiveBoost": 4.4
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.3
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.92,
+              0.68
+            ]
+          ],
+          [
+            1.0,
+            [
+              1.0,
+              0.45,
+              0.1
+            ]
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "gunsmoke_wisp",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 18,
+      "timing": {
+        "delay": 0.015,
+        "duration": 0.35,
+        "burstCount": 2,
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "alignToForward": true,
+        "radius": 0.05,
+        "zOffset": 1.35,
+        "speed": [
+          2.2,
+          4.2
+        ],
+        "coneAngleDeg": 22.0,
+        "life": [
+          0.28,
+          0.42
+        ],
+        "size": [
+          0.55,
+          0.85
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -45,
+          45
+        ]
+      },
+      "physics": {
+        "buoyancy": 0.9,
+        "drag": 3.2,
+        "windFactor": 0.65
+      },
+      "material": {
+        "albedoTex": "vfx_smoke_plume_albedo",
+        "lightmapTex": "vfx_smoke_plume_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          8,
+          16
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.9,
+        "ambientWeight": 0.62,
+        "softFadeDist": 0.3,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.4
+          ],
+          [
+            0.4,
+            1.0
+          ],
+          [
+            1.0,
+            1.65
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.15,
+            0.38
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.68,
+              0.68,
+              0.7
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.55,
+              0.56,
+              0.58
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,382 @@
+{
+  "schemaVersion": 1,
+  "id": "rocket_trail",
+  "category": "projectile",
+  "looping": false,
+  "duration": 2.4,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [
+    0.2,
+    0.55,
+    0.95,
+    1.5
+  ],
+  "emitterMotion": {
+    "mode": "rocket_flight",
+    "speed": 26.0,
+    "startPos": [
+      -14,
+      -3,
+      1.6
+    ],
+    "dir": [
+      1.0,
+      0.22,
+      0.11
+    ]
+  },
+  "layers": [
+    {
+      "name": "contrail_ribbon",
+      "enabled": true,
+      "type": "ribbon",
+      "blend": "alpha",
+      "sortOrder": 18,
+      "timing": {
+        "delay": 0.0,
+        "duration": 1.25,
+        "burstCount": 0,
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "point",
+        "zOffset": 0.0,
+        "life": 1.65,
+        "size": 1.15,
+        "minSegmentDist": 0.35
+      },
+      "physics": {
+        "buoyancy": 0.45,
+        "windFactor": 0.55
+      },
+      "material": {
+        "albedoTex": "vfx_ribbon_smoke",
+        "lightmapTex": "vfx_ribbon_smoke_lightmap",
+        "grid": [
+          1,
+          1
+        ],
+        "litSmoke": true,
+        "sunLightWeight": 0.95,
+        "ambientWeight": 0.65,
+        "dynamicLightWeight": 1.3,
+        "transmissionWeight": 0.45,
+        "softFadeDist": 0.6,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.35
+          ],
+          [
+            0.2,
+            0.95
+          ],
+          [
+            0.65,
+            1.65
+          ],
+          [
+            1.0,
+            2.25
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.92
+          ],
+          [
+            0.15,
+            0.86
+          ],
+          [
+            0.65,
+            0.48
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.85,
+              0.82,
+              0.76
+            ]
+          ],
+          [
+            0.3,
+            [
+              0.68,
+              0.67,
+              0.66
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.56,
+              0.57,
+              0.59
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "nozzle_flare",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "additive",
+      "sortOrder": 42,
+      "timing": {
+        "delay": 0.0,
+        "duration": 1.25,
+        "burstCount": 0,
+        "spawnRate": 55.0
+      },
+      "spawn": {
+        "shape": "point",
+        "zOffset": 0.0,
+        "speed": 0.0,
+        "life": 0.045,
+        "size": [
+          1.05,
+          1.35
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ]
+      },
+      "material": {
+        "albedoTex": "vfx_flash_core",
+        "grid": [
+          1,
+          1
+        ],
+        "litSmoke": false,
+        "softFadeDist": 0.15,
+        "emissiveBoost": 5.2
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.55
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.96,
+              0.82
+            ]
+          ],
+          [
+            0.5,
+            [
+              1.0,
+              0.58,
+              0.16
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.9,
+              0.22,
+              0.03
+            ]
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "exhaust_sparks",
+      "enabled": true,
+      "type": "spark_streak",
+      "blend": "additive",
+      "sortOrder": 45,
+      "timing": {
+        "delay": 0.0,
+        "duration": 1.25,
+        "burstCount": 0,
+        "spawnRate": 45.0
+      },
+      "spawn": {
+        "shape": "sphere",
+        "radius": 0.12,
+        "zOffset": 0.0,
+        "speed": [
+          2.0,
+          6.0
+        ],
+        "life": [
+          0.16,
+          0.36
+        ],
+        "size": [
+          0.06,
+          0.11
+        ],
+        "velocityStretch": 0.045
+      },
+      "physics": {
+        "gravity": -6.0,
+        "drag": 2.2
+      },
+      "material": {
+        "albedoTex": "vfx_spark_streak",
+        "grid": [
+          1,
+          1
+        ],
+        "litSmoke": false,
+        "softFadeDist": 0.1,
+        "emissiveBoost": 4.4
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.25
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.92,
+              0.68
+            ]
+          ],
+          [
+            1.0,
+            [
+              1.0,
+              0.42,
+              0.08
+            ]
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "rocket_light",
+      "enabled": true,
+      "type": "dynamic_light",
+      "blend": "additive",
+      "sortOrder": 0,
+      "timing": {
+        "delay": 0.0,
+        "duration": 1.25,
+        "burstCount": 0,
+        "spawnRate": 20.0
+      },
+      "spawn": {
+        "shape": "point",
+        "zOffset": 0.0,
+        "life": 0.07
+      },
+      "curves": {
+        "intensityOverLife": [
+          [
+            0.0,
+            2.8
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "radiusOverLife": [
+          [
+            0.0,
+            8.5
+          ],
+          [
+            1.0,
+            6.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.72,
+              0.28
+            ]
+          ],
+          [
+            1.0,
+            [
+              1.0,
+              0.45,
+              0.1
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

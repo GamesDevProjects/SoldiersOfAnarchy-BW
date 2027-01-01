@@ -1,0 +1,593 @@
+{
+  "schemaVersion": 1,
+  "id": "muzzle_cannon",
+  "category": "muzzle",
+  "looping": false,
+  "duration": 2.4,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [
+    0.02,
+    0.07,
+    0.28,
+    0.95
+  ],
+  "layers": [
+    {
+      "name": "cannon_light",
+      "enabled": true,
+      "type": "dynamic_light",
+      "blend": "additive",
+      "sortOrder": 0,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.22,
+        "burstCount": 1,
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "point",
+        "zOffset": 1.8,
+        "life": 0.22
+      },
+      "curves": {
+        "intensityOverLife": [
+          [
+            0.0,
+            6.2
+          ],
+          [
+            0.18,
+            5.5
+          ],
+          [
+            0.6,
+            1.5
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "radiusOverLife": [
+          [
+            0.0,
+            14.0
+          ],
+          [
+            0.3,
+            21.0
+          ],
+          [
+            1.0,
+            9.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.94,
+              0.75
+            ]
+          ],
+          [
+            0.4,
+            [
+              1.0,
+              0.5,
+              0.12
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.85,
+              0.18,
+              0.02
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "cannon_blast_jet",
+      "enabled": true,
+      "type": "spark_streak",
+      "blend": "additive",
+      "sortOrder": 42,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.1,
+        "burstCount": 2,
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "alignToForward": true,
+        "radius": 0.1,
+        "zOffset": 1.8,
+        "speed": [
+          18.0,
+          24.0
+        ],
+        "coneAngleDeg": 6.0,
+        "life": [
+          0.07,
+          0.11
+        ],
+        "size": [
+          2.2,
+          2.8
+        ],
+        "velocityStretch": 0.08
+      },
+      "physics": {
+        "drag": 8.0
+      },
+      "material": {
+        "albedoTex": "vfx_muzzle_blast",
+        "grid": [
+          4,
+          4
+        ],
+        "frameStart": [
+          8,
+          15
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": false,
+        "litSmoke": false,
+        "softFadeDist": 0.2,
+        "emissiveBoost": 5.2
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.5
+          ],
+          [
+            0.3,
+            1.0
+          ],
+          [
+            1.0,
+            1.35
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.45,
+            0.85
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.95,
+              0.78
+            ]
+          ],
+          [
+            0.5,
+            [
+              1.0,
+              0.55,
+              0.14
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.9,
+              0.22,
+              0.02
+            ]
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.5,
+            0.7
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "cannon_fire_puff",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "premul_alpha",
+      "sortOrder": 28,
+      "timing": {
+        "delay": 0.01,
+        "duration": 0.35,
+        "burstCount": [
+          3,
+          4
+        ],
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "alignToForward": true,
+        "radius": 0.2,
+        "zOffset": 1.8,
+        "speed": [
+          6.0,
+          11.0
+        ],
+        "coneAngleDeg": 24.0,
+        "life": [
+          0.22,
+          0.38
+        ],
+        "size": [
+          1.8,
+          2.6
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -65,
+          65
+        ]
+      },
+      "physics": {
+        "drag": 4.2,
+        "buoyancy": 2.2,
+        "windFactor": 0.3
+      },
+      "material": {
+        "albedoTex": "vfx_explosion_fireball_albedo",
+        "lightmapTex": "vfx_explosion_fireball_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          0,
+          4
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.85,
+        "ambientWeight": 0.55,
+        "softFadeDist": 0.5,
+        "emissiveBoost": 4.2
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.45
+          ],
+          [
+            0.3,
+            1.0
+          ],
+          [
+            1.0,
+            1.5
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.1,
+            0.9
+          ],
+          [
+            0.7,
+            0.5
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.55,
+              0.52,
+              0.48
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.38,
+              0.38,
+              0.38
+            ]
+          ]
+        ],
+        "blackbodyTempOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.35,
+            0.72
+          ],
+          [
+            0.75,
+            0.12
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.45,
+            0.5
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "ground_dust_kickup",
+      "enabled": true,
+      "type": "ground_ring",
+      "blend": "alpha",
+      "sortOrder": 6,
+      "timing": {
+        "delay": 0.02,
+        "duration": 0.55,
+        "burstCount": 1,
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "point",
+        "zOffset": 0.08,
+        "life": 0.65,
+        "size": 6.8,
+        "rotationDeg": [
+          0,
+          360
+        ]
+      },
+      "material": {
+        "albedoTex": "vfx_shockwave_ring",
+        "grid": [
+          1,
+          1
+        ],
+        "litSmoke": true,
+        "sunLightWeight": 0.95,
+        "ambientWeight": 0.58,
+        "softFadeDist": 0.0,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.2
+          ],
+          [
+            0.35,
+            0.75
+          ],
+          [
+            1.0,
+            1.3
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.12,
+            0.62
+          ],
+          [
+            0.6,
+            0.28
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.58,
+              0.52,
+              0.42
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.42,
+              0.39,
+              0.34
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "cordite_smoke",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 16,
+      "timing": {
+        "delay": 0.03,
+        "duration": 0.35,
+        "burstCount": [
+          6,
+          8
+        ],
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "alignToForward": true,
+        "radius": [
+          0.15,
+          0.6
+        ],
+        "zOffset": 1.8,
+        "speed": [
+          3.5,
+          8.5
+        ],
+        "coneAngleDeg": 32.0,
+        "life": [
+          1.1,
+          2.1
+        ],
+        "size": [
+          1.8,
+          3.0
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -32,
+          32
+        ]
+      },
+      "physics": {
+        "drag": 2.4,
+        "buoyancy": 1.6,
+        "windFactor": 0.95,
+        "turbulenceAmp": 0.7,
+        "turbulenceFreq": 1.2
+      },
+      "material": {
+        "albedoTex": "vfx_smoke_plume_albedo",
+        "lightmapTex": "vfx_smoke_plume_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          2,
+          8
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.95,
+        "ambientWeight": 0.65,
+        "dynamicLightWeight": 1.2,
+        "transmissionWeight": 0.45,
+        "softFadeDist": 0.9,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.48
+          ],
+          [
+            0.25,
+            1.0
+          ],
+          [
+            0.7,
+            1.55
+          ],
+          [
+            1.0,
+            2.0
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.12,
+            0.72
+          ],
+          [
+            0.6,
+            0.45
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.7,
+              0.69,
+              0.67
+            ]
+          ],
+          [
+            0.5,
+            [
+              0.6,
+              0.61,
+              0.62
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.52,
+              0.53,
+              0.55
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

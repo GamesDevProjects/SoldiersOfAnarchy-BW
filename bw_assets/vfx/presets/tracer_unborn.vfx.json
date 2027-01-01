@@ -1,0 +1,238 @@
+{
+  "schemaVersion": 1,
+  "id": "tracer_unborn",
+  "category": "tracer",
+  "looping": true,
+  "duration": 1.6,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [
+    0.15,
+    0.4,
+    0.75,
+    1.1
+  ],
+  "emitterMotion": {
+    "mode": "tracer_flight",
+    "speed": 50.0,
+    "startPos": [
+      -14,
+      -2,
+      1.6
+    ],
+    "dir": [
+      1.0,
+      0.14,
+      -0.01
+    ],
+    "loopDist": 30.0
+  },
+  "layers": [
+    {
+      "name": "plasma_bolt",
+      "enabled": true,
+      "type": "spark_streak",
+      "blend": "additive",
+      "sortOrder": 44,
+      "timing": {
+        "delay": 0.0,
+        "duration": 1.6,
+        "burstCount": 0,
+        "spawnRate": 8.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "alignToForward": true,
+        "radius": 0.05,
+        "zOffset": 0.0,
+        "speed": [
+          44.0,
+          52.0
+        ],
+        "coneAngleDeg": 1.2,
+        "life": 0.55,
+        "size": 0.34,
+        "velocityStretch": 0.11
+      },
+      "physics": {
+        "gravity": 0.0,
+        "drag": 0.0
+      },
+      "material": {
+        "albedoTex": "vfx_tracer_bolt",
+        "grid": [
+          1,
+          1
+        ],
+        "litSmoke": false,
+        "softFadeDist": 0.1,
+        "emissiveBoost": 5.6
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.85
+          ],
+          [
+            0.2,
+            1.05
+          ],
+          [
+            1.0,
+            0.85
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.9
+          ],
+          [
+            0.1,
+            1.0
+          ],
+          [
+            0.9,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.75,
+              0.98,
+              1.0
+            ]
+          ],
+          [
+            0.5,
+            [
+              0.22,
+              0.76,
+              1.0
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.45,
+              0.25,
+              1.0
+            ]
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.95
+          ]
+        ]
+      }
+    },
+    {
+      "name": "plasma_sparks",
+      "enabled": true,
+      "type": "spark_streak",
+      "blend": "additive",
+      "sortOrder": 46,
+      "timing": {
+        "delay": 0.0,
+        "duration": 1.6,
+        "burstCount": 0,
+        "spawnRate": 24.0
+      },
+      "spawn": {
+        "shape": "sphere",
+        "radius": 0.25,
+        "zOffset": 0.0,
+        "speed": [
+          1.5,
+          4.5
+        ],
+        "life": [
+          0.15,
+          0.32
+        ],
+        "size": [
+          0.08,
+          0.14
+        ],
+        "velocityStretch": 0.04
+      },
+      "physics": {
+        "gravity": -2.0,
+        "drag": 2.5
+      },
+      "material": {
+        "albedoTex": "vfx_spark_streak",
+        "grid": [
+          1,
+          1
+        ],
+        "litSmoke": false,
+        "softFadeDist": 0.05,
+        "emissiveBoost": 4.2
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.2
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.65,
+              0.95,
+              1.0
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.4,
+              0.22,
+              1.0
+            ]
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ]
+      }
+    }
+  ]
+}

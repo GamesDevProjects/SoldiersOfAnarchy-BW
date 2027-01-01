@@ -1,0 +1,621 @@
+{
+  "schemaVersion": 1,
+  "id": "explosion_building",
+  "category": "explosion",
+  "looping": false,
+  "duration": 5.0,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [
+    0.05,
+    0.25,
+    0.8,
+    2.1
+  ],
+  "layers": [
+    {
+      "name": "collapse_light",
+      "enabled": true,
+      "type": "dynamic_light",
+      "blend": "additive",
+      "sortOrder": 0,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.5,
+        "burstCount": 1,
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "point",
+        "zOffset": 1.6,
+        "life": 0.5
+      },
+      "curves": {
+        "intensityOverLife": [
+          [
+            0.0,
+            4.5
+          ],
+          [
+            0.15,
+            4.8
+          ],
+          [
+            0.5,
+            1.5
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "radiusOverLife": [
+          [
+            0.0,
+            14.0
+          ],
+          [
+            0.3,
+            22.0
+          ],
+          [
+            1.0,
+            11.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              1.0,
+              0.88,
+              0.65
+            ]
+          ],
+          [
+            0.45,
+            [
+              1.0,
+              0.45,
+              0.14
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.7,
+              0.18,
+              0.03
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "shockwave_dust_surge",
+      "enabled": true,
+      "type": "ground_ring",
+      "blend": "alpha",
+      "sortOrder": 6,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.7,
+        "burstCount": 2,
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "point",
+        "zOffset": 0.12,
+        "life": [
+          0.65,
+          0.95
+        ],
+        "size": [
+          12.0,
+          15.5
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ]
+      },
+      "material": {
+        "albedoTex": "vfx_shockwave_ring",
+        "grid": [
+          1,
+          1
+        ],
+        "litSmoke": true,
+        "sunLightWeight": 0.95,
+        "ambientWeight": 0.6,
+        "softFadeDist": 0.0,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.15
+          ],
+          [
+            0.35,
+            0.72
+          ],
+          [
+            1.0,
+            1.35
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.1,
+            0.88
+          ],
+          [
+            0.6,
+            0.48
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.62,
+              0.58,
+              0.52
+            ]
+          ],
+          [
+            0.5,
+            [
+              0.48,
+              0.45,
+              0.41
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.38,
+              0.36,
+              0.33
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "interior_fireballs",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "premul_alpha",
+      "sortOrder": 24,
+      "timing": {
+        "delay": 0.01,
+        "duration": 0.65,
+        "burstCount": [
+          6,
+          8
+        ],
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "hemisphere",
+        "radius": [
+          0.4,
+          1.8
+        ],
+        "zOffset": 0.8,
+        "speed": [
+          2.2,
+          5.2
+        ],
+        "coneAngleDeg": 72.0,
+        "life": [
+          0.55,
+          0.95
+        ],
+        "size": [
+          3.2,
+          4.8
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -40,
+          40
+        ]
+      },
+      "physics": {
+        "gravity": -1.2,
+        "drag": 2.4,
+        "buoyancy": 3.5,
+        "windFactor": 0.25
+      },
+      "material": {
+        "albedoTex": "vfx_explosion_fireball_albedo",
+        "lightmapTex": "vfx_explosion_fireball_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          0,
+          4
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.9,
+        "ambientWeight": 0.55,
+        "dynamicLightWeight": 1.3,
+        "softFadeDist": 1.0,
+        "emissiveBoost": 3.8
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.45
+          ],
+          [
+            0.25,
+            1.0
+          ],
+          [
+            1.0,
+            1.6
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.08,
+            0.92
+          ],
+          [
+            0.7,
+            0.72
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.45,
+              0.41,
+              0.36
+            ]
+          ],
+          [
+            0.5,
+            [
+              0.34,
+              0.32,
+              0.29
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.28,
+              0.27,
+              0.25
+            ]
+          ]
+        ],
+        "blackbodyTempOverLife": [
+          [
+            0.0,
+            0.95
+          ],
+          [
+            0.25,
+            0.72
+          ],
+          [
+            0.55,
+            0.22
+          ],
+          [
+            0.8,
+            0.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "emissiveOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.35,
+            0.6
+          ],
+          [
+            0.7,
+            0.05
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "rubble_shower",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 36,
+      "timing": {
+        "delay": 0.02,
+        "duration": 1.8,
+        "burstCount": [
+          32,
+          40
+        ],
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "hemisphere",
+        "radius": [
+          0.5,
+          2.2
+        ],
+        "zOffset": 1.2,
+        "speed": [
+          6.5,
+          16.0
+        ],
+        "coneAngleDeg": 66.0,
+        "life": [
+          1.0,
+          2.1
+        ],
+        "size": [
+          0.32,
+          0.72
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -260,
+          260
+        ]
+      },
+      "physics": {
+        "gravity": -16.5,
+        "drag": 0.35,
+        "terrainBounce": 0.34,
+        "bounceDamping": 0.45,
+        "windFactor": 0.05
+      },
+      "material": {
+        "albedoTex": "vfx_debris_chunks",
+        "grid": [
+          4,
+          4
+        ],
+        "frameStart": [
+          0,
+          15
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": false,
+        "litSmoke": false,
+        "softFadeDist": 0.0,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.85,
+            1.0
+          ],
+          [
+            1.0,
+            0.5
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.82,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.52,
+              0.49,
+              0.44
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.36,
+              0.34,
+              0.31
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "masonry_dust_cloud",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 16,
+      "timing": {
+        "delay": 0.05,
+        "duration": 0.9,
+        "burstCount": [
+          18,
+          22
+        ],
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "disk",
+        "radius": [
+          0.5,
+          3.0
+        ],
+        "zOffset": 1.0,
+        "speed": [
+          2.2,
+          5.8
+        ],
+        "coneAngleDeg": 78.0,
+        "life": [
+          2.6,
+          4.4
+        ],
+        "size": [
+          4.2,
+          6.6
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -20,
+          20
+        ]
+      },
+      "physics": {
+        "gravity": -0.6,
+        "drag": 1.65,
+        "buoyancy": 2.2,
+        "windFactor": 0.85,
+        "turbulenceAmp": 0.9,
+        "turbulenceFreq": 0.9
+      },
+      "material": {
+        "albedoTex": "vfx_smoke_plume_albedo",
+        "lightmapTex": "vfx_smoke_plume_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          0,
+          4
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.95,
+        "ambientWeight": 0.62,
+        "dynamicLightWeight": 1.2,
+        "transmissionWeight": 0.45,
+        "softFadeDist": 1.5,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.55
+          ],
+          [
+            0.25,
+            1.05
+          ],
+          [
+            0.7,
+            1.65
+          ],
+          [
+            1.0,
+            2.2
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.1,
+            0.9
+          ],
+          [
+            0.65,
+            0.62
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.56,
+              0.52,
+              0.46
+            ]
+          ],
+          [
+            0.5,
+            [
+              0.46,
+              0.43,
+              0.39
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.38,
+              0.36,
+              0.34
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

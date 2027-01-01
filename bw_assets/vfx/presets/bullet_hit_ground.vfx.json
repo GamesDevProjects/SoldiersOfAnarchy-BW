@@ -1,0 +1,368 @@
+{
+  "schemaVersion": 1,
+  "id": "bullet_hit_ground",
+  "category": "impact",
+  "looping": false,
+  "duration": 1.15,
+  "defaultScale": 1.0,
+  "referenceCamera": "trailer_close",
+  "timelineShots": [
+    0.03,
+    0.14,
+    0.36,
+    0.75
+  ],
+  "layers": [
+    {
+      "name": "dirt_fountain",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 20,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.65,
+        "burstCount": [
+          2,
+          3
+        ],
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "radius": [
+          0.03,
+          0.12
+        ],
+        "zOffset": 0.45,
+        "speed": [
+          2.0,
+          3.8
+        ],
+        "coneAngleDeg": 18.0,
+        "life": [
+          0.45,
+          0.72
+        ],
+        "size": [
+          1.0,
+          1.5
+        ],
+        "rotationDeg": [
+          -12,
+          12
+        ]
+      },
+      "physics": {
+        "gravity": -7.2,
+        "drag": 1.6,
+        "windFactor": 0.25
+      },
+      "material": {
+        "albedoTex": "vfx_dirt_geyser_albedo",
+        "lightmapTex": "vfx_dirt_geyser_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          0,
+          3
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.95,
+        "ambientWeight": 0.55,
+        "softFadeDist": 0.35,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.55
+          ],
+          [
+            0.3,
+            1.05
+          ],
+          [
+            1.0,
+            1.4
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.1,
+            0.88
+          ],
+          [
+            0.65,
+            0.55
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.34,
+              0.28,
+              0.21
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.24,
+              0.21,
+              0.17
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "soil_clods",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 30,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.7,
+        "burstCount": [
+          7,
+          10
+        ],
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "cone",
+        "radius": 0.08,
+        "zOffset": 0.12,
+        "speed": [
+          4.0,
+          8.8
+        ],
+        "coneAngleDeg": 34.0,
+        "life": [
+          0.42,
+          0.8
+        ],
+        "size": [
+          0.09,
+          0.18
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -280,
+          280
+        ]
+      },
+      "physics": {
+        "gravity": -16.5,
+        "drag": 0.5,
+        "terrainBounce": 0.25,
+        "bounceDamping": 0.4,
+        "windFactor": 0.08
+      },
+      "material": {
+        "albedoTex": "vfx_debris_chunks",
+        "grid": [
+          4,
+          4
+        ],
+        "frameStart": [
+          0,
+          15
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": false,
+        "litSmoke": false,
+        "softFadeDist": 0.0,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.85,
+            1.0
+          ],
+          [
+            1.0,
+            0.4
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.78,
+            1.0
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.32,
+              0.26,
+              0.19
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.22,
+              0.19,
+              0.15
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "ground_dust_puff",
+      "enabled": true,
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 14,
+      "timing": {
+        "delay": 0.02,
+        "duration": 0.35,
+        "burstCount": [
+          3,
+          4
+        ],
+        "spawnRate": 0.0
+      },
+      "spawn": {
+        "shape": "disk",
+        "radius": [
+          0.08,
+          0.35
+        ],
+        "zOffset": 0.22,
+        "speed": [
+          0.8,
+          2.0
+        ],
+        "coneAngleDeg": 70.0,
+        "life": [
+          0.65,
+          1.05
+        ],
+        "size": [
+          0.95,
+          1.45
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -30,
+          30
+        ]
+      },
+      "physics": {
+        "buoyancy": 0.7,
+        "drag": 2.1,
+        "windFactor": 0.75
+      },
+      "material": {
+        "albedoTex": "vfx_smoke_plume_albedo",
+        "lightmapTex": "vfx_smoke_plume_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          4,
+          10
+        ],
+        "frameRate": 0.0,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.95,
+        "ambientWeight": 0.6,
+        "softFadeDist": 0.45,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.5
+          ],
+          [
+            0.35,
+            1.0
+          ],
+          [
+            1.0,
+            1.65
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.15,
+            0.65
+          ],
+          [
+            0.65,
+            0.38
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.46,
+              0.4,
+              0.32
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.38,
+              0.34,
+              0.28
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

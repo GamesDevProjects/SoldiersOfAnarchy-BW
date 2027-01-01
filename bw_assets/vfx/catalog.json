@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 1,
+  "mappings": [
+    {
+      "retailClass": "Ex01",
+      "sizeRange": [
+        0.0,
+        1.35
+      ],
+      "preset": "explosion_grenade",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "Ex01",
+      "sizeRange": [
+        1.35,
+        2.6
+      ],
+      "preset": "explosion_shell",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "Ex01",
+      "sizeRange": [
+        2.6,
+        5.2
+      ],
+      "preset": "explosion_vehicle",
+      "scaleMul": 1.1
+    },
+    {
+      "retailClass": "Ex01",
+      "sizeRange": [
+        5.2,
+        99.0
+      ],
+      "preset": "explosion_fuel",
+      "scaleMul": 1.15
+    },
+    {
+      "retailClass": "ExpPart01",
+      "preset": "explosion_vehicle",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "ExpSmoke01",
+      "preset": "__suppress__",
+      "note": "Unified lit smoke plume rendered inside explosion_* presets"
+    },
+    {
+      "retailClass": "ExplosionJunk",
+      "preset": "__suppress__",
+      "note": "Unified shrapnel debris rendered inside explosion_* presets"
+    },
+    {
+      "retailClass": "ShellHit",
+      "preset": "explosion_shell",
+      "scaleMul": 0.92
+    },
+    {
+      "retailClass": "BulletHit",
+      "preset": "bullet_hit_metal",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "BulletHitLS",
+      "preset": "bullet_hit_ground",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "FireShape01",
+      "preset": "fire_wreck",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "Fire01",
+      "preset": "fire_ground",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "FlameThrower",
+      "preset": "flamethrower",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "TracerAmmo",
+      "preset": "tracer_ballistic",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "TracerUnborn",
+      "preset": "tracer_unborn",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "RocketSmoke",
+      "preset": "rocket_trail",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "WeaponFlash",
+      "sizeRange": [
+        0.0,
+        0.75
+      ],
+      "preset": "muzzle_rifle",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "WeaponFlash",
+      "sizeRange": [
+        0.75,
+        1.5
+      ],
+      "preset": "muzzle_mg",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "WeaponFlash",
+      "sizeRange": [
+        1.5,
+        99.0
+      ],
+      "preset": "muzzle_cannon",
+      "scaleMul": 1.0
+    }
+  ]
+}
