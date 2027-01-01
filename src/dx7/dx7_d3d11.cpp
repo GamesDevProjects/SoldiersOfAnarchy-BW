@@ -8,6 +8,8 @@
 
 #include <d3d10.h>
 #include <d3dcompiler.h>
+#include <mmsystem.h>
+#include "stb_image.h"
 #ifdef BW_ENABLE_CAPTURE_AB
 #include <dxgi1_4.h>
 #include <psapi.h>
@@ -554,6 +556,13 @@ void D3D11Backend::Shutdown() {
     grassPass_.Release();
     ReleasePostProcessPipeline();
     ReleaseFfpPipeline();
+    ReleaseAchievementToastTexture();
+    achAtlasRgba_.clear();
+    achAtlasRgba_.shrink_to_fit();
+    achAtlasW_ = 0;
+    achAtlasH_ = 0;
+    achAtlasAttempted_ = false;
+    achToastActive_ = false;
     ReleasePresentPipeline();
 
     if (context_) {
@@ -6367,6 +6376,549 @@ bool D3D11Backend::RenderPauseBannerToTarget(
 }
 
 // ---------------------------------------------------------------------------
+// Achievement Unlock Toast Overlay (Bottom-Right FIFO Queue, ABI v11)
+// ---------------------------------------------------------------------------
+
+bool D3D11Backend::ComputeAchievementToastAnim(
+    double elapsedSec,
+    float& outAlpha,
+    float& outSlideFrac
+) noexcept {
+    constexpr double kSlideInSec = 0.35;
+    constexpr double kHoldEndSec = 3.85;
+    constexpr double kTotalSec   = 4.30;
+
+    if (!std::isfinite(elapsedSec) || elapsedSec < 0.0) {
+        outAlpha = 0.0f;
+        outSlideFrac = 1.0f;
+        return true;
+    }
+    if (elapsedSec >= kTotalSec) {
+        outAlpha = 0.0f;
+        outSlideFrac = 0.0f;
+        return false;
+    }
+    if (elapsedSec < kSlideInSec) {
+        const float t = static_cast<float>(elapsedSec / kSlideInSec);
+        const float inv = 1.0f - t;
+        const float easeOut = 1.0f - inv * inv * inv;
+        outAlpha = std::clamp(easeOut, 0.0f, 1.0f);
+        outSlideFrac = 1.0f - easeOut;
+        return true;
+    }
+    if (elapsedSec < kHoldEndSec) {
+        outAlpha = 1.0f;
+        outSlideFrac = 0.0f;
+        return true;
+    }
+    const float t = static_cast<float>((elapsedSec - kHoldEndSec) / (kTotalSec - kHoldEndSec));
+    outAlpha = std::clamp(1.0f - t, 0.0f, 1.0f);
+    outSlideFrac = 0.0f;
+    return true;
+}
+
+void D3D11Backend::ReleaseAchievementToastTexture() noexcept {
+    SafeRelease(achToastSrv_);
+    SafeRelease(achToastTex_);
+    achToastTargetHeight_ = 0u;
+    achToastTexW_ = 0u;
+    achToastTexH_ = 0u;
+}
+
+void D3D11Backend::EnsureAchievementAtlasLoaded() {
+    if (achAtlasAttempted_) {
+        return;
+    }
+    achAtlasAttempted_ = true;
+
+    wchar_t exePath[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring baseDir = L".";
+    if (len > 0u && len < MAX_PATH) {
+        std::wstring s(exePath, len);
+        const size_t slash = s.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            baseDir = s.substr(0u, slash);
+        }
+    }
+
+    const std::wstring candidates[2] = {
+        baseDir + L"\\bw_launcher\\achievements_atlas.png",
+        baseDir + L"\\bw_assets\\achievements\\achievements_atlas.png",
+    };
+
+    for (const auto& candidate : candidates) {
+        HANDLE hFile = CreateFileW(
+            candidate.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
+        );
+        if (hFile == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        LARGE_INTEGER fileSize{};
+        if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 0 ||
+            fileSize.QuadPart > 16 * 1024 * 1024) {
+            CloseHandle(hFile);
+            continue;
+        }
+        std::vector<uint8_t> raw(static_cast<size_t>(fileSize.QuadPart));
+        DWORD bytesRead = 0u;
+        const BOOL ok = ReadFile(hFile, raw.data(), static_cast<DWORD>(raw.size()), &bytesRead, nullptr);
+        CloseHandle(hFile);
+        if (!ok || bytesRead != raw.size()) {
+            continue;
+        }
+
+        int w = 0, h = 0, ch = 0;
+        stbi_uc* pixels = stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4);
+        if (pixels && w >= 64 && h >= 64) {
+            achAtlasW_ = w;
+            achAtlasH_ = h;
+            achAtlasRgba_.assign(pixels, pixels + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+            stbi_image_free(pixels);
+            return;
+        }
+        if (pixels) {
+            stbi_image_free(pixels);
+        }
+    }
+}
+
+void D3D11Backend::PlayAchievementChimeAsync() const noexcept {
+    wchar_t exePath[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (len == 0u || len >= MAX_PATH) {
+        return;
+    }
+    std::wstring baseDir(exePath, len);
+    const size_t slash = baseDir.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) {
+        return;
+    }
+    baseDir.resize(slash);
+    const std::wstring wavPath = baseDir + L"\\bw_assets\\achievements\\unlock.wav";
+    const DWORD attrs = GetFileAttributesW(wavPath.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+        PlaySoundW(wavPath.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
+bool D3D11Backend::BuildAchievementToastTexture(
+    const BwDx7AchievementToast& toast,
+    uint32_t targetHeight
+) {
+    ReleaseAchievementToastTexture();
+    if (!device_ || targetHeight == 0u) {
+        return false;
+    }
+
+    EnsureAchievementAtlasLoaded();
+
+    const uint32_t quantizedHeight = std::clamp(targetHeight, 480u, 2160u);
+    const float scale = std::clamp(static_cast<float>(quantizedHeight) / 720.0f, 0.85f, 1.65f);
+
+    const int texW = std::max(280, static_cast<int>(std::lround(356.0f * scale)));
+    const int texH = std::max(64,  static_cast<int>(std::lround(76.0f * scale)));
+    const int iconSize = std::max(44, static_cast<int>(std::lround(52.0f * scale)));
+    const int accentW  = std::max(3,  static_cast<int>(std::lround(4.0f * scale)));
+    const int padX     = std::max(10, static_cast<int>(std::lround(12.0f * scale)));
+    const int iconX    = accentW + padX;
+    const int iconY    = (texH - iconSize) / 2;
+    const int textX    = iconX + iconSize + padX;
+    const int textW    = std::max(80, texW - textX - padX);
+
+    // Convert UTF-8 title -> UTF-16 for crisp GDI rendering (supports EN, umlauts, & RU Cyrillic).
+    std::wstring titleW;
+    const int reqW = MultiByteToWideChar(CP_UTF8, 0, toast.titleUtf8, -1, nullptr, 0);
+    if (reqW > 1) {
+        titleW.resize(static_cast<size_t>(reqW));
+        const int written = MultiByteToWideChar(CP_UTF8, 0, toast.titleUtf8, -1, titleW.data(), reqW);
+        if (written > 1) {
+            titleW.resize(static_cast<size_t>(written - 1));
+        } else {
+            titleW.clear();
+        }
+    }
+    if (titleW.empty()) {
+        titleW = L"Achievement";
+    }
+
+    const wchar_t* headerText =
+        (toast.language == dx7_bridge::kPauseBannerLangRu)
+            ? L"\x0414\x041E\x0421\x0422\x0418\x0416\x0415\x041D\x0418\x0415 \x041F\x041E\x041B\x0423\x0427\x0415\x041D\x041E"
+            : L"ACHIEVEMENT UNLOCKED";
+
+    const int headerFontPx = std::max(10, static_cast<int>(std::lround(11.5f * scale)));
+    const int titleFontPx  = std::max(13, static_cast<int>(std::lround(15.0f * scale)));
+
+    auto rasterizeTextCoverage = [&](const wchar_t* str, int fontPx, int weight, RECT rc, UINT fmt, std::vector<float>& outCov) {
+        outCov.assign(static_cast<size_t>(texW) * static_cast<size_t>(texH), 0.0f);
+        HDC memDc = CreateCompatibleDC(nullptr);
+        if (!memDc) return;
+        HFONT font = CreateFontW(
+            -fontPx, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
+        );
+        if (!font) {
+            font = CreateFontW(
+                -fontPx, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Arial"
+            );
+        }
+        if (!font) {
+            DeleteDC(memDc);
+            return;
+        }
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = texW;
+        bmi.bmiHeader.biHeight = -texH;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0u);
+        if (dib && bits) {
+            HGDIOBJ prevBmp = SelectObject(memDc, dib);
+            HGDIOBJ prevFont = SelectObject(memDc, font);
+            std::memset(bits, 0, static_cast<size_t>(texW) * static_cast<size_t>(texH) * 4u);
+            SetBkMode(memDc, TRANSPARENT);
+            SetTextColor(memDc, RGB(255, 255, 255));
+            DrawTextW(memDc, str, -1, &rc, fmt | DT_NOPREFIX);
+            GdiFlush();
+            const auto* bgra = static_cast<const uint8_t*>(bits);
+            for (size_t i = 0u; i < outCov.size(); ++i) {
+                const uint8_t m = std::max({bgra[i * 4u + 0u], bgra[i * 4u + 1u], bgra[i * 4u + 2u]});
+                outCov[i] = static_cast<float>(m) / 255.0f;
+            }
+            SelectObject(memDc, prevFont);
+            SelectObject(memDc, prevBmp);
+            DeleteObject(dib);
+        }
+        DeleteObject(font);
+        DeleteDC(memDc);
+    };
+
+    const int headerTop = std::max(8, static_cast<int>(std::lround(11.0f * scale)));
+    const int titleTop  = headerTop + headerFontPx + std::max(4, static_cast<int>(std::lround(5.0f * scale)));
+
+    std::vector<float> headerCov;
+    std::vector<float> titleCov;
+    rasterizeTextCoverage(
+        headerText, headerFontPx, FW_BOLD,
+        RECT{textX, headerTop, textX + textW, headerTop + headerFontPx + 6},
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+        headerCov
+    );
+    rasterizeTextCoverage(
+        titleW.c_str(), titleFontPx, FW_SEMIBOLD,
+        RECT{textX, titleTop, textX + textW, texH - 6},
+        DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
+        titleCov
+    );
+
+    // Prepare icon crop parameters from 16x16 grid of 64x64 tiles (rows 0..2 unlocked).
+    constexpr int kAtlasCols = 16;
+    constexpr int kAtlasCell = 64;
+    const int tileCol = static_cast<int>(toast.iconIndex % static_cast<uint32_t>(kAtlasCols));
+    const int tileRow = static_cast<int>(toast.iconIndex / static_cast<uint32_t>(kAtlasCols));
+    const int tileSrcX = tileCol * kAtlasCell;
+    const int tileSrcY = tileRow * kAtlasCell;
+    const bool hasAtlasTile =
+        !achAtlasRgba_.empty() &&
+        tileSrcX >= 0 && tileSrcY >= 0 &&
+        (tileSrcX + kAtlasCell) <= achAtlasW_ &&
+        (tileSrcY + kAtlasCell) <= achAtlasH_;
+
+    auto sampleAtlasIcon = [&](float u, float v, float outC[4]) noexcept {
+        if (!hasAtlasTile) {
+            // Crisp fallback amber-bordered military badge emblem when atlas file is absent.
+            const float cx = u - 0.5f;
+            const float cy = v - 0.5f;
+            const float r = std::sqrt(cx * cx + cy * cy);
+            if (r < 0.34f) {
+                outC[0] = 240.0f / 255.0f;
+                outC[1] = 149.0f / 255.0f;
+                outC[2] = 54.0f / 255.0f;
+                outC[3] = 0.92f;
+            } else {
+                outC[0] = 24.0f / 255.0f;
+                outC[1] = 30.0f / 255.0f;
+                outC[2] = 38.0f / 255.0f;
+                outC[3] = 0.95f;
+            }
+            return;
+        }
+        const float fx = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(kAtlasCell - 1);
+        const float fy = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(kAtlasCell - 1);
+        const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, kAtlasCell - 1);
+        const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, kAtlasCell - 1);
+        const int x1 = std::min(x0 + 1, kAtlasCell - 1);
+        const int y1 = std::min(y0 + 1, kAtlasCell - 1);
+        const float tx = fx - static_cast<float>(x0);
+        const float ty = fy - static_cast<float>(y0);
+
+        auto fetch = [&](int lx, int ly, float c[4]) noexcept {
+            const size_t idx = (static_cast<size_t>(tileSrcY + ly) * static_cast<size_t>(achAtlasW_) +
+                                static_cast<size_t>(tileSrcX + lx)) * 4u;
+            c[0] = static_cast<float>(achAtlasRgba_[idx + 0u]) / 255.0f;
+            c[1] = static_cast<float>(achAtlasRgba_[idx + 1u]) / 255.0f;
+            c[2] = static_cast<float>(achAtlasRgba_[idx + 2u]) / 255.0f;
+            c[3] = static_cast<float>(achAtlasRgba_[idx + 3u]) / 255.0f;
+        };
+        float c00[4], c10[4], c01[4], c11[4];
+        fetch(x0, y0, c00); fetch(x1, y0, c10);
+        fetch(x0, y1, c01); fetch(x1, y1, c11);
+        for (int k = 0; k < 4; ++k) {
+            const float top = c00[k] * (1.0f - tx) + c10[k] * tx;
+            const float bot = c01[k] * (1.0f - tx) + c11[k] * tx;
+            outC[k] = top * (1.0f - ty) + bot * ty;
+        }
+    };
+
+    auto blendOver = [](float dst[4], const float src[4]) noexcept {
+        const float sa = std::clamp(src[3], 0.0f, 1.0f);
+        const float da = std::clamp(dst[3], 0.0f, 1.0f);
+        const float outA = sa + da * (1.0f - sa);
+        if (outA <= 1.0e-5f) {
+            dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
+            return;
+        }
+        const float invOutA = 1.0f / outA;
+        dst[0] = (src[0] * sa + dst[0] * da * (1.0f - sa)) * invOutA;
+        dst[1] = (src[1] * sa + dst[1] * da * (1.0f - sa)) * invOutA;
+        dst[2] = (src[2] * sa + dst[2] * da * (1.0f - sa)) * invOutA;
+        dst[3] = outA;
+    };
+
+    std::vector<uint8_t> rgba(static_cast<size_t>(texW) * static_cast<size_t>(texH) * 4u, 0u);
+    const float radius = std::max(5.0f, 7.0f * scale);
+    const float borderPx = std::max(1.0f, std::round(1.25f * scale));
+    const float halfW = 0.5f * static_cast<float>(texW);
+    const float halfH = 0.5f * static_cast<float>(texH);
+
+    for (int y = 0; y < texH; ++y) {
+        for (int x = 0; x < texW; ++x) {
+            const float px = static_cast<float>(x) + 0.5f - halfW;
+            const float py = static_cast<float>(y) + 0.5f - halfH;
+            const float qx = std::fabs(px) - (halfW - radius - 1.0f);
+            const float qy = std::fabs(py) - (halfH - radius - 1.0f);
+            const float ox = std::max(qx, 0.0f);
+            const float oy = std::max(qy, 0.0f);
+            const float dist = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - radius;
+
+            float out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const float cardCov = std::clamp(0.5f - dist, 0.0f, 1.0f);
+            if (cardCov > 0.0f) {
+                // Dark forged-iron dossier card with subtle vertical gradient.
+                const float vGrad = static_cast<float>(y) / static_cast<float>(texH);
+                const float bg[4] = {
+                    (20.0f - 5.0f * vGrad) / 255.0f,
+                    (24.0f - 5.0f * vGrad) / 255.0f,
+                    (31.0f - 5.0f * vGrad) / 255.0f,
+                    0.94f * cardCov
+                };
+                blendOver(out, bg);
+
+                // Forged hazard-amber left accent stripe.
+                if (x < accentW + 1) {
+                    const float accent[4] = {240.0f / 255.0f, 149.0f / 255.0f, 54.0f / 255.0f, cardCov};
+                    blendOver(out, accent);
+                }
+
+                // Hairline warm-steel border.
+                if (dist > -borderPx - 0.5f) {
+                    const float innerEdge = std::clamp(dist + borderPx + 0.5f, 0.0f, 1.0f);
+                    const float brd[4] = {196.0f / 255.0f, 162.0f / 255.0f, 102.0f / 255.0f, cardCov * innerEdge * 0.55f};
+                    blendOver(out, brd);
+                }
+
+                // Icon frame + unlocked 64x64 tile.
+                if (x >= iconX - 1 && x <= iconX + iconSize &&
+                    y >= iconY - 1 && y <= iconY + iconSize) {
+                    if (x == iconX - 1 || x == iconX + iconSize ||
+                        y == iconY - 1 || y == iconY + iconSize) {
+                        const float frame[4] = {92.0f / 255.0f, 106.0f / 255.0f, 124.0f / 255.0f, 0.75f * cardCov};
+                        blendOver(out, frame);
+                    } else {
+                        const float u = (static_cast<float>(x - iconX) + 0.5f) / static_cast<float>(iconSize);
+                        const float v = (static_cast<float>(y - iconY) + 0.5f) / static_cast<float>(iconSize);
+                        float ic[4]{};
+                        sampleAtlasIcon(u, v, ic);
+                        ic[3] *= cardCov;
+                        blendOver(out, ic);
+                    }
+                }
+
+                // Crisp header ("ACHIEVEMENT UNLOCKED" / "ДОСТИЖЕНИЕ ПОЛУЧЕНО") in forged amber.
+                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(texW) + static_cast<size_t>(x);
+                if (headerCov[idx] > 0.0f) {
+                    const float fg[4] = {240.0f / 255.0f, 164.0f / 255.0f, 70.0f / 255.0f, headerCov[idx] * cardCov};
+                    blendOver(out, fg);
+                }
+
+                // Crisp off-white achievement title with subtle 1px drop shadow.
+                if (x > 0 && y > 0) {
+                    const size_t shIdx = static_cast<size_t>(y - 1) * static_cast<size_t>(texW) + static_cast<size_t>(x - 1);
+                    if (titleCov[shIdx] > 0.0f) {
+                        const float sh[4] = {4.0f / 255.0f, 6.0f / 255.0f, 9.0f / 255.0f, titleCov[shIdx] * 0.75f * cardCov};
+                        blendOver(out, sh);
+                    }
+                }
+                if (titleCov[idx] > 0.0f) {
+                    const float fg[4] = {242.0f / 255.0f, 245.0f / 255.0f, 250.0f / 255.0f, titleCov[idx] * cardCov};
+                    blendOver(out, fg);
+                }
+            }
+
+            const size_t dstIdx = (static_cast<size_t>(y) * static_cast<size_t>(texW) + static_cast<size_t>(x)) * 4u;
+            rgba[dstIdx + 0u] = static_cast<uint8_t>(std::lround(std::clamp(out[0], 0.0f, 1.0f) * 255.0f));
+            rgba[dstIdx + 1u] = static_cast<uint8_t>(std::lround(std::clamp(out[1], 0.0f, 1.0f) * 255.0f));
+            rgba[dstIdx + 2u] = static_cast<uint8_t>(std::lround(std::clamp(out[2], 0.0f, 1.0f) * 255.0f));
+            rgba[dstIdx + 3u] = static_cast<uint8_t>(std::lround(std::clamp(out[3], 0.0f, 1.0f) * 255.0f));
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = static_cast<UINT>(texW);
+    texDesc.Height = static_cast<UINT>(texH);
+    texDesc.MipLevels = 1u;
+    texDesc.ArraySize = 1u;
+    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texDesc.SampleDesc.Count = 1u;
+    texDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA initData{};
+    initData.pSysMem = rgba.data();
+    initData.SysMemPitch = static_cast<UINT>(texW) * 4u;
+
+    HRESULT hr = device_->CreateTexture2D(&texDesc, &initData, &achToastTex_);
+    if (FAILED(hr) || !achToastTex_) {
+        CheckDeviceRemoved(hr);
+        return false;
+    }
+
+    hr = device_->CreateShaderResourceView(achToastTex_, nullptr, &achToastSrv_);
+    if (FAILED(hr) || !achToastSrv_) {
+        CheckDeviceRemoved(hr);
+        ReleaseAchievementToastTexture();
+        return false;
+    }
+
+    achToastTargetHeight_ = quantizedHeight;
+    achToastTexW_ = static_cast<uint32_t>(texW);
+    achToastTexH_ = static_cast<uint32_t>(texH);
+    return true;
+}
+
+bool D3D11Backend::RenderAchievementToastToTarget(
+    ID3D11RenderTargetView* targetRtv,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    double elapsedOverrideSec
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !targetRtv ||
+        !presentVs_ || !pauseBannerPs_ || !presentCb_ || !pauseBannerCb_ ||
+        !presentRs_ || !presentDss_ || !pauseBannerBs_ || !linearSampler_ ||
+        targetWidth == 0u || targetHeight == 0u) {
+        return false;
+    }
+
+    LARGE_INTEGER now{};
+    LARGE_INTEGER freq{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+
+    // Pop next queued toast if idle.
+    if (!achToastActive_) {
+        BwDx7AchievementToast next{};
+        if (!PopBridgeAchievementToast(next)) {
+            return false;
+        }
+        achToastCurrent_ = next;
+        achToastActive_ = true;
+        achToastStartTick_ = now.QuadPart;
+        if (elapsedOverrideSec < 0.0) {
+            PlayAchievementChimeAsync();
+        }
+        if (!BuildAchievementToastTexture(achToastCurrent_, targetHeight)) {
+            achToastActive_ = false;
+            return false;
+        }
+    }
+
+    double elapsedSec = elapsedOverrideSec;
+    if (elapsedSec < 0.0) {
+        elapsedSec = (freq.QuadPart > 0 && now.QuadPart >= achToastStartTick_)
+            ? static_cast<double>(now.QuadPart - achToastStartTick_) / static_cast<double>(freq.QuadPart)
+            : 0.0;
+    }
+
+    float alpha = 0.0f;
+    float slideFrac = 0.0f;
+    if (!ComputeAchievementToastAnim(elapsedSec, alpha, slideFrac)) {
+        achToastActive_ = false;
+        ReleaseAchievementToastTexture();
+        return false;
+    }
+
+    const uint32_t quantizedHeight = std::clamp(targetHeight, 480u, 2160u);
+    if (!achToastSrv_ || achToastTargetHeight_ != quantizedHeight) {
+        if (!BuildAchievementToastTexture(achToastCurrent_, targetHeight)) {
+            achToastActive_ = false;
+            return false;
+        }
+    }
+
+    const uint32_t drawW = std::min(achToastTexW_, targetWidth);
+    const uint32_t drawH = std::min(achToastTexH_, targetHeight);
+    const float margin = std::max(14.0f, static_cast<float>(targetHeight) * 0.024f);
+    const float slideOffset = slideFrac * (static_cast<float>(drawH) + margin);
+    const float vpX = std::floor(std::max(0.0f, static_cast<float>(targetWidth) - static_cast<float>(drawW) - margin));
+    const float vpY = std::floor(std::max(0.0f, static_cast<float>(targetHeight) - static_cast<float>(drawH) - margin + slideOffset));
+
+    const PresentConstantData uvCb{0.0f, 0.0f, 1.0f, 1.0f};
+    const PauseBannerConstantData toastCb{alpha, 0.0f, 0.0f, 0.0f};
+    context_->UpdateSubresource(presentCb_, 0u, nullptr, &uvCb, 0u, 0u);
+    context_->UpdateSubresource(pauseBannerCb_, 0u, nullptr, &toastCb, 0u, 0u);
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = vpX;
+    vp.TopLeftY = vpY;
+    vp.Width = static_cast<float>(drawW);
+    vp.Height = static_cast<float>(drawH);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+
+    const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    context_->OMSetRenderTargets(1u, &targetRtv, nullptr);
+    context_->RSSetViewports(1u, &vp);
+    context_->RSSetState(presentRs_);
+    context_->OMSetDepthStencilState(presentDss_, 0u);
+    context_->OMSetBlendState(pauseBannerBs_, blendFactor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(presentVs_, nullptr, 0u);
+    context_->VSSetConstantBuffers(0u, 1u, &presentCb_);
+    context_->PSSetShader(pauseBannerPs_, nullptr, 0u);
+    context_->PSSetConstantBuffers(1u, 1u, &pauseBannerCb_);
+    context_->PSSetSamplers(0u, 1u, &linearSampler_);
+    context_->PSSetShaderResources(0u, 1u, &achToastSrv_);
+
+    context_->Draw(3u, 0u);
+
+    ID3D11Buffer* nullCb = nullptr;
+    context_->PSSetConstantBuffers(1u, 1u, &nullCb);
+    UnbindPipelineViews();
+    ++stats_.achievementToastsRendered;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Fullscreen-Quad Presentation
 // ---------------------------------------------------------------------------
 
@@ -6548,6 +7100,7 @@ HRESULT D3D11Backend::PresentSurface(
         // final presented backbuffer when single-player tactical active pause is engaged.
         const BwDx7PauseBannerState pauseBanner = GetBridgePauseBanner();
         RenderPauseBannerToTarget(backBufferRtv_, swapChainWidth_, swapChainHeight_, pauseBanner);
+        RenderAchievementToastToTarget(backBufferRtv_, swapChainWidth_, swapChainHeight_);
 
 #ifdef BW_ENABLE_CAPTURE_AB
         // Render post-HUD corner status dot (red = recording, amber = F9 vanilla preview)

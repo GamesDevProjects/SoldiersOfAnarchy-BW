@@ -31517,6 +31517,79 @@ void TestStage9Wave2BSecondaryCatalogAndSim() {
     }
 }
 
+void TestAchievementsToastOverlayAndWarp() {
+    using namespace bw::dx7;
+
+    // 1. Animation envelope checks.
+    float alpha = 0.0f;
+    float slide = 0.0f;
+    EXPECT(D3D11Backend::ComputeAchievementToastAnim(0.0, alpha, slide));
+    EXPECT(alpha < 0.01f && slide > 0.99f);
+    EXPECT(D3D11Backend::ComputeAchievementToastAnim(1.0, alpha, slide));
+    EXPECT(std::fabs(alpha - 1.0f) < 1e-4f && std::fabs(slide) < 1e-4f);
+    EXPECT(D3D11Backend::ComputeAchievementToastAnim(4.0, alpha, slide));
+    EXPECT(alpha > 0.0f && alpha < 1.0f);
+    EXPECT(!D3D11Backend::ComputeAchievementToastAnim(4.5, alpha, slide));
+
+    // 2. Bridge FIFO queue survives BeginBridgeFrame() and resets on ResetBridgeState().
+    ResetBridgeState();
+    BwDx7AchievementToast t1{};
+    t1.structSize = sizeof(BwDx7AchievementToast);
+    t1.iconIndex = 0u;
+    t1.language = bw::dx7_bridge::kPauseBannerLangEn;
+    std::strcpy(t1.titleUtf8, "No-Fly Zone");
+
+    BwDx7AchievementToast t2{};
+    t2.structSize = sizeof(BwDx7AchievementToast);
+    t2.iconIndex = 10u;
+    t2.language = bw::dx7_bridge::kPauseBannerLangRu;
+    std::strcpy(t2.titleUtf8, "\xD0\xA1\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0 \xD1\x8D\xD0\xBA\xD0\xB8\xD0\xBF\xD0\xB0\xD0\xB6\xD0\xB0");
+
+    EXPECT(PushBridgeAchievementToast(&t1));
+    EXPECT(PushBridgeAchievementToast(&t2));
+    BeginBridgeFrame();
+    EXPECT(GetQueuedAchievementToastCount() == 2u);
+
+    // 3. Headless WARP render of EN and RU toasts onto a 640x480 target.
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    D3D11Backend backend;
+    EXPECT(backend.Initialize(opts));
+
+    constexpr uint32_t kW = 640u;
+    constexpr uint32_t kH = 480u;
+    auto reg = std::make_shared<SurfaceRegistry>();
+    bw::dx7::DDSURFACEDESC2 targetDesc{};
+    targetDesc.dwSize = sizeof(targetDesc);
+    targetDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT;
+    targetDesc.dwWidth = kW;
+    targetDesc.dwHeight = kH;
+    targetDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+    Dx7Surface* target = nullptr;
+    EXPECT(SUCCEEDED(Dx7Surface::Create(reg, targetDesc, kW, kH, 32u, &target)));
+    EXPECT(target != nullptr);
+    ID3D11RenderTargetView* rtv = target ? backend.EnsureSurfaceRtv(target) : nullptr;
+    EXPECT(rtv != nullptr);
+
+    if (rtv) {
+        const float clearBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        backend.GetContext()->ClearRenderTargetView(rtv, clearBlack);
+        EXPECT(backend.RenderAchievementToastToTarget(rtv, kW, kH, 1.0));
+        EXPECT(backend.GetStats().achievementToastsRendered == 1u);
+        EXPECT(!backend.RenderAchievementToastToTarget(rtv, kW, kH, 5.0));
+        EXPECT(backend.RenderAchievementToastToTarget(rtv, kW, kH, 1.0));
+        EXPECT(backend.GetStats().achievementToastsRendered == 2u);
+        EXPECT(!backend.RenderAchievementToastToTarget(rtv, kW, kH, 5.0));
+        EXPECT(!backend.RenderAchievementToastToTarget(rtv, kW, kH, 1.0));
+    }
+
+    if (target) {
+        target->Release();
+    }
+    backend.Shutdown();
+    ResetBridgeState();
+}
+
 } // namespace
 
 int main() {
@@ -31607,6 +31680,7 @@ int main() {
     TestStage9VfxWarpPipelineAndDualPass();
     TestStage9Wave2WeatherVolumeAndWarp();
     TestStage9Wave2BSecondaryCatalogAndSim();
+    TestAchievementsToastOverlayAndWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

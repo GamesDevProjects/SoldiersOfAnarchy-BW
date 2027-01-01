@@ -169,6 +169,18 @@ static_assert(sizeof(BwDx7WeatherState) == 1200, "BwDx7WeatherState must be 1200
 static_assert(std::is_trivially_copyable_v<BwDx7WeatherState>, "BwDx7WeatherState must be POD");
 static_assert(std::is_standard_layout_v<BwDx7WeatherState>, "BwDx7WeatherState must have standard layout");
 
+// Achievements System C ABI POD struct for bottom-right unlock toast notification (ABI v11).
+struct BwDx7AchievementToast {
+    uint32_t structSize;     // must equal sizeof(BwDx7AchievementToast) (144)
+    uint32_t iconIndex;      // 0-based tile index in achievements_atlas.png (16x16 grid of 64x64)
+    uint32_t language;       // 0 = EN ("ACHIEVEMENT UNLOCKED"), 1 = RU ("ДОСТИЖЕНИЕ ПОЛУЧЕНО")
+    uint32_t flags;          // reserved (0)
+    char titleUtf8[128];     // null-terminated UTF-8 achievement title
+};
+static_assert(sizeof(BwDx7AchievementToast) == 144, "BwDx7AchievementToast must be 144 bytes");
+static_assert(std::is_trivially_copyable_v<BwDx7AchievementToast>, "BwDx7AchievementToast must be POD");
+static_assert(std::is_standard_layout_v<BwDx7AchievementToast>, "BwDx7AchievementToast must have standard layout");
+
 namespace bw::dx7_bridge {
 
 // Semantic scene modes pushed from version.dll (patch_render_pass) to ddraw.dll.
@@ -194,7 +206,8 @@ inline constexpr uint32_t kBwDx7BridgeAbiVersionStage8 = 7u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage8CharTag = 8u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage9Vfx = 9u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage9Weather = 10u;
-inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage9Weather;
+inline constexpr uint32_t kBwDx7BridgeAbiVersionAchievements = 11u;
+inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionAchievements;
 
 inline constexpr uint32_t kDynamicLightTypePoint = 0u;
 inline constexpr uint32_t kDynamicLightTypeSpot = 1u;
@@ -282,6 +295,7 @@ inline constexpr const char* kExportSubmitVfxEmitter = "bw_dx7_submit_vfx_emitte
 inline constexpr const char* kExportSetVfxVanillaTag = "bw_dx7_set_vfx_vanilla_tag";
 inline constexpr const char* kExportIsVfxActive = "bw_dx7_is_vfx_active";
 inline constexpr const char* kExportSubmitWeather = "bw_dx7_submit_weather";
+inline constexpr const char* kExportPushAchievementToast = "bw_dx7_push_achievement_toast";
 
 // Win32 x86 __stdcall (WINAPI) function pointer typedefs for dynamic GetProcAddress resolution.
 using GetAbiVersionFn = uint32_t(WINAPI*)(void);
@@ -326,6 +340,7 @@ using SubmitVfxEmitterFn = uint32_t(WINAPI*)(const BwDx7VfxEmitter* emitter);
 using SetVfxVanillaTagFn = void(WINAPI*)(uint32_t enabled);
 using IsVfxActiveFn = uint32_t(WINAPI*)(void);
 using SubmitWeatherFn = uint32_t(WINAPI*)(const BwDx7WeatherState* state);
+using PushAchievementToastFn = uint32_t(WINAPI*)(const BwDx7AchievementToast* toast);
 
 constexpr bool IsStage4BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage4;
@@ -361,6 +376,10 @@ constexpr bool IsStage9VfxBridgeAbiCompatible(uint32_t abiVersion) noexcept {
 
 constexpr bool IsStage9WeatherBridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage9Weather;
+}
+
+constexpr bool IsAchievementsBridgeAbiCompatible(uint32_t abiVersion) noexcept {
+    return abiVersion >= kBwDx7BridgeAbiVersionAchievements;
 }
 
 // Deterministic 32-bit FNV-1a lowercase ASCII hash for model tags (0 = untagged / wildcard).

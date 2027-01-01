@@ -1,4 +1,5 @@
 #include "common/bw_aob.h"
+#include "common/bw_achievements.h"
 #include "common/bw_char_pose.h"
 #include "common/bw_config.h"
 #include "common/bw_dx7_bridge_abi.h"
@@ -12,6 +13,7 @@
 #include "hook/bw_runtime.h"
 #include "hook/bw_smart_astar.h"
 #include "hook/patch_active_pause.h"
+#include "hook/patch_achievements.h"
 #include "hook/patch_blast_cutout.h"
 #include "hook/patch_camera.h"
 #ifdef BW_ENABLE_CAPTURE_AB
@@ -5649,13 +5651,16 @@ void TestRenderPassPatchLogic() {
     using namespace bw::dx7_bridge;
 
     // 1. ABI enum sanitization & version compatibility helper.
-    EXPECT(kBwDx7BridgeAbiVersion == 10u);
+    EXPECT(kBwDx7BridgeAbiVersion == 11u);
     EXPECT(kBwDx7BridgeAbiVersionStage56 == 5u);
     EXPECT(kBwDx7BridgeAbiVersionCacheClear == 6u);
     EXPECT(kBwDx7BridgeAbiVersionStage8 == 7u);
     EXPECT(kBwDx7BridgeAbiVersionStage8CharTag == 8u);
     EXPECT(kBwDx7BridgeAbiVersionStage9Vfx == 9u);
     EXPECT(kBwDx7BridgeAbiVersionStage9Weather == 10u);
+    EXPECT(kBwDx7BridgeAbiVersionAchievements == 11u);
+    EXPECT(IsAchievementsBridgeAbiCompatible(11u));
+    EXPECT(!IsAchievementsBridgeAbiCompatible(10u));
     EXPECT(!IsStage4BridgeAbiCompatible(0u));
     EXPECT(!IsStage4BridgeAbiCompatible(1u));
     EXPECT(IsStage4BridgeAbiCompatible(2u));
@@ -12374,7 +12379,7 @@ void TestStage6PbrBridgeAndConfig() {
     //    RenderPassBridgeClient Stage 5.6 + cache-clear + Stage 8 + Stage 9 forwarding, and mission-exit trigger predicate.
     {
         using namespace bw::dx7_bridge;
-        EXPECT(kBwDx7BridgeAbiVersion == 10u);
+        EXPECT(kBwDx7BridgeAbiVersion == 11u);
         EXPECT(!IsStage6BridgeAbiCompatible(3u));
         EXPECT(IsStage6BridgeAbiCompatible(4u));
         EXPECT(IsStage6BridgeAbiCompatible(5u));
@@ -15364,6 +15369,363 @@ void TestStage9VfxBridgeLogic() {
     }
 }
 
+void TestAchievementsSystemLogic() {
+    using namespace bw;
+
+    // 1. Catalog invariants: 24 unique entries, valid icon indices, zero em/en dashes.
+    uint32_t count = 0u;
+    const AchievementDef* cat = GetAchievementCatalog(count);
+    EXPECT(cat != nullptr && count == 24u);
+    for (uint32_t i = 0u; i < count; ++i) {
+        EXPECT(static_cast<uint32_t>(cat[i].id) == i);
+        EXPECT(cat[i].apiName != nullptr && cat[i].apiName[0] != '\0');
+        EXPECT(cat[i].titleEn != nullptr && cat[i].titleEn[0] != '\0');
+        EXPECT(cat[i].titleRu != nullptr && cat[i].titleRu[0] != '\0');
+        EXPECT(cat[i].hintEn != nullptr && cat[i].hintEn[0] != '\0');
+        EXPECT(cat[i].hintRu != nullptr && cat[i].hintRu[0] != '\0');
+        EXPECT(cat[i].progressMax >= 1u);
+        EXPECT(cat[i].iconIndex == i);
+        EXPECT(FindAchievementByApiName(cat[i].apiName) == cat[i].id);
+        // Zero em dash (U+2014 = E2 80 94) or en dash (U+2013 = E2 80 93) in player-facing strings.
+        for (const char* s : {cat[i].titleEn, cat[i].titleRu, cat[i].hintEn, cat[i].hintRu}) {
+            const std::string str(s);
+            EXPECT(str.find("\xE2\x80\x94") == std::string::npos);
+            EXPECT(str.find("\xE2\x80\x93") == std::string::npos);
+        }
+    }
+
+    // 2. LocalJsonAchievementBackend atomic save/load + bitmask + progress round-trip.
+    const auto tempDir = MakeUniqueTempDir(L"achievements_backend");
+    const std::wstring storePath = (tempDir / L"achievements.json").wstring();
+    {
+        LocalJsonAchievementBackend be(storePath);
+        be.SetClockOverrideForTest(1735689600ull);
+        EXPECT(be.Load());
+        EXPECT(be.GetUnlockedCount() == 0u);
+        EXPECT(be.Unlock(AchievementId::MechNoFlyZone));
+        EXPECT(!be.Unlock(AchievementId::MechNoFlyZone)); // idempotent
+        EXPECT(be.GetRecord(AchievementId::MechNoFlyZone).unlockedAt == 1735689600ull);
+        EXPECT(!be.AddProgress(AchievementId::MechDefusalExpert, 1u));
+        EXPECT(!be.AddProgress(AchievementId::MechDefusalExpert, 1u));
+        EXPECT(be.GetRecord(AchievementId::MechDefusalExpert).progress == 2u);
+        EXPECT(be.AddProgress(AchievementId::MechDefusalExpert, 1u));
+        EXPECT(be.IsUnlocked(AchievementId::MechDefusalExpert));
+        EXPECT(!be.SetBitmaskBit(AchievementId::MissAllEndings, 0u));
+        EXPECT(!be.SetBitmaskBit(AchievementId::MissAllEndings, 0u)); // duplicate bit
+        EXPECT(!be.SetBitmaskBit(AchievementId::MissAllEndings, 2u));
+        EXPECT(be.GetRecord(AchievementId::MissAllEndings).progress == 2u);
+        EXPECT(be.SetBitmaskBit(AchievementId::MissAllEndings, 1u));
+        EXPECT(be.IsUnlocked(AchievementId::MissAllEndings));
+        EXPECT(be.GetUnlockedCount() == 3u);
+    }
+    {
+        LocalJsonAchievementBackend reloaded(storePath);
+        EXPECT(reloaded.Load());
+        EXPECT(reloaded.GetUnlockedCount() == 3u);
+        EXPECT(reloaded.IsUnlocked(AchievementId::MechNoFlyZone));
+        EXPECT(reloaded.IsUnlocked(AchievementId::MechDefusalExpert));
+        EXPECT(reloaded.IsUnlocked(AchievementId::MissAllEndings));
+        EXPECT(reloaded.GetRecord(AchievementId::MissAllEndings).mask == 0x7u);
+        EXPECT(reloaded.GetRecord(AchievementId::MechNoFlyZone).unlockedAt == 1735689600ull);
+    }
+
+    // 3. Sidecar JSON round-trip and fingerprint verification.
+    {
+        AchievementRunSidecar sc{};
+        sc.missionLeaf = "mission_4";
+        sc.saveSize = 4096000u;
+        sc.saveMtime = 133000000000000000ull;
+        sc.tainted = true;
+        sc.m4DecidedSide = 2u;
+        sc.m8aAlarmRaised = true;
+        sc.defusedMineIds = {101u, 202u};
+        sc.hijackCandidateUnitIds = {777u};
+        const std::string json = SerializeAchievementSidecarJson(sc);
+        AchievementRunSidecar parsed{};
+        EXPECT(ParseAchievementSidecarJson(json, parsed));
+        EXPECT(parsed.missionLeaf == "mission_4");
+        EXPECT(parsed.tainted == true);
+        EXPECT(parsed.m4DecidedSide == 2u);
+        EXPECT(parsed.m8aAlarmRaised == true);
+        EXPECT(parsed.defusedMineIds.size() == 2u && parsed.defusedMineIds[1] == 202u);
+        EXPECT(parsed.hijackCandidateUnitIds.size() == 1u && parsed.hijackCandidateUnitIds[0] == 777u);
+        EXPECT(VerifySidecarFingerprint(parsed, 4096000u, 133000000005000000ull));
+        EXPECT(!VerifySidecarFingerprint(parsed, 4096001u, 133000000000000000ull));
+        // Missing mandatory field (`tainted`) must fail closed!
+        AchievementRunSidecar incomplete{};
+        EXPECT(!ParseAchievementSidecarJson(
+            "{\"schema_version\":1,\"mission_leaf\":\"mission_4\",\"save_size\":10,\"save_mtime\":20,\"m8a_alarm_raised\":false}",
+            incomplete
+        ));
+    }
+
+    // 4. Console cheat whitelist vs tainting.
+    EXPECT(!IsMissionConsoleCheatCommand(0u));  // quitter
+    EXPECT(IsMissionConsoleCheatCommand(1u));   // hittingandhealing
+    EXPECT(IsMissionConsoleCheatCommand(3u));   // immortalone
+    EXPECT(IsMissionConsoleCheatCommand(5u));   // speedhack
+    EXPECT(!IsMissionConsoleCheatCommand(10u)); // sfxon
+    EXPECT(!IsBunkerConsoleCheatCommand(0u));   // quitter
+    EXPECT(!IsBunkerConsoleCheatCommand(3u));   // getsetting
+    EXPECT(IsBunkerConsoleCheatCommand(1u));    // soldierspawn
+    EXPECT(IsBunkerConsoleCheatCommand(7u));    // ronny
+    EXPECT(IsBunkerConsoleCheatCommand(14u));   // allvehicles
+
+    // 5. Tracker state machine: all 24 achievements, MP fail-closed, cheat tainting, and mechanic windows.
+    {
+        const std::wstring trackerStore = (tempDir / L"tracker_all24.json").wstring();
+        LocalJsonAchievementBackend be(trackerStore);
+        std::vector<AchievementId> toasts;
+        AchievementTrackerCore tr(&be, [&](AchievementId id) { toasts.push_back(id); });
+
+        // MP fail-closed: nothing unlocks when isSafeSp == false.
+        tr.OnMissionStartedFresh("Missions\\Tutorial\\Tutorial.mis");
+        tr.OnDialogStarted("PlayerAttacksHimselfDial", false);
+        EXPECT(!be.IsUnlocked(AchievementId::JokeTutFriendlyFire));
+
+        // Tutorial gags (SP)
+        tr.OnDialogStarted("PlayerAttacksHimselfDial", true);
+        tr.OnDialogStarted("GETOUT_DIALOG", true);
+        EXPECT(be.IsUnlocked(AchievementId::JokeTutFriendlyFire));
+        EXPECT(be.IsUnlocked(AchievementId::JokeTutImpatientPilot));
+        // Sapper trap & mine disarm must NOT count in Tutorial
+        tr.OnPlayerCharDisarmedMine(501u, true);
+        EXPECT(be.GetRecord(AchievementId::MechDefusalExpert).progress == 0u);
+
+        // Mission 1: dialogs + mechanics
+        tr.OnMissionStartedFresh("Missions\\Campaign\\Mission_1\\Mission_1.mis");
+        tr.OnDialogStarted("Walking_Dialog", true);
+        tr.OnDialogStarted("Hillbilly_Dialog", true);
+        tr.OnDialogStarted("Graveyard_Dialog", true);
+        EXPECT(be.IsUnlocked(AchievementId::JokeM1EnjoyTheWalk));
+        EXPECT(be.IsUnlocked(AchievementId::MissM1Hermit));
+        EXPECT(be.GetRecord(AchievementId::MissGhostsAndDemons).progress == 1u);
+
+        // #1 No-Fly Zone (any weapon)
+        AchievementKillEvent heliKill{};
+        heliKill.attackerIsPlayer = true;
+        heliKill.victimIsHostile = true;
+        heliKill.victimClassType = kAchObjClassAirUnit;
+        heliKill.victimOlbId = kAchOlbUnitHind;
+        heliKill.ammoId = 1u;
+        tr.OnKillEvent(heliKill, true);
+        EXPECT(be.IsUnlocked(AchievementId::MechNoFlyZone));
+
+        // #2 Silent Approach (knife)
+        AchievementKillEvent knifeKill{};
+        knifeKill.attackerIsPlayer = true;
+        knifeKill.victimIsHostile = true;
+        knifeKill.victimClassType = kAchObjClassChar;
+        knifeKill.ammoId = kAchAmmoKnife;
+        tr.OnKillEvent(knifeKill, true);
+        EXPECT(be.IsUnlocked(AchievementId::MechSilentBlade));
+
+        // #3 Over the Fence (climb -> kill within 30s)
+        tr.OnPlayerCharClimbed(42u, 10000u);
+        AchievementKillEvent climbKill{};
+        climbKill.nowMs = 25000u;
+        climbKill.attackerIsPlayer = true;
+        climbKill.attackerObjectId = 42u;
+        climbKill.victimIsHostile = true;
+        climbKill.victimClassType = kAchObjClassChar;
+        tr.OnKillEvent(climbKill, true);
+        EXPECT(be.IsUnlocked(AchievementId::MechWallClimber));
+
+        // #4 Road Gift (armored vehicle destroyed by mine/C4)
+        AchievementKillEvent mineKill{};
+        mineKill.attackerIsPlayer = true;
+        mineKill.victimIsHostile = true;
+        mineKill.victimClassType = kAchObjClassUnit;
+        mineKill.victimOlbId = 14u; // T-55
+        mineKill.viaPlayerMineOrC4 = true;
+        tr.OnKillEvent(mineKill, true);
+        EXPECT(be.IsUnlocked(AchievementId::MechSapperTrap));
+
+        // #5 Finders Keepers (3 distinct enemy mines, skip own & duplicates)
+        tr.OnPlayerMinePlaced(900u);
+        tr.OnPlayerCharDisarmedMine(900u, true); // own mine ignored
+        tr.OnPlayerCharDisarmedMine(901u, true);
+        tr.OnPlayerCharDisarmedMine(901u, true); // duplicate ignored
+        tr.OnPlayerCharDisarmedMine(902u, true);
+        EXPECT(!be.IsUnlocked(AchievementId::MechDefusalExpert));
+        tr.OnPlayerCharDisarmedMine(903u, true);
+        EXPECT(be.IsUnlocked(AchievementId::MechDefusalExpert));
+
+        // #6 Smoke Screen (within 10s of enemy fire)
+        tr.OnPlayerUnitDamagedByEnemy(300u, 50000u);
+        tr.OnPlayerUnitThrewSmoke(300u, 65000u); // too late (15s)
+        EXPECT(!be.IsUnlocked(AchievementId::MechSmokeScreen));
+        tr.OnPlayerUnitThrewSmoke(300u, 54000u); // within 4s
+        EXPECT(be.IsUnlocked(AchievementId::MechSmokeScreen));
+
+        // #7 Witness Me! (3 kills under a single Fly dose; upward timer jump resets streak across doses)
+        tr.OnPlayerCharUsedFly(55u, 0u);
+        for (uint32_t t : {20000u, 15000u}) {
+            AchievementKillEvent flyKill{};
+            flyKill.attackerIsPlayer = true;
+            flyKill.attackerObjectId = 55u;
+            flyKill.attackerFlyTimerMs = t;
+            flyKill.victimIsHostile = true;
+            flyKill.victimClassType = kAchObjClassChar;
+            tr.OnKillEvent(flyKill, true);
+        }
+        EXPECT(!be.IsUnlocked(AchievementId::MechFlyHigh));
+        // Second dose starts while active (prevFlyTimerMs > 0): streak must also reset!
+        tr.OnPlayerCharUsedFly(55u, 12000u);
+        {
+            AchievementKillEvent dose2Kill1{};
+            dose2Kill1.attackerIsPlayer = true;
+            dose2Kill1.attackerObjectId = 55u;
+            dose2Kill1.attackerFlyTimerMs = 28000u;
+            dose2Kill1.victimIsHostile = true;
+            dose2Kill1.victimClassType = kAchObjClassChar;
+            tr.OnKillEvent(dose2Kill1, true);
+            EXPECT(!be.IsUnlocked(AchievementId::MechFlyHigh));
+        }
+        // Even if timer is already lower than before after a mid-buff redose, streak stays reset.
+        for (uint32_t t : {22000u, 12000u}) {
+            AchievementKillEvent flyKill{};
+            flyKill.attackerIsPlayer = true;
+            flyKill.attackerObjectId = 55u;
+            flyKill.attackerFlyTimerMs = t;
+            flyKill.victimIsHostile = true;
+            flyKill.victimClassType = kAchObjClassChar;
+            tr.OnKillEvent(flyKill, true);
+        }
+        EXPECT(be.IsUnlocked(AchievementId::MechFlyHigh));
+
+        // #8 Playing with Fire (Molotov)
+        AchievementKillEvent fireKill{};
+        fireKill.attackerIsPlayer = true;
+        fireKill.victimIsHostile = true;
+        fireKill.victimClassType = kAchObjClassChar;
+        fireKill.ammoId = kAchAmmoMolotov;
+        tr.OnKillEvent(fireKill, true);
+        EXPECT(be.IsUnlocked(AchievementId::MechFireStarter));
+
+        // #9 Eyes on Target (binoculars active + Dragunov long range)
+        tr.OnPlayerCharFernglasStart(60u, 70000u);
+        AchievementKillEvent snipKill{};
+        snipKill.nowMs = 72000u;
+        snipKill.attackerIsPlayer = true;
+        snipKill.victimIsHostile = true;
+        snipKill.victimClassType = kAchObjClassChar;
+        snipKill.ammoId = kAchAmmoDragunov;
+        snipKill.distance = 60.0f;
+        tr.OnKillEvent(snipKill, true);
+        EXPECT(be.IsUnlocked(AchievementId::MechSpotterSniper));
+        tr.OnPlayerCharFernglasEnd(60u, 73000u);
+
+        // #10 Clean Sweep (3 distinct hostiles in one hand grenade splash wave)
+        for (uint32_t v = 1u; v <= 3u; ++v) {
+            AchievementKillEvent gKill{};
+            gKill.attackerIsPlayer = true;
+            gKill.victimIsHostile = true;
+            gKill.victimClassType = kAchObjClassChar;
+            gKill.victimObjectId = 800u + v;
+            gKill.ammoId = kAchAmmoGrenade;
+            gKill.splashWaveId = 17u;
+            tr.OnKillEvent(gKill, true);
+        }
+        EXPECT(be.IsUnlocked(AchievementId::MechGrenadeStrike));
+
+        // #11 Under New Management (crew killed intact -> saved/reloaded -> player claims vehicle)
+        tr.OnEnemyVehicleCrewEliminatedIntact(444u);
+        const AchievementRunSidecar snap = tr.BuildSidecarSnapshot(12345u, 67890u);
+        tr.OnMissionLoadedFromSave("mission_1", &snap);
+        tr.OnUnitOwnershipTransferredToPlayer(444u, kAchOlbUnitHummer, false, true);
+        EXPECT(be.IsUnlocked(AchievementId::MechCleanHijack));
+
+        // #25 Unshakeable Faith (kirche olbId 162)
+        AchievementKillEvent churchKill{};
+        churchKill.attackerIsPlayer = true;
+        churchKill.victimClassType = kAchObjClassBuild;
+        churchKill.victimOlbId = kAchOlbBuildKirche;
+        tr.OnKillEvent(churchKill, true);
+        EXPECT(be.IsUnlocked(AchievementId::JokeToughChurch));
+
+        // Remaining campaign secrets & gags
+        tr.OnMissionStartedFresh("Mission_2.mis");
+        tr.OnDialogStarted("Lunatic_Dialog", true);
+        tr.OnMissionStartedFresh("Mission_3.mis");
+        // Capturing an ordinary hostile Hummer in Mission 3 must NOT unlock #14!
+        tr.OnUnitOwnershipTransferredToPlayer(701u, kAchOlbUnitHummer, false, true);
+        EXPECT(!be.IsUnlocked(AchievementId::MissM3ContainerCar));
+        // Discovering the hidden container Hummer ("hummer found") unlocks #14.
+        tr.OnDialogStarted("hummer found", true);
+        EXPECT(be.IsUnlocked(AchievementId::MissM3ContainerCar));
+
+        tr.OnMissionStartedFresh("Mission_4.mis");
+        tr.OnDialogStarted("Preacher_Dialog", true);
+        EXPECT(be.IsUnlocked(AchievementId::MissGhostsAndDemons));
+        tr.OnDialogStarted("TFR_Win_Dialog", true);
+        EXPECT(!be.IsUnlocked(AchievementId::MissM4BothSides));
+        tr.OnDialogStarted("Claw_Win_Dialog", true);
+        EXPECT(be.IsUnlocked(AchievementId::MissM4BothSides));
+
+        tr.OnMissionStartedFresh("Mission_7.mis");
+        tr.OnTigerSpottedByPlayer(true);
+        tr.OnUnitOwnershipTransferredToPlayer(702u, kAchOlbUnitBm21, false, true);
+        tr.OnDialogStarted("Self_Destruct_Dialog", true);
+        EXPECT(be.IsUnlocked(AchievementId::MissM7LastTiger));
+        EXPECT(be.IsUnlocked(AchievementId::MissM7Bm21Snatch));
+        EXPECT(be.IsUnlocked(AchievementId::JokeM7BeepingNoise));
+
+        tr.OnMissionStartedFresh("Mission_8a.mis");
+        tr.OnDialogStarted("MissionDial_1", true);
+        EXPECT(be.IsUnlocked(AchievementId::MissM8aPerfectCover));
+
+        // Custom / non-finale mission must NOT award MissAllEndings!
+        tr.OnMissionStartedFresh("CustomMap.mis");
+        tr.OnMissionExtroExecuted(1u, true);
+        EXPECT(be.GetRecord(AchievementId::MissAllEndings).progress == 0u);
+
+        tr.OnMissionStartedFresh("Mission_9a.mis");
+        tr.OnMissionExtroExecuted(1u, true);
+        tr.OnMissionStartedFresh("Mission_9b.mis");
+        tr.OnMissionExtroExecuted(2u, true);
+        tr.OnMissionExtroExecuted(3u, true);
+        EXPECT(be.IsUnlocked(AchievementId::MissAllEndings));
+
+        // All 24 unlocked exactly once!
+        EXPECT(be.GetUnlockedCount() == 24u);
+        EXPECT(toasts.size() == 24u);
+
+        // Cheat taint test: bunker cheat carries into next fresh mission and blocks unlocks.
+        const std::wstring taintStore = (tempDir / L"taint_test.json").wstring();
+        LocalJsonAchievementBackend beTaint(taintStore);
+        AchievementTrackerCore trTaint(&beTaint);
+        trTaint.OnBunkerConsoleCommand(3u); // getsetting -> benign
+        EXPECT(!trTaint.IsBunkerTainted());
+        trTaint.OnBunkerConsoleCommand(7u); // ronny -> cheat!
+        EXPECT(trTaint.IsBunkerTainted());
+        trTaint.OnMissionStartedFresh("Mission_1.mis");
+        EXPECT(trTaint.IsRunTainted());
+        trTaint.OnDialogStarted("Walking_Dialog", true);
+        EXPECT(!beTaint.IsUnlocked(AchievementId::JokeM1EnjoyTheWalk));
+        // Fresh clean mission clears taint
+        trTaint.OnMissionStartedFresh("Mission_1.mis");
+        EXPECT(!trTaint.IsRunTainted());
+        // Missing sidecar (e.g. deleted `.ach.json` + restart) forces fail-closed taint and clears stale leaf
+        trTaint.OnMissionLoadedFromSave("", nullptr, false);
+        EXPECT(trTaint.IsRunTainted());
+        EXPECT(trTaint.ActiveMissionLeaf().empty());
+        // Tampered sidecar also forces fail-closed taint
+        trTaint.OnMissionLoadedFromSave("Mission_1.mis", nullptr, true);
+        EXPECT(trTaint.IsRunTainted());
+        trTaint.OnDialogStarted("Walking_Dialog", true);
+        EXPECT(!beTaint.IsUnlocked(AchievementId::JokeM1EnjoyTheWalk));
+        // Clean fresh start unlocks normally
+        trTaint.OnMissionStartedFresh("Mission_1.mis");
+        EXPECT(!trTaint.IsRunTainted());
+        trTaint.OnDialogStarted("Walking_Dialog", true);
+        EXPECT(beTaint.IsUnlocked(AchievementId::JokeM1EnjoyTheWalk));
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -15405,6 +15767,7 @@ int main() {
     TestStage8SkinnedCharHooksAndHelpers();
     TestFontAtlasAndSoundVolumeLogic();
     TestStage9VfxBridgeLogic();
+    TestAchievementsSystemLogic();
     TestOfflinePeAoBVerification();
 
     if (g_failures > 0) {

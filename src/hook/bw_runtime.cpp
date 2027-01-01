@@ -5,6 +5,7 @@
 #include "common/bw_signatures.h"
 #include "hook/bw_input_guard.h"
 #include "hook/patch_active_pause.h"
+#include "hook/patch_achievements.h"
 #include "hook/patch_blast_cutout.h"
 #include "hook/patch_camera.h"
 #ifdef BW_ENABLE_CAPTURE_AB
@@ -335,6 +336,7 @@ void Runtime::Initialize() {
     InstallLootHighlightPatch(g_config);
     InstallGrassBridgePatch(g_config);
     InstallBlastCutoutPatch(g_config);
+    InstallAchievementsPatch(g_config);
     InstallPbrBridgePatch(g_config);
     InstallSkinnedCharPatch(g_config);
     InstallLodPatch(g_config);
@@ -381,6 +383,7 @@ void Runtime::Shutdown() {
     UninstallLodPatch();
     UninstallSkinnedCharPatch();
     UninstallPbrBridgePatch();
+    const bool achievementsDrained = UninstallAchievementsPatch();
     UninstallBlastCutoutPatch();
     UninstallGrassBridgePatch();
     UninstallLootHighlightPatch();
@@ -400,7 +403,11 @@ void Runtime::Shutdown() {
     UninstallLiveLogPatch();
     UninstallMissionTracker();
     MH_DisableHook(MH_ALL_HOOKS);
-    MH_Uninitialize();
+    if (achievementsDrained) {
+        MH_Uninitialize();
+    } else {
+        BW_LOG_WARN("Skipping MH_Uninitialize() during shutdown because an achievement hook is still in flight.");
+    }
     BW_LOG_INFO("Soldiers of Anarchy: Basov Works shutdown complete.");
     Logger::Shutdown();
 }

@@ -189,6 +189,10 @@ extern "C" uint32_t WINAPI bw_dx7_submit_weather(const BwDx7WeatherState* state)
     return bw::dx7::SubmitBridgeWeather(state) ? 1u : 0u;
 }
 
+extern "C" uint32_t WINAPI bw_dx7_push_achievement_toast(const BwDx7AchievementToast* toast) {
+    return bw::dx7::PushBridgeAchievementToast(toast) ? 1u : 0u;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);

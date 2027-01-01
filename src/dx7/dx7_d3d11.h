@@ -54,6 +54,7 @@ struct D3D11SurfaceSyncStats {
     uint64_t pauseSegmentsRendered = 0;
     uint64_t pauseMarkersRendered = 0;
     uint64_t pauseBannersRendered = 0;
+    uint64_t achievementToastsRendered = 0;
     uint64_t grassPassesRendered = 0;
     uint64_t grassDrawCalls = 0;
     uint64_t grassTuftsSubmitted = 0;
@@ -647,6 +648,25 @@ public:
         float alphaOverride = -1.0f
     );
 
+    // Pure animation envelope for bottom-right achievement toasts:
+    // 0..0.35s cubic ease-out slide-in, 0.35..3.85s hold, 3.85..4.30s fade-out.
+    // Returns false once the toast lifetime has expired (>= 4.30s).
+    static bool ComputeAchievementToastAnim(
+        double elapsedSec,
+        float& outAlpha,
+        float& outSlideFrac
+    ) noexcept;
+
+    // Renders active bottom-right achievement unlock toast onto targetRtv (called in
+    // PresentSurface after PauseBanner, and exposed for headless WARP tests).
+    // When elapsedOverrideSec >= 0, uses that deterministic time without advancing QPC.
+    bool RenderAchievementToastToTarget(
+        ID3D11RenderTargetView* targetRtv,
+        uint32_t targetWidth,
+        uint32_t targetHeight,
+        double elapsedOverrideSec = -1.0
+    );
+
     // Unbinds PS shader resources (0..2), shaders, and OM render targets to avoid
     // SRV/RTV/DSV hazards and prevent stale bindings between 2D present, Clear, CSM, and 3D FFP draws.
     void UnbindPipelineViews() noexcept;
@@ -759,6 +779,10 @@ private:
     bool EnsureFxaaScratch(uint32_t width, uint32_t height);
     bool EnsurePauseBannerTexture(uint32_t language, uint32_t targetHeight);
     void ReleasePauseBannerTexture() noexcept;
+    void EnsureAchievementAtlasLoaded();
+    bool BuildAchievementToastTexture(const BwDx7AchievementToast& toast, uint32_t targetHeight);
+    void ReleaseAchievementToastTexture() noexcept;
+    void PlayAchievementChimeAsync() const noexcept;
     bool CreateBackBufferRtv();
     void CheckDeviceRemoved(HRESULT hr) noexcept;
     void PacePresentFrame(int maxFps) noexcept;
@@ -818,6 +842,20 @@ private:
     uint32_t pauseBannerTexH_ = 0u;
     bool pauseBannerWasActive_ = false;
     int64_t pauseBannerStartTick_ = 0;
+
+    // Achievement unlock toast overlay resources (bottom-right FIFO queue, ABI v11).
+    ID3D11Texture2D* achToastTex_ = nullptr;
+    ID3D11ShaderResourceView* achToastSrv_ = nullptr;
+    uint32_t achToastTargetHeight_ = 0u;
+    uint32_t achToastTexW_ = 0u;
+    uint32_t achToastTexH_ = 0u;
+    bool achToastActive_ = false;
+    BwDx7AchievementToast achToastCurrent_{};
+    int64_t achToastStartTick_ = 0;
+    bool achAtlasAttempted_ = false;
+    std::vector<uint8_t> achAtlasRgba_;
+    int achAtlasW_ = 0;
+    int achAtlasH_ = 0;
 
     // Sub-rect Clear pipeline objects (base D3D11.0; never touch g_liveGpuResourceCount).
     ID3D11VertexShader* clearVs_ = nullptr;

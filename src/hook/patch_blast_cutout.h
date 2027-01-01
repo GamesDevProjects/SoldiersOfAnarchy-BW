@@ -149,6 +149,12 @@ private:
 void NotifyBlastCutoutLandscapeObserved(const void* landscape) noexcept;
 void NotifyBlastCutoutMissionStartFinal(void* mission) noexcept;
 
+// Observer callbacks for retail CY2KMission::SaveMission / LoadMission (avoids duplicate MinHooks).
+using MissionSaveObserverFn = void(*)(const std::string& savePath, const std::wstring& exeDir);
+using MissionLoadObserverFn = void(*)(const std::string& loadPath, bool isSavegame, const std::wstring& exeDir);
+void RegisterMissionSaveLoadObserver(MissionSaveObserverFn onSave, MissionLoadObserverFn onLoad);
+void UnregisterMissionSaveLoadObserver(MissionSaveObserverFn onSave, MissionLoadObserverFn onLoad);
+
 // Installs all 5 FX ::Tick harvesters and SaveMission / LoadMission sidecar hooks.
 bool InstallBlastCutoutPatch(const Config& cfg);
 void UninstallBlastCutoutPatch();

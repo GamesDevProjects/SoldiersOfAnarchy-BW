@@ -104,6 +104,8 @@ bw_configure_target(bw_common)
 # ---------------------------------------------------------------------------
 
 add_library(bw_hook_core STATIC
+    src/common/bw_achievements.h
+    src/common/bw_achievements.cpp
     src/hook/bw_build_info.h
     src/hook/bw_build_info.cpp
     src/hook/bw_game_state.h
@@ -144,6 +146,8 @@ add_library(bw_hook_core STATIC
     src/hook/patch_grass_bridge.cpp
     src/hook/patch_blast_cutout.h
     src/hook/patch_blast_cutout.cpp
+    src/hook/patch_achievements.h
+    src/hook/patch_achievements.cpp
     src/hook/patch_pbr_bridge.h
     src/hook/patch_pbr_bridge.cpp
     src/hook/patch_skinned_char.h
@@ -168,7 +172,7 @@ add_library(bw_hook_core STATIC
     src/hook/patch_pathfinding_movescript.cpp
 )
 target_include_directories(bw_hook_core PUBLIC src)
-target_link_libraries(bw_hook_core PUBLIC bw_common user32 advapi32)
+target_link_libraries(bw_hook_core PUBLIC bw_common user32 advapi32 shell32 ole32)
 if(BW_ENABLE_CAPTURE_AB)
     target_sources(bw_hook_core PRIVATE
         src/hook/patch_capture_dev.h
@@ -248,7 +252,7 @@ target_include_directories(bw_dx7_core
     PUBLIC src
     PRIVATE third_party/stb
 )
-target_link_libraries(bw_dx7_core PUBLIC bw_common d3d11 dxgi d3dcompiler user32 gdi32)
+target_link_libraries(bw_dx7_core PUBLIC bw_common d3d11 dxgi d3dcompiler user32 gdi32 winmm)
 if(BW_ENABLE_CAPTURE_AB)
     target_sources(bw_dx7_core PRIVATE
         src/dx7/dx7_capture.h

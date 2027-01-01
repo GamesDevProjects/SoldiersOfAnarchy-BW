@@ -1286,9 +1286,137 @@ inline std::optional<uint32_t> DecodeCharTexTableVa(
     return tableVa;
 }
 
+// Achievements System verified 1:1 RU + EN v1.1.2.178 signatures (re/notes/stage_achievements_findings.md).
+
+inline constexpr SignatureSpec kAchApplyDamage{
+    "ACH_APPLY_DAMAGE",
+    ".text",
+    "51 53 55 8B E9 56 57 8A 85 A0 00 00 00 84 C0 0F 84 ?? ?? ?? ?? 6A 01"
+};
+
+inline constexpr SignatureSpec kAchApplyWeaponDamage{
+    "ACH_APPLY_WEAPON_DAMAGE",
+    ".text",
+    "83 EC 34 53 55 89 4C 24 08 56 8B 4C 24 48 57 E8 ?? ?? ?? ?? 8B 74 24 48"
+};
+
+inline constexpr SignatureSpec kAchApplyExplosionDamage{
+    "ACH_APPLY_EXPLOSION_DAMAGE",
+    ".text",
+    "83 EC 20 D9 44 24 28 33 C0 53 89 44 24 04 89 44 24 10 89 44 24 1C"
+};
+
+inline constexpr SignatureSpec kAchFlameConeDmg{
+    "ACH_FLAME_CONE_DMG",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 20 8A 44 24 38 53 55 56"
+};
+
+inline constexpr SignatureSpec kAchAreaSplashDmg{
+    "ACH_AREA_SPLASH_DMG",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 28 D9 44 24 44"
+};
+
+inline constexpr SignatureSpec kAchDialogStart{
+    "ACH_DIALOG_START",
+    ".text",
+    "53 56 8B F1 33 DB 57 83 7E 04 FF 74 05 E8 ?? ?? ?? ?? 8B 7C 24 10"
+};
+
+inline constexpr SignatureSpec kAchSetMissionExtro{
+    "ACH_SET_MISSION_EXTRO",
+    ".text",
+    "A1 ?? ?? ?? ?? 85 C0 74 0F 8B 41 20 8B 0D ?? ?? ?? ?? 50 E8 ?? ?? ?? ??"
+};
+
+inline constexpr SignatureSpec kAchSetSwitch{
+    "ACH_SET_SWITCH",
+    ".text",
+    "83 EC 28 8B 41 44 8B 15 ?? ?? ?? ?? 55 8D 69 40 8B 4C 24 30 56 89 4C 24 28"
+};
+
+inline constexpr SignatureSpec kAchMissionStateExecute{
+    "ACH_MISSION_STATE_EXECUTE",
+    ".text",
+    "53 56 8B F1 BB 01 00 00 00 8B 46 20 85 C0 75 0C 8B 0D ?? ?? ?? ??"
+};
+
+inline constexpr SignatureSpec kAchMissionConsoleDispatch{
+    "ACH_MISSION_CONSOLE_DISPATCH",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC 58 07 00 00"
+};
+
+inline constexpr SignatureSpec kAchBunkerConsoleDispatch{
+    "ACH_BUNKER_CONSOLE_DISPATCH",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 81 EC 00 03 00 00"
+};
+
+inline constexpr SignatureSpec kAchBasicPartySetPlayer{
+    "ACH_BASIC_PARTY_SET_PLAYER",
+    ".text",
+    "53 8B 5C 24 08 56 8B F1 3B 9E 98 01 00 00 0F 84 ?? ?? ?? ?? 8B 06"
+};
+
+inline constexpr SignatureSpec kAchUnitSetPlayer{
+    "ACH_UNIT_SET_PLAYER",
+    ".text",
+    "53 8B 5C 24 08 56 8B F1 3B 9E 98 01 00 00 0F 84 ?? ?? ?? ?? 55 57"
+};
+
+inline constexpr SignatureSpec kAchUnitThrowSmoke{
+    "ACH_UNIT_THROW_SMOKE",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 10 A0 ?? ?? ?? ?? 53 8B D9 55 A8 40 89 5C 24 10 74 41 8B 43 10 53 50 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 0C 50 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 08 50 68 91 10 00 00"
+};
+
+inline constexpr SignatureSpec kAchUnitOnDestroy{
+    "ACH_UNIT_ON_DESTROY",
+    ".text",
+    "6A FF 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 83 EC 10 53 55 56 57 8B E9"
+};
+
+inline constexpr SignatureSpec kAchCharClimbOnStart{
+    "ACH_CHAR_CLIMB_ON_START",
+    ".text",
+    "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 A0 ?? ?? ?? ?? 64 89 25 00 00 00 00 83 EC 54"
+};
+
+inline constexpr SignatureSpec kAchCharFernglasOnStart{
+    "ACH_CHAR_FERNGLAS_ON_START",
+    ".text",
+    "A0 ?? ?? ?? ?? 56 A8 10 8B F1 74 3C 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 04 50 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 08 50 68 AB 00 00 00 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 04 50 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 10 8B CE E8 ?? ?? ?? ?? 8B 06"
+};
+
+inline constexpr SignatureSpec kAchCharFernglasOnEnd{
+    "ACH_CHAR_FERNGLAS_ON_END",
+    ".text",
+    "A0 ?? ?? ?? ?? 56 A8 10 8B F1 74 3C 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 04 50 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 08 50 68 C4 00 00 00"
+};
+
+inline constexpr SignatureSpec kAchCharPickUpObject{
+    "ACH_CHAR_PICK_UP_OBJECT",
+    ".text",
+    "64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 A1 ?? ?? ?? ?? 64 89 25 00 00 00 00 83 EC 34"
+};
+
+inline constexpr SignatureSpec kAchRpgCharUseItem{
+    "ACH_RPG_CHAR_USE_ITEM",
+    ".text",
+    "8B 44 24 04 83 EC 08 83 F8 0A 56 8B F1 0F 87 E2 00 00 00 33 C9 8A 88 ?? ?? ?? ?? FF 24 8D ?? ?? ?? ??"
+};
+
+inline constexpr SignatureSpec kAchTimeBombExplode{
+    "ACH_TIME_BOMB_EXPLODE",
+    ".text",
+    "56 8B F1 8A 86 B8 01 00 00 84 C0 75 56 8B 06 6A 00 6A 00 6A 00"
+};
+
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 160> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 181> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -1449,6 +1577,27 @@ inline constexpr std::array<SignatureSpec, 160> kAllSignatures{{
     kBulletHitRender,
     kBulletHitLsRender,
     kWeatherRainRender,
+    kAchApplyDamage,
+    kAchApplyWeaponDamage,
+    kAchApplyExplosionDamage,
+    kAchFlameConeDmg,
+    kAchAreaSplashDmg,
+    kAchDialogStart,
+    kAchSetMissionExtro,
+    kAchSetSwitch,
+    kAchMissionStateExecute,
+    kAchMissionConsoleDispatch,
+    kAchBunkerConsoleDispatch,
+    kAchBasicPartySetPlayer,
+    kAchUnitSetPlayer,
+    kAchUnitThrowSmoke,
+    kAchUnitOnDestroy,
+    kAchCharClimbOnStart,
+    kAchCharFernglasOnStart,
+    kAchCharFernglasOnEnd,
+    kAchCharPickUpObject,
+    kAchRpgCharUseItem,
+    kAchTimeBombExplode,
 }};
 
 } // namespace bw::sig

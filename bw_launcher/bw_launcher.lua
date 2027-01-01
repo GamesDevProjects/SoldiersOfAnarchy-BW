@@ -6,6 +6,14 @@ local script_dir = bw.env.script_dir()
 local ini_path = bw.fs.join(exe_dir, "soa_bw.ini")
 local validation_stamp_path = bw.fs.join(script_dir, ".bw_validated_v1.json")
 
+local ACHIEVEMENTS_GAME_ID = "soldiers-of-anarchy-bw"
+local ACHIEVEMENTS_CATALOG_FILE = "achievements_catalog.json"
+local ACHIEVEMENTS_STATE_FILE = "achievements.json"
+local ACHIEVEMENTS_ATLAS_FILE = "achievements_atlas.png"
+local ACHIEVEMENTS_ATLAS_COLS = 16
+local ACHIEVEMENTS_ATLAS_CELL_PX = 64
+local ACHIEVEMENTS_ATLAS_LOCKED_ROW_OFFSET = 3
+
 local SHA_RU_112178 = "00aa7039e6796d1ccb4368989afcbecc7478e92c9c653b05ef2da657cfbb4393"
 local SHA_EN_112178 = "4dc7e16a58154a01fcae1235dfda98034a6d5ca3491fcd7f47a4d464d3c90bc2"
 local SHA_US_11071_SECUROM = "488e620fb5dc78c3c0b5ce4cbe01954f8e69778cbc2d88fae189664114e05355"
@@ -1380,6 +1388,131 @@ local function load_settings_from_ini(defaults)
   return out
 end
 
+local function load_achievements_view()
+  local catalog_path = bw.fs.join(script_dir, ACHIEVEMENTS_CATALOG_FILE)
+  local catalog_json = bw.fs.is_file(catalog_path) and bw.config.read_json(catalog_path) or nil
+  if type(catalog_json) ~= "table" or type(catalog_json.achievements) ~= "table" then
+    bw.ui.log("achievements: catalog missing or invalid at " .. tostring(catalog_path))
+    return { unlocked = 0, total = 0, items = {} }
+  end
+
+  local state_map = {}
+  local profile_dir = bw.env.profile_dir(ACHIEVEMENTS_GAME_ID)
+  if type(profile_dir) == "string" and profile_dir ~= "" then
+    local state_path = bw.fs.join(profile_dir, ACHIEVEMENTS_STATE_FILE)
+    if bw.fs.is_file(state_path) then
+      local state_json = bw.config.read_json(state_path)
+      if type(state_json) == "table" and type(state_json.achievements) == "table" then
+        state_map = state_json.achievements
+      end
+    end
+  end
+
+  local has_atlas = bw.fs.is_file(bw.fs.join(script_dir, ACHIEVEMENTS_ATLAS_FILE))
+  local items = {}
+  local unlocked_total = 0
+
+  local general_fallback_tag = { en = "General", ru = "Общие" }
+
+  for i = 1, #catalog_json.achievements do
+    local entry = catalog_json.achievements[i]
+    if type(entry) == "table" and type(entry.id) == "string" and entry.id ~= "" then
+      local rec = type(state_map[entry.id]) == "table" and state_map[entry.id] or nil
+      local unlocked = (rec ~= nil and rec.unlocked == true)
+      if unlocked then
+        unlocked_total = unlocked_total + 1
+      end
+
+      local progress_max = tonumber(entry.progress_max) or 1
+      if progress_max < 1 then
+        progress_max = 1
+      else
+        progress_max = math.floor(progress_max)
+      end
+
+      local progress = (rec ~= nil and tonumber(rec.progress)) or 0
+      if progress < 0 then
+        progress = 0
+      else
+        progress = math.floor(progress)
+      end
+      if unlocked and progress < progress_max then
+        progress = progress_max
+      elseif progress > progress_max then
+        progress = progress_max
+      end
+
+      local unlocked_at = nil
+      if unlocked and rec ~= nil then
+        local ts = tonumber(rec.unlocked_at)
+        if ts and ts > 0 then
+          unlocked_at = math.floor(ts)
+        elseif type(rec.unlocked_at) == "string" and rec.unlocked_at ~= "" then
+          unlocked_at = rec.unlocked_at
+        end
+      end
+
+      local cat = (entry.category == "missions") and "missions" or "general"
+      local item_tabs = { "all", cat }
+      if unlocked then
+        item_tabs[#item_tabs + 1] = "unlocked"
+      end
+
+      local tag = nil
+      if type(entry.mission_label_en) == "string" and entry.mission_label_en ~= "" then
+        tag = {
+          en = entry.mission_label_en,
+          ru = (type(entry.mission_label_ru) == "string" and entry.mission_label_ru ~= "")
+            and entry.mission_label_ru
+            or entry.mission_label_en,
+        }
+      else
+        tag = general_fallback_tag
+      end
+
+      local icon = nil
+      if has_atlas and type(entry.icon_index) == "number" and entry.icon_index >= 0 then
+        local icon_idx = math.floor(entry.icon_index)
+        local col = icon_idx % ACHIEVEMENTS_ATLAS_COLS
+        local row = math.floor(icon_idx / ACHIEVEMENTS_ATLAS_COLS)
+          + (unlocked and 0 or ACHIEVEMENTS_ATLAS_LOCKED_ROW_OFFSET)
+        icon = {
+          atlas = ACHIEVEMENTS_ATLAS_FILE,
+          x = col * ACHIEVEMENTS_ATLAS_CELL_PX,
+          y = row * ACHIEVEMENTS_ATLAS_CELL_PX,
+          w = ACHIEVEMENTS_ATLAS_CELL_PX,
+          h = ACHIEVEMENTS_ATLAS_CELL_PX,
+        }
+      end
+
+      items[#items + 1] = {
+        id = entry.id,
+        title = {
+          en = entry.title_en or entry.id,
+          ru = entry.title_ru or entry.title_en or entry.id,
+        },
+        desc = {
+          en = entry.hint_en or "",
+          ru = entry.hint_ru or entry.hint_en or "",
+        },
+        tag = tag,
+        tabs = item_tabs,
+        unlocked = unlocked,
+        unlocked_at = unlocked_at,
+        progress = progress,
+        max = progress_max,
+        icon = icon,
+      }
+    end
+  end
+
+  return {
+    unlocked = unlocked_total,
+    total = #items,
+    items = items,
+  }
+end
+
 return {
   id = "soldiers-of-anarchy-bw",
   title = {
@@ -1456,16 +1589,39 @@ return {
           "Native Direct3D 11 renderer with cascaded shadows, SSAO, dynamic lighting, terrain micro-detail, procedural 3D grass, and FXAA",
           "Unstretched widescreen HUD with centered 4:3 classic menus, borderless window, and auto resolution",
           "Single-player Smart A* pathfinding and cooperative deadlock breaking for squads and vehicles",
-          "Tactical active pause, expanded camera zoom, modern WASD preset, Alt loot highlight, and restored audio",
+          "Tactical active pause, expanded camera zoom, modern WASD preset, Alt loot highlight, achievements, and restored audio",
         },
         ru = {
           "Нативный рендер Direct3D 11: каскадные тени, SSAO, динамический свет, детализация земли, 3D-трава и FXAA",
           "Широкоформатный HUD без растяжения, центрированные 4:3 меню, окно без рамки и авторазрешение",
           "Новый поиск пути Smart A* и разводка пробок техники и пехоты в одиночной игре",
-          "Тактическая активная пауза, расширенная камера, WASD-управление, подсветка лута по Alt и фиксы звука",
+          "Тактическая активная пауза, расширенная камера, WASD-управление, подсветка лута по Alt, достижения и фиксы звука",
         },
       },
     },
+  },
+
+  achievements = {
+    id = "achievements",
+    label = { en = "Achievements", ru = "Достижения" },
+    title = { en = "Achievements", ru = "Достижения" },
+    hint = {
+      en = "View all 24 achievements, hints, and unlock progress.",
+      ru = "Просмотр 24 достижений, подсказок и прогресса открытия.",
+    },
+    empty_text = {
+      en = "No achievements in this category yet.",
+      ru = "В этой категории пока нет достижений.",
+    },
+    tabs = {
+      { id = "all",      label = { en = "All",      ru = "Все"      } },
+      { id = "missions", label = { en = "Missions", ru = "Миссии"   } },
+      { id = "general",  label = { en = "General",  ru = "Общие"    } },
+      { id = "unlocked", label = { en = "Unlocked", ru = "Открытые" } },
+    },
+    load = function()
+      return load_achievements_view()
+    end,
   },
 
   settings = {

@@ -41,6 +41,7 @@ struct Dx7BridgeDispatch {
     dx7_bridge::SetVfxVanillaTagFn setVfxVanillaTag = nullptr;
     dx7_bridge::IsVfxActiveFn isVfxActive = nullptr;
     dx7_bridge::SubmitWeatherFn submitWeather = nullptr;
+    dx7_bridge::PushAchievementToastFn pushAchievementToast = nullptr;
 
     bool HasAnyExport() const noexcept {
         return setSceneMode != nullptr ||
@@ -70,7 +71,8 @@ struct Dx7BridgeDispatch {
                submitVfxEmitter != nullptr ||
                setVfxVanillaTag != nullptr ||
                isVfxActive != nullptr ||
-               submitWeather != nullptr;
+               submitWeather != nullptr ||
+               pushAchievementToast != nullptr;
     }
 };
 
@@ -173,6 +175,7 @@ public:
     bool SubmitVfxEvent(const BwDx7VfxEvent& evt) const noexcept;
     bool SubmitVfxEmitter(const BwDx7VfxEmitter& emitter) const noexcept;
     bool SubmitWeather(const BwDx7WeatherState& state) const noexcept;
+    bool PushAchievementToast(const BwDx7AchievementToast& toast) const noexcept;
     void SetVfxVanillaTag(bool enabled) noexcept;
     bool PushVfxVanillaTag(bool enabled) noexcept;
     void RestoreVfxVanillaTag(bool previous) noexcept;
@@ -217,6 +220,7 @@ private:
     mutable std::atomic<dx7_bridge::SetVfxVanillaTagFn> fnSetVfxVanillaTag_{nullptr};
     mutable std::atomic<dx7_bridge::IsVfxActiveFn> fnIsVfxActive_{nullptr};
     mutable std::atomic<dx7_bridge::SubmitWeatherFn> fnSubmitWeather_{nullptr};
+    mutable std::atomic<dx7_bridge::PushAchievementToastFn> fnPushAchievementToast_{nullptr};
     mutable std::atomic<uint32_t> resolveCount_{0u};
 
     std::atomic<uint32_t> currentSceneMode_{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};

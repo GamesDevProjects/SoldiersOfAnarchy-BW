@@ -170,6 +170,13 @@ bool CopyBridgeSubmittedWeather(BwDx7WeatherState& outState) noexcept;
 void SetVfxWeatherResolveCallback(void* ctx, VfxResolveWeatherCallback resolveCb) noexcept;
 void ClearVfxWeatherResolveCallback(void* expectedCtx) noexcept;
 
+// Achievements System FIFO toast queue (ABI v11).
+// Survives BeginBridgeFrame() so toasts display across frame/scene transitions; cleared on ResetBridgeState().
+inline constexpr size_t kMaxQueuedAchievementToasts = 16u;
+bool PushBridgeAchievementToast(const BwDx7AchievementToast* toast) noexcept;
+bool PopBridgeAchievementToast(BwDx7AchievementToast& outToast) noexcept;
+size_t GetQueuedAchievementToastCount() noexcept;
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept;
 BwDx7PauseBannerState GetBridgePauseBanner() noexcept;
 std::vector<BwDx7DynamicLight> CopyBridgeSubmittedLights();

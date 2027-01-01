@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
+#include <deque>
 #include <mutex>
 
 namespace bw::dx7 {
@@ -60,6 +62,9 @@ bool g_pendingBlastBoundsValid = false;
 float g_pendingBlastWorldWidth = 0.0f;
 float g_pendingBlastWorldHeight = 0.0f;
 std::vector<BwDx7BlastStamp> g_pendingBlastStamps;
+
+std::mutex g_achToastMutex;
+std::deque<BwDx7AchievementToast> g_achToastQueue;
 
 std::mutex g_blastCbMutex;
 void* g_blastCbCtx = nullptr;
@@ -1043,6 +1048,10 @@ void ResetBridgeState() noexcept {
         g_pendingBlastWorldHeight = 0.0f;
         g_pendingBlastStamps.clear();
     }
+    {
+        std::lock_guard<std::mutex> lock(g_achToastMutex);
+        g_achToastQueue.clear();
+    }
     ClearBridgeShadowConfigOverrideForTest();
     ClearBridgeVfxConfigOverrideForTest();
     ClearBridgeVfxWeatherConfigOverrideForTest();
@@ -1078,6 +1087,38 @@ void SetBridgeVfxWeatherConfigOverrideForTest(bool weatherEnabled) noexcept {
 void ClearBridgeVfxWeatherConfigOverrideForTest() noexcept {
     g_vfxWeatherConfigOverrideActive.store(false, std::memory_order_release);
     g_vfxWeatherOverrideEnabled.store(false, std::memory_order_release);
+}
+
+bool PushBridgeAchievementToast(const BwDx7AchievementToast* toast) noexcept {
+    if (!toast || toast->structSize != sizeof(BwDx7AchievementToast)) {
+        return false;
+    }
+    BwDx7AchievementToast copy = *toast;
+    copy.titleUtf8[sizeof(copy.titleUtf8) - 1u] = '\0';
+    if (copy.titleUtf8[0] == '\0') {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_achToastMutex);
+    if (g_achToastQueue.size() >= kMaxQueuedAchievementToasts) {
+        g_achToastQueue.pop_front();
+    }
+    g_achToastQueue.push_back(copy);
+    return true;
+}
+
+bool PopBridgeAchievementToast(BwDx7AchievementToast& outToast) noexcept {
+    std::lock_guard<std::mutex> lock(g_achToastMutex);
+    if (g_achToastQueue.empty()) {
+        return false;
+    }
+    outToast = g_achToastQueue.front();
+    g_achToastQueue.pop_front();
+    return true;
+}
+
+size_t GetQueuedAchievementToastCount() noexcept {
+    std::lock_guard<std::mutex> lock(g_achToastMutex);
+    return g_achToastQueue.size();
 }
 
 } // namespace bw::dx7

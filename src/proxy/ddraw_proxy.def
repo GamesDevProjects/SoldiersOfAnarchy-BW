@@ -33,3 +33,4 @@ EXPORTS
     bw_dx7_set_vfx_vanilla_tag
     bw_dx7_is_vfx_active
     bw_dx7_submit_weather
+    bw_dx7_push_achievement_toast

@@ -74,6 +74,39 @@ std::atomic<const void*> g_lastLandscapePtr{nullptr};
 std::atomic<uint32_t> g_lastMapWidth{0u};
 std::atomic<uint32_t> g_lastMapHeight{0u};
 
+struct MissionSaveLoadObserverEntry {
+    MissionSaveObserverFn onSave = nullptr;
+    MissionLoadObserverFn onLoad = nullptr;
+};
+std::mutex g_saveLoadObserversMutex;
+std::vector<MissionSaveLoadObserverEntry> g_saveLoadObservers;
+
+void NotifyMissionSaveObservers(const std::string& savePath, const std::wstring& exeDir) {
+    std::vector<MissionSaveLoadObserverEntry> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(g_saveLoadObserversMutex);
+        snapshot = g_saveLoadObservers;
+    }
+    for (const auto& entry : snapshot) {
+        if (entry.onSave) {
+            entry.onSave(savePath, exeDir);
+        }
+    }
+}
+
+void NotifyMissionLoadObservers(const std::string& loadPath, bool isSavegame, const std::wstring& exeDir) {
+    std::vector<MissionSaveLoadObserverEntry> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(g_saveLoadObserversMutex);
+        snapshot = g_saveLoadObservers;
+    }
+    for (const auto& entry : snapshot) {
+        if (entry.onLoad) {
+            entry.onLoad(loadPath, isSavegame, exeDir);
+        }
+    }
+}
+
 bool IsFinite3(const float v[3]) noexcept {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
@@ -511,6 +544,9 @@ HRESULT __fastcall HookedMissionSave(
                 }
             }
         }
+        if (hasPath && !savePath.empty()) {
+            NotifyMissionSaveObservers(savePath, g_exeDir);
+        }
     }
 
     return hr;
@@ -559,6 +595,9 @@ HRESULT __fastcall HookedMissionLoad(
             }
         }
         g_lifecycle.EndLoad(mission, SUCCEEDED(hr), sidecarLoaded);
+        if (SUCCEEDED(hr) && hasPath && !loadPath.empty()) {
+            NotifyMissionLoadObservers(loadPath, isSavegame != 0u, g_exeDir);
+        }
     }
 
     return hr;
@@ -1064,6 +1103,33 @@ void NotifyBlastCutoutMissionStartFinal(void* mission) noexcept {
     if (g_lifecycle.ShouldClearOnMissionStartFinal(mission)) {
         ClearRuntimeBlastState();
     }
+}
+
+void RegisterMissionSaveLoadObserver(MissionSaveObserverFn onSave, MissionLoadObserverFn onLoad) {
+    if (!onSave && !onLoad) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_saveLoadObserversMutex);
+    for (const auto& entry : g_saveLoadObservers) {
+        if (entry.onSave == onSave && entry.onLoad == onLoad) {
+            return;
+        }
+    }
+    g_saveLoadObservers.push_back(MissionSaveLoadObserverEntry{onSave, onLoad});
+}
+
+void UnregisterMissionSaveLoadObserver(MissionSaveObserverFn onSave, MissionLoadObserverFn onLoad) {
+    std::lock_guard<std::mutex> lock(g_saveLoadObserversMutex);
+    g_saveLoadObservers.erase(
+        std::remove_if(
+            g_saveLoadObservers.begin(),
+            g_saveLoadObservers.end(),
+            [onSave, onLoad](const MissionSaveLoadObserverEntry& e) {
+                return e.onSave == onSave && e.onLoad == onLoad;
+            }
+        ),
+        g_saveLoadObservers.end()
+    );
 }
 
 bool InstallBlastCutoutPatch(const Config& cfg) {
