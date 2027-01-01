@@ -49,6 +49,8 @@ using SkinnedCharEvalSocketCallback = bool(*)(
     float outMatrix16[16]
 );
 
+using VfxResolveClassCallback = bool(*)(void* ctx, uint32_t classIdHash, float scale);
+
 // Lock-free atomic scene mode and pass tag state shared between ddraw.dll C ABI exports
 // and the D3D7/D3D11 renderer (Dx7Direct3DDevice / D3D11Backend).
 void SetBridgeSceneMode(uint32_t mode) noexcept;
@@ -142,6 +144,22 @@ bool IsBridgeCharVanillaTagActive() noexcept;
 void SetBridgeDualPassRecording(bool active) noexcept;
 bool IsBridgeDualPassRecording() noexcept;
 
+// Stage 9 Tier-3 VFX per-frame event/emitter queues, vanilla-draw tag, and active query (ABI v9).
+// Event/emitter queues and vanilla tag are cleared on BeginBridgeFrame() and ResetBridgeState().
+// SubmitBridgeVfxEvent/Emitter return true when handled via SpawnPreset or Suppress, and false
+// on Action::None, invalid input, or inactive VFX (enabling fail-closed vanilla fallback per class).
+bool SubmitBridgeVfxEvent(const BwDx7VfxEvent* evt) noexcept;
+bool SubmitBridgeVfxEmitter(const BwDx7VfxEmitter* emitter) noexcept;
+std::vector<BwDx7VfxEvent> CopyBridgeSubmittedVfxEvents();
+std::vector<BwDx7VfxEmitter> CopyBridgeSubmittedVfxEmitters();
+void SetBridgeVfxVanillaTag(uint32_t enabled) noexcept;
+bool IsBridgeVfxVanillaTagActive() noexcept;
+void SetBridgeVfxReady(bool ready) noexcept;
+bool IsBridgeVfxReady() noexcept;
+bool IsBridgeVfxActive();
+void SetVfxResolveCallback(void* ctx, VfxResolveClassCallback resolveCb) noexcept;
+void ClearVfxResolveCallback(void* expectedCtx) noexcept;
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept;
 BwDx7PauseBannerState GetBridgePauseBanner() noexcept;
 std::vector<BwDx7DynamicLight> CopyBridgeSubmittedLights();
@@ -162,5 +180,9 @@ void ResetBridgeState() noexcept;
 // conditions of ShouldSkipStockShadowRtt() without mutating global DX7 config files.
 void SetBridgeShadowConfigOverrideForTest(bool shadowsEnabled, bool skipStockShadowRtt) noexcept;
 void ClearBridgeShadowConfigOverrideForTest() noexcept;
+
+// Test-only lightweight VFX config override for IsBridgeVfxActive() gating tests.
+void SetBridgeVfxConfigOverrideForTest(bool vfxActive) noexcept;
+void ClearBridgeVfxConfigOverrideForTest() noexcept;
 
 } // namespace bw::dx7

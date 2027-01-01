@@ -169,6 +169,22 @@ extern "C" uint32_t WINAPI bw_dx7_is_dual_pass_recording(void) {
     return bw::dx7::IsBridgeDualPassRecording() ? 1u : 0u;
 }
 
+extern "C" uint32_t WINAPI bw_dx7_submit_vfx_event(const BwDx7VfxEvent* evt) {
+    return bw::dx7::SubmitBridgeVfxEvent(evt) ? 1u : 0u;
+}
+
+extern "C" uint32_t WINAPI bw_dx7_submit_vfx_emitter(const BwDx7VfxEmitter* emitter) {
+    return bw::dx7::SubmitBridgeVfxEmitter(emitter) ? 1u : 0u;
+}
+
+extern "C" void WINAPI bw_dx7_set_vfx_vanilla_tag(uint32_t enabled) {
+    bw::dx7::SetBridgeVfxVanillaTag(enabled);
+}
+
+extern "C" uint32_t WINAPI bw_dx7_is_vfx_active(void) {
+    return bw::dx7::IsBridgeVfxActive() ? 1u : 0u;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);

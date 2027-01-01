@@ -21,6 +21,9 @@ std::atomic<bool> g_csmReady{false};
 std::atomic<bool> g_shadowConfigOverrideActive{false};
 std::atomic<bool> g_shadowOverrideEnabled{false};
 std::atomic<bool> g_shadowOverrideSkipStockShadowRtt{false};
+std::atomic<bool> g_vfxReady{false};
+std::atomic<bool> g_vfxConfigOverrideActive{false};
+std::atomic<bool> g_vfxOverrideEnabled{false};
 
 std::atomic<bool> g_worldGeometryEndMarked{false};
 std::atomic<bool> g_worldEndMarked{false};
@@ -33,12 +36,15 @@ std::vector<BwDx7LootMarker> g_submittedLootMarkers;
 std::vector<BwDx7PauseSegment> g_submittedPauseSegments;
 std::vector<BwDx7PauseMarker> g_submittedPauseMarkers;
 std::vector<BwDx7GrassBender> g_submittedGrassBenders;
+std::vector<BwDx7VfxEvent> g_submittedVfxEvents;
+std::vector<BwDx7VfxEmitter> g_submittedVfxEmitters;
 std::atomic<uint32_t> g_pauseBannerActive{0u};
 std::atomic<uint32_t> g_pauseBannerLanguage{dx7_bridge::kPauseBannerLangEn};
 std::atomic<float> g_simTimeSec{0.0f};
 std::atomic<uint32_t> g_modelTagHash{0u};
 std::atomic<bool> g_charVanillaTag{false};
 std::atomic<bool> g_dualPassRecording{false};
+std::atomic<bool> g_vfxVanillaTag{false};
 
 std::mutex g_boundaryCbMutex;
 BridgeBoundaryCallback g_boundaryCb = nullptr;
@@ -60,6 +66,11 @@ std::mutex g_skinnedCharCbMutex;
 void* g_skinnedCharCbCtx = nullptr;
 SkinnedCharSubmitCallback g_skinnedCharSubmitCb = nullptr;
 SkinnedCharEvalSocketCallback g_skinnedCharEvalSocketCb = nullptr;
+
+std::mutex g_vfxCbMutex;
+void* g_vfxCbCtx = nullptr;
+VfxResolveClassCallback g_vfxResolveCb = nullptr;
+std::atomic<bool> g_vfxResolveCbRegistered{false};
 
 bool IsFiniteVec3(const float v[3]) noexcept {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
@@ -173,12 +184,15 @@ void BeginBridgeFrame() noexcept {
     g_worldEndMarked.store(false, std::memory_order_release);
     g_charVanillaTag.store(false, std::memory_order_release);
     g_dualPassRecording.store(false, std::memory_order_release);
+    g_vfxVanillaTag.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_stage4DataMutex);
     g_submittedLights.clear();
     g_submittedLootMarkers.clear();
     g_submittedPauseSegments.clear();
     g_submittedPauseMarkers.clear();
     g_submittedGrassBenders.clear();
+    g_submittedVfxEvents.clear();
+    g_submittedVfxEmitters.clear();
 }
 
 void MarkBridgeWorldGeometryEnd() noexcept {
@@ -578,6 +592,240 @@ bool IsBridgeDualPassRecording() noexcept {
     return g_dualPassRecording.load(std::memory_order_acquire);
 }
 
+bool SubmitBridgeVfxEvent(const BwDx7VfxEvent* evt) noexcept {
+    if (!evt || evt->structSize != sizeof(BwDx7VfxEvent)) {
+        return false;
+    }
+    if (evt->classIdHash == 0u ||
+        !IsFiniteVec3(evt->origin) ||
+        !std::isfinite(evt->scale) || evt->scale <= 0.0f ||
+        !std::isfinite(evt->startTimeSec)) {
+        return false;
+    }
+
+    BwDx7VfxEvent clean = *evt;
+    clean.flags &= dx7_bridge::kVfxFlagAllMask;
+    clean.reserved0 = 0u;
+    clean.reserved1 = 0u;
+    if ((clean.flags & dx7_bridge::kVfxFlagHasForward) != 0u) {
+        if (!IsFiniteVec3(clean.forward)) {
+            clean.flags &= ~dx7_bridge::kVfxFlagHasForward;
+            clean.forward[0] = 0.0f;
+            clean.forward[1] = 0.0f;
+            clean.forward[2] = 1.0f;
+        } else {
+            const float lenSq =
+                clean.forward[0] * clean.forward[0] +
+                clean.forward[1] * clean.forward[1] +
+                clean.forward[2] * clean.forward[2];
+            if (!std::isfinite(lenSq) || lenSq <= 1.0e-8f) {
+                clean.flags &= ~dx7_bridge::kVfxFlagHasForward;
+                clean.forward[0] = 0.0f;
+                clean.forward[1] = 0.0f;
+                clean.forward[2] = 1.0f;
+            } else {
+                const float invLen = 1.0f / std::sqrt(lenSq);
+                clean.forward[0] *= invLen;
+                clean.forward[1] *= invLen;
+                clean.forward[2] *= invLen;
+            }
+        }
+    } else {
+        clean.forward[0] = 0.0f;
+        clean.forward[1] = 0.0f;
+        clean.forward[2] = 1.0f;
+    }
+
+    // When a D3D11Backend callback is registered, verify active VFX state and fail-closed
+    // per-class catalog/preset availability (strict lock order: g_vfxCbMutex -> contextMutex_).
+    // When no backend callback is registered, preserve standalone bridge-test queueing fallback.
+    if (g_vfxResolveCbRegistered.load(std::memory_order_acquire)) {
+        if (!IsBridgeVfxActive()) {
+            return false;
+        }
+        bool handled = false;
+        {
+            std::lock_guard<std::mutex> cbLock(g_vfxCbMutex);
+            if (!g_vfxResolveCb) {
+                return false;
+            }
+            try {
+                handled = g_vfxResolveCb(g_vfxCbCtx, clean.classIdHash, clean.scale);
+            } catch (...) {
+                return false;
+            }
+        }
+        if (!handled) {
+            return false;
+        }
+    }
+
+    try {
+        std::lock_guard<std::mutex> lock(g_stage4DataMutex);
+        if (g_submittedVfxEvents.size() >= dx7_bridge::kMaxSubmittedVfxEvents) {
+            return false;
+        }
+        g_submittedVfxEvents.push_back(clean);
+        return true;
+    } catch (...) {
+        // Never throw across C ABI boundary.
+        return false;
+    }
+}
+
+bool SubmitBridgeVfxEmitter(const BwDx7VfxEmitter* emitter) noexcept {
+    if (!emitter || emitter->structSize != sizeof(BwDx7VfxEmitter)) {
+        return false;
+    }
+    if (emitter->emitterKey == 0u ||
+        emitter->classIdHash == 0u ||
+        !IsFiniteVec3(emitter->origin) ||
+        !std::isfinite(emitter->scale) || emitter->scale <= 0.0f) {
+        return false;
+    }
+
+    BwDx7VfxEmitter clean = *emitter;
+    clean.flags &= dx7_bridge::kVfxFlagAllMask;
+    clean.reserved0 = 0u;
+    clean.reserved1 = 0u;
+    if ((clean.flags & dx7_bridge::kVfxFlagHasEndPos) != 0u) {
+        if (!IsFiniteVec3(clean.endPos)) {
+            clean.flags &= ~dx7_bridge::kVfxFlagHasEndPos;
+            clean.endPos[0] = clean.origin[0];
+            clean.endPos[1] = clean.origin[1];
+            clean.endPos[2] = clean.origin[2];
+        }
+    } else {
+        clean.endPos[0] = clean.origin[0];
+        clean.endPos[1] = clean.origin[1];
+        clean.endPos[2] = clean.origin[2];
+    }
+
+    if ((clean.flags & dx7_bridge::kVfxFlagHasForward) != 0u) {
+        if (!IsFiniteVec3(clean.forward)) {
+            clean.flags &= ~dx7_bridge::kVfxFlagHasForward;
+            clean.forward[0] = 0.0f;
+            clean.forward[1] = 0.0f;
+            clean.forward[2] = 1.0f;
+        } else {
+            const float lenSq =
+                clean.forward[0] * clean.forward[0] +
+                clean.forward[1] * clean.forward[1] +
+                clean.forward[2] * clean.forward[2];
+            if (!std::isfinite(lenSq) || lenSq <= 1.0e-8f) {
+                clean.flags &= ~dx7_bridge::kVfxFlagHasForward;
+                clean.forward[0] = 0.0f;
+                clean.forward[1] = 0.0f;
+                clean.forward[2] = 1.0f;
+            } else {
+                const float invLen = 1.0f / std::sqrt(lenSq);
+                clean.forward[0] *= invLen;
+                clean.forward[1] *= invLen;
+                clean.forward[2] *= invLen;
+            }
+        }
+    } else {
+        clean.forward[0] = 0.0f;
+        clean.forward[1] = 0.0f;
+        clean.forward[2] = 1.0f;
+    }
+
+    if (g_vfxResolveCbRegistered.load(std::memory_order_acquire)) {
+        if (!IsBridgeVfxActive()) {
+            return false;
+        }
+        bool handled = false;
+        {
+            std::lock_guard<std::mutex> cbLock(g_vfxCbMutex);
+            if (!g_vfxResolveCb) {
+                return false;
+            }
+            try {
+                handled = g_vfxResolveCb(g_vfxCbCtx, clean.classIdHash, clean.scale);
+            } catch (...) {
+                return false;
+            }
+        }
+        if (!handled) {
+            return false;
+        }
+    }
+
+    try {
+        std::lock_guard<std::mutex> lock(g_stage4DataMutex);
+        if (g_submittedVfxEmitters.size() >= dx7_bridge::kMaxSubmittedVfxEmitters) {
+            return false;
+        }
+        g_submittedVfxEmitters.push_back(clean);
+        return true;
+    } catch (...) {
+        // Never throw across C ABI boundary.
+        return false;
+    }
+}
+
+std::vector<BwDx7VfxEvent> CopyBridgeSubmittedVfxEvents() {
+    std::lock_guard<std::mutex> lock(g_stage4DataMutex);
+    return g_submittedVfxEvents;
+}
+
+std::vector<BwDx7VfxEmitter> CopyBridgeSubmittedVfxEmitters() {
+    std::lock_guard<std::mutex> lock(g_stage4DataMutex);
+    return g_submittedVfxEmitters;
+}
+
+void SetBridgeVfxVanillaTag(uint32_t enabled) noexcept {
+    g_vfxVanillaTag.store(enabled != 0u, std::memory_order_release);
+}
+
+bool IsBridgeVfxVanillaTagActive() noexcept {
+    return g_vfxVanillaTag.load(std::memory_order_acquire);
+}
+
+void SetBridgeVfxReady(bool ready) noexcept {
+    g_vfxReady.store(ready, std::memory_order_release);
+}
+
+bool IsBridgeVfxReady() noexcept {
+    return g_vfxReady.load(std::memory_order_acquire);
+}
+
+bool IsBridgeVfxActive() {
+    if (GetBridgeSceneMode() != dx7_bridge::SceneMode::Mission) {
+        return false;
+    }
+    if (!IsBridgeVfxReady()) {
+        return false;
+    }
+    if (g_vfxConfigOverrideActive.load(std::memory_order_acquire)) {
+        return g_vfxOverrideEnabled.load(std::memory_order_acquire);
+    }
+    // When D3D11Backend is registered, g_vfxReady already reflects the backend's effective
+    // GraphicsConfig (including SetGraphicsConfigOverride), F9 live vanilla preview, and
+    // verified loaded VFX catalog/preset availability.
+    if (g_vfxResolveCbRegistered.load(std::memory_order_acquire)) {
+        return true;
+    }
+    const Dx7Config cfg = GetDx7Config();
+    return cfg.graphics.hdContent && cfg.graphics.vfxOverhaul;
+}
+
+void SetVfxResolveCallback(void* ctx, VfxResolveClassCallback resolveCb) noexcept {
+    std::lock_guard<std::mutex> lock(g_vfxCbMutex);
+    g_vfxCbCtx = ctx;
+    g_vfxResolveCb = resolveCb;
+    g_vfxResolveCbRegistered.store(resolveCb != nullptr, std::memory_order_release);
+}
+
+void ClearVfxResolveCallback(void* expectedCtx) noexcept {
+    std::lock_guard<std::mutex> lock(g_vfxCbMutex);
+    if (expectedCtx == nullptr || g_vfxCbCtx == expectedCtx) {
+        g_vfxCbCtx = nullptr;
+        g_vfxResolveCb = nullptr;
+        g_vfxResolveCbRegistered.store(false, std::memory_order_release);
+    }
+}
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept {
     BridgeFrameMarkers out{};
     out.worldGeometryEndMarked = g_worldGeometryEndMarked.load(std::memory_order_acquire);
@@ -643,6 +891,8 @@ void ResetBridgeState() noexcept {
     g_modelTagHash.store(0u, std::memory_order_release);
     g_charVanillaTag.store(false, std::memory_order_release);
     g_dualPassRecording.store(false, std::memory_order_release);
+    g_vfxVanillaTag.store(false, std::memory_order_release);
+    g_vfxReady.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_stage4DataMutex);
         g_submittedLights.clear();
@@ -650,6 +900,8 @@ void ResetBridgeState() noexcept {
         g_submittedPauseSegments.clear();
         g_submittedPauseMarkers.clear();
         g_submittedGrassBenders.clear();
+        g_submittedVfxEvents.clear();
+        g_submittedVfxEmitters.clear();
     }
     {
         std::lock_guard<std::mutex> lock(g_blastDataMutex);
@@ -660,6 +912,7 @@ void ResetBridgeState() noexcept {
         g_pendingBlastStamps.clear();
     }
     ClearBridgeShadowConfigOverrideForTest();
+    ClearBridgeVfxConfigOverrideForTest();
 }
 
 void SetBridgeShadowConfigOverrideForTest(bool shadowsEnabled, bool skipStockShadowRtt) noexcept {
@@ -672,6 +925,16 @@ void ClearBridgeShadowConfigOverrideForTest() noexcept {
     g_shadowConfigOverrideActive.store(false, std::memory_order_release);
     g_shadowOverrideEnabled.store(false, std::memory_order_release);
     g_shadowOverrideSkipStockShadowRtt.store(false, std::memory_order_release);
+}
+
+void SetBridgeVfxConfigOverrideForTest(bool vfxActive) noexcept {
+    g_vfxOverrideEnabled.store(vfxActive, std::memory_order_release);
+    g_vfxConfigOverrideActive.store(true, std::memory_order_release);
+}
+
+void ClearBridgeVfxConfigOverrideForTest() noexcept {
+    g_vfxConfigOverrideActive.store(false, std::memory_order_release);
+    g_vfxOverrideEnabled.store(false, std::memory_order_release);
 }
 
 } // namespace bw::dx7

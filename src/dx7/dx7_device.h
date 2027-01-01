@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -154,6 +155,7 @@ private:
         uint32_t indexCount = 0u;
         uint32_t modelTagHash = 0u;
         bool isSkinnedCharVanillaDraw = false;
+        bool isVfxVanillaDraw = false;
         bool isTerrainDraw = false;
         bool isCasterCandidate = false;
         bool isTransformed2D = false;
@@ -196,6 +198,7 @@ private:
     uint32_t AppendToRecordedArena(const void* data, uint32_t byteSize, uint32_t alignment);
     void ClearRecordedFrame() noexcept;
     void ResetScenePostProcessState() noexcept;
+    void ExecuteWorldEndVfx(D3D11Backend* backend) noexcept;
     void ExecuteWorldEndFxaa(D3D11Backend* backend) noexcept;
     void ExecuteWorldEndLootOverlay(D3D11Backend* backend) noexcept;
     void ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcept;
@@ -287,7 +290,14 @@ private:
     bool hasFlushedThisScene_ = false;
     bool ssaoExecutedThisScene_ = false;
     bool grassExecutedThisScene_ = false;
+    bool vfxPreparedThisScene_ = false;
+    bool vfxExecutedThisScene_ = false;
     bool fxaaExecutedThisScene_ = false;
+    bool hasLastWorldLighting_ = false;
+    float lastWorldSunDir_[3]{-0.35f, -0.45f, -0.82f};
+    float lastWorldSunDiffuse_[3]{1.0f, 0.96f, 0.88f};
+    float lastWorldSunAmbient_[3]{0.36f, 0.40f, 0.46f};
+    std::unique_ptr<DynamicLightsConstants> lastWorldDynLightsCb_;
     bool lootOverlayExecutedThisScene_ = false;
     bool pauseOverlayExecutedThisScene_ = false;
     bool worldPassHas3DDrawsInScene_ = false;
@@ -336,6 +346,7 @@ private:
     std::vector<BwDx7GrassBender> grassBendersScratch_;
     std::vector<uint8_t> rotorDiscSkipFlags_;
     std::vector<RotorShadowDisc> extractedRotors_;
+    std::vector<BwDx7DynamicLight> vfxDynLightsScratch_;
 
     uint64_t processVerticesDraws_ = 0;
     uint64_t recordedFrames_ = 0;

@@ -28,3 +28,7 @@ EXPORTS
     bw_dx7_eval_char_socket
     bw_dx7_set_char_vanilla_tag
     bw_dx7_is_dual_pass_recording
+    bw_dx7_submit_vfx_event
+    bw_dx7_submit_vfx_emitter
+    bw_dx7_set_vfx_vanilla_tag
+    bw_dx7_is_vfx_active

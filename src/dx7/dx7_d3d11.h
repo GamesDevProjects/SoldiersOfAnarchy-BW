@@ -13,6 +13,7 @@
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_skinned_char.h"
 #include "dx7/dx7_state.h"
+#include "dx7/dx7_vfx.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -64,6 +65,10 @@ struct D3D11SurfaceSyncStats {
     uint64_t skinnedCharCsmDraws = 0;
     uint64_t skinnedCharMainDraws = 0;
     uint64_t skinnedCharsRendered = 0;
+    uint64_t vfxPassesRendered = 0;
+    uint64_t vfxParticlesRendered = 0;
+    uint64_t vfxBloomPassesRendered = 0;
+    uint64_t vfxDistortionPassesRendered = 0;
     uint64_t assetCacheClears = 0;
 };
 
@@ -219,6 +224,13 @@ public:
     bool AreSkinnedCharShadersReady() const noexcept {
         return skinnedCharPass_.IsReady();
     }
+    bool AreVfxShadersReady() const noexcept {
+        return vfxPass_.IsReady();
+    }
+    bool IsVfxAssetsAvailable() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return vfxPass_.IsReady() && vfxPass_.HasLoadedAssets();
+    }
     bool AreLootOverlayShadersReady() const noexcept {
         return lootOverlayVs_ != nullptr && lootOverlayPs_ != nullptr &&
                lootOverlayInputLayout_ != nullptr && lootOverlayBs_ != nullptr &&
@@ -269,6 +281,8 @@ public:
     const Dx7InstancedMeshPass& GetInstancedMeshPass() const noexcept { return instancedMeshPass_; }
     Dx7SkinnedCharPass& GetSkinnedCharPass() noexcept { return skinnedCharPass_; }
     const Dx7SkinnedCharPass& GetSkinnedCharPass() const noexcept { return skinnedCharPass_; }
+    Dx7VfxPass& GetVfxPass() noexcept { return vfxPass_; }
+    const Dx7VfxPass& GetVfxPass() const noexcept { return vfxPass_; }
     Dx7BlastMask& GetBlastMask() noexcept { return blastMask_; }
     const Dx7BlastMask& GetBlastMask() const noexcept { return blastMask_; }
     DynamicRingStats GetVertexRingStats() const noexcept {
@@ -560,6 +574,28 @@ public:
         const TerrainConfig* terrainCfg
     );
 
+    // Stage 9 Tier-3 VFX simulation & Post-Grass / Pre-FXAA pass helpers.
+    void PrepareVfxFrame(
+        float simTimeSec,
+        const std::vector<BwDx7VfxEvent>& events,
+        const std::vector<BwDx7VfxEmitter>& emitters,
+        std::vector<BwDx7DynamicLight>& outDynamicLights,
+        float windStrength = 0.35f
+    );
+    bool ExecuteVfxPass(
+        Dx7Surface* targetSurface,
+        Dx7Surface* depthSurface,
+        const D3DMATRIX& view,
+        const D3DMATRIX& proj,
+        const D3DVIEWPORT7& viewport,
+        const float cameraWorldPos[3],
+        const float sunDir[3],
+        const float sunDiffuse[3],
+        const float sunAmbient[3],
+        const DynamicLightsConstants* dynLightsCb = nullptr
+    );
+    void ResetVfxSimulation() noexcept;
+
     // Copies targetSurface mip 0 to a lazy scratch texture and runs single-pass FXAA back
     // into targetSurface strictly over the 3D world viewport at WorldEnd (before 2D GUI/HUD).
     bool ExecuteFxaaPass(
@@ -727,6 +763,7 @@ private:
         uint32_t socketId,
         float outMatrix16[16]
     );
+    static bool OnBridgeResolveVfxClass(void* ctx, uint32_t classIdHash, float scale);
 
     D3D11BackendOptions options_{};
 
@@ -823,6 +860,9 @@ private:
 
     // Stage 8 GPU-skinned PBR combat character renderer (internal; never touches g_liveGpuResourceCount).
     Dx7SkinnedCharPass skinnedCharPass_;
+
+    // Stage 9 Tier-3 D3D11 VFX renderer (internal; never touches g_liveGpuResourceCount).
+    Dx7VfxPass vfxPass_;
 
     // Stage 5.6 world-space 1024x1024 blast/fire burn mask (internal; never touches g_liveGpuResourceCount).
     Dx7BlastMask blastMask_;

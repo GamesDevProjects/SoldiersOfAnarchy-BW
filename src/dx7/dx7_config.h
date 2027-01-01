@@ -51,6 +51,10 @@ struct GraphicsConfig {
     float dynamicLightIntensity = 1.0f; // clamped 0.0..2.5
     bool adaptiveFog = true;
     bool hdContent = true;              // HD PBR textures, future HD models & terrain
+    bool vfxOverhaul = true;            // Stage 9 Tier-3 VFX overhaul
+    bool vfxBloom = true;               // Selective emissive Kawase bloom for VFX
+    float vfxBloomStrength = 0.45f;     // clamped 0.0..2.0
+    bool vfxHeatHaze = true;            // Quarter-res heat/shockwave refraction
 };
 
 #ifdef BW_ENABLE_CAPTURE_AB

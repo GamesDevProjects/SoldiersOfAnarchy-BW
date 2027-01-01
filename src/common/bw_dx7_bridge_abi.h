@@ -113,6 +113,41 @@ static_assert(sizeof(BwSkinnedCharDrawDesc) == 128, "BwSkinnedCharDrawDesc must 
 static_assert(std::is_trivially_copyable_v<BwSkinnedCharDrawDesc>, "BwSkinnedCharDrawDesc must be POD");
 static_assert(std::is_standard_layout_v<BwSkinnedCharDrawDesc>, "BwSkinnedCharDrawDesc must have standard layout");
 
+// Stage 9 C ABI POD structs for Tier-3 VFX one-shot events and sustained emitters (ABI v9).
+struct BwDx7VfxEvent {
+    uint32_t structSize;     // must equal sizeof(BwDx7VfxEvent) (64)
+    uint32_t reserved0;      // explicit padding for 8-byte alignment of eventKey
+    uint64_t eventKey;       // deterministic one-shot key (fxPtr ^ startTime)
+    uint32_t classIdHash;    // FNV-1a lowercase hash of retail FX class name (e.g. "ex01", "shellhit")
+    uint32_t flags;          // bitmask of kVfxFlag* flags
+    float origin[3];         // world-space position (x, y, z)
+    float forward[3];        // world-space unit direction (optional; default 0, 0, 1)
+    float scale;             // scale multiplier (> 0)
+    float startTimeSec;      // retail FX start timestamp in seconds
+    uint32_t colorRgb;       // 0x00RRGGBB tint (0 = untinted)
+    uint32_t reserved1;      // explicit tail padding to 8-byte multiple
+};
+static_assert(sizeof(BwDx7VfxEvent) == 64, "BwDx7VfxEvent must be 64 bytes");
+static_assert(std::is_trivially_copyable_v<BwDx7VfxEvent>, "BwDx7VfxEvent must be POD");
+static_assert(std::is_standard_layout_v<BwDx7VfxEvent>, "BwDx7VfxEvent must have standard layout");
+
+struct BwDx7VfxEmitter {
+    uint32_t structSize;     // must equal sizeof(BwDx7VfxEmitter) (72)
+    uint32_t reserved0;      // explicit padding for 8-byte alignment of emitterKey
+    uint64_t emitterKey;     // stable sustained emitter identity (fxPtr)
+    uint32_t classIdHash;    // FNV-1a lowercase hash of retail FX class name
+    uint32_t flags;          // bitmask of kVfxFlag* flags
+    float origin[3];         // world-space origin / start position (x, y, z)
+    float endPos[3];         // world-space segment end position (used for TracerAmmo segments)
+    float forward[3];        // world-space unit direction (optional)
+    float scale;             // scale multiplier (> 0)
+    uint32_t colorRgb;       // 0x00RRGGBB tint (0 = untinted)
+    uint32_t reserved1;      // explicit tail padding to 8-byte multiple
+};
+static_assert(sizeof(BwDx7VfxEmitter) == 72, "BwDx7VfxEmitter must be 72 bytes");
+static_assert(std::is_trivially_copyable_v<BwDx7VfxEmitter>, "BwDx7VfxEmitter must be POD");
+static_assert(std::is_standard_layout_v<BwDx7VfxEmitter>, "BwDx7VfxEmitter must have standard layout");
+
 namespace bw::dx7_bridge {
 
 // Semantic scene modes pushed from version.dll (patch_render_pass) to ddraw.dll.
@@ -136,7 +171,8 @@ inline constexpr uint32_t kBwDx7BridgeAbiVersionStage56 = 5u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionCacheClear = 6u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage8 = 7u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage8CharTag = 8u;
-inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage8CharTag;
+inline constexpr uint32_t kBwDx7BridgeAbiVersionStage9Vfx = 9u;
+inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage9Vfx;
 
 inline constexpr uint32_t kDynamicLightTypePoint = 0u;
 inline constexpr uint32_t kDynamicLightTypeSpot = 1u;
@@ -175,6 +211,13 @@ inline constexpr uint32_t kMaxSubmittedPauseSegments = 2048u;
 inline constexpr uint32_t kMaxSubmittedPauseMarkers = 256u;
 inline constexpr uint32_t kMaxSubmittedGrassBenders = 256u;
 inline constexpr uint32_t kMaxSubmittedBlastStampsPerCall = 128u;
+inline constexpr uint32_t kMaxSubmittedVfxEvents = 256u;
+inline constexpr uint32_t kMaxSubmittedVfxEmitters = 256u;
+
+inline constexpr uint32_t kVfxFlagHasForward  = 1u << 0;
+inline constexpr uint32_t kVfxFlagHasEndPos   = 1u << 1;
+inline constexpr uint32_t kVfxFlagHasColorRgb = 1u << 2;
+inline constexpr uint32_t kVfxFlagAllMask     = kVfxFlagHasForward | kVfxFlagHasEndPos | kVfxFlagHasColorRgb;
 
 // Undecorated WINAPI export names exposed by ddraw.dll.
 inline constexpr const char* kExportGetAbiVersion = "bw_dx7_get_abi_version";
@@ -202,6 +245,10 @@ inline constexpr const char* kExportSubmitSkinnedChar = "bw_dx7_submit_skinned_c
 inline constexpr const char* kExportEvalCharSocket = "bw_dx7_eval_char_socket";
 inline constexpr const char* kExportSetCharVanillaTag = "bw_dx7_set_char_vanilla_tag";
 inline constexpr const char* kExportIsDualPassRecording = "bw_dx7_is_dual_pass_recording";
+inline constexpr const char* kExportSubmitVfxEvent = "bw_dx7_submit_vfx_event";
+inline constexpr const char* kExportSubmitVfxEmitter = "bw_dx7_submit_vfx_emitter";
+inline constexpr const char* kExportSetVfxVanillaTag = "bw_dx7_set_vfx_vanilla_tag";
+inline constexpr const char* kExportIsVfxActive = "bw_dx7_is_vfx_active";
 
 // Win32 x86 __stdcall (WINAPI) function pointer typedefs for dynamic GetProcAddress resolution.
 using GetAbiVersionFn = uint32_t(WINAPI*)(void);
@@ -241,6 +288,10 @@ using EvalCharSocketFn = int(WINAPI*)(
 );
 using SetCharVanillaTagFn = void(WINAPI*)(uint32_t enabled);
 using IsDualPassRecordingFn = uint32_t(WINAPI*)(void);
+using SubmitVfxEventFn = uint32_t(WINAPI*)(const BwDx7VfxEvent* evt);
+using SubmitVfxEmitterFn = uint32_t(WINAPI*)(const BwDx7VfxEmitter* emitter);
+using SetVfxVanillaTagFn = void(WINAPI*)(uint32_t enabled);
+using IsVfxActiveFn = uint32_t(WINAPI*)(void);
 
 constexpr bool IsStage4BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage4;
@@ -270,6 +321,10 @@ constexpr bool IsStage8CharTagBridgeAbiCompatible(uint32_t abiVersion) noexcept 
     return abiVersion >= kBwDx7BridgeAbiVersionStage8CharTag;
 }
 
+constexpr bool IsStage9VfxBridgeAbiCompatible(uint32_t abiVersion) noexcept {
+    return abiVersion >= kBwDx7BridgeAbiVersionStage9Vfx;
+}
+
 // Deterministic 32-bit FNV-1a lowercase ASCII hash for model tags (0 = untagged / wildcard).
 constexpr uint32_t HashModelTagAscii(const char* str, size_t len) noexcept {
     if (!str || len == 0u) {
@@ -285,6 +340,11 @@ constexpr uint32_t HashModelTagAscii(const char* str, size_t len) noexcept {
         h *= 16777619u;
     }
     return (h == 0u) ? 1u : h;
+}
+
+// Deterministic 32-bit FNV-1a lowercase ASCII hash for Stage 9 retail VFX class IDs.
+constexpr uint32_t HashVfxClassIdAscii(const char* str, size_t len) noexcept {
+    return HashModelTagAscii(str, len);
 }
 
 // Sanitizes raw uint32_t ABI values against valid enum ranges (unknown values map to default).

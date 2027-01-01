@@ -5605,11 +5605,12 @@ void TestRenderPassPatchLogic() {
     using namespace bw::dx7_bridge;
 
     // 1. ABI enum sanitization & version compatibility helper.
-    EXPECT(kBwDx7BridgeAbiVersion == 8u);
+    EXPECT(kBwDx7BridgeAbiVersion == 9u);
     EXPECT(kBwDx7BridgeAbiVersionStage56 == 5u);
     EXPECT(kBwDx7BridgeAbiVersionCacheClear == 6u);
     EXPECT(kBwDx7BridgeAbiVersionStage8 == 7u);
     EXPECT(kBwDx7BridgeAbiVersionStage8CharTag == 8u);
+    EXPECT(kBwDx7BridgeAbiVersionStage9Vfx == 9u);
     EXPECT(!IsStage4BridgeAbiCompatible(0u));
     EXPECT(!IsStage4BridgeAbiCompatible(1u));
     EXPECT(IsStage4BridgeAbiCompatible(2u));
@@ -5648,6 +5649,21 @@ void TestRenderPassPatchLogic() {
     EXPECT(IsStage8CharTagBridgeAbiCompatible(8u));
     EXPECT(IsStage8CharTagBridgeAbiCompatible(kBwDx7BridgeAbiVersion));
     EXPECT(IsStage8CharTagBridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
+    EXPECT(!IsStage9VfxBridgeAbiCompatible(0u));
+    EXPECT(!IsStage9VfxBridgeAbiCompatible(7u));
+    EXPECT(!IsStage9VfxBridgeAbiCompatible(8u));
+    EXPECT(IsStage9VfxBridgeAbiCompatible(9u));
+    EXPECT(IsStage9VfxBridgeAbiCompatible(kBwDx7BridgeAbiVersion));
+    EXPECT(IsStage9VfxBridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
+
+    static_assert(sizeof(BwDx7VfxEvent) == 64, "BwDx7VfxEvent size");
+    static_assert(std::is_trivially_copyable_v<BwDx7VfxEvent>, "BwDx7VfxEvent POD");
+    static_assert(std::is_standard_layout_v<BwDx7VfxEvent>, "BwDx7VfxEvent standard layout");
+    static_assert(sizeof(BwDx7VfxEmitter) == 72, "BwDx7VfxEmitter size");
+    static_assert(std::is_trivially_copyable_v<BwDx7VfxEmitter>, "BwDx7VfxEmitter POD");
+    static_assert(std::is_standard_layout_v<BwDx7VfxEmitter>, "BwDx7VfxEmitter standard layout");
+    EXPECT(HashVfxClassIdAscii("Ex01", 4u) == HashVfxClassIdAscii("ex01", 4u));
+    EXPECT(HashVfxClassIdAscii("ShellHit", 8u) != HashVfxClassIdAscii("BulletHit", 9u));
 
     static_assert(sizeof(BwDx7BlastStamp) == 24, "BwDx7BlastStamp size");
     static_assert(std::is_trivially_copyable_v<BwDx7BlastStamp>, "BwDx7BlastStamp POD");
@@ -12296,35 +12312,42 @@ void TestStage6PbrBridgeAndConfig() {
                bw::ComputeDiff3dModelTagHash("Objects\\Units\\Ural\\ural_h.diff3d"));
     }
 
-    // 3. Bridge ABI v8 compatibility predicates, ResolveDx7BridgeExports v4/v5/v6/v7/v8 gating,
+    // 3. Bridge ABI v9 compatibility predicates, ResolveDx7BridgeExports v4..v9 gating,
     //    RenderPassBridgeClient Stage 5.6 + cache-clear + Stage 8 forwarding, and mission-exit trigger predicate.
     {
         using namespace bw::dx7_bridge;
-        EXPECT(kBwDx7BridgeAbiVersion == 8u);
+        EXPECT(kBwDx7BridgeAbiVersion == 9u);
         EXPECT(!IsStage6BridgeAbiCompatible(3u));
         EXPECT(IsStage6BridgeAbiCompatible(4u));
         EXPECT(IsStage6BridgeAbiCompatible(5u));
         EXPECT(IsStage6BridgeAbiCompatible(6u));
         EXPECT(IsStage6BridgeAbiCompatible(7u));
         EXPECT(IsStage6BridgeAbiCompatible(8u));
-        EXPECT(IsStage5BridgeAbiCompatible(8u));
-        EXPECT(IsStage4BridgeAbiCompatible(8u));
+        EXPECT(IsStage6BridgeAbiCompatible(9u));
+        EXPECT(IsStage5BridgeAbiCompatible(9u));
+        EXPECT(IsStage4BridgeAbiCompatible(9u));
         EXPECT(!IsStage56BridgeAbiCompatible(4u));
         EXPECT(IsStage56BridgeAbiCompatible(5u));
         EXPECT(IsStage56BridgeAbiCompatible(6u));
         EXPECT(IsStage56BridgeAbiCompatible(7u));
         EXPECT(IsStage56BridgeAbiCompatible(8u));
+        EXPECT(IsStage56BridgeAbiCompatible(9u));
         EXPECT(!IsCacheClearBridgeAbiCompatible(5u));
         EXPECT(IsCacheClearBridgeAbiCompatible(6u));
         EXPECT(IsCacheClearBridgeAbiCompatible(7u));
         EXPECT(IsCacheClearBridgeAbiCompatible(8u));
+        EXPECT(IsCacheClearBridgeAbiCompatible(9u));
         EXPECT(!IsStage8BridgeAbiCompatible(5u));
         EXPECT(!IsStage8BridgeAbiCompatible(6u));
         EXPECT(IsStage8BridgeAbiCompatible(7u));
         EXPECT(IsStage8BridgeAbiCompatible(8u));
+        EXPECT(IsStage8BridgeAbiCompatible(9u));
         EXPECT(!IsStage8CharTagBridgeAbiCompatible(6u));
         EXPECT(!IsStage8CharTagBridgeAbiCompatible(7u));
         EXPECT(IsStage8CharTagBridgeAbiCompatible(8u));
+        EXPECT(IsStage8CharTagBridgeAbiCompatible(9u));
+        EXPECT(!IsStage9VfxBridgeAbiCompatible(8u));
+        EXPECT(IsStage9VfxBridgeAbiCompatible(9u));
 
         // Exercise ResolveDx7BridgeExportsWithLookup gating for ABI v4 vs v5 vs v6 vs v7 vs v8.
         struct AbiGateMock {

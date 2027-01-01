@@ -865,6 +865,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
         }
         const bool explicitNonMission =
             (mode != dx7_bridge::SceneMode::Mission && mode != dx7_bridge::SceneMode::Unknown);
+        if (explicitNonMission && backend != nullptr) {
+            backend->ResetVfxSimulation();
+        }
         // Note: in live soa.exe RenderFrame (0x624B80), BeginScene() runs BEFORE
         // HookedMissionRender pushes SceneMode::Mission, so SceneMode::Unknown here must NOT
         // clear csmReady (preserving StockShadowRttGen skip on frames 2..N). Non-Mission frames
@@ -1038,6 +1041,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
     if (renderTarget_ == mainBackbuffer_) {
         SetBridgeDualPassRecording(false);
         SetBridgeCharVanillaTag(0u);
+        SetBridgeVfxVanillaTag(0u);
         if (backend != nullptr) {
             backend->ClearQueuedSkinnedChars();
         }
@@ -1641,13 +1645,18 @@ bool Dx7Direct3DDevice::ShouldRecordCurrentPass(D3D11Backend* backend) const noe
         gfxCfg.hdContent &&
         backend->AreSkinnedCharShadersReady() &&
         backend->IsSkinnedCharActiveOrQueued();
+    const bool vfxWanted =
+        isMissionMode &&
+        gfxCfg.hdContent &&
+        gfxCfg.vfxOverhaul &&
+        backend->IsVfxAssetsAvailable();
 #ifdef BW_ENABLE_CAPTURE_AB
     const bool captureWanted =
         isWorldMode &&
         backend->GetEffectiveCaptureConfig().enabled;
-    return csmWanted || stage4Wanted || skinnedCharsWanted || captureWanted;
+    return csmWanted || stage4Wanted || skinnedCharsWanted || vfxWanted || captureWanted;
 #else
-    return csmWanted || stage4Wanted || skinnedCharsWanted;
+    return csmWanted || stage4Wanted || skinnedCharsWanted || vfxWanted;
 #endif
 }
 
@@ -1854,13 +1863,14 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                         }
                     }
 
-                    // Pass B (Basov Works): full pipeline into main backbuffer + FXAA, BEFORE Pause/Loot Overlays and HUD.
+                    // Pass B (Basov Works): full pipeline into main backbuffer + VFX + FXAA, BEFORE Pause/Loot Overlays and HUD.
                     const HRESULT flushHr = self->FlushRecordedFrame(
                         backend,
                         /*isEndOfScene=*/false,
                         /*vanillaOverride=*/false
                     );
                     if (SUCCEEDED(flushHr)) {
+                        self->ExecuteWorldEndVfx(backend);
                         self->ExecuteWorldEndFxaa(backend);
                         if (passAOk) {
                             (void)capCtrl.CaptureDualPassWorldEnd(
@@ -1913,6 +1923,124 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
             }
         }
         self->worldEndFlushedInScene_ = true;
+    }
+}
+
+void Dx7Direct3DDevice::ExecuteWorldEndVfx(D3D11Backend* backend) noexcept {
+    if (!backend || backend->IsDeviceLost() || renderTarget_ != mainBackbuffer_) {
+        return;
+    }
+
+    const dx7_bridge::SceneMode curMode = GetBridgeSceneMode();
+    const bool isMissionMode =
+        (curMode == dx7_bridge::SceneMode::Mission) ||
+        (missionPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
+    const GraphicsConfig graphicsCfg = backend->GetEffectiveGraphicsConfig();
+
+    // Stage 9 Tier-3 VFX Pass: strictly Mission-only, strictly AFTER WorldGeometryEnd
+    // (SSAO + foliage + 3D grass), and strictly BEFORE ExecuteWorldEndFxaa, Dual-Pass capture,
+    // Loot/Pause overlays, and 2D HUD.
+    if (!vfxExecutedThisScene_ &&
+        isMissionMode &&
+        graphicsCfg.hdContent &&
+        graphicsCfg.vfxOverhaul &&
+        backend->IsVfxAssetsAvailable()) {
+        try {
+            if (!vfxPreparedThisScene_) {
+                vfxPreparedThisScene_ = true;
+                const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
+                const std::vector<BwDx7VfxEvent> vfxEvents = CopyBridgeSubmittedVfxEvents();
+                const std::vector<BwDx7VfxEmitter> vfxEmitters = CopyBridgeSubmittedVfxEmitters();
+                const float windStr = std::clamp(terrainCfg.grassWind * 0.35f, 0.0f, 1.5f);
+                vfxDynLightsScratch_.clear();
+                backend->PrepareVfxFrame(
+                    GetBridgeSimTime(),
+                    vfxEvents,
+                    vfxEmitters,
+                    vfxDynLightsScratch_,
+                    windStr
+                );
+                if (graphicsCfg.dynamicLights && graphicsCfg.dynamicLightIntensity > 0.0f &&
+                    !vfxDynLightsScratch_.empty()) {
+                    std::vector<BwDx7DynamicLight> combined = CopyBridgeSubmittedLights();
+                    combined.insert(combined.end(), vfxDynLightsScratch_.begin(), vfxDynLightsScratch_.end());
+                    float camFocus[3]{};
+                    bool hasCamFocus = false;
+                    const D3DMATRIX& refView = (sceneCameraPriority_ > 0u) ? sceneCameraView_ : liveState_.view;
+                    D3DMATRIX invRef{};
+                    if (InvertD3DMatrix(refView, invRef) &&
+                        std::isfinite(invRef.m[3][0]) &&
+                        std::isfinite(invRef.m[3][1]) &&
+                        std::isfinite(invRef.m[3][2])) {
+                        camFocus[0] = invRef.m[3][0];
+                        camFocus[1] = invRef.m[3][1];
+                        camFocus[2] = invRef.m[3][2];
+                        hasCamFocus = true;
+                    }
+                    if (!lastWorldDynLightsCb_) {
+                        lastWorldDynLightsCb_ = std::make_unique<DynamicLightsConstants>();
+                    }
+                    *lastWorldDynLightsCb_ = DynamicLightsConstants{};
+                    (void)SelectAndPopulateDynamicLights(
+                        combined,
+                        hasCamFocus ? camFocus : nullptr,
+                        graphicsCfg.dynamicLightIntensity,
+                        true,
+                        *lastWorldDynLightsCb_
+                    );
+                }
+            }
+
+            if (backend->GetVfxPass().HasActiveVisuals()) {
+                const D3DMATRIX& view = (sceneCameraPriority_ > 0u)
+                    ? sceneCameraView_
+                    : ((capturedCameraPriority_ > 0u) ? capturedCameraView_ : liveState_.view);
+                const D3DMATRIX& proj = (sceneCameraPriority_ > 0u)
+                    ? sceneCameraProj_
+                    : ((capturedCameraPriority_ > 0u) ? capturedCameraProj_ : liveState_.projection);
+                const D3DVIEWPORT7& vp = (sceneCameraPriority_ > 0u)
+                    ? sceneCameraViewport_
+                    : (hasSceneGeometryProj_ ? sceneGeometryViewport_ : liveState_.viewport);
+
+                float camPos[3]{0.0f, 0.0f, 0.0f};
+                D3DMATRIX invView{};
+                if (InvertD3DMatrix(view, invView) &&
+                    std::isfinite(invView.m[3][0]) &&
+                    std::isfinite(invView.m[3][1]) &&
+                    std::isfinite(invView.m[3][2])) {
+                    camPos[0] = invView.m[3][0];
+                    camPos[1] = invView.m[3][1];
+                    camPos[2] = invView.m[3][2];
+                }
+
+                Dx7Surface* zbufRaw = nullptr;
+                (void)ValidateAttachedZBuffer(renderTarget_, zbufRaw);
+                SurfaceReleaseGuard zGuard(zbufRaw);
+
+                const DynamicLightsConstants* dynCbPtr = lastWorldDynLightsCb_.get();
+                if (backend->ExecuteVfxPass(
+                        renderTarget_,
+                        zGuard.ptr,
+                        view,
+                        proj,
+                        vp,
+                        camPos,
+                        lastWorldSunDir_,
+                        lastWorldSunDiffuse_,
+                        lastWorldSunAmbient_,
+                        dynCbPtr)) {
+                    worldPassHas3DDrawsInScene_ = true;
+                }
+
+                if (dynCbPtr != nullptr && dynCbPtr->lightInfo[0] > 0u) {
+                    DynamicLightsConstants zeroDyn{};
+                    (void)backend->UpdateDynamicLightsConstants(zeroDyn);
+                }
+            }
+            vfxExecutedThisScene_ = true;
+        } catch (...) {
+            // Best-effort VFX pass: never terminate or break frame rendering on allocation failure.
+        }
     }
 }
 
@@ -2059,6 +2187,7 @@ void Dx7Direct3DDevice::ExecuteWorldEndLootOverlay(D3D11Backend* backend) noexce
 }
 
 void Dx7Direct3DDevice::ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcept {
+    ExecuteWorldEndVfx(backend);
     ExecuteWorldEndFxaa(backend);
     ExecuteWorldEndLootOverlay(backend);
 }
@@ -2066,7 +2195,13 @@ void Dx7Direct3DDevice::ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcep
 void Dx7Direct3DDevice::ResetScenePostProcessState() noexcept {
     ssaoExecutedThisScene_ = false;
     grassExecutedThisScene_ = false;
+    vfxPreparedThisScene_ = false;
+    vfxExecutedThisScene_ = false;
     fxaaExecutedThisScene_ = false;
+    hasLastWorldLighting_ = false;
+    if (lastWorldDynLightsCb_) {
+        *lastWorldDynLightsCb_ = DynamicLightsConstants{};
+    }
     lootOverlayExecutedThisScene_ = false;
     pauseOverlayExecutedThisScene_ = false;
     worldPassHas3DDrawsInScene_ = false;
@@ -2429,6 +2564,16 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
         colorTargetSurface == mainBackbuffer_ &&
         backend->AreSkinnedCharShadersReady() &&
         backend->HasQueuedSkinnedChars();
+    const bool skipVfxVanillaDraws =
+        !vanillaOverride &&
+        mutateSceneState &&
+        bwReplayCtx != nullptr &&
+        bwReplayCtx->isMissionFlush &&
+        bwReplayCtx->graphicsCfg.hdContent &&
+        bwReplayCtx->graphicsCfg.vfxOverhaul &&
+        colorTargetSurface != nullptr &&
+        colorTargetSurface == mainBackbuffer_ &&
+        backend->IsVfxAssetsAvailable();
 
     auto flushSkinnedChars = [&]() noexcept {
         if (skinnedCharsFlushed ||
@@ -2782,6 +2927,9 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
             }
             const RecordedDrawData& draw = recordedDraws_[cmd.payloadIndex];
             if (skipSkinnedCharVanillaDraws && draw.isSkinnedCharVanillaDraw) {
+                continue;
+            }
+            if (skipVfxVanillaDraws && draw.isVfxVanillaDraw) {
                 continue;
             }
             const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
@@ -3152,6 +3300,11 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
                     if (hasQueuedSkinnedChars && draw.isSkinnedCharVanillaDraw) {
                         continue;
                     }
+                    if (!vanillaOverride && isMissionFlush && graphicsCfg.hdContent &&
+                        graphicsCfg.vfxOverhaul && backend->IsVfxAssetsAvailable() &&
+                        draw.isVfxVanillaDraw) {
+                        continue;
+                    }
                     const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
                         recordedArena_.data() + draw.vertexOffset
                     );
@@ -3222,8 +3375,29 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         }
     }
 
-    // Pass 2: Upload active Stage 4 dynamic lights (up to 32) once for this world flush,
-    // then replay every recorded Clear, WorldGeometryEnd, and Draw command in exact order.
+    // Pass 2: Prepare Stage 9 VFX simulation (once per Mission scene) and inject active VFX
+    // dynamic lights into DynamicLightsCB (up to 32 lights) before replaying recorded commands.
+    const bool allowVfxForFlush =
+        !vanillaOverride &&
+        isMissionFlush &&
+        graphicsCfg.hdContent &&
+        graphicsCfg.vfxOverhaul &&
+        (renderTarget_ == mainBackbuffer_) &&
+        backend->IsVfxAssetsAvailable();
+    vfxDynLightsScratch_.clear();
+    if (allowVfxForFlush && !vfxPreparedThisScene_) {
+        vfxPreparedThisScene_ = true;
+        const std::vector<BwDx7VfxEvent> vfxEvents = CopyBridgeSubmittedVfxEvents();
+        const std::vector<BwDx7VfxEmitter> vfxEmitters = CopyBridgeSubmittedVfxEmitters();
+        const float windStr = std::clamp(terrainCfg.grassWind * 0.35f, 0.0f, 1.5f);
+        backend->PrepareVfxFrame(
+            GetBridgeSimTime(),
+            vfxEvents,
+            vfxEmitters,
+            vfxDynLightsScratch_,
+            windStr
+        );
+    }
 
     DynamicLightsConstants dynLightsCb{};
     uint32_t activeDynamicLightCount = 0u;
@@ -3234,7 +3408,14 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         isWorldFlush &&
         (renderTarget_ == mainBackbuffer_);
     if (allowDynamicLights) {
-        const std::vector<BwDx7DynamicLight> submittedLights = CopyBridgeSubmittedLights();
+        std::vector<BwDx7DynamicLight> submittedLights = CopyBridgeSubmittedLights();
+        if (!vfxDynLightsScratch_.empty()) {
+            submittedLights.insert(
+                submittedLights.end(),
+                vfxDynLightsScratch_.begin(),
+                vfxDynLightsScratch_.end()
+            );
+        }
         if (!submittedLights.empty()) {
             float camFocus[3]{};
             bool hasCamFocus = false;
@@ -3260,6 +3441,44 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         }
     }
     (void)backend->UpdateDynamicLightsConstants(dynLightsCb);
+    if (!vanillaOverride && isWorldFlush && renderTarget_ == mainBackbuffer_) {
+        if (!lastWorldDynLightsCb_) {
+            lastWorldDynLightsCb_ = std::make_unique<DynamicLightsConstants>();
+        }
+        *lastWorldDynLightsCb_ = dynLightsCb;
+        const FfpState* firstSunState = nullptr;
+        for (const RecordedDrawData& rd : recordedDraws_) {
+            if (rd.isTransformed2D) continue;
+            for (uint32_t li = 0u; li < kMaxLights; ++li) {
+                const uint8_t bit = static_cast<uint8_t>(1u << li);
+                if ((rd.state.lightSetMask & bit) != 0u &&
+                    (rd.state.lightEnabledMask & bit) != 0u &&
+                    rd.state.lights[li].dltType == kD3DLIGHT_DIRECTIONAL) {
+                    firstSunState = &rd.state;
+                    break;
+                }
+            }
+            if (firstSunState) break;
+        }
+        if (!firstSunState) {
+            firstSunState = &liveState_;
+        }
+        InstancedMeshMainFrameParams lightSample{};
+        PopulateInstancedMeshLightingAndFog(
+            firstSunState,
+            nullptr,
+            hasCapturedSun_,
+            capturedSunDir_,
+            isMissionFlush,
+            true,
+            graphicsCfg.adaptiveFog,
+            lightSample
+        );
+        std::memcpy(lastWorldSunDir_, lightSample.sunDir, sizeof(lastWorldSunDir_));
+        std::memcpy(lastWorldSunDiffuse_, lightSample.sunDiffuse, sizeof(lastWorldSunDiffuse_));
+        std::memcpy(lastWorldSunAmbient_, lightSample.sunAmbient, sizeof(lastWorldSunAmbient_));
+        hasLastWorldLighting_ = true;
+    }
 
     // Stage 5.6: drain pending blast/fire ops and sync dirty sub-rect to GPU, then upload
     // BlastMaskCB strictly gated to Mission main-backbuffer non-vanilla renders.
@@ -3547,6 +3766,7 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         rec.indexCount = (submitIndices != nullptr) ? submitIndexCount : 0u;
         rec.modelTagHash = GetBridgeModelTag();
         rec.isSkinnedCharVanillaDraw = IsBridgeCharVanillaTagActive();
+        rec.isVfxVanillaDraw = IsBridgeVfxVanillaTagActive();
         rec.isTerrainDraw = isTerrainDraw;
         rec.isCasterCandidate = isCasterCandidate;
         rec.isTransformed2D = layout.isTransformed;

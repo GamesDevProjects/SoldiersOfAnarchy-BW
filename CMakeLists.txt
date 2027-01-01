@@ -227,6 +227,8 @@ add_library(bw_dx7_core STATIC
     src/dx7/dx7_char_manifest.cpp
     src/dx7/dx7_skinned_char.h
     src/dx7/dx7_skinned_char.cpp
+    src/dx7/dx7_vfx.h
+    src/dx7/dx7_vfx.cpp
     src/dx7/dx7_d3d11.h
     src/dx7/dx7_d3d11.cpp
     src/dx7/dx7_surface.h

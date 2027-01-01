@@ -484,6 +484,10 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
             BW_LOG_WARN("D3D11Backend::Initialize: skinned character pass failed to initialize; continuing without Stage 8 characters");
         }
 
+        if (!vfxPass_.Initialize(device_, featureLevel_)) {
+            BW_LOG_WARN("D3D11Backend::Initialize: Stage 9 VFX pass failed to initialize; continuing without Tier-3 VFX");
+        }
+
         if (!blastMask_.EnsureGpuResources(device_)) {
             BW_LOG_WARN("D3D11Backend::Initialize: blast burn mask GPU init failed; continuing without burn mask");
         }
@@ -501,22 +505,25 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
         );
     }
 
-    // Register Stage 8 synchronous bridge callbacks outside contextMutex_ to maintain
-    // strict lock ordering (g_skinnedCharCbMutex -> contextMutex_).
+    // Register Stage 8 & Stage 9 synchronous bridge callbacks outside contextMutex_ to maintain
+    // strict lock ordering (g_skinnedCharCbMutex / g_vfxCbMutex -> contextMutex_).
     SetSkinnedCharCallbacks(
         this,
         &D3D11Backend::OnBridgeSubmitSkinnedChar,
         &D3D11Backend::OnBridgeEvalCharSocket
     );
+    SetVfxResolveCallback(this, &D3D11Backend::OnBridgeResolveVfxClass);
     return true;
 }
 
 void D3D11Backend::Shutdown() {
-    // Disarm lock-free Stage 8 fast-path and unregister bridge callbacks BEFORE acquiring
+    // Disarm lock-free Stage 8/9 fast-paths and unregister bridge callbacks BEFORE acquiring
     // contextMutex_ so any in-flight bridge call completes cleanly without lock-order inversion.
     skinnedCharReadyFast_.store(false, std::memory_order_release);
     SetBridgeDualPassRecording(false);
+    SetBridgeVfxReady(false);
     ClearSkinnedCharCallbacks(this);
+    ClearVfxResolveCallback(this);
 
 #ifdef BW_ENABLE_CAPTURE_AB
     // Drain remaining async staging slots & finalize video recording while device/context
@@ -527,6 +534,7 @@ void D3D11Backend::Shutdown() {
 
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     SetBridgeCsmReady(false);
+    SetBridgeVfxReady(false);
     ClearBlastPersistenceCallbacks(this);
     blastMask_.ReleaseGpuResources();
     blastMaskCbActive_ = false;
@@ -537,6 +545,7 @@ void D3D11Backend::Shutdown() {
 #endif
     ReleaseSwapChain();
     pbrRegistry_.Reset();
+    vfxPass_.Shutdown();
     skinnedCharPass_.Shutdown();
     instancedMeshPass_.ReleaseGpuResources();
     assetManager_.ReleaseAll();
@@ -682,6 +691,8 @@ void D3D11Backend::SetAssetBaseDirOverride(bool enabled, const std::wstring& bas
     pbrRegistry_.Reset();
     instancedMeshPass_.ResetRegistry();
     skinnedCharPass_.ResetRegistry();
+    vfxPass_.ClearAssetCache();
+    RefreshSkinnedCharFastFlagsLocked();
 }
 
 std::wstring D3D11Backend::GetEffectiveAssetBaseDir() const {
@@ -3761,21 +3772,26 @@ void D3D11Backend::ClearAssetCaches() noexcept {
     const size_t releasedMeshes = instancedMeshPass_.GetCachedMeshCount();
     const size_t releasedCharMeshes = skinnedCharPass_.GetCachedMeshCount();
     const size_t releasedCharAnims = skinnedCharPass_.GetCachedAnimBankCount();
+    const size_t releasedVfxPresets = vfxPass_.GetLoadedPresetCount();
     instancedMeshPass_.ClearMeshCache();
     skinnedCharPass_.ClearAssetCache();
+    vfxPass_.ClearAssetCache();
+    SetBridgeVfxReady(false);
     assetManager_.ReleaseAll();
     if (releasedTextures > 0u || releasedMeshes > 0u ||
-        releasedCharMeshes > 0u || releasedCharAnims > 0u) {
+        releasedCharMeshes > 0u || releasedCharAnims > 0u ||
+        releasedVfxPresets > 0u) {
         ++stats_.assetCacheClears;
         if (context_ && !IsDeviceLost()) {
             context_->Flush();
         }
         BW_LOG_INFO(
-            "D3D11Backend: cleared per-level asset caches (%zu textures, %zu meshes, %zu char meshes, %zu char anim banks).",
+            "D3D11Backend: cleared per-level asset caches (%zu textures, %zu meshes, %zu char meshes, %zu char anim banks, %zu vfx presets).",
             releasedTextures,
             releasedMeshes,
             releasedCharMeshes,
-            releasedCharAnims
+            releasedCharAnims,
+            releasedVfxPresets
         );
     }
 }
@@ -4969,18 +4985,59 @@ bool D3D11Backend::OnBridgeEvalCharSocket(
 }
 
 void D3D11Backend::RefreshSkinnedCharFastFlagsLocked() noexcept {
-    const bool hdContent = overrideGraphicsConfig_
-        ? graphicsConfigOverride_.hdContent
-        : GetDx7Config().graphics.hdContent;
-    hdContentEnabledFast_.store(hdContent, std::memory_order_release);
+    const GraphicsConfig effGraphics = overrideGraphicsConfig_
+        ? graphicsConfigOverride_
+        : GetDx7Config().graphics;
+    hdContentEnabledFast_.store(effGraphics.hdContent, std::memory_order_release);
+    bool vfxReady =
+        (device_ != nullptr && context_ != nullptr && vfxPass_.IsReady()) &&
+        !deviceLost_.load(std::memory_order_acquire) &&
+        effGraphics.hdContent &&
+        effGraphics.vfxOverhaul;
 #ifdef BW_ENABLE_CAPTURE_AB
-    const bool capEnabled = overrideCaptureConfig_
-        ? captureConfigOverride_.enabled
-        : GetDx7Config().capture.enabled;
-    captureEnabledFast_.store(capEnabled, std::memory_order_release);
+    const Dx7CaptureConfig effCap = overrideCaptureConfig_
+        ? captureConfigOverride_
+        : GetDx7Config().capture;
+    captureEnabledFast_.store(effCap.enabled, std::memory_order_release);
+    if (captureController_.IsLiveVanillaPreview(effCap)) {
+        vfxReady = false;
+    }
 #endif
+    if (vfxReady) {
+        (void)vfxPass_.EnsureAssetsLoaded(GetEffectiveAssetBaseDir());
+        vfxReady = vfxPass_.HasLoadedAssets();
+    }
+    SetBridgeVfxReady(vfxReady);
     const bool ready = (device_ != nullptr && context_ != nullptr && skinnedCharPass_.IsReady());
     skinnedCharReadyFast_.store(ready, std::memory_order_release);
+}
+
+bool D3D11Backend::OnBridgeResolveVfxClass(void* ctx, uint32_t classIdHash, float scale) {
+    auto* self = static_cast<D3D11Backend*>(ctx);
+    if (!self) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> ctxLock(self->contextMutex_);
+    if (!self->IsInitialized() || self->IsDeviceLost() || !self->vfxPass_.IsReady()) {
+        return false;
+    }
+    const GraphicsConfig effGraphics = self->GetEffectiveGraphicsConfig();
+    if (!effGraphics.hdContent || !effGraphics.vfxOverhaul) {
+        return false;
+    }
+#ifdef BW_ENABLE_CAPTURE_AB
+    const Dx7CaptureConfig effCap = self->GetEffectiveCaptureConfig();
+    if (self->captureController_.IsLiveVanillaPreview(effCap)) {
+        return false;
+    }
+#endif
+    (void)self->vfxPass_.EnsureAssetsLoaded(self->GetEffectiveAssetBaseDir());
+    if (!self->vfxPass_.HasLoadedAssets()) {
+        return false;
+    }
+    const VfxCatalogLookupResult lookup = self->vfxPass_.ResolveCatalogMapping(classIdHash, scale);
+    return lookup.action == VfxCatalogLookupResult::Action::SpawnPreset ||
+           lookup.action == VfxCatalogLookupResult::Action::Suppress;
 }
 
 bool D3D11Backend::IsSkinnedCharFastPathAllowed() const noexcept {
@@ -5192,6 +5249,131 @@ bool D3D11Backend::ExecuteSkinnedCharMainPass(
         stats_.skinnedCharsRendered += passStats.charactersRendered;
     }
     return drew;
+}
+
+void D3D11Backend::PrepareVfxFrame(
+    float simTimeSec,
+    const std::vector<BwDx7VfxEvent>& events,
+    const std::vector<BwDx7VfxEmitter>& emitters,
+    std::vector<BwDx7DynamicLight>& outDynamicLights,
+    float windStrength
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    outDynamicLights.clear();
+    if (!IsInitialized() || IsDeviceLost() || !vfxPass_.IsReady()) {
+        return;
+    }
+    const std::wstring baseDir = GetEffectiveAssetBaseDir();
+    vfxPass_.PrepareFrame(baseDir, simTimeSec, events, emitters, outDynamicLights, windStrength);
+}
+
+bool D3D11Backend::ExecuteVfxPass(
+    Dx7Surface* targetSurface,
+    Dx7Surface* depthSurface,
+    const D3DMATRIX& view,
+    const D3DMATRIX& proj,
+    const D3DVIEWPORT7& viewport,
+    const float cameraWorldPos[3],
+    const float sunDir[3],
+    const float sunDiffuse[3],
+    const float sunAmbient[3],
+    const DynamicLightsConstants* dynLightsCb
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !vfxPass_.IsReady() || !targetSurface) {
+        return false;
+    }
+    if (!vfxPass_.HasActiveVisuals()) {
+        return false;
+    }
+
+    const uint32_t rtW = targetSurface->GetWidth();
+    const uint32_t rtH = targetSurface->GetHeight();
+    if (rtW < 2u || rtH < 2u) {
+        return false;
+    }
+
+    ID3D11RenderTargetView* targetRtv = EnsureSurfaceRtv(targetSurface);
+    ID3D11Texture2D* targetColorTex = targetSurface->GetGpuTexture();
+    if (!targetRtv || !targetColorTex) {
+        return false;
+    }
+
+    ID3D11DepthStencilView* targetDsv = nullptr;
+    ID3D11ShaderResourceView* depthSrv = nullptr;
+    ID3D11Texture2D* depthTex = nullptr;
+    if (depthSurface != nullptr) {
+        targetDsv = EnsureSurfaceDsv(depthSurface, /*shaderReadable=*/true);
+        depthSrv = EnsureSurfaceDepthSrv(depthSurface);
+        std::lock_guard<std::mutex> gpuLock(depthSurface->GpuMutex());
+        depthTex = depthSurface->GpuCacheRef().depthTexture;
+    }
+
+    const GraphicsConfig graphicsCfg = GetEffectiveGraphicsConfig();
+    ID3D11Texture2D* scratchTex = nullptr;
+    ID3D11ShaderResourceView* scratchSrv = nullptr;
+    if (graphicsCfg.vfxHeatHaze && vfxPass_.GetActiveDistortionCount() > 0u) {
+        if (EnsureFxaaScratch(rtW, rtH)) {
+            scratchTex = fxaaScratchTex_;
+            scratchSrv = fxaaScratchSrv_;
+        }
+    }
+
+    if (dynLightsCb != nullptr) {
+        (void)UpdateDynamicLightsConstants(*dynLightsCb);
+    }
+
+    VfxFrameInput vfxIn{};
+    vfxIn.context = context_;
+    vfxIn.targetRtv = targetRtv;
+    vfxIn.targetColorTex = targetColorTex;
+    vfxIn.depthTex = depthTex;
+    vfxIn.targetDsv = targetDsv;
+    vfxIn.depthSrv = depthSrv;
+    vfxIn.fxaaScratchTex = scratchTex;
+    vfxIn.fxaaScratchSrv = scratchSrv;
+    vfxIn.dynamicLightsCb = dynamicLightsCb_;
+    vfxIn.assetManager = &assetManager_;
+    vfxIn.assetBaseDir = GetEffectiveAssetBaseDir();
+    vfxIn.rtWidth = rtW;
+    vfxIn.rtHeight = rtH;
+    vfxIn.viewport = viewport;
+    vfxIn.view = view;
+    vfxIn.proj = proj;
+    if (cameraWorldPos) {
+        std::memcpy(vfxIn.cameraWorldPos, cameraWorldPos, sizeof(vfxIn.cameraWorldPos));
+    }
+    if (sunDir) {
+        std::memcpy(vfxIn.sunDir, sunDir, sizeof(vfxIn.sunDir));
+    }
+    if (sunDiffuse) {
+        std::memcpy(vfxIn.sunDiffuse, sunDiffuse, sizeof(vfxIn.sunDiffuse));
+    }
+    if (sunAmbient) {
+        std::memcpy(vfxIn.sunAmbient, sunAmbient, sizeof(vfxIn.sunAmbient));
+    }
+    vfxIn.enableBloom = graphicsCfg.vfxBloom;
+    vfxIn.bloomStrength = graphicsCfg.vfxBloomStrength;
+    vfxIn.enableHeatHaze = graphicsCfg.vfxHeatHaze;
+
+    UnbindPipelineViews();
+    const bool ok = vfxPass_.Execute(vfxIn);
+    UnbindPipelineViews();
+
+    if (ok) {
+        targetSurface->MarkGpuAuthoritative();
+        const VfxPassStats vs = vfxPass_.GetStats();
+        stats_.vfxPassesRendered = vs.passesRendered;
+        stats_.vfxParticlesRendered = vs.particlesRendered;
+        stats_.vfxBloomPassesRendered = vs.bloomPassesRendered;
+        stats_.vfxDistortionPassesRendered = vs.distortionPassesRendered;
+    }
+    return ok;
+}
+
+void D3D11Backend::ResetVfxSimulation() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    vfxPass_.ResetSimulation();
 }
 
 bool D3D11Backend::ExecuteFxaaPass(

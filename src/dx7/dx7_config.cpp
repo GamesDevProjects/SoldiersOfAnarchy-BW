@@ -276,8 +276,10 @@ void SanitizeDx7Config(Dx7Config& cfg) {
     cfg.graphics.maxFps = std::clamp(cfg.graphics.maxFps, 0, 500);
     if (!std::isfinite(cfg.graphics.ssaoStrength)) cfg.graphics.ssaoStrength = 0.55f;
     if (!std::isfinite(cfg.graphics.dynamicLightIntensity)) cfg.graphics.dynamicLightIntensity = 1.0f;
+    if (!std::isfinite(cfg.graphics.vfxBloomStrength)) cfg.graphics.vfxBloomStrength = 0.45f;
     cfg.graphics.ssaoStrength = std::clamp(cfg.graphics.ssaoStrength, 0.0f, 1.5f);
     cfg.graphics.dynamicLightIntensity = std::clamp(cfg.graphics.dynamicLightIntensity, 0.0f, 2.5f);
+    cfg.graphics.vfxBloomStrength = std::clamp(cfg.graphics.vfxBloomStrength, 0.0f, 2.0f);
 
 #ifdef BW_ENABLE_CAPTURE_AB
     if (cfg.capture.outputDir.empty()) {
@@ -451,6 +453,14 @@ Dx7Config ParseDx7ConfigText(const std::string& text) {
                 cfg.graphics.adaptiveFog = ParseBool(val, cfg.graphics.adaptiveFog);
             } else if (key == "hdcontent") {
                 cfg.graphics.hdContent = ParseBool(val, cfg.graphics.hdContent);
+            } else if (key == "vfxoverhaul") {
+                cfg.graphics.vfxOverhaul = ParseBool(val, cfg.graphics.vfxOverhaul);
+            } else if (key == "vfxbloom") {
+                cfg.graphics.vfxBloom = ParseBool(val, cfg.graphics.vfxBloom);
+            } else if (key == "vfxbloomstrength") {
+                cfg.graphics.vfxBloomStrength = ParseFloat(val, cfg.graphics.vfxBloomStrength);
+            } else if (key == "vfxheathaze") {
+                cfg.graphics.vfxHeatHaze = ParseBool(val, cfg.graphics.vfxHeatHaze);
             }
 #ifdef BW_ENABLE_CAPTURE_AB
         } else if (section == "capture") {
@@ -494,7 +504,7 @@ Dx7Config LoadDx7Config(const std::wstring& iniPath) {
 }
 
 std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
-    char buf[1024];
+    char buf[1280];
     std::snprintf(
         buf, sizeof(buf),
         "Renderer(Anisotropy=%u, VSync=%d, DebugLayer=%d) "
@@ -503,10 +513,10 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         "GrassQ=%u, GrassH=%.2f, GrassDens=%.2f, GrassDist=%.1f, GrassWind=%.2f, GrassCrack=%.2f, GrassInt=%d, "
         "BlastCut=%d, Scorch=%.2f) "
 #ifdef BW_ENABLE_CAPTURE_AB
-        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d) "
+        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d, Vfx=%d, VfxBloom=%d, VfxBloomStr=%.2f, VfxHeat=%d) "
         "Capture(Enabled=%d, HelpKey=%d, SpawnKey=%d, ToggleKey=%d, ShotKey=%d, VideoKey=%d, Video=%dp@%dfps)",
 #else
-        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d)",
+        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d, Vfx=%d, VfxBloom=%d, VfxBloomStr=%.2f, VfxHeat=%d)",
 #endif
         cfg.renderer.anisotropy,
         cfg.renderer.vsync ? 1 : 0,
@@ -541,7 +551,11 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         cfg.graphics.dynamicLights ? 1 : 0,
         cfg.graphics.dynamicLightIntensity,
         cfg.graphics.adaptiveFog ? 1 : 0,
-        cfg.graphics.hdContent ? 1 : 0
+        cfg.graphics.hdContent ? 1 : 0,
+        cfg.graphics.vfxOverhaul ? 1 : 0,
+        cfg.graphics.vfxBloom ? 1 : 0,
+        cfg.graphics.vfxBloomStrength,
+        cfg.graphics.vfxHeatHaze ? 1 : 0
 #ifdef BW_ENABLE_CAPTURE_AB
         ,
         cfg.capture.enabled ? 1 : 0,

@@ -24,6 +24,7 @@
 #include "dx7/dx7_state.h"
 #include "dx7/dx7_surface.h"
 #include "dx7/dx7_vb.h"
+#include "dx7/dx7_vfx.h"
 
 #include <windows.h>
 
@@ -1109,6 +1110,10 @@ void TestDdrawDllExports() {
     bool foundClearBlastMask = false;
     bool foundSaveBlastMask = false;
     bool foundLoadBlastMask = false;
+    bool foundSubmitVfxEvent = false;
+    bool foundSubmitVfxEmitter = false;
+    bool foundSetVfxVanillaTag = false;
+    bool foundIsVfxActive = false;
     if (expDir.VirtualAddress != 0) {
         const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + expDir.VirtualAddress);
         const auto* nameRvas = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
@@ -1133,6 +1138,10 @@ void TestDdrawDllExports() {
             if (std::strcmp(name, bw::dx7_bridge::kExportClearBlastMask) == 0) foundClearBlastMask = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportSaveBlastMask) == 0) foundSaveBlastMask = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportLoadBlastMask) == 0) foundLoadBlastMask = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSubmitVfxEvent) == 0) foundSubmitVfxEvent = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSubmitVfxEmitter) == 0) foundSubmitVfxEmitter = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSetVfxVanillaTag) == 0) foundSetVfxVanillaTag = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportIsVfxActive) == 0) foundIsVfxActive = true;
         }
     }
     EXPECT(foundCreate);
@@ -1154,6 +1163,10 @@ void TestDdrawDllExports() {
     EXPECT(foundClearBlastMask);
     EXPECT(foundSaveBlastMask);
     EXPECT(foundLoadBlastMask);
+    EXPECT(foundSubmitVfxEvent);
+    EXPECT(foundSubmitVfxEmitter);
+    EXPECT(foundSetVfxVanillaTag);
+    EXPECT(foundIsVfxActive);
 
     using DirectDrawCreateFn = HRESULT(WINAPI*)(GUID*, bw::dx7::IDirectDraw**, IUnknown*);
     using DirectDrawCreateExFn = HRESULT(WINAPI*)(GUID*, LPVOID*, REFIID, IUnknown*);
@@ -1204,6 +1217,14 @@ void TestDdrawDllExports() {
         GetProcAddress(mod, bw::dx7_bridge::kExportSetCharVanillaTag));
     const auto pIsDualPassRecording = reinterpret_cast<bw::dx7_bridge::IsDualPassRecordingFn>(
         GetProcAddress(mod, bw::dx7_bridge::kExportIsDualPassRecording));
+    const auto pSubmitVfxEvent = reinterpret_cast<bw::dx7_bridge::SubmitVfxEventFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSubmitVfxEvent));
+    const auto pSubmitVfxEmitter = reinterpret_cast<bw::dx7_bridge::SubmitVfxEmitterFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSubmitVfxEmitter));
+    const auto pSetVfxVanillaTag = reinterpret_cast<bw::dx7_bridge::SetVfxVanillaTagFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSetVfxVanillaTag));
+    const auto pIsVfxActive = reinterpret_cast<bw::dx7_bridge::IsVfxActiveFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportIsVfxActive));
     EXPECT(pCreate != nullptr);
     EXPECT(pCreateEx != nullptr);
     EXPECT(pEnumExA != nullptr);
@@ -1231,13 +1252,18 @@ void TestDdrawDllExports() {
     EXPECT(pEvalCharSocket != nullptr);
     EXPECT(pSetCharVanillaTag != nullptr);
     EXPECT(pIsDualPassRecording != nullptr);
+    EXPECT(pSubmitVfxEvent != nullptr);
+    EXPECT(pSubmitVfxEmitter != nullptr);
+    EXPECT(pSetVfxVanillaTag != nullptr);
+    EXPECT(pIsVfxActive != nullptr);
 
     // Bridge exports must operate lock-free before DirectDraw initialization and report 0 when CSM is not ready.
     if (pSetSceneMode && pSetPassTag && pIsCsmActive && pShouldSkipShadowRtt &&
         pMarkWorldGeoEnd && pMarkWorldEnd && pSubmitLight && pSubmitLootMarkers &&
         pSetSimTime && pSubmitGrassBenders && pSetMapBounds && pSubmitBlastStamps &&
         pClearBlastMask && pSaveBlastMask && pLoadBlastMask && pClearAssetCaches &&
-        pSubmitSkinnedChar && pEvalCharSocket && pSetCharVanillaTag && pIsDualPassRecording) {
+        pSubmitSkinnedChar && pEvalCharSocket && pSetCharVanillaTag && pIsDualPassRecording &&
+        pSubmitVfxEvent && pSubmitVfxEmitter && pSetVfxVanillaTag && pIsVfxActive) {
         BwSkinnedCharDrawDesc emptyChar{};
         emptyChar.structSize = sizeof(BwSkinnedCharDrawDesc);
         float sockMat[16]{};
@@ -1248,6 +1274,11 @@ void TestDdrawDllExports() {
         pSetCharVanillaTag(1u);
         pSetCharVanillaTag(0u);
         EXPECT(pIsDualPassRecording() == 0u);
+        EXPECT(pSubmitVfxEvent(nullptr) == 0u);
+        EXPECT(pSubmitVfxEmitter(nullptr) == 0u);
+        pSetVfxVanillaTag(1u);
+        pSetVfxVanillaTag(0u);
+        EXPECT(pIsVfxActive() == 0u);
         pSetSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
         pSetPassTag(static_cast<uint32_t>(bw::dx7_bridge::PassTag::LandscapeTerrain));
         EXPECT(pIsCsmActive() == 0u);
@@ -29617,6 +29648,995 @@ void TestRotorShadowWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+// ---------------------------------------------------------------------------
+// Stage 9 (S9-01): Bridge ABI v9, VFX Config, Schema, SplitMix32, Catalog, & WARP Pass
+// ---------------------------------------------------------------------------
+
+std::vector<uint8_t> MakeSyntheticRgba8Dds(uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    std::vector<uint8_t> out(148u + static_cast<size_t>(w) * h * 4u, 0u);
+    out[0] = 'D'; out[1] = 'D'; out[2] = 'S'; out[3] = ' ';
+    auto putU32 = [&](size_t off, uint32_t v) {
+        std::memcpy(out.data() + off, &v, 4u);
+    };
+    putU32(4u, 124u);
+    putU32(8u, 0x0002100Fu);
+    putU32(12u, h);
+    putU32(16u, w);
+    putU32(20u, w * 4u);
+    putU32(28u, 1u);
+    putU32(76u, 32u);
+    putU32(80u, 0x00000004u);
+    out[84] = 'D'; out[85] = 'X'; out[86] = '1'; out[87] = '0';
+    putU32(108u, 0x00001000u);
+    putU32(128u, static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM));
+    putU32(132u, 3u);
+    putU32(136u, 0u);
+    putU32(140u, 1u);
+    putU32(144u, 0u);
+    for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+        const size_t p = 148u + i * 4u;
+        out[p + 0u] = r;
+        out[p + 1u] = g;
+        out[p + 2u] = b;
+        out[p + 3u] = a;
+    }
+    return out;
+}
+
+std::vector<uint8_t> MakeSyntheticBc7Dds(uint32_t w, uint32_t h) {
+    const uint32_t blocksW = std::max<uint32_t>(1u, (w + 3u) / 4u);
+    const uint32_t blocksH = std::max<uint32_t>(1u, (h + 3u) / 4u);
+    const size_t payloadBytes = static_cast<size_t>(blocksW) * blocksH * 16u;
+    std::vector<uint8_t> out(148u + payloadBytes, 0u);
+    out[0] = 'D'; out[1] = 'D'; out[2] = 'S'; out[3] = ' ';
+    auto putU32 = [&](size_t off, uint32_t v) {
+        std::memcpy(out.data() + off, &v, 4u);
+    };
+    putU32(4u, 124u);
+    putU32(8u, 0x00081007u);
+    putU32(12u, h);
+    putU32(16u, w);
+    putU32(20u, static_cast<uint32_t>(payloadBytes));
+    putU32(28u, 1u);
+    putU32(76u, 32u);
+    putU32(80u, 0x00000004u);
+    out[84] = 'D'; out[85] = 'X'; out[86] = '1'; out[87] = '0';
+    putU32(108u, 0x00001000u);
+    putU32(128u, static_cast<uint32_t>(DXGI_FORMAT_BC7_UNORM));
+    putU32(132u, 3u);
+    putU32(140u, 1u);
+    for (size_t b = 0u; b < static_cast<size_t>(blocksW) * blocksH; ++b) {
+        uint8_t* blk = out.data() + 148u + b * 16u;
+        std::memset(blk, 0xFF, 16u);
+        blk[0] = 0xC0u;
+    }
+    return out;
+}
+
+void WriteBinaryFileVfx(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream ofs(path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+void WriteTextFileVfx(const std::filesystem::path& path, const std::string& text) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream ofs(path, std::ios::binary);
+    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+void TestStage9VfxConfigAndBridgeAbiV9() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // 1. INI defaults & clamping + summary without em dashes
+    const Dx7Config defCfg = ParseDx7ConfigText("");
+    EXPECT(defCfg.graphics.vfxOverhaul);
+    EXPECT(defCfg.graphics.vfxBloom);
+    EXPECT(std::fabs(defCfg.graphics.vfxBloomStrength - 0.45f) < 1.0e-5f);
+    EXPECT(defCfg.graphics.vfxHeatHaze);
+    const std::string defSummary = FormatDx7ConfigSummary(defCfg);
+    EXPECT(!ContainsEmDash(defSummary));
+    EXPECT(defSummary.find("Vfx=1") != std::string::npos);
+    EXPECT(defSummary.find("VfxBloom=1") != std::string::npos);
+    EXPECT(defSummary.find("VfxBloomStr=0.45") != std::string::npos);
+    EXPECT(defSummary.find("VfxHeat=1") != std::string::npos);
+
+    const Dx7Config customCfg = ParseDx7ConfigText(
+        "[Graphics]\n"
+        "VfxOverhaul=0\n"
+        "VfxBloom=false\n"
+        "VfxBloomStrength=5.5\n"
+        "VfxHeatHaze=no\n"
+    );
+    EXPECT(!customCfg.graphics.vfxOverhaul);
+    EXPECT(!customCfg.graphics.vfxBloom);
+    EXPECT(std::fabs(customCfg.graphics.vfxBloomStrength - 2.0f) < 1.0e-5f);
+    EXPECT(!customCfg.graphics.vfxHeatHaze);
+
+    const Dx7Config negCfg = ParseDx7ConfigText("[Graphics]\nVfxBloomStrength=-2.0\n");
+    EXPECT(std::fabs(negCfg.graphics.vfxBloomStrength - 0.0f) < 1.0e-5f);
+
+    // 2. Bridge ABI v9 queues, validation, vanilla tag, and active gating
+    ResetBridgeState();
+    EXPECT(!IsBridgeVfxActive());
+    EXPECT(!IsBridgeVfxVanillaTagActive());
+
+    SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+    SetBridgeVfxReady(true);
+    SetBridgeVfxConfigOverrideForTest(true);
+    EXPECT(IsBridgeVfxActive());
+    SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+    EXPECT(!IsBridgeVfxActive());
+    SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+    SetBridgeVfxConfigOverrideForTest(false);
+    EXPECT(!IsBridgeVfxActive());
+    ClearBridgeVfxConfigOverrideForTest();
+
+    BwDx7VfxEvent badEvt{};
+    badEvt.structSize = 16u;
+    badEvt.classIdHash = HashVfxClassIdAscii("ex01", 4u);
+    badEvt.scale = 1.0f;
+    EXPECT(!SubmitBridgeVfxEvent(&badEvt));
+    EXPECT(CopyBridgeSubmittedVfxEvents().empty());
+
+    BwDx7VfxEvent goodEvt{};
+    goodEvt.structSize = sizeof(BwDx7VfxEvent);
+    goodEvt.eventKey = 0x12345678ull;
+    goodEvt.classIdHash = HashVfxClassIdAscii("Ex01", 4u);
+    goodEvt.flags = kVfxFlagHasForward | kVfxFlagHasColorRgb;
+    goodEvt.origin[0] = 10.0f; goodEvt.origin[1] = 20.0f; goodEvt.origin[2] = 1.5f;
+    goodEvt.forward[0] = 3.0f; goodEvt.forward[1] = 4.0f; goodEvt.forward[2] = 0.0f;
+    goodEvt.scale = 1.25f;
+    goodEvt.startTimeSec = 2.0f;
+    goodEvt.colorRgb = 0x00FFAA33u;
+    EXPECT(SubmitBridgeVfxEvent(&goodEvt));
+    const auto evts = CopyBridgeSubmittedVfxEvents();
+    EXPECT(evts.size() == 1u);
+    if (evts.size() == 1u) {
+        EXPECT(std::fabs(evts[0].forward[0] - 0.6f) < 1.0e-5f);
+        EXPECT(std::fabs(evts[0].forward[1] - 0.8f) < 1.0e-5f);
+    }
+
+    BwDx7VfxEmitter em{};
+    em.structSize = sizeof(BwDx7VfxEmitter);
+    em.emitterKey = 0xCAFEBABEull;
+    em.classIdHash = HashVfxClassIdAscii("TracerAmmo", 10u);
+    em.flags = kVfxFlagHasEndPos;
+    em.origin[0] = 1.0f; em.origin[1] = 2.0f; em.origin[2] = 3.0f;
+    em.endPos[0] = 9.0f; em.endPos[1] = 2.0f; em.endPos[2] = 3.0f;
+    em.scale = 1.0f;
+    EXPECT(SubmitBridgeVfxEmitter(&em));
+    EXPECT(CopyBridgeSubmittedVfxEmitters().size() == 1u);
+
+    SetBridgeVfxVanillaTag(1u);
+    EXPECT(IsBridgeVfxVanillaTagActive());
+
+    BeginBridgeFrame();
+    EXPECT(CopyBridgeSubmittedVfxEvents().empty());
+    EXPECT(CopyBridgeSubmittedVfxEmitters().empty());
+    EXPECT(!IsBridgeVfxVanillaTagActive());
+
+    ResetBridgeState();
+    EXPECT(!IsBridgeVfxReady());
+}
+
+void TestStage9VfxSchemaValidationSplitMixAndCatalog() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // 1. SplitMix32 determinism (exact bit parity with docs/vfx_schema_v1.md & tools/vfx_viewer)
+    VfxSplitMix32 rngA(HashVfxSeed(1337u, 2u, 5u));
+    VfxSplitMix32 rngB(HashVfxSeed(1337u, 2u, 5u));
+    for (int i = 0; i < 16; ++i) {
+        EXPECT(rngA.NextU32() == rngB.NextU32());
+    }
+    VfxSplitMix32 rngRef(1337u);
+    const uint32_t expected0 = []() {
+        uint32_t a = 1337u + 0x9E3779B9u;
+        uint32_t t = a;
+        t = (t ^ (t >> 16u)) * 0x85EBCA6Bu;
+        t = (t ^ (t >> 13u)) * 0xC2B2AE35u;
+        return t ^ (t >> 16u);
+    }();
+    EXPECT(rngRef.NextU32() == expected0);
+
+    // 2. Fail-closed vfx_schema_v1 JSON validation
+    VfxPresetSpec parsed{};
+    std::string err;
+
+    EXPECT(!ParseVfxPresetJson(R"({"schemaVersion":2,"id":"bad","layers":[{"type":"billboard"}]})", parsed, &err));
+    EXPECT(!ParseVfxPresetJson(R"({"schemaVersion":1,"id":"bad","layers":[{"type":"mesh_magic"}]})", parsed, &err));
+    EXPECT(!ParseVfxPresetJson(R"({"schemaVersion":1,"id":"bad","layers":[{"type":"billboard","blend":"multiply"}]})", parsed, &err));
+    EXPECT(!ParseVfxPresetJson(R"({"schemaVersion":1,"id":"bad","layers":[{"type":"billboard","spawn":{"shape":"torus"}}]})", parsed, &err));
+    EXPECT(!ParseVfxPresetJson(
+        R"({"schemaVersion":1,"id":"bad","layers":[{"type":"billboard","curves":{"alphaOverLife":[[0.0,1.0],[0.6,0.5],[0.4,0.0]]}}]})",
+        parsed, &err));
+    EXPECT(!ParseVfxPresetJson(
+        R"({"schemaVersion":1,"id":"bad","layers":[{"type":"billboard","curves":{"sizeOverLife":[[0.0,1],[0.1,1],[0.2,1],[0.3,1],[0.4,1],[0.5,1],[0.6,1],[0.7,1],[0.8,1]]}}]})",
+        parsed, &err));
+
+    const std::string validGrenadeJson = R"({
+      "schemaVersion": 1,
+      "id": "explosion_grenade",
+      "category": "explosion",
+      "looping": false,
+      "duration": 2.0,
+      "defaultScale": 1.0,
+      "layers": [
+        {
+          "name": "smoke_layer",
+          "type": "billboard",
+          "blend": "premul_alpha",
+          "sortOrder": 20,
+          "timing": { "delay": 0.0, "duration": 0.5, "burstCount": [4, 4] },
+          "spawn": { "shape": "hemisphere", "radius": [0.1, 0.3], "speed": [2.0, 4.0], "life": [0.8, 1.0], "size": [1.5, 2.0] },
+          "physics": { "gravity": -1.0, "buoyancy": 2.0, "drag": 1.5, "windFactor": 0.3 },
+          "material": { "albedoTex": "test_fireball", "lightmapTex": "test_fireball_lm", "grid": [2, 2], "litSmoke": true, "softFadeDist": 0.8, "emissiveBoost": 3.5 },
+          "curves": {
+            "sizeOverLife": [[0.0, 0.5], [1.0, 1.5]],
+            "alphaOverLife": [[0.0, 1.0], [1.0, 0.0]],
+            "blackbodyTempOverLife": [[0.0, 1.0], [1.0, 0.0]],
+            "emissiveOverLife": [[0.0, 1.0], [1.0, 0.0]]
+          }
+        },
+        {
+          "name": "blast_light",
+          "type": "dynamic_light",
+          "blend": "additive",
+          "sortOrder": 0,
+          "timing": { "delay": 0.0, "duration": 0.4, "burstCount": 1 },
+          "spawn": { "shape": "point", "zOffset": 0.8, "life": 0.4 },
+          "curves": {
+            "intensityOverLife": [[0.0, 4.0], [1.0, 0.0]],
+            "radiusOverLife": [[0.0, 12.0], [1.0, 6.0]],
+            "colorOverLife": [[0.0, [1.0, 0.8, 0.4]], [1.0, [0.9, 0.2, 0.05]]]
+          }
+        },
+        {
+          "name": "shock_distort",
+          "type": "distortion_ring",
+          "blend": "distortion",
+          "sortOrder": 60,
+          "timing": { "delay": 0.0, "duration": 0.3, "burstCount": 1 },
+          "spawn": { "shape": "point", "zOffset": 0.5, "life": 0.3, "size": 5.0 },
+          "material": { "albedoTex": "test_distort", "distortionStrength": 0.03 },
+          "curves": { "sizeOverLife": [[0.0, 0.2], [1.0, 1.2]], "alphaOverLife": [[0.0, 1.0], [1.0, 0.0]] }
+        }
+      ]
+    })";
+    EXPECT(ParseVfxPresetJson(validGrenadeJson, parsed, &err));
+    EXPECT(parsed.id == "explosion_grenade");
+    EXPECT(parsed.layers.size() == 3u);
+    EXPECT(parsed.sortedLayerIndices.size() == 3u);
+    if (parsed.sortedLayerIndices.size() == 3u) {
+        EXPECT(parsed.layers[parsed.sortedLayerIndices[0]].sortOrder == 0);
+        EXPECT(parsed.layers[parsed.sortedLayerIndices[1]].sortOrder == 20);
+        EXPECT(parsed.layers[parsed.sortedLayerIndices[2]].sortOrder == 60);
+    }
+
+    // 3. Catalog half-open [min, max) matching, __suppress__ gating, 500ms hot-reload,
+    //    Active Pause freeze, and 2-frame sustained emitter expiration.
+    const auto tempDir = MakeUniqueTempDir(L"stage9_vfx_unit");
+    const std::string catalogJson = R"({
+      "schemaVersion": 1,
+      "mappings": [
+        { "retailClass": "Ex01", "sizeRange": [0.0, 1.35], "preset": "explosion_grenade", "scaleMul": 1.0 },
+        { "retailClass": "Ex01", "sizeRange": [1.35, 2.6], "preset": "explosion_shell", "scaleMul": 1.2 },
+        { "retailClass": "ExpSmoke01", "preset": "__suppress__" },
+        { "retailClass": "RocketSmoke", "preset": "rocket_trail", "scaleMul": 1.0 }
+      ]
+    })";
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\catalog.json", catalogJson);
+
+    Dx7VfxPass vfx;
+    EXPECT(!vfx.EnsureAssetsLoadedAt(tempDir.wstring(), 1000u));
+    const uint32_t hEx01 = HashVfxClassIdAscii("Ex01", 4u);
+    const uint32_t hExpSmoke01 = HashVfxClassIdAscii("ExpSmoke01", 10u);
+    const uint32_t hRocket = HashVfxClassIdAscii("RocketSmoke", 11u);
+    EXPECT(vfx.ResolveCatalogMapping(hExpSmoke01, 1.0f).action == VfxCatalogLookupResult::Action::None);
+
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\explosion_grenade.vfx.json", validGrenadeJson);
+    const std::string validShellJson = R"({
+      "schemaVersion": 1,
+      "id": "explosion_shell",
+      "category": "explosion",
+      "duration": 2.5,
+      "layers": [{ "type": "billboard", "timing": { "burstCount": 2 }, "spawn": { "life": 1.0, "size": 2.0 } }]
+    })";
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\explosion_shell.vfx.json", validShellJson);
+    const std::string validRocketJson = R"({
+      "schemaVersion": 1,
+      "id": "rocket_trail",
+      "category": "projectile",
+      "duration": 2.0,
+      "layers": [{
+        "type": "ribbon",
+        "blend": "alpha",
+        "timing": { "duration": 2.0 },
+        "spawn": { "life": 1.5, "size": 1.0, "minSegmentDist": 0.25 },
+        "physics": { "buoyancy": 0.5, "windFactor": 0.3 }
+      }]
+    })";
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\rocket_trail.vfx.json", validRocketJson);
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\broken.vfx.json", R"({"schemaVersion":99,"id":"broken","layers":[]})");
+
+    EXPECT(!vfx.EnsureAssetsLoadedAt(tempDir.wstring(), 1200u));
+    EXPECT(vfx.EnsureAssetsLoadedAt(tempDir.wstring(), 1600u));
+    EXPECT(vfx.GetLoadedPresetCount() == 3u);
+
+    const auto rLow = vfx.ResolveCatalogMapping(hEx01, 1.349f);
+    EXPECT(rLow.action == VfxCatalogLookupResult::Action::SpawnPreset && rLow.preset && rLow.preset->id == "explosion_grenade");
+    const auto rBoundary = vfx.ResolveCatalogMapping(hEx01, 1.35f);
+    EXPECT(rBoundary.action == VfxCatalogLookupResult::Action::SpawnPreset && rBoundary.preset && rBoundary.preset->id == "explosion_shell");
+    EXPECT(std::fabs(rBoundary.scaleMul - 1.2f) < 1.0e-5f);
+    const auto rUpper = vfx.ResolveCatalogMapping(hEx01, 2.6f);
+    EXPECT(rUpper.action == VfxCatalogLookupResult::Action::None);
+
+    EXPECT(vfx.ResolveCatalogMapping(hExpSmoke01, 1.0f).action == VfxCatalogLookupResult::Action::Suppress);
+
+    std::vector<BwDx7VfxEvent> evts;
+    BwDx7VfxEvent blast{};
+    blast.structSize = sizeof(BwDx7VfxEvent);
+    blast.eventKey = 0x1001ull;
+    blast.classIdHash = hEx01;
+    blast.origin[0] = 0.0f; blast.origin[1] = 0.0f; blast.origin[2] = 0.0f;
+    blast.scale = 1.0f;
+    evts.push_back(blast);
+
+    std::vector<BwDx7VfxEmitter> ems;
+    BwDx7VfxEmitter rocket{};
+    rocket.structSize = sizeof(BwDx7VfxEmitter);
+    rocket.emitterKey = 0x2002ull;
+    rocket.classIdHash = hRocket;
+    rocket.origin[0] = 0.0f; rocket.origin[1] = 0.0f; rocket.origin[2] = 2.0f;
+    rocket.scale = 1.0f;
+    ems.push_back(rocket);
+
+    std::vector<BwDx7DynamicLight> outLights;
+    vfx.PrepareFrame(tempDir.wstring(), 10.0f, evts, ems, outLights);
+    rocket.origin[0] = 1.0f;
+    ems[0] = rocket;
+    vfx.PrepareFrame(tempDir.wstring(), 10.02f, evts, ems, outLights);
+    EXPECT(vfx.GetActiveParticleCount() == 4u);
+    EXPECT(vfx.GetActiveDistortionCount() == 1u);
+    EXPECT(vfx.GetActiveLightCount() == 1u);
+    EXPECT(vfx.GetActiveRibbonCount() == 1u);
+    EXPECT(outLights.size() == 1u);
+
+    // Active Pause freeze across 5 frames at identical simTimeSec
+    const float pausedLightInt = outLights[0].intensity;
+    for (int f = 0; f < 5; ++f) {
+        vfx.PrepareFrame(tempDir.wstring(), 10.02f, {}, {}, outLights);
+    }
+    EXPECT(vfx.GetActiveParticleCount() == 4u);
+    EXPECT(vfx.GetActiveLightCount() == 1u);
+    EXPECT(vfx.GetActiveInstanceCount() == 2u);
+    EXPECT(outLights.size() == 1u && std::fabs(outLights[0].intensity - pausedLightInt) < 1.0e-5f);
+
+    // Sustained emitter expires cleanly after missing 2 active Mission frames
+    vfx.PrepareFrame(tempDir.wstring(), 10.04f, {}, {}, outLights);
+    EXPECT(vfx.GetActiveInstanceCount() == 2u);
+    vfx.PrepareFrame(tempDir.wstring(), 10.06f, {}, {}, outLights);
+    EXPECT(vfx.GetActiveInstanceCount() == 1u);
+
+    EXPECT(Dx7VfxPass::GetParticlePoolCapacity() == 8192u);
+    EXPECT(Dx7VfxPass::GetRibbonPoolCapacity() == 128u);
+    EXPECT(Dx7VfxPass::GetRibbonPointCapacity() == 64u);
+    EXPECT(Dx7VfxPass::GetDistortionPoolCapacity() == 64u);
+    EXPECT(Dx7VfxPass::GetLightPoolCapacity() == 64u);
+
+    // 4. Terrain-relative groundZ bounce (negative valley Z < 0, positive hill Z > 0, zero-zOffset nozzle,
+    //    and non-bouncing airborne SparkStreak), multi-layer tracer_unborn hasEndPos, and looping one-shot expiry.
+    {
+        const auto simDir = MakeUniqueTempDir(L"stage9_vfx_sim_groundz");
+        WriteTextFileVfx(simDir / L"bw_assets\\vfx\\catalog.json", R"({
+          "schemaVersion": 1,
+          "mappings": [
+            { "retailClass": "ValleyBounce", "preset": "bounce_ground", "scaleMul": 1.0 },
+            { "retailClass": "NozzleBounce", "preset": "bounce_nozzle", "scaleMul": 1.0 },
+            { "retailClass": "AirSparks",    "preset": "air_sparks",    "scaleMul": 1.0 },
+            { "retailClass": "TracerUnborn", "preset": "tracer_unborn", "scaleMul": 1.0 }
+          ]
+        })");
+        WriteTextFileVfx(simDir / L"bw_assets\\vfx\\presets\\bounce_ground.vfx.json", R"({
+          "schemaVersion": 1,
+          "id": "bounce_ground",
+          "duration": 1.0,
+          "layers": [{
+            "type": "spark_streak",
+            "blend": "additive",
+            "timing": { "delay": 0.0, "duration": 0.5, "burstCount": 1 },
+            "spawn": { "shape": "cone", "alignToForward": true, "zOffset": 0.4, "speed": 4.0, "coneAngleDeg": 0.0, "life": 1.5, "size": 0.1 },
+            "physics": { "gravity": -15.0, "terrainBounce": 0.6, "bounceDamping": 0.5 }
+          }]
+        })");
+        WriteTextFileVfx(simDir / L"bw_assets\\vfx\\presets\\bounce_nozzle.vfx.json", R"({
+          "schemaVersion": 1,
+          "id": "bounce_nozzle",
+          "duration": 1.0,
+          "layers": [{
+            "type": "spark_streak",
+            "blend": "additive",
+            "timing": { "delay": 0.0, "duration": 0.5, "burstCount": 1 },
+            "spawn": { "shape": "cone", "alignToForward": true, "zOffset": 0.0, "speed": 1.0, "coneAngleDeg": 0.0, "life": 1.5, "size": 0.1 },
+            "physics": { "gravity": -10.0, "terrainBounce": 0.5, "bounceDamping": 0.5 }
+          }]
+        })");
+        WriteTextFileVfx(simDir / L"bw_assets\\vfx\\presets\\air_sparks.vfx.json", R"({
+          "schemaVersion": 1,
+          "id": "air_sparks",
+          "looping": true,
+          "duration": 0.2,
+          "layers": [{
+            "type": "spark_streak",
+            "blend": "additive",
+            "timing": { "delay": 0.0, "duration": 0.2, "burstCount": 1 },
+            "spawn": { "shape": "cone", "alignToForward": true, "zOffset": 0.0, "speed": 10.0, "coneAngleDeg": 0.0, "life": 1.5, "size": 0.1 },
+            "physics": { "gravity": -10.0, "terrainBounce": 0.0 }
+          }]
+        })");
+        WriteTextFileVfx(simDir / L"bw_assets\\vfx\\presets\\tracer_unborn.vfx.json", R"({
+          "schemaVersion": 1,
+          "id": "tracer_unborn",
+          "category": "tracer",
+          "looping": true,
+          "duration": 1.6,
+          "layers": [
+            {
+              "name": "plasma_bolt",
+              "type": "spark_streak",
+              "blend": "additive",
+              "timing": { "duration": 1.6, "spawnRate": 20.0 },
+              "spawn": { "shape": "cone", "alignToForward": true, "speed": 45.0, "life": 0.5, "size": 0.3 }
+            },
+            {
+              "name": "plasma_sparks",
+              "type": "spark_streak",
+              "blend": "additive",
+              "timing": { "duration": 1.6, "spawnRate": 60.0 },
+              "spawn": { "shape": "sphere", "alignToForward": false, "speed": 2.0, "life": 0.4, "size": 0.1 },
+              "physics": { "gravity": -2.0, "terrainBounce": 0.0 }
+            }
+          ]
+        })");
+
+        Dx7VfxPass simVfx;
+        EXPECT(simVfx.EnsureAssetsLoadedAt(simDir.wstring(), 1000u));
+        const VfxPresetSpec* unbornSpec = simVfx.FindPreset("tracer_unborn");
+        EXPECT(unbornSpec != nullptr && unbornSpec->primarySegmentLayerIdx == 0u);
+
+        // 4a. Negative-Z valley (-25m) must NOT teleport to +0.04f and must bounce at -24.96f
+        BwDx7VfxEvent valleyEv{};
+        valleyEv.structSize = sizeof(BwDx7VfxEvent);
+        valleyEv.eventKey = 101ull;
+        valleyEv.classIdHash = HashVfxClassIdAscii("ValleyBounce", 12u);
+        valleyEv.flags = kVfxFlagHasForward;
+        valleyEv.origin[2] = -25.0f;
+        valleyEv.forward[2] = -1.0f; // shoot downward into valley floor
+        valleyEv.scale = 1.0f;
+        simVfx.IngestFrameInputs({valleyEv}, {}, true);
+        simVfx.StepSimulation(0.02f);
+        simVfx.StepSimulation(0.05f);
+        simVfx.StepSimulation(0.05f);
+        float pos[3]{}, vel[3]{}, gz = 0.0f;
+        uint32_t layerIdx = 99u;
+        EXPECT(simVfx.TryInspectActiveParticleForTest(0u, pos, vel, gz, layerIdx));
+        EXPECT(std::fabs(gz - (-24.96f)) < 1.0e-3f);
+        EXPECT(pos[2] < -20.0f && pos[2] >= gz - 1.0e-3f);
+
+        // 4b. Positive-Z hill (+30m) must bounce at +30.04f (never fall through to 0.04f)
+        simVfx.ResetSimulation();
+        BwDx7VfxEvent hillEv = valleyEv;
+        hillEv.eventKey = 102ull;
+        hillEv.origin[2] = 30.0f;
+        simVfx.IngestFrameInputs({hillEv}, {}, true);
+        for (int s = 0; s < 6; ++s) simVfx.StepSimulation(0.04f);
+        EXPECT(simVfx.TryInspectActiveParticleForTest(0u, pos, vel, gz, layerIdx));
+        EXPECT(std::fabs(gz - 30.04f) < 1.0e-3f);
+        EXPECT(pos[2] >= 30.03f);
+
+        // 4c. Zero-zOffset elevated nozzle (+15m) gets groundZ = +13.70f
+        simVfx.ResetSimulation();
+        BwDx7VfxEvent nozEv{};
+        nozEv.structSize = sizeof(BwDx7VfxEvent);
+        nozEv.eventKey = 103ull;
+        nozEv.classIdHash = HashVfxClassIdAscii("NozzleBounce", 12u);
+        nozEv.flags = kVfxFlagHasForward;
+        nozEv.origin[2] = 15.0f;
+        nozEv.forward[2] = -1.0f;
+        nozEv.scale = 1.0f;
+        simVfx.IngestFrameInputs({nozEv}, {}, true);
+        simVfx.StepSimulation(0.02f);
+        EXPECT(simVfx.TryInspectActiveParticleForTest(0u, pos, vel, gz, layerIdx));
+        EXPECT(std::fabs(gz - 13.70f) < 1.0e-3f);
+
+        // 4d. Non-bouncing airborne SparkStreak at -10m falls freely below groundZ without clamping,
+        //     AND one-shot event on looping:true preset expires after duration (0.2s)
+        simVfx.ResetSimulation();
+        BwDx7VfxEvent airEv{};
+        airEv.structSize = sizeof(BwDx7VfxEvent);
+        airEv.eventKey = 104ull;
+        airEv.classIdHash = HashVfxClassIdAscii("AirSparks", 9u);
+        airEv.flags = kVfxFlagHasForward;
+        airEv.origin[2] = -10.0f;
+        airEv.forward[2] = -1.0f;
+        airEv.scale = 1.0f;
+        simVfx.IngestFrameInputs({airEv}, {}, true);
+        for (int s = 0; s < 6; ++s) simVfx.StepSimulation(0.05f); // 0.30s > duration 0.2s
+        EXPECT(simVfx.GetActiveInstanceCount() == 0u); // one-shot expired despite looping:true!
+        EXPECT(simVfx.TryInspectActiveParticleForTest(0u, pos, vel, gz, layerIdx));
+        EXPECT(pos[2] < gz - 1.0f); // fell freely without being clamped to floor!
+
+        // 4e. Multi-layer TracerUnborn with hasEndPos: layer 0 (plasma_bolt) is direct segment,
+        //     while layer 1 (plasma_sparks) still spawns trailing particles!
+        simVfx.ResetSimulation();
+        BwDx7VfxEmitter unbornEm{};
+        unbornEm.structSize = sizeof(BwDx7VfxEmitter);
+        unbornEm.emitterKey = 505ull;
+        unbornEm.classIdHash = HashVfxClassIdAscii("TracerUnborn", 12u);
+        unbornEm.flags = kVfxFlagHasEndPos | kVfxFlagHasForward;
+        unbornEm.origin[0] = 0.0f; unbornEm.origin[1] = 0.0f; unbornEm.origin[2] = 2.0f;
+        unbornEm.endPos[0] = 4.0f; unbornEm.endPos[1] = 0.0f; unbornEm.endPos[2] = 2.0f;
+        unbornEm.forward[0] = 1.0f;
+        unbornEm.scale = 1.0f;
+        simVfx.IngestFrameInputs({}, {unbornEm}, true);
+        simVfx.StepSimulation(0.05f);
+        EXPECT(simVfx.GetActiveParticleCount() >= 2u);
+        for (size_t k = 0u; k < simVfx.GetActiveParticleCount(); ++k) {
+            EXPECT(simVfx.TryInspectActiveParticleForTest(k, pos, vel, gz, layerIdx));
+            EXPECT(layerIdx == 1u); // ONLY plasma_sparks spawned; plasma_bolt is rendered directly!
+        }
+
+        std::error_code ecSim;
+        std::filesystem::remove_all(simDir, ecSim);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+}
+
+void TestStage9VfxWarpPipelineAndDualPass() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineDevs = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurfs = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineVbs = Dx7VertexBuffer::GetLiveVertexBufferCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    // 1. Verify FL 10_0 shader compilation safety on WARP
+    {
+        D3D11Backend fl10Backend;
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.forceFeatureLevel100 = true;
+        EXPECT(fl10Backend.Initialize(opts));
+        EXPECT(fl10Backend.AreVfxShadersReady());
+        fl10Backend.Shutdown();
+        EXPECT(fl10Backend.GetLastShutdownDeviceRefCount() == 0u);
+    }
+
+    // 2. Prepare hermetic temp bw_assets/vfx/ with BC7 DDS + RGBA8 DDS + catalog + presets
+    const auto tempDir = MakeUniqueTempDir(L"stage9_vfx_warp");
+    WriteBinaryFileVfx(tempDir / L"bw_assets\\vfx\\textures\\vfx_test_fireball.dds", MakeSyntheticBc7Dds(16u, 16u));
+    WriteBinaryFileVfx(tempDir / L"bw_assets\\vfx\\textures\\vfx_test_fireball_lm.dds", MakeSyntheticRgba8Dds(16u, 16u, 128u, 128u, 255u, 230u));
+    WriteBinaryFileVfx(tempDir / L"bw_assets\\vfx\\textures\\vfx_test_distort.dds", MakeSyntheticRgba8Dds(16u, 16u, 200u, 180u, 255u, 255u));
+    WriteBinaryFileVfx(tempDir / L"bw_assets\\vfx\\textures\\vfx_test_tracer.dds", MakeSyntheticRgba8Dds(16u, 16u, 255u, 230u, 160u, 255u));
+
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\catalog.json", R"({
+      "schemaVersion": 1,
+      "mappings": [
+        { "retailClass": "Ex01", "sizeRange": [0.0, 5.0], "preset": "warp_blast", "scaleMul": 1.0 },
+        { "retailClass": "ExpSmoke01", "preset": "__suppress__" },
+        { "retailClass": "TracerAmmo", "preset": "warp_tracer", "scaleMul": 1.0 }
+      ]
+    })");
+
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\warp_blast.vfx.json", R"({
+      "schemaVersion": 1,
+      "id": "warp_blast",
+      "category": "explosion",
+      "duration": 2.0,
+      "layers": [
+        {
+          "name": "light",
+          "type": "dynamic_light",
+          "blend": "additive",
+          "sortOrder": 0,
+          "timing": { "delay": 0.0, "duration": 0.5, "burstCount": 1 },
+          "spawn": { "shape": "point", "zOffset": 1.0, "life": 0.5 },
+          "curves": {
+            "intensityOverLife": [[0.0, 4.0], [1.0, 0.0]],
+            "radiusOverLife": [[0.0, 15.0], [1.0, 10.0]],
+            "colorOverLife": [[0.0, [1.0, 0.7, 0.2]], [1.0, [1.0, 0.3, 0.05]]]
+          }
+        },
+        {
+          "name": "fireball",
+          "type": "billboard",
+          "blend": "premul_alpha",
+          "sortOrder": 20,
+          "timing": { "delay": 0.0, "duration": 0.6, "burstCount": 2 },
+          "spawn": { "shape": "point", "zOffset": 0.5, "life": 1.0, "size": 4.0 },
+          "material": {
+            "albedoTex": "vfx_test_fireball",
+            "lightmapTex": "vfx_test_fireball_lm",
+            "grid": [2, 2],
+            "litSmoke": true,
+            "softFadeDist": 0.6,
+            "emissiveBoost": 3.5
+          },
+          "curves": {
+            "sizeOverLife": [[0.0, 1.0], [1.0, 1.2]],
+            "alphaOverLife": [[0.0, 1.0], [1.0, 0.0]],
+            "blackbodyTempOverLife": [[0.0, 1.0], [1.0, 0.2]],
+            "emissiveOverLife": [[0.0, 1.0], [1.0, 0.2]]
+          }
+        },
+        {
+          "name": "refract",
+          "type": "distortion_ring",
+          "blend": "distortion",
+          "sortOrder": 60,
+          "timing": { "delay": 0.0, "duration": 0.5, "burstCount": 1 },
+          "spawn": { "shape": "point", "zOffset": 0.5, "life": 0.5, "size": 4.5 },
+          "material": { "albedoTex": "vfx_test_distort", "distortionStrength": 0.03 },
+          "curves": { "sizeOverLife": [[0.0, 0.8], [1.0, 1.2]], "alphaOverLife": [[0.0, 1.0], [1.0, 0.0]] }
+        }
+      ]
+    })");
+
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\warp_tracer.vfx.json", R"({
+      "schemaVersion": 1,
+      "id": "warp_tracer",
+      "category": "tracer",
+      "looping": true,
+      "duration": 1.0,
+      "layers": [{
+        "name": "bolt",
+        "type": "spark_streak",
+        "blend": "additive",
+        "sortOrder": 40,
+        "spawn": { "life": 0.5, "size": 0.3 },
+        "material": { "albedoTex": "vfx_test_tracer", "emissiveBoost": 4.0 }
+      }]
+    })");
+
+    // 3. Full DirectDraw7 + Direct3D7 + D3D11 WARP Mission frame execution
+    ResetBridgeState();
+    bw::dx7::IDirectDraw7* dd7 = nullptr;
+    EXPECT(SUCCEEDED(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr)));
+    EXPECT(dd7 != nullptr);
+    if (!dd7) return;
+
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+    D3D11BackendOptions warpOpts{};
+    warpOpts.forceWarp = true;
+    warpOpts.overrideVSync = true;
+    warpOpts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(warpOpts);
+
+    bw::dx7::IDirect3D7* d3d = nullptr;
+    EXPECT(SUCCEEDED(dd7->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d))));
+
+    bw::dx7::DDSURFACEDESC2 rtDesc{};
+    rtDesc.dwSize = sizeof(rtDesc);
+    rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    rtDesc.dwWidth = 128u;
+    rtDesc.dwHeight = 128u;
+    rtDesc.ddsCaps.dwCaps = kDDSCAPS_3DDEVICE | kDDSCAPS_OFFSCREENPLAIN;
+    rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+
+    bw::dx7::IDirectDrawSurface7* mainRt = nullptr;
+    EXPECT(SUCCEEDED(dd7->CreateSurface(&rtDesc, &mainRt, nullptr)));
+
+    bw::dx7::DDSURFACEDESC2 zDesc{};
+    zDesc.dwSize = sizeof(zDesc);
+    zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    zDesc.dwWidth = 128u;
+    zDesc.dwHeight = 128u;
+    zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+    zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24);
+
+    bw::dx7::IDirectDrawSurface7* mainZ = nullptr;
+    EXPECT(SUCCEEDED(dd7->CreateSurface(&zDesc, &mainZ, nullptr)));
+    EXPECT(SUCCEEDED(mainRt->AddAttachedSurface(mainZ)));
+
+    bw::dx7::IDirect3DDevice7* dev = nullptr;
+    EXPECT(SUCCEEDED(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &dev)));
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->AreVfxShadersReady());
+
+    if (dev && backend) {
+        backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+        GraphicsConfig gCfg{};
+        gCfg.hdContent = true;
+        gCfg.vfxOverhaul = true;
+        gCfg.vfxBloom = true;
+        gCfg.vfxBloomStrength = 0.65f;
+        gCfg.vfxHeatHaze = true;
+        gCfg.fxaa = true;
+        gCfg.ssao = false;
+        gCfg.dynamicLights = true;
+        gCfg.dynamicLightIntensity = 1.0f;
+        backend->SetGraphicsConfigOverride(true, gCfg);
+
+        ShadowsConfig sCfg{};
+        sCfg.enabled = false;
+        backend->SetShadowsConfigOverride(true, sCfg);
+
+        TerrainConfig tCfg{};
+        tCfg.grassQuality = 0u;
+        backend->SetTerrainConfigOverride(true, tCfg);
+
+        struct LitVert { float x, y, z, nx, ny, nz; DWORD col; };
+        const DWORD fvfLit = kD3DFVF_XYZ | kD3DFVF_NORMAL | kD3DFVF_DIFFUSE;
+
+        bw::dx7::D3DVIEWPORT7 vp{0u, 0u, 128u, 128u, 0.0f, 1.0f};
+        dev->SetViewport(&vp);
+        bw::dx7::D3DMATRIX id = MakeIdentityD3DMatrix();
+        dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, &id);
+
+        bw::dx7::D3DMATRIX view = MakeIdentityD3DMatrix();
+        {
+            const float eye[3] = {0.0f, -10.0f, 5.0f};
+            const float at[3] = {0.0f, 0.0f, 0.5f};
+            const float up[3] = {0.0f, 0.0f, 1.0f};
+            float zax[3] = {at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]};
+            const float zl = std::sqrt(zax[0]*zax[0] + zax[1]*zax[1] + zax[2]*zax[2]);
+            zax[0] /= zl; zax[1] /= zl; zax[2] /= zl;
+            float xax[3] = {up[1]*zax[2] - up[2]*zax[1], up[2]*zax[0] - up[0]*zax[2], up[0]*zax[1] - up[1]*zax[0]};
+            const float xl = std::sqrt(xax[0]*xax[0] + xax[1]*xax[1] + xax[2]*xax[2]);
+            xax[0] /= xl; xax[1] /= xl; xax[2] /= xl;
+            float yax[3] = {zax[1]*xax[2] - zax[2]*xax[1], zax[2]*xax[0] - zax[0]*xax[2], zax[0]*xax[1] - zax[1]*xax[0]};
+            view.m[0][0] = xax[0]; view.m[0][1] = yax[0]; view.m[0][2] = zax[0]; view.m[0][3] = 0.0f;
+            view.m[1][0] = xax[1]; view.m[1][1] = yax[1]; view.m[1][2] = zax[1]; view.m[1][3] = 0.0f;
+            view.m[2][0] = xax[2]; view.m[2][1] = yax[2]; view.m[2][2] = zax[2]; view.m[2][3] = 0.0f;
+            view.m[3][0] = -(xax[0]*eye[0] + xax[1]*eye[1] + xax[2]*eye[2]);
+            view.m[3][1] = -(yax[0]*eye[0] + yax[1]*eye[1] + yax[2]*eye[2]);
+            view.m[3][2] = -(zax[0]*eye[0] + zax[1]*eye[1] + zax[2]*eye[2]);
+            view.m[3][3] = 1.0f;
+        }
+        bw::dx7::D3DMATRIX proj{};
+        {
+            const float zn = 0.5f, zf = 100.0f;
+            const float ys = 1.0f / std::tan(0.5f * 0.785398f);
+            proj.m[0][0] = ys;
+            proj.m[1][1] = ys;
+            proj.m[2][2] = zf / (zf - zn);
+            proj.m[2][3] = 1.0f;
+            proj.m[3][2] = (-zn * zf) / (zf - zn);
+        }
+        dev->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view);
+        dev->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj);
+        dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE);
+        dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, 1u);
+        dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, 0u);
+        dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE);
+
+        const LitVert ground[6] = {
+            {-20.0f, -20.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF182018u},
+            { 20.0f, -20.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF182018u},
+            { 20.0f,  20.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF182018u},
+            {-20.0f, -20.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF182018u},
+            { 20.0f,  20.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF182018u},
+            {-20.0f,  20.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFF182018u},
+        };
+        const LitVert vanillaVfxQuad[6] = {
+            {-2.0f, 0.0f, 0.1f, 0.0f, -1.0f, 0.0f, 0xFF00FFFFu},
+            { 2.0f, 0.0f, 0.1f, 0.0f, -1.0f, 0.0f, 0xFF00FFFFu},
+            { 2.0f, 0.0f, 3.0f, 0.0f, -1.0f, 0.0f, 0xFF00FFFFu},
+            {-2.0f, 0.0f, 0.1f, 0.0f, -1.0f, 0.0f, 0xFF00FFFFu},
+            { 2.0f, 0.0f, 3.0f, 0.0f, -1.0f, 0.0f, 0xFF00FFFFu},
+            {-2.0f, 0.0f, 3.0f, 0.0f, -1.0f, 0.0f, 0xFF00FFFFu},
+        };
+
+        auto runMissionFrame = [&](float simTimeSec, bool submitBlast, bool drawVanillaTagQuad) {
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            SetBridgeSimTime(simTimeSec);
+            EXPECT(SUCCEEDED(dev->BeginScene()));
+            EXPECT(SUCCEEDED(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF080A10u, 1.0f, 0u)));
+            if (submitBlast) {
+                BwDx7VfxEvent ev{};
+                ev.structSize = sizeof(BwDx7VfxEvent);
+                ev.eventKey = 0x7777ull;
+                ev.classIdHash = HashVfxClassIdAscii("Ex01", 4u);
+                ev.origin[0] = 0.0f; ev.origin[1] = 0.0f; ev.origin[2] = 0.0f;
+                ev.scale = 1.0f;
+                SubmitBridgeVfxEvent(&ev);
+
+                BwDx7VfxEmitter tr{};
+                tr.structSize = sizeof(BwDx7VfxEmitter);
+                tr.emitterKey = 0x8888ull;
+                tr.classIdHash = HashVfxClassIdAscii("TracerAmmo", 10u);
+                tr.flags = kVfxFlagHasEndPos;
+                tr.origin[0] = -3.0f; tr.origin[1] = 0.0f; tr.origin[2] = 1.2f;
+                tr.endPos[0] =  3.0f; tr.endPos[1] = 0.0f; tr.endPos[2] = 1.2f;
+                tr.scale = 1.0f;
+                SubmitBridgeVfxEmitter(&tr);
+            }
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+            EXPECT(SUCCEEDED(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, fvfLit, const_cast<LitVert*>(ground), 6u, 0u)));
+            SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            MarkBridgeWorldGeometryEnd();
+            if (drawVanillaTagQuad) {
+                SetBridgeVfxVanillaTag(1u);
+                EXPECT(SUCCEEDED(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, fvfLit, const_cast<LitVert*>(vanillaVfxQuad), 6u, 0u)));
+                SetBridgeVfxVanillaTag(0u);
+            }
+            MarkBridgeWorldEnd();
+            EXPECT(SUCCEEDED(dev->EndScene()));
+        };
+
+        // Verify per-class submit return values and active bridge gating
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+        EXPECT(IsBridgeVfxActive());
+        {
+            BwDx7VfxEvent probeEv{};
+            probeEv.structSize = sizeof(BwDx7VfxEvent);
+            probeEv.eventKey = 0xAA01ull;
+            probeEv.scale = 1.0f;
+            probeEv.classIdHash = HashVfxClassIdAscii("Ex01", 4u);
+            EXPECT(SubmitBridgeVfxEvent(&probeEv));
+            probeEv.eventKey = 0xAA02ull;
+            probeEv.classIdHash = HashVfxClassIdAscii("ExpSmoke01", 10u);
+            EXPECT(SubmitBridgeVfxEvent(&probeEv)); // __suppress__ handled when explosion preset loaded!
+            probeEv.eventKey = 0xAA03ull;
+            probeEv.classIdHash = HashVfxClassIdAscii("UnmappedClass", 13u);
+            EXPECT(!SubmitBridgeVfxEvent(&probeEv)); // fail-closed fallback -> returns false!
+        }
+
+        // Verify EndScene clears stray VFX vanilla tag so it cannot leak into subsequent RTT scenes
+        SetBridgeVfxVanillaTag(1u);
+        runMissionFrame(1.00f, true, true);
+        EXPECT(!IsBridgeVfxVanillaTagActive());
+        runMissionFrame(1.03f, true, true);
+
+        auto* devImpl = Dx7Direct3DDevice::FromInterface(dev);
+        const D3D11SurfaceSyncStats st = backend->GetStats();
+        EXPECT(st.vfxPassesRendered >= 1u);
+        EXPECT(st.vfxParticlesRendered >= 2u);
+        EXPECT(st.vfxBloomPassesRendered >= 1u);
+        EXPECT(st.vfxDistortionPassesRendered >= 1u);
+        EXPECT(devImpl->GetLastFlushedDynamicLightCount() >= 1u);
+
+        std::vector<uint8_t> rgba;
+        uint32_t rw = 0u, rh = 0u;
+        Dx7Surface* mainSurf = Dx7Surface::FromInterface(mainRt);
+        EXPECT(backend->ReadbackTexture2D(mainSurf->GetGpuTexture(), 0u, rgba, rw, rh));
+        EXPECT(rw == 128u && rh == 128u);
+        if (rgba.size() == 128u * 128u * 4u) {
+            const size_t cIdx = (64u * 128u + 64u) * 4u;
+            EXPECT(rgba[cIdx + 0u] > 80u);
+        }
+
+        // Verify ShouldRecordCurrentPass records Mission passes when ONLY Stage 9 VFX is enabled
+        // (fxaa=false, dynamicLights=false, ssao=false, shadows.enabled=false, grassQuality=0, capture.enabled=false)
+        {
+            GraphicsConfig vfxOnlyGfx = gCfg;
+            vfxOnlyGfx.fxaa = false;
+            vfxOnlyGfx.dynamicLights = false;
+            vfxOnlyGfx.ssao = false;
+            vfxOnlyGfx.hdContent = true;
+            vfxOnlyGfx.vfxOverhaul = true;
+            backend->SetGraphicsConfigOverride(true, vfxOnlyGfx);
+#ifdef BW_ENABLE_CAPTURE_AB
+            Dx7CaptureConfig capOff{};
+            capOff.enabled = false;
+            backend->SetCaptureConfigOverride(true, capOff);
+#endif
+            const uint64_t recFramesBefore = devImpl->GetRecordedFrameCount();
+            const uint64_t vfxPassesBefore = backend->GetStats().vfxPassesRendered;
+            runMissionFrame(1.045f, true, true);
+            EXPECT(devImpl->GetRecordedFrameCount() > recFramesBefore);
+            EXPECT(backend->GetStats().vfxPassesRendered > vfxPassesBefore);
+            EXPECT(backend->ReadbackTexture2D(mainSurf->GetGpuTexture(), 0u, rgba, rw, rh));
+            if (rgba.size() == 128u * 128u * 4u) {
+                const size_t cIdx = (64u * 128u + 64u) * 4u;
+                // Tagged cyan vanilla quad must remain suppressed; warm Tier-3 VFX must be visible!
+                EXPECT(rgba[cIdx + 0u] > 80u);
+            }
+            backend->SetGraphicsConfigOverride(true, gCfg);
+        }
+
+        // Verify fail-closed fallback when bw_assets/vfx/ is missing/empty:
+        // bw_dx7_is_vfx_active() returns false, SubmitBridgeVfxEvent returns false,
+        // and tagged isVfxVanillaDraw cyan quad is NOT dropped!
+        {
+            const auto emptyDir = MakeUniqueTempDir(L"stage9_vfx_empty");
+            backend->SetAssetBaseDirOverride(true, emptyDir.wstring());
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            EXPECT(!IsBridgeVfxActive());
+            BwDx7VfxEvent ev{};
+            ev.structSize = sizeof(BwDx7VfxEvent);
+            ev.eventKey = 0xBB01ull;
+            ev.classIdHash = HashVfxClassIdAscii("Ex01", 4u);
+            ev.scale = 1.0f;
+            EXPECT(!SubmitBridgeVfxEvent(&ev));
+
+            GraphicsConfig noFxaa = gCfg;
+            noFxaa.fxaa = false;
+            backend->SetGraphicsConfigOverride(true, noFxaa);
+            const uint64_t vfxPassesBeforeEmpty = backend->GetStats().vfxPassesRendered;
+            runMissionFrame(1.048f, false, true);
+            EXPECT(backend->GetStats().vfxPassesRendered == vfxPassesBeforeEmpty);
+            EXPECT(backend->ReadbackTexture2D(mainSurf->GetGpuTexture(), 0u, rgba, rw, rh));
+            if (rgba.size() == 128u * 128u * 4u) {
+                const size_t cIdx = (64u * 128u + 64u) * 4u;
+                EXPECT(rgba[cIdx + 0u] < 20u && rgba[cIdx + 1u] > 200u && rgba[cIdx + 2u] > 200u);
+            }
+
+            // Restore valid tempDir for remaining checks
+            backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+            backend->SetGraphicsConfigOverride(true, gCfg);
+            EXPECT(IsBridgeVfxActive());
+            std::error_code ecEmpty;
+            std::filesystem::remove_all(emptyDir, ecEmpty);
+        }
+
+#ifdef BW_ENABLE_CAPTURE_AB
+        // Verify F9 Live Vanilla Preview (vanillaOverride == true): renders tagged vanilla quad and skips Dx7VfxPass!
+        {
+            const uint64_t passesBeforeF9 = backend->GetStats().vfxPassesRendered;
+            Dx7CaptureConfig capCfg{};
+            capCfg.enabled = true;
+            backend->SetCaptureConfigOverride(true, capCfg);
+            backend->GetCaptureController().SetLiveVanillaPreview(true);
+            runMissionFrame(1.05f, false, true);
+            EXPECT(backend->GetStats().vfxPassesRendered == passesBeforeF9);
+            EXPECT(backend->ReadbackTexture2D(mainSurf->GetGpuTexture(), 0u, rgba, rw, rh));
+            if (rgba.size() == 128u * 128u * 4u) {
+                const size_t cIdx = (64u * 128u + 64u) * 4u;
+                EXPECT(rgba[cIdx + 0u] < 20u && rgba[cIdx + 1u] > 200u && rgba[cIdx + 2u] > 200u);
+            }
+            backend->GetCaptureController().SetLiveVanillaPreview(false);
+            backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+        }
+#endif
+
+        // Verify VfxOverhaul=0 renders tagged vanilla quad and skips Dx7VfxPass
+        const uint64_t passesBeforeOff = backend->GetStats().vfxPassesRendered;
+        gCfg.vfxOverhaul = false;
+        gCfg.fxaa = false;
+        backend->SetGraphicsConfigOverride(true, gCfg);
+        runMissionFrame(1.08f, false, true);
+        EXPECT(backend->GetStats().vfxPassesRendered == passesBeforeOff);
+        EXPECT(backend->ReadbackTexture2D(mainSurf->GetGpuTexture(), 0u, rgba, rw, rh));
+        if (rgba.size() == 128u * 128u * 4u) {
+            const size_t cIdx = (64u * 128u + 64u) * 4u;
+            EXPECT(rgba[cIdx + 0u] < 20u && rgba[cIdx + 1u] > 200u && rgba[cIdx + 2u] > 200u);
+        }
+
+        // Verify ClearAssetCaches evicts VFX textures & resets simulation cleanly
+        EXPECT(backend->GetAssetManager().GetCachedEntryCount() > 0u);
+        backend->ClearAssetCaches();
+        EXPECT(backend->GetAssetManager().GetCachedEntryCount() == 0u);
+        EXPECT(backend->GetVfxPass().GetActiveParticleCount() == 0u);
+        EXPECT(backend->GetVfxPass().GetLoadedPresetCount() == 0u);
+
+        backend->SetAssetBaseDirOverride(false, L"");
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetTerrainConfigOverride(false, TerrainConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+    }
+
+    if (dev) dev->Release();
+    if (mainZ) mainZ->Release();
+    if (mainRt) mainRt->Release();
+    if (d3d) d3d->Release();
+    dd7->Release();
+    ResetBridgeState();
+
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDevs);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurfs);
+    EXPECT(Dx7VertexBuffer::GetLiveVertexBufferCount() == baselineVbs);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -29702,6 +30722,9 @@ int main() {
     TestStage8InstancedWeaponMirroredDedupAndBunkerWarp();
     TestRotorShadowHelpers();
     TestRotorShadowWarp();
+    TestStage9VfxConfigAndBridgeAbiV9();
+    TestStage9VfxSchemaValidationSplitMixAndCatalog();
+    TestStage9VfxWarpPipelineAndDualPass();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
