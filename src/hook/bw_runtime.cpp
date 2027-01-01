@@ -26,6 +26,7 @@
 #include "hook/patch_render_pass.h"
 #include "hook/patch_skinned_char.h"
 #include "hook/patch_skip_intro.h"
+#include "hook/patch_vfx_bridge.h"
 #include "hook/patch_widescreen_core.h"
 #include "hook/patch_widescreen_layout.h"
 #include "hook/patch_widescreen_ui.h"
@@ -330,6 +331,7 @@ void Runtime::Initialize() {
     InstallActivePausePatch(g_config);
     InstallRenderPassPatch(g_config);
     InstallDynamicLightsPatch(g_config);
+    InstallVfxBridgePatch(g_config);
     InstallLootHighlightPatch(g_config);
     InstallGrassBridgePatch(g_config);
     InstallBlastCutoutPatch(g_config);
@@ -382,6 +384,7 @@ void Runtime::Shutdown() {
     UninstallBlastCutoutPatch();
     UninstallGrassBridgePatch();
     UninstallLootHighlightPatch();
+    UninstallVfxBridgePatch();
     UninstallDynamicLightsPatch();
     UninstallRenderPassPatch();
     UninstallActivePausePatch();

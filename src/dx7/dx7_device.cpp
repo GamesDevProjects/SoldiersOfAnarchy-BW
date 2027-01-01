@@ -832,6 +832,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
             backend->GetCaptureController().PollHotkeys(backend->GetEffectiveCaptureConfig());
         }
 #endif
+        if (ConsumePendingBridgeAssetCacheClear() && backend != nullptr) {
+            backend->ClearAssetCaches();
+        }
         if (backend != nullptr) {
             backend->BeginSkinnedCharFrame();
         }
@@ -845,9 +848,6 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
         }
 #endif
         SetBridgeDualPassRecording(dualPassRecording);
-        if (ConsumePendingBridgeAssetCacheClear() && backend != nullptr) {
-            backend->ClearAssetCaches();
-        }
         bool shadowsUnavailable =
             (backend == nullptr) ||
             backend->IsDeviceLost() ||

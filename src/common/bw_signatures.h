@@ -1129,6 +1129,28 @@ inline constexpr SignatureSpec kOptionsSoundSlider{
 inline constexpr uintptr_t kOptionsSoundSliderAppMovOpcodeOffset = 0x01u;
 inline constexpr uintptr_t kOptionsSoundSliderAppSlotDispOffset = 0x02u;
 
+// Stage 9 Wave 1 retail VFX Render hooks (verified 1:1 unique RU == EN v1.1.2.178):
+// - kTracerAmmoRender: Y2KFX_TracerAmmo::Render (0x00695870)
+// - kBulletHitRender: Y2KFX_BulletHit::Render (0x0068B150)
+// - kBulletHitLsRender: Y2KFX_BulletHitLS::Render (0x0068B8D0)
+inline constexpr SignatureSpec kTracerAmmoRender{
+    "TRACER_AMMO_RENDER",
+    ".text",
+    "81 EC 8C 00 00 00 53 56 8B F1 57 8B 46 2C 8B 4E 28 3B C8 74 0E 8B 16 50"
+};
+
+inline constexpr SignatureSpec kBulletHitRender{
+    "BULLET_HIT_RENDER",
+    ".text",
+    "83 EC 40 53 56 57 8B F9 8B 47 2C 8B 4F 28 3B C8 74 0E 8B 17 50 8B CF FF 52 64 8B 47 2C 89 47 28 8B 4F 38 8B 57 3C 33 C0 3B CA 0F 86 78 02 00 00"
+};
+
+inline constexpr SignatureSpec kBulletHitLsRender{
+    "BULLET_HIT_LS_RENDER",
+    ".text",
+    "83 EC 40 53 56 57 8B F9 8B 47 2C 8B 4F 28 3B C8 74 0E 8B 17 50 8B CF FF 52 64 8B 47 2C 89 47 28 8B 4F 38 8B 57 3C 33 C0 3B CA 0F 86 64 02 00 00"
+};
+
 // Decodes the 32-bit global CY2KKIObjectLibrary* slot VA from a kObjectLibrarySlot match.
 inline std::optional<uint32_t> DecodeObjectLibrarySlotVa(
     const uint8_t* matchBytes,
@@ -1258,7 +1280,7 @@ inline std::optional<uint32_t> DecodeCharTexTableVa(
 
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 156> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 159> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -1415,6 +1437,9 @@ inline constexpr std::array<SignatureSpec, 156> kAllSignatures{{
     kSoundBufferSetVolume,
     kOptionsSetVolume,
     kOptionsSoundSlider,
+    kTracerAmmoRender,
+    kBulletHitRender,
+    kBulletHitLsRender,
 }};
 
 } // namespace bw::sig

@@ -30493,6 +30493,12 @@ void TestStage9VfxWarpPipelineAndDualPass() {
         EXPECT(!IsBridgeVfxVanillaTagActive());
         runMissionFrame(1.03f, true, true);
 
+        const uint32_t roDsvCreatesAfterTwoFrames = backend->GetVfxPass().GetReadOnlyDsvCreateCountForTest();
+        // Verify cached read-only depth DSV is reused (zero additional creations) on subsequent frames
+        // with the same depth texture.
+        runMissionFrame(1.035f, false, true);
+        EXPECT(backend->GetVfxPass().GetReadOnlyDsvCreateCountForTest() == roDsvCreatesAfterTwoFrames);
+
         auto* devImpl = Dx7Direct3DDevice::FromInterface(dev);
         const D3D11SurfaceSyncStats st = backend->GetStats();
         EXPECT(st.vfxPassesRendered >= 1u);
@@ -30614,6 +30620,21 @@ void TestStage9VfxWarpPipelineAndDualPass() {
         EXPECT(backend->GetAssetManager().GetCachedEntryCount() == 0u);
         EXPECT(backend->GetVfxPass().GetActiveParticleCount() == 0u);
         EXPECT(backend->GetVfxPass().GetLoadedPresetCount() == 0u);
+
+        // Verify BeginScene runs ConsumePendingBridgeAssetCacheClear() BEFORE BeginSkinnedCharFrame()
+        // so VFX fast flags are refreshed on the very same frame after a pending cache clear.
+        {
+            GraphicsConfig reEnableGfx = gCfg;
+            reEnableGfx.vfxOverhaul = true;
+            reEnableGfx.hdContent = true;
+            backend->SetGraphicsConfigOverride(true, reEnableGfx);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            RequestBridgeAssetCacheClear();
+            EXPECT(SUCCEEDED(dev->BeginScene()));
+            EXPECT(IsBridgeVfxReady());
+            EXPECT(IsBridgeVfxActive());
+            EXPECT(SUCCEEDED(dev->EndScene()));
+        }
 
         backend->SetAssetBaseDirOverride(false, L"");
         backend->SetShadowsConfigOverride(false, ShadowsConfig{});

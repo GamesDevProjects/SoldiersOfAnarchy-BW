@@ -36,6 +36,10 @@ struct Dx7BridgeDispatch {
     dx7_bridge::EvalCharSocketFn evalCharSocket = nullptr;
     dx7_bridge::SetCharVanillaTagFn setCharVanillaTag = nullptr;
     dx7_bridge::IsDualPassRecordingFn isDualPassRecording = nullptr;
+    dx7_bridge::SubmitVfxEventFn submitVfxEvent = nullptr;
+    dx7_bridge::SubmitVfxEmitterFn submitVfxEmitter = nullptr;
+    dx7_bridge::SetVfxVanillaTagFn setVfxVanillaTag = nullptr;
+    dx7_bridge::IsVfxActiveFn isVfxActive = nullptr;
 
     bool HasAnyExport() const noexcept {
         return setSceneMode != nullptr ||
@@ -60,7 +64,11 @@ struct Dx7BridgeDispatch {
                submitSkinnedChar != nullptr ||
                evalCharSocket != nullptr ||
                setCharVanillaTag != nullptr ||
-               isDualPassRecording != nullptr;
+               isDualPassRecording != nullptr ||
+               submitVfxEvent != nullptr ||
+               submitVfxEmitter != nullptr ||
+               setVfxVanillaTag != nullptr ||
+               isVfxActive != nullptr;
     }
 };
 
@@ -158,6 +166,14 @@ public:
     void RestoreCharVanillaTag(bool previous) noexcept;
     bool IsDualPassRecording() const noexcept;
 
+    // Stage 9 Tier-3 VFX active query, event/emitter submission & vanilla draw tagging (null-safe on ABI <= v8).
+    bool IsVfxActive() const noexcept;
+    bool SubmitVfxEvent(const BwDx7VfxEvent& evt) const noexcept;
+    bool SubmitVfxEmitter(const BwDx7VfxEmitter& emitter) const noexcept;
+    void SetVfxVanillaTag(bool enabled) noexcept;
+    bool PushVfxVanillaTag(bool enabled) noexcept;
+    void RestoreVfxVanillaTag(bool previous) noexcept;
+
     dx7_bridge::SceneMode CurrentSceneMode() const noexcept;
     dx7_bridge::PassTag CurrentPassTag() const noexcept;
     bool HasWorldGeometryEndFired() const noexcept;
@@ -193,12 +209,17 @@ private:
     mutable std::atomic<dx7_bridge::EvalCharSocketFn> fnEvalCharSocket_{nullptr};
     mutable std::atomic<dx7_bridge::SetCharVanillaTagFn> fnSetCharVanillaTag_{nullptr};
     mutable std::atomic<dx7_bridge::IsDualPassRecordingFn> fnIsDualPassRecording_{nullptr};
+    mutable std::atomic<dx7_bridge::SubmitVfxEventFn> fnSubmitVfxEvent_{nullptr};
+    mutable std::atomic<dx7_bridge::SubmitVfxEmitterFn> fnSubmitVfxEmitter_{nullptr};
+    mutable std::atomic<dx7_bridge::SetVfxVanillaTagFn> fnSetVfxVanillaTag_{nullptr};
+    mutable std::atomic<dx7_bridge::IsVfxActiveFn> fnIsVfxActive_{nullptr};
     mutable std::atomic<uint32_t> resolveCount_{0u};
 
     std::atomic<uint32_t> currentSceneMode_{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};
     std::atomic<uint32_t> currentPassTag_{static_cast<uint32_t>(dx7_bridge::PassTag::Default)};
     std::atomic<uint32_t> currentModelTag_{0u};
     std::atomic<bool> currentCharVanillaTag_{false};
+    std::atomic<bool> currentVfxVanillaTag_{false};
     std::atomic<bool> worldGeometryEndFired_{false};
     std::atomic<bool> worldEndFired_{false};
 };
@@ -236,6 +257,24 @@ public:
 private:
     RenderPassBridgeClient& client_;
     dx7_bridge::PassTag previous_;
+};
+
+// RAII scope guard saving and restoring Stage 9 VFX vanilla draw tag across retail FX Render calls.
+class ScopedVfxVanillaTag final {
+public:
+    explicit ScopedVfxVanillaTag(RenderPassBridgeClient& client, bool enabled = true) noexcept
+        : client_(client), previous_(client.PushVfxVanillaTag(enabled)) {}
+
+    ~ScopedVfxVanillaTag() noexcept {
+        client_.RestoreVfxVanillaTag(previous_);
+    }
+
+    ScopedVfxVanillaTag(const ScopedVfxVanillaTag&) = delete;
+    ScopedVfxVanillaTag& operator=(const ScopedVfxVanillaTag&) = delete;
+
+private:
+    RenderPassBridgeClient& client_;
+    bool previous_;
 };
 
 // Shared render-pass bridge client used by Stage 4 emitter/loot patches.

@@ -1663,6 +1663,7 @@ void Dx7VfxPass::Shutdown() noexcept {
     SafeReleaseVfx(vfxVs_);
 
     device_ = nullptr;
+    readOnlyDsvCreateCount_ = 0u;
     loadedBaseDir_.clear();
     assetsLoadedOnce_ = false;
     lastReloadCheckMs_ = 0u;
@@ -1939,12 +1940,38 @@ bool Dx7VfxPass::EnsureDepthCopyTarget(uint32_t w, uint32_t h) {
     return true;
 }
 
+ID3D11DepthStencilView* Dx7VfxPass::EnsureReadOnlyDepthDsv(ID3D11Texture2D* depthTex) noexcept {
+    if (!device_ || !depthTex) {
+        return nullptr;
+    }
+    if (depthTex == cachedReadOnlyDepthTex_) {
+        return cachedReadOnlyDsv_;
+    }
+    SafeReleaseVfx(cachedReadOnlyDsv_);
+    cachedReadOnlyDepthTex_ = depthTex;
+
+    D3D11_DEPTH_STENCIL_VIEW_DESC roDesc{};
+    roDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    roDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    roDesc.Flags = D3D11_DSV_READ_ONLY_DEPTH;
+    roDesc.Texture2D.MipSlice = 0u;
+    if (FAILED(device_->CreateDepthStencilView(depthTex, &roDesc, &cachedReadOnlyDsv_)) ||
+        !cachedReadOnlyDsv_) {
+        SafeReleaseVfx(cachedReadOnlyDsv_);
+        return nullptr;
+    }
+    ++readOnlyDsvCreateCount_;
+    return cachedReadOnlyDsv_;
+}
+
 void Dx7VfxPass::ReleaseRenderTargets() noexcept {
     emissiveRt_.Release();
     bloom2Rt_.Release();
     bloom4Rt_.Release();
     bloom8Rt_.Release();
     distortRt_.Release();
+    SafeReleaseVfx(cachedReadOnlyDsv_);
+    cachedReadOnlyDepthTex_ = nullptr;
     SafeReleaseVfx(depthCopySrv_);
     SafeReleaseVfx(depthCopyTex_);
     depthCopyW_ = 0u;
@@ -3119,7 +3146,7 @@ bool Dx7VfxPass::Execute(const VfxFrameInput& input) {
     Vec3Normalize(input.sunDir, sunDirNorm);
 
     // Prepare simultaneous D3D11_DSV_READ_ONLY_DEPTH + R32_FLOAT Depth SRV for Soft Particles
-    ID3D11DepthStencilView* transientReadOnlyDsv = nullptr;
+    // using the read-only DSV cached per input.depthTex (invalidated on pointer change or ReleaseRenderTargets).
     ID3D11DepthStencilView* activeDsv = input.targetDsv;
     ID3D11ShaderResourceView* activeDepthSrv = nullptr;
     bool softParticlesAvailable = false;
@@ -3132,14 +3159,8 @@ bool Dx7VfxPass::Execute(const VfxFrameInput& input) {
     unbindAll();
 
     if (input.depthTex != nullptr && input.depthSrv != nullptr) {
-        D3D11_DEPTH_STENCIL_VIEW_DESC roDesc{};
-        roDesc.Format = DXGI_FORMAT_D32_FLOAT;
-        roDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
-        roDesc.Flags = D3D11_DSV_READ_ONLY_DEPTH;
-        roDesc.Texture2D.MipSlice = 0u;
-        if (SUCCEEDED(device_->CreateDepthStencilView(input.depthTex, &roDesc, &transientReadOnlyDsv)) &&
-            transientReadOnlyDsv != nullptr) {
-            activeDsv = transientReadOnlyDsv;
+        if (ID3D11DepthStencilView* cachedRoDsv = EnsureReadOnlyDepthDsv(input.depthTex)) {
+            activeDsv = cachedRoDsv;
             activeDepthSrv = input.depthSrv;
             softParticlesAvailable = true;
         } else {
@@ -3192,7 +3213,6 @@ bool Dx7VfxPass::Execute(const VfxFrameInput& input) {
     {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(ctx->Map(frameCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped)) || !mapped.pData) {
-            SafeReleaseVfx(transientReadOnlyDsv);
             return false;
         }
         std::memcpy(mapped.pData, &frameCb, sizeof(frameCb));
@@ -3572,7 +3592,6 @@ bool Dx7VfxPass::Execute(const VfxFrameInput& input) {
     }
 
     unbindAll();
-    SafeReleaseVfx(transientReadOnlyDsv);
 
     // --- PASS 2: Quarter-Res R16G16_FLOAT Heat / Shockwave Distortion ---
     bool hadDistortionDraw = false;

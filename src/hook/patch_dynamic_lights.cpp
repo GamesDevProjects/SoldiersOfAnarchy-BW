@@ -5,6 +5,7 @@
 #include "common/bw_signatures.h"
 #include "hook/bw_runtime.h"
 #include "hook/patch_render_pass.h"
+#include "hook/patch_vfx_bridge.h"
 
 #include <MinHook.h>
 #include <windows.h>
@@ -217,6 +218,10 @@ void EmitPendingWeaponFlashesForFrame() noexcept {
                 it = g_activeWeaponFlashes.erase(it);
                 continue;
             }
+            if (WasWeaponFlashHandledByVfx(it->first, nowMs)) {
+                ++it;
+                continue;
+            }
             BwDx7DynamicLight light{};
             if (BuildWeaponFlashDynamicLight(it->first, it->second.pos, light)) {
                 light.sourceId = it->second.sourceId;
@@ -360,12 +365,21 @@ HRESULT __fastcall HookedParticleWrapperRender(void* self, void* /*edx*/) {
     if (!orig) {
         return E_FAIL;
     }
-    const HRESULT hr = orig(self);
-    if (!SUCCEEDED(hr) || !self || !IsDynamicLightsSceneActive()) {
+
+    const uintptr_t base = g_moduleBase.load(std::memory_order_acquire);
+    const bool handledByVfx = (self != nullptr) && TrySubmitParticleWrapperVfx(self, base);
+    HRESULT hr = E_FAIL;
+    if (handledByVfx) {
+        ScopedVfxVanillaTag vfxTag(GetRenderPassBridgeClient(), true);
+        hr = orig(self);
+    } else {
+        hr = orig(self);
+    }
+
+    if (handledByVfx || !SUCCEEDED(hr) || !self || !IsDynamicLightsSceneActive()) {
         return hr;
     }
 
-    const uintptr_t base = g_moduleBase.load(std::memory_order_acquire);
     const uintptr_t vtableAddr = reinterpret_cast<uintptr_t>(*reinterpret_cast<const void* const*>(self));
     if (vtableAddr <= base) {
         return hr;
@@ -390,8 +404,17 @@ HRESULT __fastcall HookedFireShape01Render(void* self, void* /*edx*/) {
     if (!orig) {
         return E_FAIL;
     }
-    const HRESULT hr = orig(self);
-    if (!SUCCEEDED(hr) || !self || !IsDynamicLightsSceneActive()) {
+
+    const bool handledByVfx = (self != nullptr) && TrySubmitFireShape01Vfx(self);
+    HRESULT hr = E_FAIL;
+    if (handledByVfx) {
+        ScopedVfxVanillaTag vfxTag(GetRenderPassBridgeClient(), true);
+        hr = orig(self);
+    } else {
+        hr = orig(self);
+    }
+
+    if (handledByVfx || !SUCCEEDED(hr) || !self || !IsDynamicLightsSceneActive()) {
         return hr;
     }
 
@@ -407,8 +430,17 @@ HRESULT __fastcall HookedEx01Render(void* self, void* /*edx*/) {
     if (!orig) {
         return E_FAIL;
     }
-    const HRESULT hr = orig(self);
-    if (!SUCCEEDED(hr) || !self || !IsDynamicLightsSceneActive()) {
+
+    const bool handledByVfx = (self != nullptr) && TrySubmitEx01Vfx(self);
+    HRESULT hr = E_FAIL;
+    if (handledByVfx) {
+        ScopedVfxVanillaTag vfxTag(GetRenderPassBridgeClient(), true);
+        hr = orig(self);
+    } else {
+        hr = orig(self);
+    }
+
+    if (handledByVfx || !SUCCEEDED(hr) || !self || !IsDynamicLightsSceneActive()) {
         return hr;
     }
 
@@ -431,6 +463,9 @@ void __fastcall HookedWeaponFlashToggle(void* self, void* /*edx*/) {
 
     float worldPos[3]{};
     const bool active = ExtractWeaponFlashActivePosition(self, worldPos);
+    if (active) {
+        QueueWeaponFlashVfxOnActivation(self, worldPos);
+    }
     std::lock_guard<std::mutex> lock(g_cacheMutex);
     if (!active) {
         g_activeWeaponFlashes.erase(self);
@@ -871,6 +906,10 @@ void ClearDynamicLightsRuntimeCaches() noexcept {
     std::lock_guard<std::mutex> lock(g_cacheMutex);
     g_light27ColorCache.clear();
     g_activeWeaponFlashes.clear();
+}
+
+bool IsDynamicLightsPatchInstalled() noexcept {
+    return g_installed.load(std::memory_order_acquire);
 }
 
 bool InstallDynamicLightsPatch(const Config& cfg) {

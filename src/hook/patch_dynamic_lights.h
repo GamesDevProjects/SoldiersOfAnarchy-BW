@@ -83,6 +83,7 @@ bool BuildWeaponFlashDynamicLight(
 // Clears per-object descriptor caches and active muzzle-flash entries (called on mission teardown).
 void ClearDynamicLightsRuntimeCaches() noexcept;
 
+bool IsDynamicLightsPatchInstalled() noexcept;
 bool InstallDynamicLightsPatch(const Config& cfg);
 void UninstallDynamicLightsPatch();
 

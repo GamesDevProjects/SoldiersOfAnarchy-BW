@@ -358,6 +358,7 @@ public:
     size_t GetActiveLightCount() const noexcept { return activeLightCount_; }
     size_t GetActiveInstanceCount() const noexcept { return activeInstanceCount_; }
     bool HasActiveVisuals() const noexcept;
+    uint32_t GetReadOnlyDsvCreateCountForTest() const noexcept { return readOnlyDsvCreateCount_; }
     bool TryInspectActiveParticleForTest(
         size_t activeOrdinal,
         float outPos[3],
@@ -473,6 +474,7 @@ private:
     bool CreateStaticResources();
     bool EnsureRenderTargets(uint32_t rtW, uint32_t rtH);
     bool EnsureDepthCopyTarget(uint32_t w, uint32_t h);
+    ID3D11DepthStencilView* EnsureReadOnlyDepthDsv(ID3D11Texture2D* depthTex) noexcept;
     void ReleaseRenderTargets() noexcept;
 
     uint64_t ComputeAssetsFingerprint(const std::wstring& baseDir, std::vector<std::wstring>& outPresetFiles) const;
@@ -552,6 +554,11 @@ private:
     RenderTargetPair bloom4Rt_{};
     RenderTargetPair bloom8Rt_{};
     RenderTargetPair distortRt_{};
+
+    // Cached read-only depth DSV keyed by input.depthTex (invalidated on pointer change or ReleaseRenderTargets)
+    ID3D11Texture2D* cachedReadOnlyDepthTex_ = nullptr;
+    ID3D11DepthStencilView* cachedReadOnlyDsv_ = nullptr;
+    uint32_t readOnlyDsvCreateCount_ = 0u;
 
     // FL 10_0 / 10_1 fallback depth copy texture (allocated only if D3D11_DSV_READ_ONLY_DEPTH fails)
     ID3D11Texture2D* depthCopyTex_ = nullptr;

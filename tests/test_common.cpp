@@ -33,6 +33,7 @@
 #include "hook/patch_render_pass.h"
 #include "hook/patch_skinned_char.h"
 #include "hook/patch_skip_intro.h"
+#include "hook/patch_vfx_bridge.h"
 #include "hook/patch_widescreen_core.h"
 #include "hook/patch_widescreen_layout.h"
 #include "hook/patch_widescreen_ui.h"
@@ -5589,6 +5590,40 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         }
     }
 
+    // Verify Stage 9 Slice 2 (S9-02): all 3 new Wave 1 VFX Render signatures resolve 1:1
+    // uniquely at exact expected VAs on BOTH RU and EN v1.1.2.178 with zero collisions.
+    {
+        struct ExpectedStage9Sig {
+            const bw::sig::SignatureSpec* spec;
+            uint32_t expectedVa;
+        };
+        const ExpectedStage9Sig expectedStage9[3] = {
+            {&bw::sig::kTracerAmmoRender,  0x00695870u},
+            {&bw::sig::kBulletHitRender,   0x0068B150u},
+            {&bw::sig::kBulletHitLsRender, 0x0068B8D0u},
+        };
+        std::set<uint32_t> stage9Vas;
+        for (const ExpectedStage9Sig& item : expectedStage9) {
+            const auto count = bw::CountPeFileSectionMatches(*textSec, item.spec->pattern);
+            const auto va = bw::ScanPeFileSectionUnique(*textSec, item.spec->pattern);
+            if (!count || *count != 1u || !va || *va != item.expectedVa) {
+                std::fprintf(
+                    stderr,
+                    "FAIL: [%s] Stage 9 signature %s expected unique VA 0x%08X, got count=%s VA=0x%08X\n",
+                    buildLabel,
+                    item.spec->name,
+                    static_cast<unsigned>(item.expectedVa),
+                    count ? std::to_string(*count).c_str() : "invalid",
+                    va ? static_cast<unsigned>(*va) : 0u
+                );
+                ++g_failures;
+                continue;
+            }
+            EXPECT(stage9Vas.insert(*va).second);
+        }
+        EXPECT(stage9Vas.size() == 3u);
+    }
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -6062,6 +6097,10 @@ void TestRenderPassPatchLogic() {
                         EXPECT(resolved.evalCharSocket != nullptr);
                         EXPECT(resolved.setCharVanillaTag != nullptr);
                         EXPECT(resolved.isDualPassRecording != nullptr);
+                        EXPECT(resolved.submitVfxEvent != nullptr);
+                        EXPECT(resolved.submitVfxEmitter != nullptr);
+                        EXPECT(resolved.setVfxVanillaTag != nullptr);
+                        EXPECT(resolved.isVfxActive != nullptr);
                         FreeLibrary(ddrawMod);
                     }
                 }
@@ -12365,6 +12404,15 @@ void TestStage6PbrBridgeAndConfig() {
             uint32_t setCharTagCalls = 0u;
             uint32_t lastCharTag = 0u;
             uint32_t dualPassRecRet = 0u;
+            uint32_t submitVfxEventCalls = 0u;
+            uint64_t lastVfxEventKey = 0u;
+            uint32_t submitVfxEmitterCalls = 0u;
+            uint64_t lastVfxEmitterKey = 0u;
+            uint32_t setVfxTagCalls = 0u;
+            uint32_t lastVfxTag = 0u;
+            uint32_t vfxActiveRet = 0u;
+            uint32_t submitVfxEventRet = 1u;
+            uint32_t submitVfxEmitterRet = 1u;
             int submitCharRet = 1;
             int evalSocketRet = 1;
             std::wstring lastSavePath;
@@ -12434,6 +12482,23 @@ void TestStage6PbrBridgeAndConfig() {
             static uint32_t WINAPI OnIsDualPassRecording() {
                 return s_abi.dualPassRecRet;
             }
+            static uint32_t WINAPI OnSubmitVfxEvent(const BwDx7VfxEvent* evt) {
+                ++s_abi.submitVfxEventCalls;
+                s_abi.lastVfxEventKey = evt ? evt->eventKey : 0u;
+                return s_abi.submitVfxEventRet;
+            }
+            static uint32_t WINAPI OnSubmitVfxEmitter(const BwDx7VfxEmitter* em) {
+                ++s_abi.submitVfxEmitterCalls;
+                s_abi.lastVfxEmitterKey = em ? em->emitterKey : 0u;
+                return s_abi.submitVfxEmitterRet;
+            }
+            static void WINAPI OnSetVfxVanillaTag(uint32_t enabled) {
+                ++s_abi.setVfxTagCalls;
+                s_abi.lastVfxTag = enabled;
+            }
+            static uint32_t WINAPI OnIsVfxActive() {
+                return s_abi.vfxActiveRet;
+            }
 
             static FARPROC Lookup(HMODULE, const char* name) noexcept {
                 if (std::strcmp(name, kExportGetAbiVersion) == 0) return reinterpret_cast<FARPROC>(&GetAbi);
@@ -12460,6 +12525,10 @@ void TestStage6PbrBridgeAndConfig() {
                 if (std::strcmp(name, kExportEvalCharSocket) == 0) return reinterpret_cast<FARPROC>(&OnEvalCharSocket);
                 if (std::strcmp(name, kExportSetCharVanillaTag) == 0) return reinterpret_cast<FARPROC>(&OnSetCharVanillaTag);
                 if (std::strcmp(name, kExportIsDualPassRecording) == 0) return reinterpret_cast<FARPROC>(&OnIsDualPassRecording);
+                if (std::strcmp(name, kExportSubmitVfxEvent) == 0) return reinterpret_cast<FARPROC>(&OnSubmitVfxEvent);
+                if (std::strcmp(name, kExportSubmitVfxEmitter) == 0) return reinterpret_cast<FARPROC>(&OnSubmitVfxEmitter);
+                if (std::strcmp(name, kExportSetVfxVanillaTag) == 0) return reinterpret_cast<FARPROC>(&OnSetVfxVanillaTag);
+                if (std::strcmp(name, kExportIsVfxActive) == 0) return reinterpret_cast<FARPROC>(&OnIsVfxActive);
                 return nullptr;
             }
             static HMODULE QueryV4() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5604u)); }
@@ -12467,6 +12536,7 @@ void TestStage6PbrBridgeAndConfig() {
             static HMODULE QueryV6() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5606u)); }
             static HMODULE QueryV7() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5607u)); }
             static HMODULE QueryV8() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5608u)); }
+            static HMODULE QueryV9() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5609u)); }
             static bw::Dx7BridgeDispatch ResolveViaLookup(HMODULE m) noexcept {
                 return bw::ResolveDx7BridgeExportsWithLookup(m, &Lookup);
             }
@@ -12604,11 +12674,16 @@ void TestStage6PbrBridgeAndConfig() {
         EXPECT(!v7Client.SubmitSkinnedChar(&charDesc));
         EXPECT(!v7Client.EvalCharSocket(0xCAFEBABEull, 0u, 123u, 0.5f, 0u, sockMat));
 
-        // ABI v8: bw_dx7_set_char_vanilla_tag & bw_dx7_is_dual_pass_recording resolve and dispatch.
+        // ABI v8: bw_dx7_set_char_vanilla_tag & bw_dx7_is_dual_pass_recording resolve and dispatch,
+        // while ABI v9 Stage 9 VFX exports stay gated off (nullptr).
         s_abi.reportedAbi = 8u;
         const bw::Dx7BridgeDispatch d8 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
         EXPECT(d8.setCharVanillaTag != nullptr);
         EXPECT(d8.isDualPassRecording != nullptr);
+        EXPECT(d8.submitVfxEvent == nullptr);
+        EXPECT(d8.submitVfxEmitter == nullptr);
+        EXPECT(d8.setVfxVanillaTag == nullptr);
+        EXPECT(d8.isVfxActive == nullptr);
 
         bw::RenderPassBridgeClient v8Client(&AbiGateFns::QueryV8, &AbiGateFns::ResolveViaLookup);
         s_abi.dualPassRecRet = 0u;
@@ -12624,6 +12699,72 @@ void TestStage6PbrBridgeAndConfig() {
         EXPECT(s_abi.lastCharTag == 1u);
         v8Client.RestoreCharVanillaTag(prevTag);
         EXPECT(s_abi.lastCharTag == 0u);
+
+        // ABI v8 degrades gracefully to safe no-ops for Stage 9 VFX helpers.
+        BwDx7VfxEvent vfxEvt{};
+        vfxEvt.structSize = sizeof(BwDx7VfxEvent);
+        vfxEvt.eventKey = 0x1122334455667788ull;
+        BwDx7VfxEmitter vfxEm{};
+        vfxEm.structSize = sizeof(BwDx7VfxEmitter);
+        vfxEm.emitterKey = 0x99AABBCCull;
+        EXPECT(!v8Client.IsVfxActive());
+        EXPECT(!v8Client.SubmitVfxEvent(vfxEvt));
+        EXPECT(!v8Client.SubmitVfxEmitter(vfxEm));
+        v8Client.SetVfxVanillaTag(true);
+        EXPECT(s_abi.submitVfxEventCalls == 0u && s_abi.submitVfxEmitterCalls == 0u && s_abi.setVfxTagCalls == 0u);
+
+        // ABI v9: all 4 Stage 9 VFX exports resolve, validate structSize, and dispatch cleanly.
+        s_abi.reportedAbi = 9u;
+        const bw::Dx7BridgeDispatch d9 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
+        EXPECT(d9.submitVfxEvent != nullptr);
+        EXPECT(d9.submitVfxEmitter != nullptr);
+        EXPECT(d9.setVfxVanillaTag != nullptr);
+        EXPECT(d9.isVfxActive != nullptr);
+
+        bw::RenderPassBridgeClient v9Client(&AbiGateFns::QueryV9, &AbiGateFns::ResolveViaLookup);
+        s_abi.vfxActiveRet = 0u;
+        EXPECT(!v9Client.IsVfxActive());
+        s_abi.vfxActiveRet = 1u;
+        EXPECT(v9Client.IsVfxActive());
+
+        BwDx7VfxEvent badVfxEvt = vfxEvt;
+        badVfxEvt.structSize = 16u;
+        BwDx7VfxEmitter badVfxEm = vfxEm;
+        badVfxEm.structSize = 16u;
+        EXPECT(!v9Client.SubmitVfxEvent(badVfxEvt));
+        EXPECT(!v9Client.SubmitVfxEmitter(badVfxEm));
+        EXPECT(s_abi.submitVfxEventCalls == 0u && s_abi.submitVfxEmitterCalls == 0u);
+
+        s_abi.submitVfxEventRet = 1u;
+        s_abi.submitVfxEmitterRet = 1u;
+        EXPECT(v9Client.SubmitVfxEvent(vfxEvt));
+        EXPECT(s_abi.submitVfxEventCalls == 1u && s_abi.lastVfxEventKey == 0x1122334455667788ull);
+        EXPECT(v9Client.SubmitVfxEmitter(vfxEm));
+        EXPECT(s_abi.submitVfxEmitterCalls == 1u && s_abi.lastVfxEmitterKey == 0x99AABBCCull);
+
+        s_abi.submitVfxEventRet = 0u;
+        s_abi.submitVfxEmitterRet = 0u;
+        EXPECT(!v9Client.SubmitVfxEvent(vfxEvt));
+        EXPECT(!v9Client.SubmitVfxEmitter(vfxEm));
+
+        // Direct SetVfxVanillaTag and nested RAII ScopedVfxVanillaTag scoping.
+        v9Client.SetVfxVanillaTag(false);
+        EXPECT(s_abi.lastVfxTag == 0u);
+        {
+            bw::ScopedVfxVanillaTag outerTag(v9Client, true);
+            EXPECT(s_abi.lastVfxTag == 1u);
+            {
+                bw::ScopedVfxVanillaTag innerTag(v9Client, true);
+                EXPECT(s_abi.lastVfxTag == 1u);
+                {
+                    bw::ScopedVfxVanillaTag tempOff(v9Client, false);
+                    EXPECT(s_abi.lastVfxTag == 0u);
+                }
+                EXPECT(s_abi.lastVfxTag == 1u);
+            }
+            EXPECT(s_abi.lastVfxTag == 1u);
+        }
+        EXPECT(s_abi.lastVfxTag == 0u);
 
         // 4. Mission-exit trigger predicate for per-level D3D11 asset cache clearing.
         void* const m1 = reinterpret_cast<void*>(static_cast<uintptr_t>(0x10010u));
@@ -14434,6 +14575,426 @@ void TestFontAtlasAndSoundVolumeLogic() {
     }
 }
 
+void TestStage9VfxBridgeLogic() {
+    using namespace bw::dx7_bridge;
+
+    // 1. Wave 1 ParticleWrapper vtable RVA classification (RU == EN).
+    {
+        const auto expPart = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaExpPart01);
+        EXPECT(expPart.kind == bw::VfxParticleClass::ExpPart01);
+        EXPECT(expPart.classIdHash == HashVfxClassIdAscii("exppart01", 9u));
+        EXPECT(!expPart.isSustained);
+
+        const auto expSmoke = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaExpSmoke01);
+        EXPECT(expSmoke.kind == bw::VfxParticleClass::ExpSmoke01);
+        EXPECT(expSmoke.classIdHash == HashVfxClassIdAscii("expsmoke01", 10u));
+        EXPECT(!expSmoke.isSustained);
+
+        const auto expJunk = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaExplosionJunk);
+        EXPECT(expJunk.kind == bw::VfxParticleClass::ExplosionJunk);
+        EXPECT(expJunk.classIdHash == HashVfxClassIdAscii("explosionjunk", 13u));
+        EXPECT(!expJunk.isSustained);
+
+        const auto shellHit = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaShellHit);
+        EXPECT(shellHit.kind == bw::VfxParticleClass::ShellHit);
+        EXPECT(shellHit.classIdHash == HashVfxClassIdAscii("shellhit", 8u));
+        EXPECT(!shellHit.isSustained);
+
+        const auto fire01 = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaFire01);
+        EXPECT(fire01.kind == bw::VfxParticleClass::Fire01);
+        EXPECT(fire01.classIdHash == HashVfxClassIdAscii("fire01", 6u));
+        EXPECT(fire01.isSustained);
+
+        const auto flame = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaFlameThrower);
+        EXPECT(flame.kind == bw::VfxParticleClass::FlameThrower);
+        EXPECT(flame.classIdHash == HashVfxClassIdAscii("flamethrower", 12u));
+        EXPECT(flame.isSustained);
+
+        const auto rocket1 = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaRocketSmoke1);
+        const auto rocket2 = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaRocketSmoke2);
+        EXPECT(rocket1.kind == bw::VfxParticleClass::RocketSmoke && rocket1.isSustained);
+        EXPECT(rocket2.kind == bw::VfxParticleClass::RocketSmoke && rocket2.isSustained);
+        EXPECT(rocket1.classIdHash == HashVfxClassIdAscii("rocketsmoke", 11u));
+        EXPECT(rocket2.classIdHash == rocket1.classIdHash);
+
+        // Non-Wave-1 particle classes must remain unclassified (None).
+        EXPECT(bw::ClassifyVfxParticleVtableRva(bw::kVtableRvaBloodSplash).kind == bw::VfxParticleClass::None);
+        EXPECT(bw::ClassifyVfxParticleVtableRva(0u).kind == bw::VfxParticleClass::None);
+        EXPECT(bw::ClassifyVfxParticleVtableRva(0x003D1E40u).kind == bw::VfxParticleClass::None);
+    }
+
+    // 2. TracerAmmo color classification (ballistic vs Unborn plasma: B > R + 40).
+    {
+        EXPECT(!bw::IsTracerColorUnborn(0xFFFFB030u)); // warm amber ballistic
+        EXPECT(!bw::IsTracerColorUnborn(0xFFFF2020u)); // red ballistic
+        EXPECT(!bw::IsTracerColorUnborn(0xFF40FF40u)); // green tracer
+        EXPECT(!bw::IsTracerColorUnborn(0xFFFFFFFFu)); // white tracer
+        EXPECT(!bw::IsTracerColorUnborn(0xFF64008Cu)); // boundary: R=100, B=140 (B == R + 40)
+        EXPECT(bw::ClassifyTracerClassIdHash(0xFFFFB030u) == HashVfxClassIdAscii("tracerammo", 10u));
+
+        EXPECT(bw::IsTracerColorUnborn(0xFF20F0FFu));  // cyan Unborn plasma
+        EXPECT(bw::IsTracerColorUnborn(0xFF3050FFu));  // blue Unborn plasma
+        EXPECT(bw::IsTracerColorUnborn(0xFF64008Du));  // boundary: R=100, B=141 (B == R + 41)
+        EXPECT(bw::ClassifyTracerClassIdHash(0xFF20F0FFu) == HashVfxClassIdAscii("tracerunborn", 12u));
+    }
+
+    // 3. Ex01, FireShape01, BulletHit, BulletHitLS struct builders.
+    {
+        alignas(16) uint8_t fxBuf[0x100]{};
+        auto writeU32 = [&](size_t off, uint32_t v) { std::memcpy(fxBuf + off, &v, sizeof(v)); };
+        auto writeF32 = [&](size_t off, float v) { std::memcpy(fxBuf + off, &v, sizeof(v)); };
+        auto writeQuad = [&](float cx, float cy, float cz, float halfSide) {
+            const float pts[4][3] = {
+                {cx - halfSide, cy - halfSide, cz},
+                {cx + halfSide, cy - halfSide, cz},
+                {cx + halfSide, cy + halfSide, cz},
+                {cx - halfSide, cy + halfSide, cz},
+            };
+            for (size_t i = 0u; i < 4u; ++i) {
+                std::memcpy(fxBuf + 0x50u + i * 0x18u, pts[i], sizeof(pts[i]));
+            }
+        };
+
+        // Active Ex01 quad at (10, 20, 1.5), halfSide = 1.5 -> halfDiag = sqrt(4.5) ~ 2.1213
+        writeU32(0x38u, 1500u);
+        writeU32(0x3Cu, 1000u);
+        writeU32(0x40u, 2200u);
+        writeQuad(10.0f, 20.0f, 1.5f, 1.5f);
+
+        BwDx7VfxEvent exEvt{};
+        EXPECT(bw::BuildEx01VfxEvent(fxBuf, exEvt));
+        EXPECT(exEvt.structSize == sizeof(BwDx7VfxEvent));
+        EXPECT(exEvt.classIdHash == HashVfxClassIdAscii("ex01", 4u));
+        EXPECT(exEvt.eventKey == bw::MakeVfxOneShotEventKey(fxBuf, 1000u));
+        EXPECT(std::fabs(exEvt.origin[0] - 10.0f) < 1e-4f);
+        EXPECT(std::fabs(exEvt.origin[1] - 20.0f) < 1e-4f);
+        EXPECT(std::fabs(exEvt.origin[2] - 1.5f) < 1e-4f);
+        EXPECT(std::fabs(exEvt.scale - std::sqrt(4.5f)) < 1e-3f);
+        EXPECT(std::fabs(exEvt.startTimeSec - 1.0f) < 1e-4f);
+
+        // Inactive Ex01 rejected.
+        writeU32(0x38u, 900u);
+        EXPECT(!bw::BuildEx01VfxEvent(fxBuf, exEvt));
+        writeU32(0x38u, 2300u);
+        EXPECT(!bw::BuildEx01VfxEvent(fxBuf, exEvt));
+
+        // Active FireShape01 (null vtable -> quad fallback, scale at +0xD8).
+        writeU32(0x38u, 1500u);
+        writeF32(0xD8u, 2.25f);
+        BwDx7VfxEmitter fireEm{};
+        EXPECT(bw::BuildFireShape01VfxEmitter(fxBuf, fireEm));
+        EXPECT(fireEm.structSize == sizeof(BwDx7VfxEmitter));
+        EXPECT(fireEm.classIdHash == HashVfxClassIdAscii("fireshape01", 11u));
+        EXPECT(fireEm.emitterKey == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fxBuf)));
+        EXPECT(std::fabs(fireEm.origin[0] - 10.0f) < 1e-4f);
+        EXPECT(std::fabs(fireEm.scale - 2.25f) < 1e-4f);
+
+        // BulletHit & BulletHitLS time-window gating (curTime > startTime && curTime <= endTime).
+        BwDx7VfxEvent bhEvt{};
+        EXPECT(bw::BuildBulletHitVfxEvent(fxBuf, false, bhEvt));
+        EXPECT(bhEvt.classIdHash == HashVfxClassIdAscii("bullethit", 9u));
+        EXPECT(bw::BuildBulletHitVfxEvent(fxBuf, true, bhEvt));
+        EXPECT(bhEvt.classIdHash == HashVfxClassIdAscii("bullethitls", 11u));
+        writeU32(0x38u, 1000u); // curTime == startTime -> must reject
+        EXPECT(!bw::BuildBulletHitVfxEvent(fxBuf, false, bhEvt));
+        writeU32(0x38u, 2201u); // curTime > endTime -> must reject
+        EXPECT(!bw::BuildBulletHitVfxEvent(fxBuf, true, bhEvt));
+    }
+
+    // 4. TracerAmmo struct builder (segment + forward + color classification).
+    {
+        alignas(16) uint8_t trBuf[0x100]{};
+        const float p0[3] = {1.0f, 2.0f, 3.0f};
+        const float p1[3] = {5.0f, 2.0f, 3.0f};
+        const float width = 0.22f;
+        const uint32_t unbornColor = 0xFF10E0FFu;
+        std::memcpy(trBuf + 0xC0u, p0, sizeof(p0));
+        std::memcpy(trBuf + 0xCCu, p1, sizeof(p1));
+        std::memcpy(trBuf + 0xD8u, &width, sizeof(width));
+        std::memcpy(trBuf + 0x54u, &unbornColor, sizeof(unbornColor));
+
+        BwDx7VfxEmitter trEm{};
+        EXPECT(bw::BuildTracerAmmoVfxEmitter(trBuf, trEm));
+        EXPECT(trEm.classIdHash == HashVfxClassIdAscii("tracerunborn", 12u));
+        EXPECT(trEm.flags == (kVfxFlagHasEndPos | kVfxFlagHasForward | kVfxFlagHasColorRgb));
+        EXPECT(std::fabs(trEm.origin[0] - 1.0f) < 1e-4f && std::fabs(trEm.endPos[0] - 5.0f) < 1e-4f);
+        EXPECT(std::fabs(trEm.forward[0] - 1.0f) < 1e-4f && std::fabs(trEm.forward[1]) < 1e-4f);
+        EXPECT(trEm.colorRgb == 0x0010E0FFu);
+
+        const uint32_t ballisticColor = 0xFFFFAA33u;
+        std::memcpy(trBuf + 0x54u, &ballisticColor, sizeof(ballisticColor));
+        EXPECT(bw::BuildTracerAmmoVfxEmitter(trBuf, trEm));
+        EXPECT(trEm.classIdHash == HashVfxClassIdAscii("tracerammo", 10u));
+        EXPECT(trEm.colorRgb == 0x00FFAA33u);
+
+        // Zero-length tracer segment rejected.
+        std::memcpy(trBuf + 0xCCu, p0, sizeof(p0));
+        EXPECT(!bw::BuildTracerAmmoVfxEmitter(trBuf, trEm));
+    }
+
+    // 5. ParticleWrapper builders (ExpPart01 one-shot, RocketSmoke lead particle, FlameThrower nozzle+forward).
+    {
+        alignas(16) uint8_t particles[3u * 0x54u]{};
+        auto setParticle = [&](size_t idx, float x, float y, float z, uint32_t age, uint32_t life) {
+            uint8_t* p = particles + idx * 0x54u;
+            const float pt[3] = {x, y, z};
+            std::memcpy(p + 0x00u, pt, sizeof(pt));
+            std::memcpy(p + 0x0Cu, pt, sizeof(pt));
+            std::memcpy(p + 0x18u, pt, sizeof(pt));
+            std::memcpy(p + 0x24u, pt, sizeof(pt));
+            std::memcpy(p + 0x30u, &age, sizeof(age));
+            std::memcpy(p + 0x34u, &life, sizeof(life));
+        };
+        setParticle(0u, 0.0f, 0.0f, 2.0f, 500u, 1000u);  // oldest
+        setParticle(1u, 10.0f, 0.0f, 2.0f, 200u, 1000u); // middle
+        setParticle(2u, 20.0f, 0.0f, 2.0f, 10u, 1000u);  // youngest (missile/nozzle lead!)
+
+        alignas(16) uint8_t fxObj[0x100]{};
+        const uint32_t startTime = 3500u;
+        const uint8_t* arrPtr = particles;
+        const uint32_t count = 3u;
+        std::memcpy(fxObj + 0x3Cu, &startTime, sizeof(startTime));
+        std::memcpy(fxObj + 0x48u + 0x0Cu, &arrPtr, sizeof(arrPtr));
+        std::memcpy(fxObj + 0x48u + 0x24u, &count, sizeof(count));
+
+        BwDx7VfxEvent partEvt{};
+        EXPECT(bw::BuildParticleWrapperVfxEvent(
+            bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaExpPart01),
+            fxObj,
+            fxObj + 0x48u,
+            partEvt
+        ));
+        EXPECT(partEvt.classIdHash == HashVfxClassIdAscii("exppart01", 9u));
+        EXPECT(std::fabs(partEvt.origin[0] - 10.0f) < 1e-3f);
+        EXPECT(partEvt.eventKey == bw::MakeVfxOneShotEventKey(fxObj, startTime));
+
+        // RocketSmoke must track the youngest/lead particle (x = 20), not the midpoint (x = 10)!
+        BwDx7VfxEmitter rocketEm{};
+        EXPECT(bw::BuildParticleWrapperVfxEmitter(
+            bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaRocketSmoke1),
+            fxObj,
+            fxObj + 0x48u,
+            rocketEm
+        ));
+        EXPECT(rocketEm.classIdHash == HashVfxClassIdAscii("rocketsmoke", 11u));
+        EXPECT(std::fabs(rocketEm.origin[0] - 20.0f) < 1e-3f);
+        EXPECT((rocketEm.flags & kVfxFlagHasForward) != 0u);
+        EXPECT(rocketEm.forward[0] > 0.99f);
+
+        // FlameThrower originates at nozzle (x = 20) and aims toward plume centroid (x = 10 -> -X).
+        BwDx7VfxEmitter flameEm{};
+        EXPECT(bw::BuildParticleWrapperVfxEmitter(
+            bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaFlameThrower),
+            fxObj,
+            fxObj + 0x48u,
+            flameEm
+        ));
+        EXPECT(flameEm.classIdHash == HashVfxClassIdAscii("flamethrower", 12u));
+        EXPECT(std::fabs(flameEm.origin[0] - 20.0f) < 1e-3f);
+        EXPECT((flameEm.flags & kVfxFlagHasForward) != 0u);
+        EXPECT(flameEm.forward[0] < -0.99f);
+    }
+
+    // 6. WeaponFlash event builder and FoW-safe owner visibility gating
+    //    (visible on-foot shooter, FoW-hidden undiscovered & previously-seen shooters,
+    //    and boarded-in-vehicle shooter).
+    {
+        int dummyWeapon = 0;
+        const float pos[3] = {4.0f, 5.0f, 1.8f};
+        BwDx7VfxEvent wf1{};
+        BwDx7VfxEvent wf2{};
+        EXPECT(bw::BuildWeaponFlashVfxEvent(&dummyWeapon, 1u, pos, wf1));
+        EXPECT(bw::BuildWeaponFlashVfxEvent(&dummyWeapon, 2u, pos, wf2));
+        EXPECT(wf1.classIdHash == HashVfxClassIdAscii("weaponflash", 11u));
+        EXPECT(wf1.eventKey != wf2.eventKey);
+        EXPECT(std::fabs(wf1.origin[2] - 1.8f) < 1e-4f);
+        const float badPos[3] = {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f};
+        EXPECT(!bw::BuildWeaponFlashVfxEvent(&dummyWeapon, 3u, badPos, wf1));
+
+        // Synthetic PlayerLibrary with local player and enemy player.
+        alignas(16) uint8_t localPlayer[0x60]{};
+        alignas(16) uint8_t enemyPlayer[0x60]{};
+        const uint32_t isLocalOne = 1u;
+        const uint32_t isLocalZero = 0u;
+        std::memcpy(localPlayer + bw::kPlayerIsLocalFlagOffset, &isLocalOne, sizeof(isLocalOne));
+        std::memcpy(enemyPlayer + bw::kPlayerIsLocalFlagOffset, &isLocalZero, sizeof(isLocalZero));
+
+        const void* playerPtrs[2] = {localPlayer, enemyPlayer};
+        alignas(16) uint8_t playerLib[0x40]{};
+        const void* cachedLocal = localPlayer;
+        const uintptr_t pBegin = reinterpret_cast<uintptr_t>(&playerPtrs[0]);
+        const uintptr_t pEnd = reinterpret_cast<uintptr_t>(&playerPtrs[2]);
+        std::memcpy(playerLib + bw::kPlayerLibraryCachedLocalOffset, &cachedLocal, sizeof(cachedLocal));
+        std::memcpy(playerLib + bw::kPlayerLibraryVecBeginOffset, &pBegin, sizeof(pBegin));
+        std::memcpy(playerLib + bw::kPlayerLibraryVecEndOffset, &pEnd, sizeof(pEnd));
+
+        auto initEmptyVisList = [](bw::RetailVisibilityNode& sentinel, bw::RetailVisibilityList& list) {
+            sentinel.next = &sentinel;
+            sentinel.prev = &sentinel;
+            sentinel.value = nullptr;
+            list.head = &sentinel;
+            list.size = 0u;
+        };
+        auto initSingleVisList = [](
+            bw::RetailVisibilityNode& sentinel,
+            bw::RetailVisibilityNode& entry,
+            const void* playerPtr,
+            bw::RetailVisibilityList& list
+        ) {
+            sentinel.next = &entry;
+            sentinel.prev = &entry;
+            sentinel.value = nullptr;
+            entry.next = &sentinel;
+            entry.prev = &sentinel;
+            entry.value = playerPtr;
+            list.head = &sentinel;
+            list.size = 1u;
+        };
+
+        auto setBasicObjVis = [](
+            uint8_t* objBytes,
+            uint32_t classType,
+            const void* renderItem,
+            uint8_t isActive,
+            uint8_t isVisible,
+            const bw::RetailVisibilityList& visList
+        ) {
+            std::memcpy(objBytes + bw::kVfxBasicObjClassTypeOffset, &classType, sizeof(classType));
+            std::memcpy(objBytes + bw::kVfxBasicObjRenderItemOffset, &renderItem, sizeof(renderItem));
+            std::memcpy(objBytes + bw::kVfxBasicObjActiveFlagOffset, &isActive, sizeof(isActive));
+            std::memcpy(objBytes + bw::kVfxBasicObjVisibleFlagOffset, &isVisible, sizeof(isVisible));
+            std::memcpy(objBytes + bw::kVfxBasicObjVisibilityListOffset, &visList, sizeof(visList));
+        };
+
+        alignas(16) uint8_t weaponBuf[0x100]{};
+        alignas(16) uint8_t charOwner[0x400]{};
+        alignas(16) uint8_t vehicleObj[0x200]{};
+        alignas(16) uint8_t renderItem[0xA0]{};
+        float alphaFull = 1.0f;
+        float alphaZero = 0.0f;
+        std::memcpy(renderItem + bw::kVfxRenderItemFadeAlphaOffset, &alphaFull, sizeof(alphaFull));
+
+        bw::RetailVisibilityNode visSentinel{};
+        bw::RetailVisibilityNode visEntry{};
+        bw::RetailVisibilityList visLocal{};
+        initSingleVisList(visSentinel, visEntry, localPlayer, visLocal);
+
+        bw::RetailVisibilityNode emptySentinel{};
+        bw::RetailVisibilityList visEmpty{};
+        initEmptyVisList(emptySentinel, visEmpty);
+
+        bw::RetailVisibilityNode enemySentinel{};
+        bw::RetailVisibilityNode enemyEntry{};
+        bw::RetailVisibilityList visEnemyOnly{};
+        initSingleVisList(enemySentinel, enemyEntry, enemyPlayer, visEnemyOnly);
+
+        // Fail-closed on null weapon, null playerLibrary, or null owner.
+        EXPECT(!bw::IsWeaponOwnerVisibleToPlayer(nullptr, playerLib));
+        EXPECT(!bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, nullptr));
+        EXPECT(!bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, playerLib)); // owner == nullptr
+
+        // 6a. Visible on-foot shooter -> accepted.
+        const void* ownerPtr = charOwner;
+        std::memcpy(weaponBuf + bw::kVfxWeaponOwnerOffset, &ownerPtr, sizeof(ownerPtr));
+        setBasicObjVis(charOwner, bw::kVfxBasicObjClassTypeChar, renderItem, 1u, 1u, visLocal);
+        EXPECT(bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, playerLib));
+
+        // 6b. FoW-hidden undiscovered shooter (empty or enemy-only visibility list) -> rejected.
+        setBasicObjVis(charOwner, bw::kVfxBasicObjClassTypeChar, renderItem, 1u, 1u, visEmpty);
+        EXPECT(!bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, playerLib));
+        setBasicObjVis(charOwner, bw::kVfxBasicObjClassTypeChar, renderItem, 1u, 1u, visEnemyOnly);
+        EXPECT(!bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, playerLib));
+
+        // 6c. Previously-seen shooter hidden by FoW (isVisible == 0 or fadeAlpha == 0 or isActive == 0) -> rejected.
+        setBasicObjVis(charOwner, bw::kVfxBasicObjClassTypeChar, renderItem, 1u, 0u, visLocal);
+        EXPECT(!bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, playerLib));
+        setBasicObjVis(charOwner, bw::kVfxBasicObjClassTypeChar, renderItem, 0u, 1u, visLocal);
+        EXPECT(!bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, playerLib));
+        setBasicObjVis(charOwner, bw::kVfxBasicObjClassTypeChar, renderItem, 1u, 1u, visLocal);
+        std::memcpy(renderItem + bw::kVfxRenderItemFadeAlphaOffset, &alphaZero, sizeof(alphaZero));
+        EXPECT(!bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, playerLib));
+        std::memcpy(renderItem + bw::kVfxRenderItemFadeAlphaOffset, &alphaFull, sizeof(alphaFull));
+        setBasicObjVis(charOwner, bw::kVfxBasicObjClassTypeChar, nullptr, 1u, 1u, visLocal);
+        EXPECT(!bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, playerLib));
+
+        // 6d. Boarded-in-vehicle shooter uses boarded vehicle's visibility ([char + 0x3A4]):
+        //     char itself is hidden (isVisible=0, visEmpty), while vehicle is visible -> accepted;
+        //     when vehicle enters FoW (isVisible=0) -> rejected!
+        setBasicObjVis(charOwner, bw::kVfxBasicObjClassTypeChar, nullptr, 0u, 0u, visEmpty);
+        const void* vehPtr = vehicleObj;
+        std::memcpy(charOwner + bw::kVfxCharBoardedVehicleOffset, &vehPtr, sizeof(vehPtr));
+        setBasicObjVis(vehicleObj, 2u, renderItem, 1u, 1u, visLocal);
+        EXPECT(bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, playerLib));
+
+        setBasicObjVis(vehicleObj, 2u, renderItem, 1u, 0u, visLocal);
+        EXPECT(!bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, playerLib));
+        setBasicObjVis(vehicleObj, 2u, renderItem, 1u, 1u, visEmpty);
+        EXPECT(!bw::IsWeaponOwnerVisibleToPlayer(weaponBuf, playerLib));
+    }
+
+    // 7. Expired Ex01 inside multi-second Combo stays tagged (without re-submitting a duplicate
+    //    explosion) when previously handled by Tier-3 VFX, while never-seen expired Ex01 returns false.
+    {
+        struct Ex01Mock {
+            uint32_t submitCalls = 0u;
+            uint32_t vfxActive = 1u;
+            uint32_t submitRet = 1u;
+        };
+        static Ex01Mock s_ex01;
+        s_ex01 = Ex01Mock{};
+        struct Ex01Fns {
+            static HMODULE Query() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x6901u)); }
+            static uint32_t WINAPI IsActive() { return s_ex01.vfxActive; }
+            static uint32_t WINAPI SubmitEvt(const BwDx7VfxEvent*) {
+                ++s_ex01.submitCalls;
+                return s_ex01.submitRet;
+            }
+            static bw::Dx7BridgeDispatch Resolve(HMODULE) noexcept {
+                bw::Dx7BridgeDispatch d{};
+                d.isVfxActive = &IsActive;
+                d.submitVfxEvent = &SubmitEvt;
+                return d;
+            }
+        };
+
+        bw::ClearVfxBridgeRuntimeCaches();
+        bw::RenderPassBridgeClient exClient(&Ex01Fns::Query, &Ex01Fns::Resolve);
+        bw::ScopedSceneMode missionScope(exClient, SceneMode::Mission);
+
+        alignas(16) uint8_t exBuf[0x100]{};
+        auto writeU32 = [&](size_t off, uint32_t v) { std::memcpy(exBuf + off, &v, sizeof(v)); };
+        const float pts[4][3] = {
+            {0.0f, 0.0f, 1.0f}, {2.0f, 0.0f, 1.0f}, {2.0f, 2.0f, 1.0f}, {0.0f, 2.0f, 1.0f}
+        };
+        for (size_t i = 0u; i < 4u; ++i) {
+            std::memcpy(exBuf + 0x50u + i * 0x18u, pts[i], sizeof(pts[i]));
+        }
+
+        // Never-seen expired Ex01 (curTime > endTime) must return false (no late spawn).
+        writeU32(0x38u, 3000u);
+        writeU32(0x3Cu, 1000u);
+        writeU32(0x40u, 1600u);
+        EXPECT(!bw::TrySubmitEx01VfxWithClient(exBuf, exClient));
+        EXPECT(s_ex01.submitCalls == 0u);
+
+        // Active Ex01 submits and records its eventKey.
+        writeU32(0x38u, 1200u);
+        EXPECT(bw::TrySubmitEx01VfxWithClient(exBuf, exClient));
+        EXPECT(s_ex01.submitCalls == 1u);
+
+        // Same Ex01 after endTime inside Combo still returns true (keeps ScopedVfxVanillaTag active)
+        // WITHOUT calling SubmitVfxEvent again.
+        writeU32(0x38u, 2500u);
+        EXPECT(bw::TrySubmitEx01VfxWithClient(exBuf, exClient));
+        EXPECT(s_ex01.submitCalls == 1u);
+
+        // Turning VFX off fails closed immediately even for previously handled Ex01.
+        s_ex01.vfxActive = 0u;
+        EXPECT(!bw::TrySubmitEx01VfxWithClient(exBuf, exClient));
+        bw::ClearVfxBridgeRuntimeCaches();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -14474,6 +15035,7 @@ int main() {
     TestStage8CharPoseEvaluatorAndSockets();
     TestStage8SkinnedCharHooksAndHelpers();
     TestFontAtlasAndSoundVolumeLogic();
+    TestStage9VfxBridgeLogic();
     TestOfflinePeAoBVerification();
 
     if (g_failures > 0) {

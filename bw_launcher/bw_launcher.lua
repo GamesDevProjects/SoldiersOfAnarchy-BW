@@ -1218,6 +1218,7 @@ local function write_settings_to_ini(values)
   end
 
   ini_set(ini, "Graphics", "HdContent", values.hd_content and "1" or "0")
+  ini_set(ini, "Graphics", "VfxOverhaul", values.vfx_overhaul and "1" or "0")
   ini_set(ini, "Graphics", "Ssao", values.ssao and "1" or "0")
   ini_set(ini, "Graphics", "DynamicLights", values.dynamic_lights and "1" or "0")
   ini_set(ini, "Graphics", "Fxaa", values.fxaa and "1" or "0")
@@ -1323,6 +1324,7 @@ local function load_settings_from_ini(defaults)
   end
 
   out.hd_content = parse_bool(ini_get(ini, "Graphics", "HdContent"), out.hd_content)
+  out.vfx_overhaul = parse_bool(ini_get(ini, "Graphics", "VfxOverhaul"), out.vfx_overhaul)
   out.ssao = parse_bool(ini_get(ini, "Graphics", "Ssao"), out.ssao)
   out.dynamic_lights = parse_bool(ini_get(ini, "Graphics", "DynamicLights"), out.dynamic_lights)
   out.fxaa = parse_bool(ini_get(ini, "Graphics", "Fxaa"), out.fxaa)
@@ -1592,6 +1594,16 @@ return {
             desc = {
               en = "Real-time point lighting from explosions, fires, muzzle flashes, and flares.",
               ru = "Динамический свет на земле и объектах от взрывов, огня, вспышек выстрелов и фонарей.",
+            },
+            default = true,
+          },
+          {
+            id = "vfx_overhaul",
+            kind = "toggle",
+            label = { en = "Modern VFX Overhaul", ru = "Обновлённые спецэффекты" },
+            desc = {
+              en = "Replaces 2002 explosions, fire, smoke, tracers, and impacts with volumetric soft particles, selective bloom, and heat haze.",
+              ru = "Заменяет взрывы, огонь, дым, трассеры и попадания 2002 года на объёмные мягкие частицы, свечение и тепловое искажение.",
             },
             default = true,
           },

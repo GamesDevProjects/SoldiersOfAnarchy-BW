@@ -245,6 +245,16 @@ Dx7BridgeDispatch ResolveDx7BridgeExportsWithLookup(
             dispatch.isDualPassRecording = reinterpret_cast<dx7_bridge::IsDualPassRecordingFn>(
                 lookup(ddrawModule, dx7_bridge::kExportIsDualPassRecording));
         }
+        if (dx7_bridge::IsStage9VfxBridgeAbiCompatible(abiVersion)) {
+            dispatch.submitVfxEvent = reinterpret_cast<dx7_bridge::SubmitVfxEventFn>(
+                lookup(ddrawModule, dx7_bridge::kExportSubmitVfxEvent));
+            dispatch.submitVfxEmitter = reinterpret_cast<dx7_bridge::SubmitVfxEmitterFn>(
+                lookup(ddrawModule, dx7_bridge::kExportSubmitVfxEmitter));
+            dispatch.setVfxVanillaTag = reinterpret_cast<dx7_bridge::SetVfxVanillaTagFn>(
+                lookup(ddrawModule, dx7_bridge::kExportSetVfxVanillaTag));
+            dispatch.isVfxActive = reinterpret_cast<dx7_bridge::IsVfxActiveFn>(
+                lookup(ddrawModule, dx7_bridge::kExportIsVfxActive));
+        }
     } else if (dispatch.HasAnyExport() || getAbiVersion != nullptr) {
         BW_LOG_WARN(
             "RenderPass: ddraw.dll bridge ABI version %u < %u; disabling Stage 4 bridge exports while keeping Stage 1-3 active.",
@@ -299,6 +309,10 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() const noexcept {
                 fnEvalCharSocket_.store(nullptr, std::memory_order_release);
                 fnSetCharVanillaTag_.store(nullptr, std::memory_order_release);
                 fnIsDualPassRecording_.store(nullptr, std::memory_order_release);
+                fnSubmitVfxEvent_.store(nullptr, std::memory_order_release);
+                fnSubmitVfxEmitter_.store(nullptr, std::memory_order_release);
+                fnSetVfxVanillaTag_.store(nullptr, std::memory_order_release);
+                fnIsVfxActive_.store(nullptr, std::memory_order_release);
                 cachedModule_.store(nullptr, std::memory_order_release);
             }
         }
@@ -332,6 +346,10 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() const noexcept {
             fnEvalCharSocket_.store(resolved.evalCharSocket, std::memory_order_release);
             fnSetCharVanillaTag_.store(resolved.setCharVanillaTag, std::memory_order_release);
             fnIsDualPassRecording_.store(resolved.isDualPassRecording, std::memory_order_release);
+            fnSubmitVfxEvent_.store(resolved.submitVfxEvent, std::memory_order_release);
+            fnSubmitVfxEmitter_.store(resolved.submitVfxEmitter, std::memory_order_release);
+            fnSetVfxVanillaTag_.store(resolved.setVfxVanillaTag, std::memory_order_release);
+            fnIsVfxActive_.store(resolved.isVfxActive, std::memory_order_release);
             resolveCount_.fetch_add(1u, std::memory_order_relaxed);
             cachedModule_.store(cur, std::memory_order_release);
         }
@@ -361,6 +379,10 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() const noexcept {
         fnEvalCharSocket_.load(std::memory_order_acquire),
         fnSetCharVanillaTag_.load(std::memory_order_acquire),
         fnIsDualPassRecording_.load(std::memory_order_acquire),
+        fnSubmitVfxEvent_.load(std::memory_order_acquire),
+        fnSubmitVfxEmitter_.load(std::memory_order_acquire),
+        fnSetVfxVanillaTag_.load(std::memory_order_acquire),
+        fnIsVfxActive_.load(std::memory_order_acquire),
     };
 }
 
@@ -389,12 +411,17 @@ void RenderPassBridgeClient::Reset() noexcept {
     fnEvalCharSocket_.store(nullptr, std::memory_order_release);
     fnSetCharVanillaTag_.store(nullptr, std::memory_order_release);
     fnIsDualPassRecording_.store(nullptr, std::memory_order_release);
+    fnSubmitVfxEvent_.store(nullptr, std::memory_order_release);
+    fnSubmitVfxEmitter_.store(nullptr, std::memory_order_release);
+    fnSetVfxVanillaTag_.store(nullptr, std::memory_order_release);
+    fnIsVfxActive_.store(nullptr, std::memory_order_release);
     cachedModule_.store(nullptr, std::memory_order_release);
     resolveCount_.store(0u, std::memory_order_release);
     currentSceneMode_.store(static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown), std::memory_order_release);
     currentPassTag_.store(static_cast<uint32_t>(dx7_bridge::PassTag::Default), std::memory_order_release);
     currentModelTag_.store(0u, std::memory_order_release);
     currentCharVanillaTag_.store(false, std::memory_order_release);
+    currentVfxVanillaTag_.store(false, std::memory_order_release);
     worldGeometryEndFired_.store(false, std::memory_order_release);
     worldEndFired_.store(false, std::memory_order_release);
 }
@@ -673,6 +700,55 @@ bool RenderPassBridgeClient::IsDualPassRecording() const noexcept {
         return false;
     }
     return d.isDualPassRecording() != 0u;
+}
+
+bool RenderPassBridgeClient::IsVfxActive() const noexcept {
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (!d.isVfxActive) {
+        return false;
+    }
+    return d.isVfxActive() != 0u;
+}
+
+bool RenderPassBridgeClient::SubmitVfxEvent(const BwDx7VfxEvent& evt) const noexcept {
+    if (evt.structSize != sizeof(BwDx7VfxEvent)) {
+        return false;
+    }
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    return d.submitVfxEvent ? (d.submitVfxEvent(&evt) != 0u) : false;
+}
+
+bool RenderPassBridgeClient::SubmitVfxEmitter(const BwDx7VfxEmitter& emitter) const noexcept {
+    if (emitter.structSize != sizeof(BwDx7VfxEmitter)) {
+        return false;
+    }
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    return d.submitVfxEmitter ? (d.submitVfxEmitter(&emitter) != 0u) : false;
+}
+
+void RenderPassBridgeClient::SetVfxVanillaTag(bool enabled) noexcept {
+    currentVfxVanillaTag_.store(enabled, std::memory_order_release);
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.setVfxVanillaTag) {
+        d.setVfxVanillaTag(enabled ? 1u : 0u);
+    }
+}
+
+bool RenderPassBridgeClient::PushVfxVanillaTag(bool enabled) noexcept {
+    const bool prev = currentVfxVanillaTag_.exchange(enabled, std::memory_order_acq_rel);
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.setVfxVanillaTag) {
+        d.setVfxVanillaTag(enabled ? 1u : 0u);
+    }
+    return prev;
+}
+
+void RenderPassBridgeClient::RestoreVfxVanillaTag(bool previous) noexcept {
+    currentVfxVanillaTag_.store(previous, std::memory_order_release);
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    if (d.setVfxVanillaTag) {
+        d.setVfxVanillaTag(previous ? 1u : 0u);
+    }
 }
 
 dx7_bridge::SceneMode RenderPassBridgeClient::CurrentSceneMode() const noexcept {
