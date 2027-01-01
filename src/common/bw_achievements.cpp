@@ -577,29 +577,87 @@ bool WriteFileAtomicUtf8(const std::wstring& path, const std::string& content) {
     }
 }
 
-bool ReadFileUtf8(const std::wstring& path, std::string& out) {
+enum class FileReadStatus {
+    Ok,
+    NotFound,
+    IoError,
+};
+
+FileReadStatus ReadFileUtf8Status(const std::wstring& path, std::string& out, DWORD& outWin32Err) {
+    out.clear();
+    outWin32Err = ERROR_SUCCESS;
     if (path.empty()) {
-        return false;
+        outWin32Err = ERROR_INVALID_PARAMETER;
+        return FileReadStatus::IoError;
     }
-    try {
-        std::ifstream ifs(path.c_str(), std::ios::binary);
-        if (!ifs) {
-            return false;
+
+    HANDLE hFile = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) {
+        outWin32Err = GetLastError();
+        if (outWin32Err == ERROR_FILE_NOT_FOUND || outWin32Err == ERROR_PATH_NOT_FOUND) {
+            return FileReadStatus::NotFound;
         }
-        std::ostringstream oss;
-        oss << ifs.rdbuf();
-        out = oss.str();
-        // Strip optional UTF-8 BOM
-        if (out.size() >= 3u &&
-            static_cast<unsigned char>(out[0]) == 0xEFu &&
-            static_cast<unsigned char>(out[1]) == 0xBBu &&
-            static_cast<unsigned char>(out[2]) == 0xBFu) {
-            out.erase(0u, 3u);
-        }
-        return true;
-    } catch (...) {
-        return false;
+        return FileReadStatus::IoError;
     }
+
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart < 0) {
+        outWin32Err = GetLastError();
+        CloseHandle(hFile);
+        return FileReadStatus::IoError;
+    }
+
+    constexpr LONGLONG kMaxJsonFileBytes = 16LL * 1024LL * 1024LL;
+    if (fileSize.QuadPart > kMaxJsonFileBytes) {
+        outWin32Err = ERROR_FILE_TOO_LARGE;
+        CloseHandle(hFile);
+        return FileReadStatus::IoError;
+    }
+
+    std::string buf;
+    buf.reserve(static_cast<size_t>(fileSize.QuadPart));
+    char chunk[4096];
+    while (true) {
+        DWORD bytesRead = 0;
+        if (!ReadFile(hFile, chunk, sizeof(chunk), &bytesRead, nullptr)) {
+            outWin32Err = GetLastError();
+            CloseHandle(hFile);
+            return FileReadStatus::IoError;
+        }
+        if (bytesRead == 0) {
+            break;
+        }
+        if (buf.size() + bytesRead > static_cast<size_t>(kMaxJsonFileBytes)) {
+            outWin32Err = ERROR_FILE_TOO_LARGE;
+            CloseHandle(hFile);
+            return FileReadStatus::IoError;
+        }
+        buf.append(chunk, bytesRead);
+    }
+    CloseHandle(hFile);
+
+    // Strip optional UTF-8 BOM.
+    if (buf.size() >= 3u &&
+        static_cast<unsigned char>(buf[0]) == 0xEFu &&
+        static_cast<unsigned char>(buf[1]) == 0xBBu &&
+        static_cast<unsigned char>(buf[2]) == 0xBFu) {
+        buf.erase(0u, 3u);
+    }
+    out = std::move(buf);
+    return FileReadStatus::Ok;
+}
+
+bool ReadFileUtf8(const std::wstring& path, std::string& out) {
+    DWORD ignoredErr = ERROR_SUCCESS;
+    return ReadFileUtf8Status(path, out, ignoredErr) == FileReadStatus::Ok;
 }
 
 } // namespace
@@ -687,8 +745,48 @@ std::wstring BuildAchievementSidecarPathW(const std::wstring& savePath) {
     return savePath + L".ach.json";
 }
 
+std::string WidePathToUtf8(const std::wstring& wide) {
+    if (wide.empty() || wide.size() > static_cast<size_t>(INT_MAX)) {
+        return {};
+    }
+    const int required = WideCharToMultiByte(
+        CP_UTF8,
+        0,
+        wide.data(),
+        static_cast<int>(wide.size()),
+        nullptr,
+        0,
+        nullptr,
+        nullptr
+    );
+    if (required <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(required), '\0');
+    const int written = WideCharToMultiByte(
+        CP_UTF8,
+        0,
+        wide.data(),
+        static_cast<int>(wide.size()),
+        out.data(),
+        required,
+        nullptr,
+        nullptr
+    );
+    if (written <= 0) {
+        return {};
+    }
+    out.resize(static_cast<size_t>(written));
+    return out;
+}
+
 LocalJsonAchievementBackend::LocalJsonAchievementBackend(std::wstring storagePath)
     : storagePath_(std::move(storagePath)) {}
+
+bool LocalJsonAchievementBackend::IsReadOnlyPreservation() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return readOnlyPreservation_;
+}
 
 void LocalJsonAchievementBackend::SetClockOverrideForTest(uint64_t unixEpochSec) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -852,22 +950,45 @@ bool LocalJsonAchievementBackend::ParseRecordsFromJson(
 bool LocalJsonAchievementBackend::Load() {
     std::lock_guard<std::mutex> lock(mutex_);
     std::string content;
-    if (!ReadFileUtf8(storagePath_, content)) {
-        // Fresh profile with no file yet: keep empty records and succeed.
+    DWORD win32Err = ERROR_SUCCESS;
+    const FileReadStatus status = ReadFileUtf8Status(storagePath_, content, win32Err);
+    if (status == FileReadStatus::NotFound) {
+        // Fresh profile with no file yet: reset in-memory records and allow writes.
+        for (uint32_t i = 0u; i < kAchievementCount; ++i) {
+            records_[i] = AchievementRecord{};
+        }
+        readOnlyPreservation_ = false;
         return true;
+    }
+    if (status == FileReadStatus::IoError) {
+        readOnlyPreservation_ = true;
+        BW_LOG_WARN(
+            "Achievements: failed to read '%s' (win32=%lu); entering read-only preservation mode.",
+            WidePathToUtf8(storagePath_).c_str(),
+            static_cast<unsigned long>(win32Err)
+        );
+        return false;
     }
     AchievementRecord loaded[kAchievementCount]{};
     if (!ParseRecordsFromJson(content, loaded)) {
-        BW_LOG_WARN("Achievements: malformed achievements.json; preserving in-memory defaults.");
+        readOnlyPreservation_ = true;
+        BW_LOG_WARN(
+            "Achievements: malformed or unsupported schema in '%s'; entering read-only preservation mode.",
+            WidePathToUtf8(storagePath_).c_str()
+        );
         return false;
     }
     for (uint32_t i = 0u; i < kAchievementCount; ++i) {
         records_[i] = loaded[i];
     }
+    readOnlyPreservation_ = false;
     return true;
 }
 
 bool LocalJsonAchievementBackend::SaveLocked() const {
+    if (readOnlyPreservation_) {
+        return false;
+    }
     const std::string json = SerializeRecordsToJson(records_);
     return WriteFileAtomicUtf8(storagePath_, json);
 }
@@ -892,9 +1013,18 @@ bool LocalJsonAchievementBackend::Unlock(AchievementId id) {
     if (rec.progress < kCatalog[idx].progressMax) {
         rec.progress = kCatalog[idx].progressMax;
     }
-    if (!SaveLocked()) {
-        BW_LOG_WARN("Achievements: failed to persist unlock for '%s' to '%ls'.",
-            kCatalog[idx].apiName, storagePath_.c_str());
+    if (readOnlyPreservation_) {
+        BW_LOG_WARN(
+            "Achievements: preserving existing '%s' (read-only mode); unlock for '%s' kept in memory only.",
+            WidePathToUtf8(storagePath_).c_str(),
+            kCatalog[idx].apiName
+        );
+    } else if (!SaveLocked()) {
+        BW_LOG_WARN(
+            "Achievements: failed to persist unlock for '%s' to '%s'.",
+            kCatalog[idx].apiName,
+            WidePathToUtf8(storagePath_).c_str()
+        );
     }
     return true;
 }
@@ -921,9 +1051,20 @@ bool LocalJsonAchievementBackend::AddProgress(AchievementId id, uint32_t delta) 
         rec.unlockedAt = CurrentUnixSeconds();
         newlyUnlocked = true;
     }
-    if ((changed || newlyUnlocked) && !SaveLocked()) {
-        BW_LOG_WARN("Achievements: failed to persist progress for '%s' to '%ls'.",
-            kCatalog[idx].apiName, storagePath_.c_str());
+    if (changed || newlyUnlocked) {
+        if (readOnlyPreservation_) {
+            BW_LOG_WARN(
+                "Achievements: preserving existing '%s' (read-only mode); progress for '%s' kept in memory only.",
+                WidePathToUtf8(storagePath_).c_str(),
+                kCatalog[idx].apiName
+            );
+        } else if (!SaveLocked()) {
+            BW_LOG_WARN(
+                "Achievements: failed to persist progress for '%s' to '%s'.",
+                kCatalog[idx].apiName,
+                WidePathToUtf8(storagePath_).c_str()
+            );
+        }
     }
     return newlyUnlocked;
 }
@@ -953,9 +1094,18 @@ bool LocalJsonAchievementBackend::SetBitmaskBit(AchievementId id, uint32_t bitIn
         rec.unlockedAt = CurrentUnixSeconds();
         newlyUnlocked = true;
     }
-    if (!SaveLocked()) {
-        BW_LOG_WARN("Achievements: failed to persist bitmask for '%s' to '%ls'.",
-            kCatalog[idx].apiName, storagePath_.c_str());
+    if (readOnlyPreservation_) {
+        BW_LOG_WARN(
+            "Achievements: preserving existing '%s' (read-only mode); bitmask update for '%s' kept in memory only.",
+            WidePathToUtf8(storagePath_).c_str(),
+            kCatalog[idx].apiName
+        );
+    } else if (!SaveLocked()) {
+        BW_LOG_WARN(
+            "Achievements: failed to persist bitmask for '%s' to '%s'.",
+            kCatalog[idx].apiName,
+            WidePathToUtf8(storagePath_).c_str()
+        );
     }
     return newlyUnlocked;
 }

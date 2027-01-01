@@ -87,6 +87,9 @@ std::wstring ResolveDefaultAchievementsPathW();
 // Builds `<savePath>.ach.json` sidecar path for per-mission transient state persistence.
 std::wstring BuildAchievementSidecarPathW(const std::wstring& savePath);
 
+// Converts a wide Windows path/string to UTF-8 for safe narrow logging (avoids %ls C-locale failures).
+std::string WidePathToUtf8(const std::wstring& wide);
+
 // Abstract backend interface (Steamworks / GOG Galaxy ready).
 class IAchievementBackend {
 public:
@@ -108,6 +111,7 @@ public:
     explicit LocalJsonAchievementBackend(std::wstring storagePath = ResolveDefaultAchievementsPathW());
 
     const std::wstring& StoragePath() const noexcept { return storagePath_; }
+    bool IsReadOnlyPreservation() const noexcept;
 
     bool Load() override;
     bool Save() override;
@@ -136,6 +140,7 @@ private:
     mutable std::mutex mutex_;
     AchievementRecord records_[kAchievementCount]{};
     uint64_t clockOverrideSec_ = 0u;
+    bool readOnlyPreservation_ = false;
 };
 
 // Transient per-mission run state stored alongside retail saves in `<savePath>.ach.json`.

@@ -24,7 +24,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(BW_ENABLE_CAPTURE_AB "Enable Dual-Pass Before/After showcase capture tool (disable for public releases)" ON)
+option(BW_ENABLE_CAPTURE_AB "Enable Dual-Pass Before/After showcase capture tool (disable for public releases)" OFF)
 
 # Self-contained Win32 x86 binaries with no external VC++ redistributable dependency.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -287,6 +287,7 @@ add_executable(bw_tests
     tests/test_common.cpp
 )
 target_link_libraries(bw_tests PRIVATE bw_hook_core)
+add_dependencies(bw_tests soa_bw_ddraw)
 bw_configure_target(bw_tests)
 
 add_test(NAME bw_common_tests COMMAND bw_tests)
@@ -295,6 +296,7 @@ add_executable(bw_dx7_tests
     tests/dx7_tests.cpp
 )
 target_link_libraries(bw_dx7_tests PRIVATE bw_dx7_core)
+add_dependencies(bw_dx7_tests soa_bw_ddraw)
 bw_configure_target(bw_dx7_tests)
 
 add_test(NAME bw_dx7_tests COMMAND bw_dx7_tests)

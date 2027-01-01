@@ -50,13 +50,18 @@ void Logger::Write(LogLevel level, const char* fmt, ...) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
 
-    char msg[2048];
-    va_list args;
-    va_start(args, fmt);
-    std::vsnprintf(msg, sizeof(msg), fmt, args);
-    va_end(args);
+    char msg[2048]{};
+    if (fmt != nullptr) {
+        va_list args;
+        va_start(args, fmt);
+        const int formatted = std::vsnprintf(msg, sizeof(msg), fmt, args);
+        va_end(args);
+        if (formatted < 0) {
+            msg[sizeof(msg) - 1] = '\0';
+        }
+    }
 
-    char line[2200];
+    char line[2200]{};
     std::snprintf(
         line, sizeof(line),
         "[%02u:%02u:%02u.%03u] [%s] %s\n",

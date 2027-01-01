@@ -284,10 +284,17 @@ void Runtime::Initialize() {
         return;
     }
 
+    // Check host executable build BEFORE opening/truncating soa_bw.log or creating soa_bw.ini,
+    // so unrecognized x86 processes exit cleanly with zero filesystem side effects.
+    g_buildInfo = DetectCurrentBuild();
+    if (g_buildInfo.build == GameBuild::Unknown) {
+        g_initialized.store(false, std::memory_order_release);
+        return;
+    }
+
     const std::wstring exeDir = GetExecutableDirectory();
     Logger::Init(exeDir + L"\\soa_bw.log");
     g_config = LoadConfig(exeDir + L"\\soa_bw.ini");
-    g_buildInfo = DetectCurrentBuild();
 
     BW_LOG_INFO("Soldiers of Anarchy: Basov Works v1.0.0 initialized");
     BW_LOG_INFO(
@@ -301,11 +308,6 @@ void Runtime::Initialize() {
 
     if (!g_config.enabled) {
         BW_LOG_INFO("Disabled via soa_bw.ini ([General] Enabled=0); no hooks installed.");
-        return;
-    }
-
-    if (g_buildInfo.build == GameBuild::Unknown) {
-        BW_LOG_WARN("Unrecognized executable build; skipping binary hooks for safety.");
         return;
     }
 
@@ -343,7 +345,6 @@ void Runtime::Initialize() {
     InstallPathfindingRouterPatch(g_config);
     InstallPathfindingMoveScriptPatch(g_config);
     InstallFontGlyphSpacingFix();
-    InstallFontAtlasFix();
     const bool widescreenCoreInstalled = InstallWidescreenCorePatch(g_config);
     if (ShouldInstallWidescreenDependents(g_config, widescreenCoreInstalled)) {
         InstallWidescreenUiPatch(g_config);
@@ -357,6 +358,9 @@ void Runtime::Initialize() {
             "Runtime: skipping WidescreenUi and WidescreenLayout because WidescreenHud=0."
         );
     }
+    // MUST install strictly AFTER WidescreenCore/Ui/Layout so their AoB scans see intact
+    // CUICaption prologues before FontAtlasFix installs MinHook detours on them.
+    InstallFontAtlasFix();
 #ifdef BW_ENABLE_CAPTURE_AB
     // MUST install strictly AFTER InstallWindowFocusPatch and InstallWidescreenCorePatch,
     // both of which AoB-scan sig::kMessageHandlerMinimize1 starting at 0x628520+0x00.
@@ -373,10 +377,10 @@ void Runtime::Shutdown() {
 #ifdef BW_ENABLE_CAPTURE_AB
     UninstallCaptureDevPatch();
 #endif
+    UninstallFontAtlasFix();
     UninstallWidescreenLayoutPatch();
     UninstallWidescreenUiPatch();
     UninstallWidescreenCorePatch();
-    UninstallFontAtlasFix();
     UninstallFontGlyphSpacingFix();
     UninstallPathfindingMoveScriptPatch();
     UninstallPathfindingRouterPatch();

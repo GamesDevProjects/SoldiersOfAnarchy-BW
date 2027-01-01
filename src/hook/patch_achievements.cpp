@@ -1686,7 +1686,7 @@ void OnMissionSavedAchievements(const std::string& savePath, const std::wstring&
     const AchievementRunSidecar sc = g_tracker->BuildSidecarSnapshot(fileSize, fileMtime);
     const std::wstring sidecarPath = BuildAchievementSidecarPathW(fullSavePath);
     if (!WriteAchievementSidecarFile(sidecarPath, sc)) {
-        BW_LOG_WARN("Achievements: failed to write sidecar '%ls'.", sidecarPath.c_str());
+        BW_LOG_WARN("Achievements: failed to write sidecar '%s'.", WidePathToUtf8(sidecarPath).c_str());
     }
 }
 
@@ -1721,17 +1721,26 @@ void OnMissionLoadedAchievements(const std::string& loadPath, bool isSavegame, c
                     hasValidSidecar = true;
                 } else {
                     sidecarTampered = true;
-                    BW_LOG_WARN("Achievements: sidecar fingerprint mismatch for '%ls'; fail-closed taint.", sidecarPath.c_str());
+                    BW_LOG_WARN(
+                        "Achievements: sidecar fingerprint mismatch for '%s'; fail-closed taint.",
+                        WidePathToUtf8(sidecarPath).c_str()
+                    );
                 }
             } else {
                 sidecarTampered = true;
-                BW_LOG_WARN("Achievements: corrupt sidecar '%ls'; fail-closed taint.", sidecarPath.c_str());
+                BW_LOG_WARN(
+                    "Achievements: corrupt sidecar '%s'; fail-closed taint.",
+                    WidePathToUtf8(sidecarPath).c_str()
+                );
             }
         }
     }
 
     if (!hasValidSidecar && !sidecarTampered) {
-        BW_LOG_WARN("Achievements: missing sidecar for save '%ls'; fail-closed taint.", fullSavePath.c_str());
+        BW_LOG_WARN(
+            "Achievements: missing sidecar for save '%s'; fail-closed taint.",
+            WidePathToUtf8(fullSavePath).c_str()
+        );
     }
 
     // Never reuse a stale previous ActiveMissionLeaf() as fallback when a save lacks a valid sidecar.
@@ -1857,11 +1866,11 @@ bool InstallAchievementsPatch(const Config& cfg) {
     RegisterPreWorldGeometryEndCallback(&OnPreWorldGeometryEndAchievements);
 
     BW_LOG_INFO(
-        "Achievements: active (%d/17 hooks installed, unlocked=%u/%u, store='%ls').",
+        "Achievements: active (%d/17 hooks installed, unlocked=%u/%u, store='%s').",
         hookedCount,
         g_backend->GetUnlockedCount(),
         kAchievementCount,
-        g_backend->StoragePath().c_str()
+        WidePathToUtf8(g_backend->StoragePath()).c_str()
     );
     return hookedCount > 0;
 }

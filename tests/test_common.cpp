@@ -3,6 +3,7 @@
 #include "common/bw_char_pose.h"
 #include "common/bw_config.h"
 #include "common/bw_dx7_bridge_abi.h"
+#include "common/bw_logger.h"
 #include "common/bw_memory.h"
 #include "common/bw_signatures.h"
 #include "hook/bw_build_info.h"
@@ -15726,6 +15727,319 @@ void TestAchievementsSystemLogic() {
     std::filesystem::remove_all(tempDir, ec);
 }
 
+void TestBatchRuntimeSafety() {
+    using namespace bw;
+
+    // 1. PatchIatSlot hardening: reject OriginalFirstThunk == 0 and OOB RVAs (>= SizeOfImage).
+    {
+        constexpr uint32_t kImageSize = 4096u;
+        auto* page = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, kImageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        EXPECT(page != nullptr);
+        if (page) {
+            constexpr uint32_t kNtOffset = 0x80u;
+            constexpr uint32_t kImpDescRva = 0x200u;
+            constexpr uint32_t kDllNameRva = 0x300u;
+            constexpr uint32_t kOrigThunkRva = 0x340u;
+            constexpr uint32_t kFirstThunkRva = 0x360u;
+            constexpr uint32_t kByNameRva = 0x380u;
+
+            auto resetSyntheticPe = [&]() {
+                std::memset(page, 0, kImageSize);
+                auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(page);
+                dos->e_magic = IMAGE_DOS_SIGNATURE;
+                dos->e_lfanew = static_cast<LONG>(kNtOffset);
+
+                auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(page + kNtOffset);
+                nt->Signature = IMAGE_NT_SIGNATURE;
+                nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+                nt->OptionalHeader.SizeOfImage = kImageSize;
+                nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+                nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = kImpDescRva;
+                nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size =
+                    2u * sizeof(IMAGE_IMPORT_DESCRIPTOR);
+
+                auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(page + kImpDescRva);
+                desc->OriginalFirstThunk = kOrigThunkRva;
+                desc->Name = kDllNameRva;
+                desc->FirstThunk = kFirstThunkRva;
+
+                std::memcpy(page + kDllNameRva, "KERNEL32.dll", 13u);
+
+                auto* origThunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(page + kOrigThunkRva);
+                origThunk[0].u1.AddressOfData = kByNameRva;
+                origThunk[1].u1.AddressOfData = 0u;
+
+                auto* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(page + kFirstThunkRva);
+                iatThunk[0].u1.Function = 0x12345678u;
+                iatThunk[1].u1.Function = 0u;
+
+                auto* byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(page + kByNameRva);
+                byName->Hint = 0u;
+                std::memcpy(byName->Name, "GetStartupInfoA", 16u);
+            };
+
+            uint32_t dummyReplacementTarget = 0u;
+            void* const replacementPtr = &dummyReplacementTarget;
+
+            // 1a. Control: valid synthetic PE32 succeeds and returns original slot pointer.
+            resetSyntheticPe();
+            void* origOut = nullptr;
+            EXPECT(PatchIatSlot(page, "KERNEL32.dll", "GetStartupInfoA", replacementPtr, &origOut));
+            EXPECT(origOut == reinterpret_cast<void*>(static_cast<uintptr_t>(0x12345678u)));
+            {
+                const auto* iatThunk = reinterpret_cast<const IMAGE_THUNK_DATA32*>(page + kFirstThunkRva);
+                EXPECT(iatThunk[0].u1.Function == reinterpret_cast<uint32_t>(replacementPtr));
+            }
+
+            // 1b. OriginalFirstThunk == 0 must be rejected without dereferencing bound FirstThunk VAs.
+            resetSyntheticPe();
+            {
+                auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(page + kImpDescRva);
+                auto* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(page + kFirstThunkRva);
+                desc->OriginalFirstThunk = 0u;
+                iatThunk[0].u1.Function = 0x76543210u; // simulated bound VA (would crash if treated as RVA)
+                origOut = nullptr;
+                EXPECT(!PatchIatSlot(page, "KERNEL32.dll", "GetStartupInfoA", replacementPtr, &origOut));
+                EXPECT(origOut == nullptr);
+                EXPECT(iatThunk[0].u1.Function == 0x76543210u);
+            }
+
+            // 1c. OOB import directory RVA (>= SizeOfImage) must be rejected.
+            resetSyntheticPe();
+            {
+                auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(page + kNtOffset);
+                nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = kImageSize;
+                EXPECT(!PatchIatSlot(page, "KERNEL32.dll", "GetStartupInfoA", replacementPtr, nullptr));
+                nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = 0xFFFFFFF0u;
+                EXPECT(!PatchIatSlot(page, "KERNEL32.dll", "GetStartupInfoA", replacementPtr, nullptr));
+            }
+
+            // 1d. OOB descriptor Name RVA (>= SizeOfImage) must be rejected.
+            resetSyntheticPe();
+            {
+                auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(page + kImpDescRva);
+                desc->Name = kImageSize;
+                EXPECT(!PatchIatSlot(page, "KERNEL32.dll", "GetStartupInfoA", replacementPtr, nullptr));
+            }
+
+            // 1e. OOB OriginalFirstThunk / FirstThunk RVAs must be rejected.
+            resetSyntheticPe();
+            {
+                auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(page + kImpDescRva);
+                desc->OriginalFirstThunk = kImageSize;
+                EXPECT(!PatchIatSlot(page, "KERNEL32.dll", "GetStartupInfoA", replacementPtr, nullptr));
+            }
+            resetSyntheticPe();
+            {
+                auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(page + kImpDescRva);
+                desc->FirstThunk = kImageSize;
+                EXPECT(!PatchIatSlot(page, "KERNEL32.dll", "GetStartupInfoA", replacementPtr, nullptr));
+            }
+
+            // 1f. OOB IMAGE_IMPORT_BY_NAME RVA (>= SizeOfImage) must be rejected.
+            resetSyntheticPe();
+            {
+                auto* origThunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(page + kOrigThunkRva);
+                auto* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(page + kFirstThunkRva);
+                origThunk[0].u1.AddressOfData = kImageSize;
+                EXPECT(!PatchIatSlot(page, "KERNEL32.dll", "GetStartupInfoA", replacementPtr, nullptr));
+                EXPECT(iatThunk[0].u1.Function == 0x12345678u);
+                origThunk[0].u1.AddressOfData = kImageSize - 1u;
+                EXPECT(!PatchIatSlot(page, "KERNEL32.dll", "GetStartupInfoA", replacementPtr, nullptr));
+            }
+
+            // 1g. Unterminated DLL name at end of image must be rejected safely.
+            resetSyntheticPe();
+            {
+                auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(page + kImpDescRva);
+                desc->Name = kImageSize - 4u;
+                std::memcpy(page + kImageSize - 4u, "KERN", 4u);
+                EXPECT(!PatchIatSlot(page, "KERNEL32.dll", "GetStartupInfoA", replacementPtr, nullptr));
+            }
+
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+
+    const auto tempDir = MakeUniqueTempDir(L"b1_safety");
+
+    // 2. LocalJsonAchievementBackend::Load() preservation mode on corrupt, newer-schema, and locked files.
+    {
+        // 2a. Fresh missing file (ERROR_FILE_NOT_FOUND): succeeds and allows writes.
+        const auto freshPath = tempDir / L"fresh_achievements.json";
+        LocalJsonAchievementBackend freshBe(freshPath.wstring());
+        EXPECT(freshBe.Load());
+        EXPECT(!freshBe.IsReadOnlyPreservation());
+        EXPECT(freshBe.Unlock(AchievementId::MechNoFlyZone));
+        EXPECT(std::filesystem::exists(freshPath));
+
+        // 2b. Missing parent directory (ERROR_PATH_NOT_FOUND): succeeds and allows writes.
+        const auto nestedPath = tempDir / L"missing_subdir" / L"achievements.json";
+        LocalJsonAchievementBackend nestedBe(nestedPath.wstring());
+        EXPECT(nestedBe.Load());
+        EXPECT(!nestedBe.IsReadOnlyPreservation());
+        EXPECT(nestedBe.Unlock(AchievementId::MechSilentBlade));
+        EXPECT(std::filesystem::exists(nestedPath));
+
+        // 2c. Corrupt JSON: Load() fails, enters read-only preservation mode, never overwrites file.
+        const auto corruptPath = tempDir / L"corrupt_achievements.json";
+        const std::string corruptPayload = "{ \"schema_version\": 1, \"achievements\": BROKEN!!! ";
+        {
+            std::ofstream ofs(corruptPath, std::ios::binary | std::ios::trunc);
+            ofs << corruptPayload;
+        }
+        LocalJsonAchievementBackend corruptBe(corruptPath.wstring());
+        EXPECT(!corruptBe.Load());
+        EXPECT(corruptBe.IsReadOnlyPreservation());
+        EXPECT(corruptBe.Unlock(AchievementId::MechNoFlyZone));
+        corruptBe.AddProgress(AchievementId::MechDefusalExpert, 1u);
+        corruptBe.SetBitmaskBit(AchievementId::MissAllEndings, 0u);
+        EXPECT(!corruptBe.Save());
+        EXPECT(ReadTextFile(corruptPath) == corruptPayload);
+        EXPECT(!std::filesystem::exists(corruptPath.wstring() + L".tmp"));
+
+        // 2d. Newer schema version (schema_version: 2): preserved untouched.
+        const auto newerPath = tempDir / L"schema_v2_achievements.json";
+        const std::string newerPayload =
+            "{\n"
+            "  \"schema_version\": 2,\n"
+            "  \"achievements\": {\n"
+            "    \"mech_no_fly_zone\": { \"unlocked\": true, \"unlocked_at\": 1760000000, \"progress\": 1 }\n"
+            "  }\n"
+            "}\n";
+        {
+            std::ofstream ofs(newerPath, std::ios::binary | std::ios::trunc);
+            ofs << newerPayload;
+        }
+        LocalJsonAchievementBackend newerBe(newerPath.wstring());
+        EXPECT(!newerBe.Load());
+        EXPECT(newerBe.IsReadOnlyPreservation());
+        EXPECT(newerBe.Unlock(AchievementId::MechSilentBlade));
+        newerBe.AddProgress(AchievementId::MechDefusalExpert, 2u);
+        newerBe.SetBitmaskBit(AchievementId::MissM4BothSides, 0u);
+        EXPECT(!newerBe.Save());
+        EXPECT(ReadTextFile(newerPath) == newerPayload);
+        EXPECT(!std::filesystem::exists(newerPath.wstring() + L".tmp"));
+
+        // 2e. Locked file (ERROR_SHARING_VIOLATION): Load() fails, enters read-only preservation mode,
+        // never overwrites file, and recovers cleanly once unlocked.
+        const auto lockedPath = tempDir / L"locked_achievements.json";
+        {
+            LocalJsonAchievementBackend seedBe(lockedPath.wstring());
+            seedBe.SetClockOverrideForTest(1760000123ull);
+            EXPECT(seedBe.Load());
+            EXPECT(seedBe.Unlock(AchievementId::MechNoFlyZone));
+        }
+        const std::string originalLockedJson = ReadTextFile(lockedPath);
+        EXPECT(originalLockedJson.find("mech_no_fly_zone") != std::string::npos);
+
+        HANDLE hLock = CreateFileW(
+            lockedPath.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0u, // exclusive lock -> triggers ERROR_SHARING_VIOLATION on reader
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+        EXPECT(hLock != INVALID_HANDLE_VALUE);
+        if (hLock != INVALID_HANDLE_VALUE) {
+            LocalJsonAchievementBackend lockedBe(lockedPath.wstring());
+            EXPECT(!lockedBe.Load());
+            EXPECT(lockedBe.IsReadOnlyPreservation());
+            EXPECT(lockedBe.Unlock(AchievementId::MechSilentBlade));
+            lockedBe.AddProgress(AchievementId::MechDefusalExpert, 1u);
+            lockedBe.SetBitmaskBit(AchievementId::MissM4BothSides, 1u);
+            EXPECT(!lockedBe.Save());
+            CloseHandle(hLock);
+
+            // Original file on disk must remain byte-for-byte intact.
+            EXPECT(ReadTextFile(lockedPath) == originalLockedJson);
+            EXPECT(!std::filesystem::exists(lockedPath.wstring() + L".tmp"));
+
+            // Once unlocked, Reload exits preservation mode and restores original state.
+            EXPECT(lockedBe.Load());
+            EXPECT(!lockedBe.IsReadOnlyPreservation());
+            EXPECT(lockedBe.IsUnlocked(AchievementId::MechNoFlyZone));
+            EXPECT(!lockedBe.IsUnlocked(AchievementId::MechSilentBlade));
+        }
+    }
+
+    // 3. Cyrillic UTF-8 path conversion and logger safety (no %ls C-locale failure or garbage).
+    {
+        const std::wstring cyrillicDirName =
+            L"\u0418\u0433\u0440\u043E\u043A_\u0422\u0435\u0441\u0442_"
+            L"\u041A\u0438\u0440\u0438\u043B\u043B\u0438\u0446\u0430";
+        const std::string expectedCyrillicUtf8 =
+            "\xD0\x98\xD0\xB3\xD1\x80\xD0\xBE\xD0\xBA_"
+            "\xD0\xA2\xD0\xB5\xD1\x81\xD1\x82_"
+            "\xD0\x9A\xD0\xB8\xD1\x80\xD0\xB8\xD0\xBB\xD0\xBB\xD0\xB8\xD1\x86\xD0\xB0";
+
+        EXPECT(WidePathToUtf8(L"").empty());
+        EXPECT(WidePathToUtf8(cyrillicDirName) == expectedCyrillicUtf8);
+
+        const auto cyrDir = tempDir / cyrillicDirName;
+        std::error_code dirEc;
+        std::filesystem::create_directories(cyrDir, dirEc);
+        const auto cyrStore = cyrDir / L"achievements.json";
+        {
+            std::ofstream ofs(cyrStore, std::ios::binary | std::ios::trunc);
+            ofs << "{ invalid_cyrillic_test ";
+        }
+
+        const auto logPath = tempDir / L"cyrillic_utf8.log";
+        Logger::Init(logPath.wstring());
+        BW_LOG_INFO("UTF8_DIRECT: '%s'", WidePathToUtf8(cyrStore.wstring()).c_str());
+
+        LocalJsonAchievementBackend cyrBe(cyrStore.wstring());
+        EXPECT(!cyrBe.Load());
+        EXPECT(cyrBe.IsReadOnlyPreservation());
+        EXPECT(cyrBe.Unlock(AchievementId::MechNoFlyZone));
+        Logger::Write(LogLevel::Info, nullptr); // zero-init / null-fmt guard
+        Logger::Shutdown();
+
+        const std::string logText = ReadTextFile(logPath);
+        EXPECT(logText.find("UTF8_DIRECT: '") != std::string::npos);
+        EXPECT(logText.find(expectedCyrillicUtf8) != std::string::npos);
+        EXPECT(logText.find("entering read-only preservation mode") != std::string::npos);
+        EXPECT(logText.find("preserving existing '") != std::string::npos);
+        // Verify all three log lines carry the full UTF-8 Cyrillic segment intact.
+        size_t occurrences = 0u;
+        size_t pos = 0u;
+        while ((pos = logText.find(expectedCyrillicUtf8, pos)) != std::string::npos) {
+            ++occurrences;
+            pos += expectedCyrillicUtf8.size();
+        }
+        EXPECT(occurrences >= 3u);
+    }
+
+    // 4. Runtime::Initialize() on an unrecognized x86 host (bw_tests.exe) must not create soa_bw.log/ini.
+    {
+        EXPECT(DetectCurrentBuild().build == GameBuild::Unknown);
+        wchar_t exePathBuf[MAX_PATH]{};
+        const DWORD exeLen = GetModuleFileNameW(nullptr, exePathBuf, MAX_PATH);
+        if (exeLen > 0u && exeLen < MAX_PATH) {
+            const auto exeDir = std::filesystem::path(std::wstring(exePathBuf, exeLen)).parent_path();
+            const auto logFile = exeDir / L"soa_bw.log";
+            const auto iniFile = exeDir / L"soa_bw.ini";
+            const bool logExistedBefore = std::filesystem::exists(logFile);
+            const bool iniExistedBefore = std::filesystem::exists(iniFile);
+            Runtime::Initialize();
+            Runtime::Shutdown();
+            if (!logExistedBefore) {
+                EXPECT(!std::filesystem::exists(logFile));
+            }
+            if (!iniExistedBefore) {
+                EXPECT(!std::filesystem::exists(iniFile));
+            }
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -15768,6 +16082,7 @@ int main() {
     TestFontAtlasAndSoundVolumeLogic();
     TestStage9VfxBridgeLogic();
     TestAchievementsSystemLogic();
+    TestBatchRuntimeSafety();
     TestOfflinePeAoBVerification();
 
     if (g_failures > 0) {
