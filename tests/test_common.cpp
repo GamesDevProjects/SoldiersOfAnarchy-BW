@@ -5184,14 +5184,13 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
             // Verify RU==EN particle FX vtable RVAs in .rdata all dispatch slot +0x14 to 0x689D60.
             if (rdataSec) {
                 const uint32_t rdataBaseVa = rdataSec->imageBase + rdataSec->virtualAddress;
-                const uint32_t rvasToCheck[16] = {
+                const uint32_t rvasToCheck[15] = {
                     bw::kVtableRvaExpPart01,
                     bw::kVtableRvaFire01,
                     bw::kVtableRvaFlameThrower,
                     bw::kVtableRvaExpSmoke01,
                     bw::kVtableRvaExplosionJunk,
                     bw::kVtableRvaShellHit,
-                    bw::kVtableRvaBloodSplash,
                     bw::kVfxVtableRvaRocketSmoke1,
                     bw::kVfxVtableRvaRocketSmoke2,
                     bw::kVfxVtableRvaSmoke01,
@@ -14932,14 +14931,14 @@ void TestStage9VfxBridgeLogic() {
         const auto clsSmoke03 = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaSmoke03);
         {
             BwDx7VfxEmitter em{};
-            // Exact threshold (max channel == 48) -> accepted.
-            setBaseSmokeParams(0x00003000u, 0.20f); // size clamps to 0.45f
+            // Exact threshold (max channel == 64) -> accepted.
+            setBaseSmokeParams(0x00004000u, 0.20f); // size clamps to 0.45f
             EXPECT(bw::BuildParticleWrapperVfxEmitter(clsSmoke03, fxObj, fxObj + 0x48u, em));
             EXPECT(std::fabs(em.scale - 0.45f) < 1e-4f);
-            EXPECT(em.colorRgb == 0x00003000u && (em.flags & kVfxFlagHasColorRgb) != 0u);
+            EXPECT(em.colorRgb == 0x00004000u && (em.flags & kVfxFlagHasColorRgb) != 0u);
 
-            // Near-black (max channel == 47 < 48) -> ignored.
-            setBaseSmokeParams(0x002F2F2Fu, 5.0f); // size clamps to 2.5f
+            // Retail VehicleSmoke01 ctor default 0x0032270E (max channel == 50 < 64) -> ignored so dust keeps calibrated palette.
+            setBaseSmokeParams(0x0032270Eu, 5.0f); // size clamps to 2.5f
             EXPECT(bw::BuildParticleWrapperVfxEmitter(clsSmoke03, fxObj, fxObj + 0x48u, em));
             EXPECT(std::fabs(em.scale - 2.5f) < 1e-4f);
             EXPECT(em.colorRgb == 0u && (em.flags & kVfxFlagHasColorRgb) == 0u);

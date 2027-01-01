@@ -80,7 +80,7 @@ constexpr uint32_t kClassHashVehicleSmoke02    = dx7_bridge::HashVfxClassIdAscii
 constexpr uint32_t kClassHashBloodSplash       = dx7_bridge::HashVfxClassIdAscii("bloodsplash", 11u);
 constexpr uint32_t kClassHashFlyingJunk        = dx7_bridge::HashVfxClassIdAscii("flyingjunk", 10u);
 
-constexpr uint32_t kWave2BMinTintChannel       = 48u;
+constexpr uint32_t kWave2BMinTintChannel       = 64u; // skips retail VehicleSmoke01 (0x32270E, max=50) & VehicleSmoke02 (0x262626, max=38) ctor defaults
 
 bool IsWave2BSustainedClass(VfxParticleClass kind) noexcept {
     switch (kind) {
