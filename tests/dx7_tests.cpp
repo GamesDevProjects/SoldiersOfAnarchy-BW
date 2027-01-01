@@ -1115,6 +1115,7 @@ void TestDdrawDllExports() {
     bool foundSetVfxVanillaTag = false;
     bool foundIsVfxActive = false;
     bool foundSubmitWeather = false;
+    bool foundPushAchievementToast = false;
     if (expDir.VirtualAddress != 0) {
         const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + expDir.VirtualAddress);
         const auto* nameRvas = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
@@ -1144,6 +1145,7 @@ void TestDdrawDllExports() {
             if (std::strcmp(name, bw::dx7_bridge::kExportSetVfxVanillaTag) == 0) foundSetVfxVanillaTag = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportIsVfxActive) == 0) foundIsVfxActive = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportSubmitWeather) == 0) foundSubmitWeather = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportPushAchievementToast) == 0) foundPushAchievementToast = true;
         }
     }
     EXPECT(foundCreate);
@@ -1170,6 +1172,7 @@ void TestDdrawDllExports() {
     EXPECT(foundSetVfxVanillaTag);
     EXPECT(foundIsVfxActive);
     EXPECT(foundSubmitWeather);
+    EXPECT(foundPushAchievementToast);
 
     using DirectDrawCreateFn = HRESULT(WINAPI*)(GUID*, bw::dx7::IDirectDraw**, IUnknown*);
     using DirectDrawCreateExFn = HRESULT(WINAPI*)(GUID*, LPVOID*, REFIID, IUnknown*);
@@ -1230,12 +1233,17 @@ void TestDdrawDllExports() {
         GetProcAddress(mod, bw::dx7_bridge::kExportIsVfxActive));
     const auto pSubmitWeather = reinterpret_cast<bw::dx7_bridge::SubmitWeatherFn>(
         GetProcAddress(mod, bw::dx7_bridge::kExportSubmitWeather));
+    const auto pPushAchievementToast = reinterpret_cast<bw::dx7_bridge::PushAchievementToastFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportPushAchievementToast));
     EXPECT(pCreate != nullptr);
     EXPECT(pCreateEx != nullptr);
     EXPECT(pEnumExA != nullptr);
     EXPECT(pGetAbiVersion != nullptr);
     if (pGetAbiVersion) {
-        EXPECT(pGetAbiVersion() == bw::dx7_bridge::kBwDx7BridgeAbiVersion);
+        const uint32_t abi = pGetAbiVersion();
+        EXPECT(abi == bw::dx7_bridge::kBwDx7BridgeAbiVersion);
+        EXPECT(bw::dx7_bridge::IsStage9WeatherBridgeAbiCompatible(abi));
+        EXPECT(bw::dx7_bridge::IsAchievementsBridgeAbiCompatible(abi));
     }
     EXPECT(pSetSceneMode != nullptr);
     EXPECT(pSetPassTag != nullptr);
@@ -1262,6 +1270,7 @@ void TestDdrawDllExports() {
     EXPECT(pSetVfxVanillaTag != nullptr);
     EXPECT(pIsVfxActive != nullptr);
     EXPECT(pSubmitWeather != nullptr);
+    EXPECT(pPushAchievementToast != nullptr);
 
     // Bridge exports must operate lock-free before DirectDraw initialization and report 0 when CSM is not ready.
     if (pSetSceneMode && pSetPassTag && pIsCsmActive && pShouldSkipShadowRtt &&
@@ -1269,7 +1278,10 @@ void TestDdrawDllExports() {
         pSetSimTime && pSubmitGrassBenders && pSetMapBounds && pSubmitBlastStamps &&
         pClearBlastMask && pSaveBlastMask && pLoadBlastMask && pClearAssetCaches &&
         pSubmitSkinnedChar && pEvalCharSocket && pSetCharVanillaTag && pIsDualPassRecording &&
-        pSubmitVfxEvent && pSubmitVfxEmitter && pSetVfxVanillaTag && pIsVfxActive) {
+        pSubmitVfxEvent && pSubmitVfxEmitter && pSetVfxVanillaTag && pIsVfxActive &&
+        pSubmitWeather && pPushAchievementToast) {
+        EXPECT(pSubmitWeather(nullptr) == 0u);
+        EXPECT(pPushAchievementToast(nullptr) == 0u);
         BwSkinnedCharDrawDesc emptyChar{};
         emptyChar.structSize = sizeof(BwSkinnedCharDrawDesc);
         float sockMat[16]{};
@@ -31590,6 +31602,991 @@ void TestAchievementsToastOverlayAndWarp() {
     ResetBridgeState();
 }
 
+void TestAuditBatch3RendererVfxQuickfixes() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineDevs = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurfs = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineVbs = Dx7VertexBuffer::GetLiveVertexBufferCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    // -----------------------------------------------------------------------
+    // 1. Committed bw_assets/vfx/presets/*.vfx.json & catalog.json validation
+    // -----------------------------------------------------------------------
+    {
+        std::filesystem::path repoRoot;
+        {
+            std::wstring exePath(MAX_PATH, L'\0');
+            DWORD len = 0u;
+            while (true) {
+                len = GetModuleFileNameW(nullptr, exePath.data(), static_cast<DWORD>(exePath.size()));
+                if (len == 0u || len < exePath.size()) {
+                    exePath.resize(len);
+                    break;
+                }
+                exePath.resize(exePath.size() * 2u);
+            }
+            if (!exePath.empty()) {
+                std::filesystem::path cur = std::filesystem::path(exePath).parent_path();
+                for (int depth = 0; depth < 6 && !cur.empty(); ++depth) {
+                    if (std::filesystem::exists(cur / L"bw_assets\\vfx\\catalog.json")) {
+                        repoRoot = cur;
+                        break;
+                    }
+                    const auto parent = cur.parent_path();
+                    if (parent == cur) break;
+                    cur = parent;
+                }
+            }
+            if (repoRoot.empty()) {
+                const std::filesystem::path fallbacks[] = {
+                    std::filesystem::path(L"."),
+                    std::filesystem::path(L".."),
+                    std::filesystem::path(L"..\\.."),
+                    std::filesystem::path(L"repos\\SoldiersOfAnarchy-BW"),
+                };
+                for (const auto& candidate : fallbacks) {
+                    if (std::filesystem::exists(candidate / L"bw_assets\\vfx\\catalog.json")) {
+                        repoRoot = std::filesystem::weakly_canonical(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        EXPECT(!repoRoot.empty());
+        if (!repoRoot.empty()) {
+            const auto presetsDir = repoRoot / L"bw_assets" / L"vfx" / L"presets";
+            const auto catalogPath = repoRoot / L"bw_assets" / L"vfx" / L"catalog.json";
+            EXPECT(std::filesystem::exists(presetsDir));
+            EXPECT(std::filesystem::exists(catalogPath));
+
+            std::unordered_map<std::string, bool> parsedPresetIds;
+            size_t presetFileCount = 0u;
+            for (const auto& entry : std::filesystem::directory_iterator(presetsDir)) {
+                if (!entry.is_regular_file()) continue;
+                const std::wstring fname = entry.path().filename().wstring();
+                if (fname.size() < 9u || fname.substr(fname.size() - 9u) != L".vfx.json") {
+                    continue;
+                }
+                ++presetFileCount;
+                const std::string text = ReadTextFile(entry.path());
+                VfxPresetSpec spec{};
+                std::string err;
+                EXPECT(ParseVfxPresetJson(text, spec, &err));
+                EXPECT(spec.schemaVersion == kVfxSchemaVersion);
+                EXPECT(!spec.id.empty());
+                parsedPresetIds[spec.id] = true;
+            }
+            EXPECT(presetFileCount >= 20u);
+
+            VfxCatalogSpec cat{};
+            std::string catErr;
+            EXPECT(ParseVfxCatalogJson(ReadTextFile(catalogPath), cat, &catErr));
+            EXPECT(!cat.mappings.empty());
+
+            Dx7VfxPass vfx;
+            EXPECT(vfx.EnsureAssetsLoaded(repoRoot.wstring()));
+            EXPECT(vfx.GetLoadedPresetCount() == presetFileCount);
+            EXPECT(vfx.GetCatalogMappingCount() == cat.mappings.size());
+
+            for (const VfxCatalogEntry& m : cat.mappings) {
+                if (!m.isSuppress) {
+                    EXPECT(parsedPresetIds.count(m.presetId) == 1u);
+                    EXPECT(vfx.FindPreset(m.presetId) != nullptr);
+                }
+                const float probeScale = m.hasSizeRange
+                    ? (m.sizeMin + (m.sizeMax - m.sizeMin) * 0.5f)
+                    : 1.0f;
+                const VfxCatalogLookupResult res = vfx.ResolveCatalogMapping(m.classIdHash, probeScale);
+                if (m.isSuppress) {
+                    EXPECT(res.action == VfxCatalogLookupResult::Action::Suppress);
+                } else {
+                    EXPECT(res.action == VfxCatalogLookupResult::Action::SpawnPreset);
+                    EXPECT(res.preset != nullptr && res.preset->id == m.presetId);
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. VFX ribbon eviction detach & NaN/Inf wind sanitization
+    // -----------------------------------------------------------------------
+    {
+        const auto tempDir = MakeUniqueTempDir(L"audit_b3_vfx_sim");
+        const auto vfxDir = tempDir / L"bw_assets" / L"vfx";
+        const auto presetsDir = vfxDir / L"presets";
+        std::error_code ec;
+        std::filesystem::create_directories(presetsDir, ec);
+
+        auto writeText = [](const std::filesystem::path& p, std::string_view s) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+
+        writeText(vfxDir / L"catalog.json", R"({
+          "schemaVersion": 1,
+          "mappings": [
+            { "retailClass": "RibEvt", "preset": "rib_oneshot", "scaleMul": 1.0 },
+            { "retailClass": "WindEvt", "preset": "wind_oneshot", "scaleMul": 1.0 }
+          ]
+        })");
+        writeText(presetsDir / L"rib_oneshot.vfx.json", R"({
+          "schemaVersion": 1,
+          "id": "rib_oneshot",
+          "category": "test",
+          "looping": false,
+          "duration": 5.0,
+          "layers": [
+            {
+              "name": "trail",
+              "type": "ribbon",
+              "blend": "alpha",
+              "timing": {
+                "duration": 5.0
+              },
+              "spawn": {
+                "life": [0.3, 0.3],
+                "size": [0.5, 0.5],
+                "minSegmentDist": 0.2
+              }
+            }
+          ]
+        })");
+        writeText(presetsDir / L"wind_oneshot.vfx.json", R"({
+          "schemaVersion": 1,
+          "id": "wind_oneshot",
+          "category": "test",
+          "looping": false,
+          "duration": 5.0,
+          "layers": [
+            {
+              "name": "puff",
+              "type": "billboard",
+              "blend": "alpha",
+              "timing": {
+                "burstCount": 1
+              },
+              "spawn": {
+                "life": [2.0, 2.0],
+                "size": [1.0, 1.0]
+              },
+              "physics": {
+                "windFactor": 1.0
+              }
+            }
+          ]
+        })");
+
+        Dx7VfxPass vfx;
+        EXPECT(vfx.EnsureAssetsLoaded(tempDir.wstring()));
+
+        const uint32_t hRib = HashVfxClassIdAscii("RibEvt", 6u);
+        const uint32_t hWind = HashVfxClassIdAscii("WindEvt", 7u);
+
+        // Spawn 1 ribbon one-shot in slot 0 and step so it is oldest and holds ribbon points.
+        BwDx7VfxEvent ribEv{};
+        ribEv.structSize = sizeof(ribEv);
+        ribEv.eventKey = 1ull;
+        ribEv.classIdHash = hRib;
+        ribEv.scale = 1.0f;
+        ribEv.forward[2] = 1.0f;
+        vfx.IngestFrameInputs({ribEv}, {}, true);
+        vfx.StepSimulation(0.05f, 0.5f);
+        EXPECT(vfx.GetActiveInstanceCount() == 1u);
+        EXPECT(vfx.GetActiveRibbonCount() == 1u);
+        uint32_t ownerBefore = 999u;
+        EXPECT(vfx.TryInspectActiveRibbonOwnerForTest(0u, ownerBefore));
+        EXPECT(ownerBefore == 0u);
+
+        // Saturate remaining 255 instance slots with non-ribbon one-shots.
+        std::vector<BwDx7VfxEvent> fillEvents;
+        fillEvents.reserve(kVfxMaxActiveInstances);
+        for (uint32_t k = 1u; k < kVfxMaxActiveInstances; ++k) {
+            BwDx7VfxEvent e{};
+            e.structSize = sizeof(e);
+            e.eventKey = 100ull + static_cast<uint64_t>(k);
+            e.classIdHash = hWind;
+            e.scale = 1.0f;
+            e.forward[2] = 1.0f;
+            fillEvents.push_back(e);
+        }
+        vfx.IngestFrameInputs(fillEvents, {}, true);
+        EXPECT(vfx.GetActiveInstanceCount() == kVfxMaxActiveInstances);
+
+        // 257th event forces AllocateInstanceSlot() to evict slot 0 (the ribbon owner).
+        BwDx7VfxEvent evictEv{};
+        evictEv.structSize = sizeof(evictEv);
+        evictEv.eventKey = 9999ull;
+        evictEv.classIdHash = hWind;
+        evictEv.scale = 1.0f;
+        evictEv.forward[2] = 1.0f;
+        vfx.IngestFrameInputs({evictEv}, {}, true);
+
+        // Owned ribbon must be detached immediately (ownerInstanceSlot == 0xFFFFFFFFu).
+        uint32_t ownerAfter = 0u;
+        EXPECT(vfx.TryInspectActiveRibbonOwnerForTest(0u, ownerAfter));
+        EXPECT(ownerAfter == 0xFFFFFFFFu);
+
+        // Aging past ribbon point lifetime (0.3s) must reclaim the detached ribbon cleanly.
+        for (int s = 0; s < 10; ++s) {
+            vfx.StepSimulation(0.05f, 0.5f);
+        }
+        EXPECT(vfx.GetActiveRibbonCount() == 0u);
+
+        // NaN / Inf wind sanitization in both PrepareFrame and direct StepSimulation.
+        vfx.ResetSimulation();
+        std::vector<BwDx7DynamicLight> dynLights;
+        BwDx7VfxEvent windEv{};
+        windEv.structSize = sizeof(windEv);
+        windEv.eventKey = 50001ull;
+        windEv.classIdHash = hWind;
+        windEv.scale = 1.0f;
+        windEv.forward[2] = 1.0f;
+
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        vfx.PrepareFrame(tempDir.wstring(), 1.00f, {windEv}, {}, dynLights, qnan);
+        vfx.PrepareFrame(tempDir.wstring(), 1.04f, {}, {}, dynLights, qnan);
+        vfx.PrepareFrame(tempDir.wstring(), 1.08f, {}, {}, dynLights, pinf);
+        vfx.StepSimulation(0.02f, qnan);
+        vfx.StepSimulation(0.02f, -pinf);
+
+        EXPECT(vfx.GetActiveParticleCount() == 1u);
+        float pPos[3]{}, pVel[3]{};
+        float pGz = 0.0f;
+        uint32_t pLayer = 0u;
+        EXPECT(vfx.TryInspectActiveParticleForTest(0u, pPos, pVel, pGz, pLayer));
+        for (int c = 0; c < 3; ++c) {
+            EXPECT(std::isfinite(pPos[c]));
+            EXPECT(std::isfinite(pVel[c]));
+        }
+
+        std::filesystem::remove_all(tempDir, ec);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. VFX WARP: ground_ring litSmoke +Z normal, zero-emissive PremulAlpha
+    //    bloom skip, and ClearAssetCache() ReleaseRenderTargets()
+    // -----------------------------------------------------------------------
+    {
+        const auto tempDir = MakeUniqueTempDir(L"audit_b3_vfx_warp");
+        const auto vfxDir = tempDir / L"bw_assets" / L"vfx";
+        const auto presetsDir = vfxDir / L"presets";
+        std::error_code ec;
+        std::filesystem::create_directories(presetsDir, ec);
+
+        auto writeText = [](const std::filesystem::path& p, std::string_view s) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+
+        writeText(vfxDir / L"catalog.json", R"({
+          "schemaVersion": 1,
+          "mappings": [
+            { "retailClass": "RingSmoke", "preset": "ring_smoke", "scaleMul": 1.0 }
+          ]
+        })");
+        writeText(presetsDir / L"ring_smoke.vfx.json", R"({
+          "schemaVersion": 1,
+          "id": "ring_smoke",
+          "category": "test",
+          "looping": false,
+          "duration": 3.0,
+          "layers": [
+            {
+              "name": "ground_dust",
+              "type": "ground_ring",
+              "blend": "premul_alpha",
+              "timing": {
+                "burstCount": 1
+              },
+              "spawn": {
+                "life": [2.0, 2.0],
+                "size": [10.0, 10.0]
+              },
+              "material": {
+                "litSmoke": true,
+                "sunLightWeight": 1.0,
+                "ambientWeight": 0.0,
+                "transmissionWeight": 0.0,
+                "emissiveBoost": 0.0,
+                "softFadeDist": 0.0
+              }
+            }
+          ]
+        })");
+
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        D3D11Backend backend;
+        EXPECT(backend.Initialize(opts));
+
+        constexpr uint32_t kW = 64u;
+        constexpr uint32_t kH = 64u;
+        auto reg = std::make_shared<SurfaceRegistry>();
+        bw::dx7::DDSURFACEDESC2 targetDesc{};
+        targetDesc.dwSize = sizeof(targetDesc);
+        targetDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT;
+        targetDesc.dwWidth = kW;
+        targetDesc.dwHeight = kH;
+        targetDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+        Dx7Surface* target = nullptr;
+        EXPECT(SUCCEEDED(Dx7Surface::Create(reg, targetDesc, kW, kH, 32u, &target)));
+        ID3D11RenderTargetView* rtv = target ? backend.EnsureSurfaceRtv(target) : nullptr;
+        EXPECT(rtv != nullptr);
+
+        Dx7VfxPass vfx;
+        EXPECT(vfx.Initialize(backend.GetDevice(), backend.GetFeatureLevel()));
+        EXPECT(vfx.EnsureAssetsLoaded(tempDir.wstring()));
+
+        BwDx7VfxEvent ev{};
+        ev.structSize = sizeof(ev);
+        ev.eventKey = 777ull;
+        ev.classIdHash = HashVfxClassIdAscii("RingSmoke", 9u);
+        ev.scale = 1.0f;
+        ev.forward[2] = 1.0f;
+        vfx.IngestFrameInputs({ev}, {}, true);
+        vfx.StepSimulation(0.02f, 0.0f);
+        EXPECT(vfx.GetActiveParticleCount() == 1u);
+
+        const bw::dx7::D3DMATRIX camView = MakeLookAtLhForTest(0.0f, -12.0f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+        const bw::dx7::D3DMATRIX camProj = MakePerspectiveFovLhForTest(1.0471975f, 1.0f, 0.5f, 200.0f);
+        const bw::dx7::D3DVIEWPORT7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        auto renderWithSun = [&](float sdx, float sdy, float sdz) -> uint8_t {
+            const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            backend.GetContext()->ClearRenderTargetView(rtv, black);
+            VfxFrameInput fin{};
+            fin.context = backend.GetContext();
+            fin.targetRtv = rtv;
+            fin.targetColorTex = target->GetGpuTexture();
+            fin.assetManager = &backend.GetAssetManager();
+            fin.assetBaseDir = tempDir.wstring();
+            fin.rtWidth = kW;
+            fin.rtHeight = kH;
+            fin.viewport = vp;
+            fin.view = camView;
+            fin.proj = camProj;
+            fin.cameraWorldPos[0] = 0.0f;
+            fin.cameraWorldPos[1] = -12.0f;
+            fin.cameraWorldPos[2] = 12.0f;
+            fin.sunDir[0] = sdx;
+            fin.sunDir[1] = sdy;
+            fin.sunDir[2] = sdz;
+            fin.sunDiffuse[0] = 1.0f;
+            fin.sunDiffuse[1] = 1.0f;
+            fin.sunDiffuse[2] = 1.0f;
+            fin.sunAmbient[0] = 0.0f;
+            fin.sunAmbient[1] = 0.0f;
+            fin.sunAmbient[2] = 0.0f;
+            fin.enableBloom = true;
+            fin.bloomStrength = 0.5f;
+            fin.enableHeatHaze = false;
+            fin.enableWeather = false;
+            EXPECT(vfx.Execute(fin));
+            std::vector<uint8_t> rgba;
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(backend.ReadbackTexture2D(target->GetGpuTexture(), 0u, rgba, rw, rh));
+            return rgba[(32u * kW + 32u) * 4u];
+        };
+
+        // Sun shining downward (0, 0, -1) -> -sunDir = +Z matches horizontal ground_ring normal +Z -> bright.
+        const uint8_t litDown = renderWithSun(0.0f, 0.0f, -1.0f);
+        // Sun shining upward (0, 0, +1) -> -sunDir = -Z opposes +Z normal -> dark.
+        const uint8_t litUp = renderWithSun(0.0f, 0.0f, 1.0f);
+        EXPECT(litDown > 150u);
+        EXPECT(litUp < 20u);
+        EXPECT(litDown > litUp + 120u);
+
+        // Zero-emissive PremulAlpha layer must NOT trigger 6-pass Kawase bloom!
+        EXPECT(vfx.GetStats().bloomPassesRendered == 0u);
+
+        // ClearAssetCache() must release offscreen VFX render targets.
+        EXPECT(vfx.HasAllocatedRenderTargetsForTest());
+        vfx.ClearAssetCache();
+        EXPECT(!vfx.HasAllocatedRenderTargetsForTest());
+
+        vfx.Shutdown();
+        if (target) target->Release();
+        backend.Shutdown();
+        EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+        std::filesystem::remove_all(tempDir, ec);
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Negative asset cache on unchanged bad file & ORM linear box-filter mips
+    // -----------------------------------------------------------------------
+    {
+        // Build 4x4 RGBA8 ORM PNG: each 2x2 block has 3 wall pixels (240, 200, 0, 0)
+        // and 1 window pixel (80, 20, 240, 255).
+        std::vector<uint8_t> ormRgba(4u * 4u * 4u, 0u);
+        for (uint32_t y = 0u; y < 4u; ++y) {
+            for (uint32_t x = 0u; x < 4u; ++x) {
+                const size_t i = (static_cast<size_t>(y) * 4u + x) * 4u;
+                const bool isWindow = ((x & 1u) == 0u && (y & 1u) == 0u);
+                if (isWindow) {
+                    ormRgba[i + 0u] = 80u;
+                    ormRgba[i + 1u] = 20u;
+                    ormRgba[i + 2u] = 240u;
+                    ormRgba[i + 3u] = 255u;
+                } else {
+                    ormRgba[i + 0u] = 240u;
+                    ormRgba[i + 1u] = 200u;
+                    ormRgba[i + 2u] = 0u;
+                    ormRgba[i + 3u] = 0u;
+                }
+            }
+        }
+        const std::vector<uint8_t> ormPng = EncodeTestRgbaPng(4u, 4u, ormRgba);
+
+        // Default weightMipsByAlpha = true preserves legacy alpha-weighted RGB.
+        TextureLoadOptions weightedOpts{};
+        weightedOpts.srgb = false;
+        weightedOpts.generateMips = true;
+        weightedOpts.weightMipsByAlpha = true;
+        DecodedTexture2D decWeighted{};
+        EXPECT(DecodeImageFromMemory(ormPng.data(), ormPng.size(), weightedOpts, decWeighted));
+        EXPECT(decWeighted.mipCount == 3u);
+        EXPECT(decWeighted.mips[1].data[0] == 80u);
+        EXPECT(decWeighted.mips[1].data[1] == 20u);
+        EXPECT(decWeighted.mips[1].data[2] == 240u);
+        EXPECT(decWeighted.mips[1].data[3] == 64u);
+
+        // Linear box-filter (weightMipsByAlpha = false) avoids WindowMask alpha bleed into RGB.
+        TextureLoadOptions linearOpts{};
+        linearOpts.srgb = false;
+        linearOpts.generateMips = true;
+        linearOpts.weightMipsByAlpha = false;
+        DecodedTexture2D decLinear{};
+        EXPECT(DecodeImageFromMemory(ormPng.data(), ormPng.size(), linearOpts, decLinear));
+        EXPECT(decLinear.mipCount == 3u);
+        EXPECT(decLinear.mips[1].data[0] == 200u);
+        EXPECT(decLinear.mips[1].data[1] == 155u);
+        EXPECT(decLinear.mips[1].data[2] == 60u);
+        EXPECT(decLinear.mips[1].data[3] == 64u);
+
+        // Negative asset cache & CacheKey separation on WARP Dx7AssetManager.
+        const auto tempDir = MakeUniqueTempDir(L"audit_b3_neg_cache");
+        const auto assetsDir = tempDir / L"bw_assets";
+        std::error_code ec;
+        std::filesystem::create_directories(assetsDir, ec);
+
+        const auto badPath = assetsDir / L"bad_orm.png";
+        const std::vector<uint8_t> corruptBytes = {'N', 'O', 'T', '_', 'A', '_', 'P', 'N', 'G', 0x00u, 0xFFu};
+        EXPECT(WriteBinaryFile(badPath, corruptBytes));
+
+        D3D11BackendOptions bopts{};
+        bopts.forceWarp = true;
+        D3D11Backend backend;
+        EXPECT(backend.Initialize(bopts));
+        Dx7AssetManager& mgr = backend.GetAssetManager();
+        const std::wstring baseDir = tempDir.wstring();
+
+        const uint64_t attempts0 = mgr.GetLoadAttemptCountForTest();
+        EXPECT(mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "bad_orm", linearOpts, 1000u) == nullptr);
+        EXPECT(mgr.GetLoadAttemptCountForTest() == attempts0 + 1u);
+
+        // Well past 500ms hot-reload interval: unchanged (path, FILETIME, fileSize) must NOT re-decode!
+        EXPECT(mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "bad_orm", linearOpts, 2500u) == nullptr);
+        EXPECT(mgr.GetLoadAttemptCountForTest() == attempts0 + 1u);
+        EXPECT(!mgr.MaybeHotReloadTextureAt(backend.GetDevice(), "bad_orm", 4000u));
+        EXPECT(mgr.GetLoadAttemptCountForTest() == attempts0 + 1u);
+
+        // Replace with valid ORM PNG + bump FILETIME -> reloads cleanly!
+        EXPECT(WriteBinaryFile(badPath, ormPng));
+        EXPECT(BumpFileLastWriteTimeSeconds(badPath, 4));
+        ID3D11ShaderResourceView* linearSrv =
+            mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "bad_orm", linearOpts, 5000u);
+        EXPECT(linearSrv != nullptr);
+        EXPECT(mgr.GetLoadAttemptCountForTest() == attempts0 + 2u);
+
+        // Same logical key with weightMipsByAlpha = true creates a distinct CacheKey entry.
+        ID3D11ShaderResourceView* weightedSrv =
+            mgr.GetOrLoadTextureAt(backend.GetDevice(), baseDir, "bad_orm", weightedOpts, 5000u);
+        EXPECT(weightedSrv != nullptr && weightedSrv != linearSrv);
+        EXPECT(mgr.GetCachedEntryCount() == 2u);
+
+        // Read back GPU mip 1 from both SRVs to verify exact linear vs alpha-weighted uploads.
+        auto readMip1 = [&](ID3D11ShaderResourceView* srv, uint8_t outPx[4]) -> bool {
+            ID3D11Resource* res = nullptr;
+            srv->GetResource(&res);
+            ID3D11Texture2D* tex = nullptr;
+            if (res) {
+                res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex));
+                res->Release();
+            }
+            if (!tex) return false;
+            std::vector<uint8_t> px;
+            uint32_t rw = 0u, rh = 0u;
+            const bool ok = backend.ReadbackTexture2D(tex, 1u, px, rw, rh);
+            tex->Release();
+            if (!ok || px.size() < 4u) return false;
+            std::memcpy(outPx, px.data(), 4u);
+            return true;
+        };
+        uint8_t linMip1[4]{}, wtMip1[4]{};
+        EXPECT(readMip1(linearSrv, linMip1));
+        EXPECT(readMip1(weightedSrv, wtMip1));
+        EXPECT(linMip1[0] == 200u && linMip1[1] == 155u && linMip1[2] == 60u && linMip1[3] == 64u);
+        EXPECT(wtMip1[0] == 80u && wtMip1[1] == 20u && wtMip1[2] == 240u && wtMip1[3] == 64u);
+
+        backend.Shutdown();
+        EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+        std::filesystem::remove_all(tempDir, ec);
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Extreme blast radius clamping (no float->int UB / overflow)
+    // -----------------------------------------------------------------------
+    {
+        Dx7BlastMask mask;
+        mask.SetMapBounds(256.0f, 256.0f);
+
+        BwDx7BlastStamp badNan{{128.0f, 128.0f}, std::numeric_limits<float>::quiet_NaN(), 1.0f, 1u, 0u};
+        BwDx7BlastStamp badInf{{128.0f, 128.0f}, std::numeric_limits<float>::infinity(), 1.0f, 1u, 0u};
+        BwDx7BlastStamp badNeg{{128.0f, 128.0f}, -10.0f, 1.0f, 1u, 0u};
+        BwDx7BlastStamp badHugePos{{1.0e38f, 1.0e38f}, 1.0e38f, 1.0f, 1u, 0u};
+        EXPECT(!mask.StampCircle(badNan));
+        EXPECT(!mask.StampCircle(badInf));
+        EXPECT(!mask.StampCircle(badNeg));
+        EXPECT(!mask.StampCircle(badHugePos));
+        EXPECT(!mask.HasAnyBurn());
+
+        // Extreme finite radii must clamp cleanly before static_cast<int> and stamp full map safely.
+        BwDx7BlastStamp huge1{{128.0f, 128.0f}, 1.0e30f, 1.0f, 42u, 0u};
+        EXPECT(mask.StampCircle(huge1));
+        EXPECT(mask.HasAnyBurn());
+        EXPECT(mask.SampleTexel(512u, 512u) >= 250u);
+        EXPECT(mask.SampleTexel(0u, 0u) > 0u);
+        EXPECT(mask.SampleTexel(kBlastMaskSize - 1u, kBlastMaskSize - 1u) > 0u);
+
+        mask.Clear();
+        BwDx7BlastStamp hugeMax{{128.0f, 128.0f}, std::numeric_limits<float>::max(), 0.8f, 99u, 0u};
+        EXPECT(mask.StampCircle(hugeMax));
+        EXPECT(mask.HasAnyBurn());
+        EXPECT(mask.SampleTexel(512u, 512u) >= 180u);
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Bunker phantom sun gate in InstMeshPSMain & SkinnedCharPSMain (WARP)
+    // -----------------------------------------------------------------------
+    {
+        const auto tempDir = MakeUniqueTempDir(L"audit_b3_bunker_sun");
+        const auto modelsDir = tempDir / L"bw_assets" / L"models";
+        const auto charDir = tempDir / L"bw_assets" / L"characters";
+        std::error_code ec;
+        std::filesystem::create_directories(modelsDir, ec);
+        std::filesystem::create_directories(charDir, ec);
+
+        auto writeBytes = [](const std::filesystem::path& p, const void* data, size_t size) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+        };
+        auto writeText = [](const std::filesystem::path& p, std::string_view s) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+
+        // White 4x4 PNG for albedo.
+        std::vector<uint8_t> whiteRgba(4u * 4u * 4u, 255u);
+        const auto whitePng = EncodeTestRgbaPng(4u, 4u, whiteRgba);
+        writeBytes(modelsDir / L"white.png", whitePng.data(), whitePng.size());
+        writeBytes(charDir / L"white.png", whitePng.data(), whitePng.size());
+
+        // Synthetic GLB quad facing -Y (towards camera at y=-5) with normal (0, -1, 0).
+        {
+            const float pos[4][3] = {
+                {-1.5f, 0.0f, -1.5f},
+                { 1.5f, 0.0f, -1.5f},
+                { 1.5f, 0.0f,  1.5f},
+                {-1.5f, 0.0f,  1.5f},
+            };
+            const float norm[4][3] = {
+                {0.0f, -1.0f, 0.0f},
+                {0.0f, -1.0f, 0.0f},
+                {0.0f, -1.0f, 0.0f},
+                {0.0f, -1.0f, 0.0f},
+            };
+            const float uv[4][2] = {{0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}};
+            const uint16_t idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+
+            std::vector<uint8_t> bin;
+            auto appendBin = [&](const void* p, size_t n) -> size_t {
+                while ((bin.size() & 3u) != 0u) bin.push_back(0u);
+                const size_t off = bin.size();
+                const auto* b = static_cast<const uint8_t*>(p);
+                bin.insert(bin.end(), b, b + n);
+                return off;
+            };
+            const size_t posOff = appendBin(pos, sizeof(pos));
+            const size_t normOff = appendBin(norm, sizeof(norm));
+            const size_t uvOff = appendBin(uv, sizeof(uv));
+            const size_t idxOff = appendBin(idx, sizeof(idx));
+
+            std::ostringstream js;
+            js << "{"
+               << "\"asset\":{\"version\":\"2.0\"},"
+               << "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+               << "\"nodes\":[{\"mesh\":0}],"
+               << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}],"
+               << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+               << "\"bufferViews\":["
+               << "{\"buffer\":0,\"byteOffset\":" << posOff << ",\"byteLength\":" << sizeof(pos) << "},"
+               << "{\"buffer\":0,\"byteOffset\":" << normOff << ",\"byteLength\":" << sizeof(norm) << "},"
+               << "{\"buffer\":0,\"byteOffset\":" << uvOff << ",\"byteLength\":" << sizeof(uv) << "},"
+               << "{\"buffer\":0,\"byteOffset\":" << idxOff << ",\"byteLength\":" << sizeof(idx) << "}"
+               << "],"
+               << "\"accessors\":["
+               << "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[-1.5,0,-1.5],\"max\":[1.5,0,1.5]},"
+               << "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+               << "{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},"
+               << "{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}"
+               << "]}";
+            const auto glb = BuildSyntheticGlbForTest(js.str(), bin);
+            writeBytes(modelsDir / L"sun_test_quad.glb", glb.data(), glb.size());
+
+            writeText(modelsDir / L"overrides.ini",
+                "[override.sun_quad]\n"
+                "Model = sun_quad_tag\n"
+                "Texture = *\n"
+                "Action = replace\n"
+                "UpAxis = soa_z\n"
+                "Mesh = models/sun_test_quad.glb\n"
+                "Material0.Albedo = models/white.png\n"
+                "Material0.Foliage = 0\n"
+                "BaseZMode = origin\n"
+                "Scale = 1.0\n"
+                "Dedup = 0\n"
+                "SwayAmplitude = 0.0\n"
+                "LeafFlutter = 0.0\n"
+            );
+        }
+
+        // Synthetic 1-bone .bwmesh quad facing -Y with normal (0, -1, 0).
+        {
+            bw::BwSkinnedMesh mesh{};
+            const bw::BwMat4 idMat = bw::BwMat4Identity();
+            bw::BwSkeletonBone root{};
+            root.parentIndex = -1;
+            std::memcpy(root.invBindMatrix, idMat.m, sizeof(idMat.m));
+            root.bindRot[3] = 1.0f;
+            root.bindScale[0] = root.bindScale[1] = root.bindScale[2] = 1.0f;
+            root.nameHash = bw::CharKeyHash("root");
+            mesh.bones.push_back(root);
+
+            const float pts[4][3] = {
+                {-1.5f, 0.0f, -1.5f},
+                { 1.5f, 0.0f, -1.5f},
+                { 1.5f, 0.0f,  1.5f},
+                {-1.5f, 0.0f,  1.5f},
+            };
+            const float uvs[4][2] = {{0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}};
+            for (int k = 0; k < 4; ++k) {
+                bw::BwSkinnedVertex v{};
+                v.pos[0] = pts[k][0]; v.pos[1] = pts[k][1]; v.pos[2] = pts[k][2];
+                v.normal[0] = 0.0f; v.normal[1] = -1.0f; v.normal[2] = 0.0f;
+                v.tangent[0] = 1.0f; v.tangent[1] = 0.0f; v.tangent[2] = 0.0f; v.tangent[3] = 1.0f;
+                v.uv[0] = uvs[k][0]; v.uv[1] = uvs[k][1];
+                v.joints[0] = 0u;
+                v.weights[0] = 255u;
+                mesh.vertices.push_back(v);
+            }
+            mesh.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+            bw::BwSkinnedSubmesh sub{};
+            sub.indexOffset = 0u;
+            sub.indexCount = 6u;
+            sub.materialSlot = static_cast<uint32_t>(bw::BwCharMaterialSlot::Body);
+            mesh.submeshes.push_back(sub);
+
+            bw::BwSkinnedMeshHeader hdr{};
+            hdr.magic = bw::kBwSkinnedMeshMagic;
+            hdr.version = bw::kBwSkinnedMeshVersion;
+            hdr.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
+            hdr.indexCount = static_cast<uint32_t>(mesh.indices.size());
+            hdr.submeshCount = static_cast<uint32_t>(mesh.submeshes.size());
+            hdr.boneCount = static_cast<uint32_t>(mesh.bones.size());
+            hdr.socketCount = 0u;
+            hdr.flags = 0u;
+
+            std::vector<uint8_t> raw;
+            auto append = [&](const void* ptr, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(ptr);
+                raw.insert(raw.end(), b, b + n);
+            };
+            append(&hdr, sizeof(hdr));
+            append(mesh.vertices.data(), mesh.vertices.size() * sizeof(bw::BwSkinnedVertex));
+            append(mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
+            append(mesh.submeshes.data(), mesh.submeshes.size() * sizeof(bw::BwSkinnedSubmesh));
+            append(mesh.bones.data(), mesh.bones.size() * sizeof(bw::BwSkeletonBone));
+            writeBytes(charDir / L"sun_char.bwmesh", raw.data(), raw.size());
+
+            writeText(charDir / L"manifest.ini",
+                "[rig.con_mann]\n"
+                "mesh = characters/sun_char.bwmesh\n"
+                "default_body_mat = sun_body\n"
+                "scale = 1.0\n"
+                "[mat.sun_body]\n"
+                "albedo = characters/white.png\n"
+                "roughness = 0.85\n"
+                "metallic = 0.0\n"
+                "emissive_scale = 0.0\n"
+            );
+        }
+
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        D3D11Backend backend;
+        EXPECT(backend.Initialize(opts));
+
+        constexpr uint32_t kW = 64u;
+        constexpr uint32_t kH = 64u;
+        auto reg = std::make_shared<SurfaceRegistry>();
+        bw::dx7::DDSURFACEDESC2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT;
+        rtDesc.dwWidth = kW;
+        rtDesc.dwHeight = kH;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+        Dx7Surface* rtSurf = nullptr;
+        EXPECT(SUCCEEDED(Dx7Surface::Create(reg, rtDesc, kW, kH, 32u, &rtSurf)));
+
+        bw::dx7::DDSURFACEDESC2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.dwWidth = kW;
+        zDesc.dwHeight = kH;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+        Dx7Surface* zSurf = nullptr;
+        EXPECT(SUCCEEDED(Dx7Surface::Create(reg, zDesc, kW, kH, 32u, &zSurf)));
+
+        ID3D11RenderTargetView* rtv = rtSurf ? backend.EnsureSurfaceRtv(rtSurf) : nullptr;
+        ID3D11DepthStencilView* dsv = zSurf ? backend.EnsureSurfaceDsv(zSurf, false) : nullptr;
+        EXPECT(rtv != nullptr && dsv != nullptr);
+
+        const bw::dx7::D3DMATRIX camView = MakeLookAtLhForTest(0.0f, -5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+        const bw::dx7::D3DMATRIX camProj = MakePerspectiveFovLhForTest(1.0471975f, 1.0f, 0.5f, 100.0f);
+        const bw::dx7::D3DVIEWPORT7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+        const float bg[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+        // 6a. InstMeshPSMain bunker sunless gate
+        {
+            Dx7InstancedMeshPass& instPass = backend.GetInstancedMeshPass();
+            const uint32_t tag = HashModelTagAscii("sun_quad_tag", 12u);
+            const bw::dx7::D3DMATRIX id = MakeIdentityD3DMatrix();
+            const float fow[3] = {1.0f, 1.0f, 1.0f};
+
+            auto drawInst = [&](bool hasDirSun) -> uint8_t {
+                backend.GetContext()->ClearRenderTargetView(rtv, bg);
+                backend.GetContext()->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
+                instPass.BeginFrameBatches(1u);
+                bool skipped = false;
+                EXPECT(instPass.TryInterceptDraw(
+                    backend.GetDevice(), backend.GetAssetManager(), tempDir.wstring(),
+                    0u, tag, "", "", id, fow, 1.0f, nullptr, 0u, skipped
+                ));
+                EXPECT(skipped);
+
+                InstancedMeshMainFrameParams mp{};
+                mp.targetRtv = rtv;
+                mp.targetDsv = dsv;
+                mp.viewport = vp;
+                mp.view = camView;
+                mp.proj = camProj;
+                mp.cameraWorldPos[1] = -5.0f;
+                mp.sunDir[0] = 0.0f; mp.sunDir[1] = 1.0f; mp.sunDir[2] = 0.0f; // -sunDir = (0, -1, 0) == N
+                mp.sunDiffuse[0] = 1.0f; mp.sunDiffuse[1] = 1.0f; mp.sunDiffuse[2] = 1.0f;
+                mp.hasDirSun = hasDirSun;
+                mp.sunAmbient[0] = 0.0f; mp.sunAmbient[1] = 0.0f; mp.sunAmbient[2] = 0.0f;
+                mp.windScale = 0.0f;
+                mp.assetManager = &backend.GetAssetManager();
+                mp.baseDir = tempDir.wstring();
+
+                EXPECT(instPass.RenderMainPass(
+                    backend.GetDevice(), backend.GetContext(), mp,
+                    nullptr, nullptr, nullptr, nullptr, nullptr
+                ));
+                std::vector<uint8_t> rgba;
+                uint32_t rw = 0u, rh = 0u;
+                EXPECT(backend.ReadbackTexture2D(rtSurf->GetGpuTexture(), 0u, rgba, rw, rh));
+                return rgba[(32u * kW + 32u) * 4u];
+            };
+
+            const uint8_t sunlessR = drawInst(false);
+            const uint8_t sunlitR = drawInst(true);
+            EXPECT(sunlessR <= 4u);
+            EXPECT(sunlitR >= 140u);
+        }
+
+        // 6b. SkinnedCharPSMain bunker sunless gate
+        {
+            Dx7SkinnedCharPass& charPass = backend.GetSkinnedCharPass();
+            const bw::dx7::D3DMATRIX id = MakeIdentityD3DMatrix();
+
+            auto drawChar = [&](bool hasDirSun) -> uint8_t {
+                backend.GetContext()->ClearRenderTargetView(rtv, bg);
+                backend.GetContext()->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
+                charPass.BeginFrame();
+
+                BwSkinnedCharDrawDesc desc{};
+                desc.structSize = sizeof(desc);
+                desc.entityKey = 12345ull;
+                desc.rigId = 0u;
+                desc.floatFrame = 0.0f;
+                desc.deltaSec = 0.0f;
+                std::memcpy(desc.worldMatrix, &id, sizeof(id));
+                desc.fadeAlpha = 1.0f;
+                desc.tintRgb = 0x00FFFFFFu;
+                EXPECT(charPass.SubmitCharacter(backend.GetDevice(), tempDir.wstring(), desc));
+
+                SkinnedCharMainFrameParams sp{};
+                sp.targetRtv = rtv;
+                sp.targetDsv = dsv;
+                sp.viewport = vp;
+                sp.view = camView;
+                sp.proj = camProj;
+                sp.cameraWorldPos[1] = -5.0f;
+                sp.sunDir[0] = 0.0f; sp.sunDir[1] = 1.0f; sp.sunDir[2] = 0.0f; // -sunDir = (0, -1, 0) == N
+                sp.sunDiffuse[0] = 1.0f; sp.sunDiffuse[1] = 1.0f; sp.sunDiffuse[2] = 1.0f;
+                sp.hasDirSun = hasDirSun;
+                sp.sunAmbient[0] = 0.0f; sp.sunAmbient[1] = 0.0f; sp.sunAmbient[2] = 0.0f;
+                sp.assetManager = &backend.GetAssetManager();
+                sp.baseDir = tempDir.wstring();
+
+                EXPECT(charPass.RenderMainPass(
+                    backend.GetDevice(), backend.GetContext(), sp,
+                    nullptr, nullptr, nullptr, nullptr, nullptr
+                ));
+                std::vector<uint8_t> rgba;
+                uint32_t rw = 0u, rh = 0u;
+                EXPECT(backend.ReadbackTexture2D(rtSurf->GetGpuTexture(), 0u, rgba, rw, rh));
+                return rgba[(32u * kW + 32u) * 4u];
+            };
+
+            const uint8_t sunlessR = drawChar(false);
+            const uint8_t sunlitR = drawChar(true);
+            EXPECT(sunlessR <= 4u);
+            EXPECT(sunlitR >= 140u);
+        }
+
+        // -------------------------------------------------------------------
+        // 7. Achievement toast: GetEffectiveAssetBaseDir(), SetAssetBaseDirOverride()
+        //    atlas reload, and iconIndex >= 256 validation
+        // -------------------------------------------------------------------
+        {
+            const auto achDirA = tempDir / L"ach_a" / L"bw_assets" / L"achievements";
+            const auto achDirB = tempDir / L"ach_b" / L"bw_assets" / L"achievements";
+            std::filesystem::create_directories(achDirA, ec);
+            std::filesystem::create_directories(achDirB, ec);
+
+            // Solid green 64x64 atlas in ach_a, solid magenta 64x64 atlas in ach_b.
+            std::vector<uint8_t> green64(64u * 64u * 4u);
+            std::vector<uint8_t> magenta64(64u * 64u * 4u);
+            for (size_t i = 0u; i < 64u * 64u; ++i) {
+                green64[i * 4u + 0u] = 20u; green64[i * 4u + 1u] = 230u; green64[i * 4u + 2u] = 40u; green64[i * 4u + 3u] = 255u;
+                magenta64[i * 4u + 0u] = 230u; magenta64[i * 4u + 1u] = 20u; magenta64[i * 4u + 2u] = 220u; magenta64[i * 4u + 3u] = 255u;
+            }
+            const auto greenPng = EncodeTestRgbaPng(64u, 64u, green64);
+            const auto magentaPng = EncodeTestRgbaPng(64u, 64u, magenta64);
+            writeBytes(achDirA / L"achievements_atlas.png", greenPng.data(), greenPng.size());
+            writeBytes(achDirB / L"achievements_atlas.png", magentaPng.data(), magentaPng.size());
+
+            bw::dx7::DDSURFACEDESC2 toastRtDesc{};
+            toastRtDesc.dwSize = sizeof(toastRtDesc);
+            toastRtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT;
+            toastRtDesc.dwWidth = 640u;
+            toastRtDesc.dwHeight = 480u;
+            toastRtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE;
+            Dx7Surface* toastRt = nullptr;
+            EXPECT(SUCCEEDED(Dx7Surface::Create(reg, toastRtDesc, 640u, 480u, 32u, &toastRt)));
+            ID3D11RenderTargetView* toastRtv = toastRt ? backend.EnsureSurfaceRtv(toastRt) : nullptr;
+            EXPECT(toastRtv != nullptr);
+
+            auto countToastColor = [&](bool wantGreen) -> uint32_t {
+                std::vector<uint8_t> px;
+                uint32_t rw = 0u, rh = 0u;
+                EXPECT(backend.ReadbackTexture2D(toastRt->GetGpuTexture(), 0u, px, rw, rh));
+                uint32_t hits = 0u;
+                for (size_t i = 0u; i + 3u < px.size(); i += 4u) {
+                    const uint8_t r = px[i + 0u], g = px[i + 1u], b = px[i + 2u];
+                    if (wantGreen) {
+                        if (g > 180u && r < 60u && b < 80u) ++hits;
+                    } else {
+                        if (r > 180u && b > 180u && g < 60u) ++hits;
+                    }
+                }
+                return hits;
+            };
+
+            ResetBridgeState();
+            backend.SetAssetBaseDirOverride(true, (tempDir / L"ach_a").wstring());
+            BwDx7AchievementToast tGreen{};
+            tGreen.structSize = sizeof(tGreen);
+            tGreen.iconIndex = 0u;
+            tGreen.language = kPauseBannerLangEn;
+            std::strcpy(tGreen.titleUtf8, "Atlas Override A");
+            EXPECT(PushBridgeAchievementToast(&tGreen));
+            backend.GetContext()->ClearRenderTargetView(toastRtv, bg);
+            EXPECT(backend.RenderAchievementToastToTarget(toastRtv, 640u, 480u, 1.0));
+            EXPECT(countToastColor(/*wantGreen=*/true) > 200u);
+            EXPECT(!backend.RenderAchievementToastToTarget(toastRtv, 640u, 480u, 5.0));
+
+            // Switching SetAssetBaseDirOverride resets achAtlasAttempted_/achAtlasRgba_ and loads ach_b!
+            backend.SetAssetBaseDirOverride(true, (tempDir / L"ach_b").wstring());
+            BwDx7AchievementToast tMagenta{};
+            tMagenta.structSize = sizeof(tMagenta);
+            tMagenta.iconIndex = 0u;
+            tMagenta.language = kPauseBannerLangEn;
+            std::strcpy(tMagenta.titleUtf8, "Atlas Override B");
+            EXPECT(PushBridgeAchievementToast(&tMagenta));
+            backend.GetContext()->ClearRenderTargetView(toastRtv, bg);
+            EXPECT(backend.RenderAchievementToastToTarget(toastRtv, 640u, 480u, 1.0));
+            EXPECT(countToastColor(/*wantGreen=*/false) > 200u);
+            EXPECT(!backend.RenderAchievementToastToTarget(toastRtv, 640u, 480u, 5.0));
+
+            // Out-of-range iconIndex (>= 256 and UINT32_MAX) must fall back safely without signed overflow.
+            BwDx7AchievementToast tOob1{};
+            tOob1.structSize = sizeof(tOob1);
+            tOob1.iconIndex = 256u;
+            tOob1.language = kPauseBannerLangEn;
+            std::strcpy(tOob1.titleUtf8, "OOB 256");
+            BwDx7AchievementToast tOob2{};
+            tOob2.structSize = sizeof(tOob2);
+            tOob2.iconIndex = 0xFFFFFFFFu;
+            tOob2.language = kPauseBannerLangRu;
+            std::strcpy(tOob2.titleUtf8, "OOB Max");
+            EXPECT(PushBridgeAchievementToast(&tOob1));
+            EXPECT(PushBridgeAchievementToast(&tOob2));
+            backend.GetContext()->ClearRenderTargetView(toastRtv, bg);
+            EXPECT(backend.RenderAchievementToastToTarget(toastRtv, 640u, 480u, 1.0));
+            EXPECT(countToastColor(/*wantGreen=*/false) == 0u); // fell back to amber emblem, not magenta tile 0
+            EXPECT(!backend.RenderAchievementToastToTarget(toastRtv, 640u, 480u, 5.0));
+            backend.GetContext()->ClearRenderTargetView(toastRtv, bg);
+            EXPECT(backend.RenderAchievementToastToTarget(toastRtv, 640u, 480u, 1.0));
+            EXPECT(countToastColor(/*wantGreen=*/false) == 0u);
+            EXPECT(!backend.RenderAchievementToastToTarget(toastRtv, 640u, 480u, 5.0));
+
+            backend.SetAssetBaseDirOverride(false, L"");
+            if (toastRt) toastRt->Release();
+            ResetBridgeState();
+        }
+
+        if (zSurf) zSurf->Release();
+        if (rtSurf) rtSurf->Release();
+        backend.Shutdown();
+        EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+        std::filesystem::remove_all(tempDir, ec);
+    }
+
+    ResetBridgeState();
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDevs);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurfs);
+    EXPECT(Dx7VertexBuffer::GetLiveVertexBufferCount() == baselineVbs);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -31681,6 +32678,7 @@ int main() {
     TestStage9Wave2WeatherVolumeAndWarp();
     TestStage9Wave2BSecondaryCatalogAndSim();
     TestAchievementsToastOverlayAndWarp();
+    TestAuditBatch3RendererVfxQuickfixes();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

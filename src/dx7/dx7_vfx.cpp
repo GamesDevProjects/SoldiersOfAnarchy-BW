@@ -810,7 +810,7 @@ static_assert(sizeof(VfxFrameCb) % 16 == 0, "VfxFrameCb must be 16-byte aligned"
 struct alignas(16) VfxDrawCb {
     float gridAndBoost[4];       // 16: x = gridCols, y = gridRows, z = emissiveBoost, w = distortionStrength
     float lightingWeights[4];    // 16: x = sunWeight, y = ambientWeight, z = dynLightWeight, w = transmissionWeight
-    float softAndMisc[4];        // 16: x = softFadeDist, y = 0, z = 0, w = 0
+    float softAndMisc[4];        // 16: x = softFadeDist, y = isHorizontalGroundRing (0/1), z = 0, w = 0
     uint32_t drawFlags[4];       // 16: x = frameCrossfade, y = blendMode (0/1/2), z = hasLightmap, w = litSmoke
 };
 static_assert(sizeof(VfxDrawCb) == 64, "VfxDrawCb must be 64 bytes");
@@ -979,12 +979,18 @@ VfxPSOut VfxPSMain(VfxPSIn input) {
         float ca = cos(input.params.w);
         float sa = sin(input.params.w);
         float2 rxy = float2(nxy.x * ca - nxy.y * sa, nxy.x * sa + nxy.y * ca);
-        float3 N_view = normalize(float3(rxy, max(0.18, lmA.b)));
-        float3 N_world = normalize(
-            gCamRightInvH.xyz * N_view.x +
-            gCamUp.xyz * N_view.y -
-            gCamFwd.xyz * N_view.z
-        );
+        float3 N_local = normalize(float3(rxy, max(0.18, lmA.b)));
+        float3 N_world;
+        if (gSoftAndMisc.y > 0.5) {
+            // Horizontal ground_ring lies in the world XY plane with geometric normal +Z = (0, 0, 1).
+            N_world = N_local;
+        } else {
+            N_world = normalize(
+                gCamRightInvH.xyz * N_local.x +
+                gCamUp.xyz * N_local.y -
+                gCamFwd.xyz * N_local.z
+            );
+        }
         float3 V_world = normalize(gCamPosInvW.xyz - input.worldPos);
 
         float NdotL = dot(N_world, -gSunDir.xyz);
@@ -2549,6 +2555,7 @@ void Dx7VfxPass::ResetSimulation() noexcept {
 
 void Dx7VfxPass::ClearAssetCache() noexcept {
     ResetSimulation();
+    ReleaseRenderTargets();
     assetsLoadedOnce_ = false;
     lastReloadCheckMs_ = 0u;
     lastAssetsFingerprint_ = 0u;
@@ -2606,6 +2613,22 @@ bool Dx7VfxPass::TryInspectActiveParticleForTest(
     return false;
 }
 
+bool Dx7VfxPass::TryInspectActiveRibbonOwnerForTest(
+    size_t activeOrdinal,
+    uint32_t& outOwnerSlot
+) const noexcept {
+    size_t seen = 0u;
+    for (const VfxRibbon& r : ribbons_) {
+        if (!r.active) continue;
+        if (seen == activeOrdinal) {
+            outOwnerSlot = r.ownerInstanceSlot;
+            return true;
+        }
+        ++seen;
+    }
+    return false;
+}
+
 bool Dx7VfxPass::HasSeenEventKey(uint64_t eventKey) const noexcept {
     for (uint32_t i = 0u; i < seenEventKeyCount_; ++i) {
         if (seenEventKeys_[i] == eventKey) {
@@ -2639,7 +2662,15 @@ uint32_t Dx7VfxPass::AllocateInstanceSlot() noexcept {
         }
     }
     if (oldestIdx != 0xFFFFFFFFu) {
-        instances_[oldestIdx].active = false;
+        VfxInstance& evicted = instances_[oldestIdx];
+        for (uint32_t li = 0u; li < evicted.layerCount && li < kVfxMaxLayersPerPreset; ++li) {
+            const uint32_t rSlot = evicted.layers[li].ribbonSlot;
+            if (rSlot < kVfxMaxRibbons && ribbons_[rSlot].ownerInstanceSlot == oldestIdx) {
+                ribbons_[rSlot].ownerInstanceSlot = 0xFFFFFFFFu;
+            }
+            evicted.layers[li].ribbonSlot = 0xFFFFFFFFu;
+        }
+        evicted.active = false;
         if (activeInstanceCount_ > 0u) --activeInstanceCount_;
         return oldestIdx;
     }
@@ -3016,7 +3047,7 @@ void Dx7VfxPass::StepSimulationSubstep(float dt, float windStrength) noexcept {
     if (dt <= 0.0f || !std::isfinite(dt)) {
         return;
     }
-    const float clampedWind = std::clamp(windStrength, 0.0f, 2.0f);
+    const float clampedWind = std::isfinite(windStrength) ? std::clamp(windStrength, 0.0f, 2.0f) : 0.35f;
     const float windVec[3] = {clampedWind * 5.2f, clampedWind * 1.6f, 0.0f};
 
     // 1. Spawn from active instances
@@ -3336,7 +3367,7 @@ void Dx7VfxPass::PrepareFrame(
     // Active Pause freeze: when simDeltaSec == 0.0f, freeze emitter expiration and particle/ribbon/light simulation.
     IngestFrameInputs(events, emitters, /*advanceMissedFrames=*/(simDeltaSec > 0.0f));
     if (simDeltaSec > 0.0f) {
-        StepSimulation(simDeltaSec, windStrength);
+        StepSimulation(simDeltaSec, weatherWindStrength_);
     }
     GatherActiveDynamicLights(outDynamicLights);
     stats_.activeDynamicLightsExported += outDynamicLights.size();
@@ -3355,6 +3386,7 @@ ID3D11ShaderResourceView* Dx7VfxPass::ResolveVfxTexture(
         TextureLoadOptions opts{};
         opts.srgb = false;
         opts.generateMips = true;
+        opts.weightMipsByAlpha = !isLightmap;
         const std::string key = "vfx/textures/" + texStem;
         ID3D11ShaderResourceView* srv = input.assetManager->GetOrLoadTexture(
             device_,
@@ -3664,6 +3696,7 @@ bool Dx7VfxPass::Execute(const VfxFrameInput& input) {
         dcb.lightingWeights[2] = layer.dynamicLightWeight;
         dcb.lightingWeights[3] = layer.transmissionWeight;
         dcb.softAndMisc[0] = layer.softFadeDist;
+        dcb.softAndMisc[1] = (layer.type == VfxLayerType::GroundRing) ? 1.0f : 0.0f;
         dcb.drawFlags[0] = layer.frameCrossfade ? 1u : 0u;
         dcb.drawFlags[1] = blendModeIdx;
         dcb.drawFlags[2] = !layer.lightmapTex.empty() ? 1u : 0u;
@@ -3962,7 +3995,7 @@ bool Dx7VfxPass::Execute(const VfxFrameInput& input) {
 
         if (!vertScratch_.empty()) {
             submitVfxBatch(layer, vertScratch_);
-            if (layer.emissiveBoost > 0.001f || layer.blend == VfxBlendMode::Additive || layer.blend == VfxBlendMode::PremulAlpha) {
+            if (layer.emissiveBoost > 0.001f || layer.blend == VfxBlendMode::Additive) {
                 hadEmissiveDraw = true;
             }
         }

@@ -430,12 +430,22 @@ public:
     size_t GetActiveInstanceCount() const noexcept { return activeInstanceCount_; }
     bool HasActiveVisuals() const noexcept;
     uint32_t GetReadOnlyDsvCreateCountForTest() const noexcept { return readOnlyDsvCreateCount_; }
+    bool HasAllocatedRenderTargetsForTest() const noexcept {
+        return emissiveRt_.tex != nullptr || bloom2Rt_.tex != nullptr ||
+               bloom4Rt_.tex != nullptr || bloom8Rt_.tex != nullptr ||
+               distortRt_.tex != nullptr || cachedReadOnlyDsv_ != nullptr ||
+               depthCopyTex_ != nullptr;
+    }
     bool TryInspectActiveParticleForTest(
         size_t activeOrdinal,
         float outPos[3],
         float outVel[3],
         float& outGroundZ,
         uint32_t& outLayerIdx
+    ) const noexcept;
+    bool TryInspectActiveRibbonOwnerForTest(
+        size_t activeOrdinal,
+        uint32_t& outOwnerSlot
     ) const noexcept;
 
     static constexpr size_t GetParticlePoolCapacity() noexcept { return kVfxMaxParticles; }

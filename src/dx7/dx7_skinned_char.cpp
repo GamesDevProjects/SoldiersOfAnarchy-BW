@@ -609,15 +609,19 @@ const Dx7SkinnedCharPass::CachedSkinnedGpuMesh* Dx7SkinnedCharPass::GetOrLoadGpu
         resolvedPath = ResolveAssetPath(baseDir, relPath);
         if (resolvedPath.empty() || !QueryFileMetaChar(resolvedPath, writeTime, fileSize)) {
             existing.ReleaseGpu();
+            existing.lastWriteTime = {};
+            existing.fileSize = 0u;
             existing.failed = true;
             return nullptr;
         }
-        if (!existing.failed &&
-            existing.vb != nullptr &&
-            existing.ib != nullptr &&
-            SameFileTimeChar(existing.lastWriteTime, writeTime) &&
+        if (SameFileTimeChar(existing.lastWriteTime, writeTime) &&
             existing.fileSize == fileSize) {
-            return &existing;
+            if (!existing.failed && existing.vb != nullptr && existing.ib != nullptr) {
+                return &existing;
+            }
+            if (existing.failed) {
+                return nullptr;
+            }
         }
         existing.ReleaseGpu();
     } else {
@@ -734,14 +738,19 @@ const BwAnimBank* Dx7SkinnedCharPass::GetOrLoadAnimBank(
         resolvedPath = ResolveAssetPath(baseDir, relPath);
         if (resolvedPath.empty() || !QueryFileMetaChar(resolvedPath, writeTime, fileSize)) {
             existing.bank = BwAnimBank{};
+            existing.lastWriteTime = {};
+            existing.fileSize = 0u;
             existing.failed = true;
             return nullptr;
         }
-        if (!existing.failed &&
-            existing.bank.boneCount > 0u &&
-            SameFileTimeChar(existing.lastWriteTime, writeTime) &&
+        if (SameFileTimeChar(existing.lastWriteTime, writeTime) &&
             existing.fileSize == fileSize) {
-            return &existing.bank;
+            if (!existing.failed && existing.bank.boneCount > 0u) {
+                return &existing.bank;
+            }
+            if (existing.failed) {
+                return nullptr;
+            }
         }
     } else {
         const auto missIt = missingAnimProbes_.find(key);
@@ -1103,6 +1112,7 @@ bool Dx7SkinnedCharPass::ResolveMaterialForSlot(
             opts.srgb = false;
             opts.generateMips = true;
             opts.preserveAlphaCoverage = false;
+            opts.weightMipsByAlpha = false;
             outViews.normalSrv = assetManager->GetOrLoadTexture(device, baseDir, mat.normalPath, opts);
             if (outViews.normalSrv != nullptr) {
                 uint32_t nw = 0u, nh = 0u, nMips = 0u;
@@ -1117,6 +1127,7 @@ bool Dx7SkinnedCharPass::ResolveMaterialForSlot(
             opts.srgb = false;
             opts.generateMips = true;
             opts.preserveAlphaCoverage = false;
+            opts.weightMipsByAlpha = false;
             outViews.ormSrv = assetManager->GetOrLoadTexture(device, baseDir, mat.ormPath, opts);
         }
     }

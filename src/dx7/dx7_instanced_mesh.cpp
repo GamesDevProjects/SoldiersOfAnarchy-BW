@@ -803,17 +803,21 @@ const Dx7InstancedMeshPass::CachedGpuMesh* Dx7InstancedMeshPass::GetOrLoadGpuMes
         resolvedPath = ResolveGlbPath(baseDir, meshKey);
         if (resolvedPath.empty() || !QueryFileMetaInst(resolvedPath, writeTime, fileSize)) {
             existing.ReleaseGpu();
+            existing.lastWriteTime = {};
+            existing.fileSize = 0u;
             existing.failed = true;
             return nullptr;
         }
-        if (!existing.failed &&
-            existing.vb != nullptr &&
-            existing.ib != nullptr &&
-            SameFileTimeInst(existing.lastWriteTime, writeTime) &&
+        if (SameFileTimeInst(existing.lastWriteTime, writeTime) &&
             existing.fileSize == fileSize) {
-            return &existing;
+            if (!existing.failed && existing.vb != nullptr && existing.ib != nullptr) {
+                return &existing;
+            }
+            if (existing.failed) {
+                return nullptr;
+            }
         }
-        // File changed on disk or previously failed and updated: fall through to reload.
+        // File changed on disk: fall through to reload.
         existing.ReleaseGpu();
     } else {
         const MissingMeshProbeKey missingKey{baseDir, meshKey};
@@ -1483,6 +1487,7 @@ Dx7InstancedMeshPass::ResolvedSubmeshViews Dx7InstancedMeshPass::ResolveSubmeshV
             opts.srgb = false;
             opts.generateMips = true;
             opts.preserveAlphaCoverage = false;
+            opts.weightMipsByAlpha = false;
             out.normalSrv = assetManager->GetOrLoadTexture(device, baseDir, mat.normalKey, opts);
             if (out.normalSrv != nullptr) {
                 uint32_t nw = 0u, nh = 0u, nMips = 0u;
@@ -1497,6 +1502,7 @@ Dx7InstancedMeshPass::ResolvedSubmeshViews Dx7InstancedMeshPass::ResolveSubmeshV
             opts.srgb = false;
             opts.generateMips = true;
             opts.preserveAlphaCoverage = false;
+            opts.weightMipsByAlpha = false;
             out.ormSrv = assetManager->GetOrLoadTexture(device, baseDir, mat.ormKey, opts);
         }
     }

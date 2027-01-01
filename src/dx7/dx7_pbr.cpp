@@ -368,6 +368,7 @@ bool Dx7PbrRegistry::ResolveForDraw(
         TextureLoadOptions normOpts{};
         normOpts.srgb = false;
         normOpts.generateMips = true;
+        normOpts.weightMipsByAlpha = false;
         normalSrv = assetManager.GetOrLoadTexture(device, baseDir, matched.normalKey, normOpts);
         if (normalSrv) {
             uint32_t nw = 0u, nh = 0u, nm = 0u;
@@ -383,6 +384,7 @@ bool Dx7PbrRegistry::ResolveForDraw(
         TextureLoadOptions ormOpts{};
         ormOpts.srgb = false;
         ormOpts.generateMips = true;
+        ormOpts.weightMipsByAlpha = false;
         ormSrv = assetManager.GetOrLoadTexture(device, baseDir, matched.ormKey, ormOpts);
     }
 

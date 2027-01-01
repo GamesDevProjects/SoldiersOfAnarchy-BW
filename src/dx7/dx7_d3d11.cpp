@@ -19,11 +19,74 @@
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <exception>
 #include <vector>
 
 namespace bw::dx7 {
 
 namespace {
+
+std::wstring TrimTrailingPathSeparators(std::wstring dir) {
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
+        if (dir.size() == 3u && dir[1] == L':') {
+            break;
+        }
+        dir.pop_back();
+    }
+    return dir;
+}
+
+std::wstring ToWin32LongPath(const std::wstring& path) {
+    if (path.empty()) {
+        return {};
+    }
+    std::wstring normalized = path;
+    for (wchar_t& ch : normalized) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    if (normalized.size() < MAX_PATH - 12u) {
+        return normalized;
+    }
+    if (normalized.rfind(L"\\\\?\\", 0u) == 0u) {
+        return normalized;
+    }
+    if (normalized.rfind(L"\\\\", 0u) == 0u) {
+        return L"\\\\?\\UNC\\" + normalized.substr(2u);
+    }
+    if (normalized.size() >= 3u && normalized[1] == L':' && normalized[2] == L'\\') {
+        return L"\\\\?\\" + normalized;
+    }
+    return normalized;
+}
+
+struct ScopedTexture2DRelease {
+    ID3D11Texture2D* tex = nullptr;
+    explicit ScopedTexture2DRelease(ID3D11Texture2D* t) noexcept : tex(t) {}
+    ~ScopedTexture2DRelease() {
+        if (tex) {
+            tex->Release();
+        }
+    }
+    ScopedTexture2DRelease(const ScopedTexture2DRelease&) = delete;
+    ScopedTexture2DRelease& operator=(const ScopedTexture2DRelease&) = delete;
+};
+
+struct ScopedContextUnmap {
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11Resource* res = nullptr;
+    UINT subresource = 0u;
+    ScopedContextUnmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub) noexcept
+        : ctx(c), res(r), subresource(sub) {}
+    ~ScopedContextUnmap() {
+        if (ctx && res) {
+            ctx->Unmap(res, subresource);
+        }
+    }
+    ScopedContextUnmap(const ScopedContextUnmap&) = delete;
+    ScopedContextUnmap& operator=(const ScopedContextUnmap&) = delete;
+};
 
 std::atomic<int64_t> g_liveGpuResourceCount{0};
 
@@ -703,6 +766,11 @@ void D3D11Backend::SetAssetBaseDirOverride(bool enabled, const std::wstring& bas
     instancedMeshPass_.ResetRegistry();
     skinnedCharPass_.ResetRegistry();
     vfxPass_.ClearAssetCache();
+    achAtlasAttempted_ = false;
+    achAtlasRgba_.clear();
+    achAtlasW_ = 0;
+    achAtlasH_ = 0;
+    ReleaseAchievementToastTexture();
     RefreshSkinnedCharFastFlagsLocked();
 }
 
@@ -6431,15 +6499,9 @@ void D3D11Backend::EnsureAchievementAtlasLoaded() {
     }
     achAtlasAttempted_ = true;
 
-    wchar_t exePath[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::wstring baseDir = L".";
-    if (len > 0u && len < MAX_PATH) {
-        std::wstring s(exePath, len);
-        const size_t slash = s.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) {
-            baseDir = s.substr(0u, slash);
-        }
+    const std::wstring baseDir = TrimTrailingPathSeparators(GetEffectiveAssetBaseDir());
+    if (baseDir.empty()) {
+        return;
     }
 
     const std::wstring candidates[2] = {
@@ -6448,8 +6510,9 @@ void D3D11Backend::EnsureAchievementAtlasLoaded() {
     };
 
     for (const auto& candidate : candidates) {
+        const std::wstring openPath = ToWin32LongPath(candidate);
         HANDLE hFile = CreateFileW(
-            candidate.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            openPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
         );
         if (hFile == INVALID_HANDLE_VALUE) {
@@ -6461,11 +6524,21 @@ void D3D11Backend::EnsureAchievementAtlasLoaded() {
             CloseHandle(hFile);
             continue;
         }
-        std::vector<uint8_t> raw(static_cast<size_t>(fileSize.QuadPart));
-        DWORD bytesRead = 0u;
-        const BOOL ok = ReadFile(hFile, raw.data(), static_cast<DWORD>(raw.size()), &bytesRead, nullptr);
+        const size_t totalBytes = static_cast<size_t>(fileSize.QuadPart);
+        std::vector<uint8_t> raw(totalBytes);
+        size_t totalRead = 0u;
+        bool readOk = true;
+        while (totalRead < totalBytes) {
+            DWORD bytesRead = 0u;
+            const DWORD chunk = static_cast<DWORD>(totalBytes - totalRead);
+            if (!ReadFile(hFile, raw.data() + totalRead, chunk, &bytesRead, nullptr) || bytesRead == 0u) {
+                readOk = false;
+                break;
+            }
+            totalRead += bytesRead;
+        }
         CloseHandle(hFile);
-        if (!ok || bytesRead != raw.size()) {
+        if (!readOk || totalRead != totalBytes) {
             continue;
         }
 
@@ -6485,21 +6558,31 @@ void D3D11Backend::EnsureAchievementAtlasLoaded() {
 }
 
 void D3D11Backend::PlayAchievementChimeAsync() const noexcept {
-    wchar_t exePath[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    if (len == 0u || len >= MAX_PATH) {
-        return;
-    }
-    std::wstring baseDir(exePath, len);
-    const size_t slash = baseDir.find_last_of(L"\\/");
-    if (slash == std::wstring::npos) {
-        return;
-    }
-    baseDir.resize(slash);
-    const std::wstring wavPath = baseDir + L"\\bw_assets\\achievements\\unlock.wav";
-    const DWORD attrs = GetFileAttributesW(wavPath.c_str());
-    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
-        PlaySoundW(wavPath.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+    try {
+        const std::wstring baseDir = TrimTrailingPathSeparators(GetEffectiveAssetBaseDir());
+        if (baseDir.empty()) {
+            return;
+        }
+        const std::wstring wavPath = baseDir + L"\\bw_assets\\achievements\\unlock.wav";
+        const std::wstring openPath = ToWin32LongPath(wavPath);
+        const DWORD attrs = GetFileAttributesW(openPath.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+            return;
+        }
+        std::wstring playTarget = wavPath;
+        if (playTarget.size() >= MAX_PATH) {
+            const DWORD shortLen = GetShortPathNameW(openPath.c_str(), nullptr, 0u);
+            if (shortLen > 1u) {
+                std::wstring shortBuf(shortLen, L'\0');
+                const DWORD written = GetShortPathNameW(openPath.c_str(), shortBuf.data(), shortLen);
+                if (written > 0u && written < shortLen) {
+                    shortBuf.resize(written);
+                    playTarget = std::move(shortBuf);
+                }
+            }
+        }
+        PlaySoundW(playTarget.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+    } catch (...) {
     }
 }
 
@@ -6620,15 +6703,19 @@ bool D3D11Backend::BuildAchievementToastTexture(
     );
 
     // Prepare icon crop parameters from 16x16 grid of 64x64 tiles (rows 0..2 unlocked).
-    constexpr int kAtlasCols = 16;
+    constexpr uint32_t kAtlasCols = 16u;
+    constexpr uint32_t kAtlasMaxIcons = 256u;
     constexpr int kAtlasCell = 64;
-    const int tileCol = static_cast<int>(toast.iconIndex % static_cast<uint32_t>(kAtlasCols));
-    const int tileRow = static_cast<int>(toast.iconIndex / static_cast<uint32_t>(kAtlasCols));
+    const bool validIconIndex = (toast.iconIndex < kAtlasMaxIcons);
+    const int tileCol = validIconIndex ? static_cast<int>(toast.iconIndex % kAtlasCols) : 0;
+    const int tileRow = validIconIndex ? static_cast<int>(toast.iconIndex / kAtlasCols) : 0;
     const int tileSrcX = tileCol * kAtlasCell;
     const int tileSrcY = tileRow * kAtlasCell;
     const bool hasAtlasTile =
+        validIconIndex &&
         !achAtlasRgba_.empty() &&
-        tileSrcX >= 0 && tileSrcY >= 0 &&
+        achAtlasW_ >= kAtlasCell &&
+        achAtlasH_ >= kAtlasCell &&
         (tileSrcX + kAtlasCell) <= achAtlasW_ &&
         (tileSrcY + kAtlasCell) <= achAtlasH_;
 
@@ -7184,6 +7271,7 @@ bool D3D11Backend::ReadbackTexture2D(
         CheckDeviceRemoved(hr);
         return false;
     }
+    ScopedTexture2DRelease stagingGuard(staging);
 
     context_->CopySubresourceRegion(staging, 0u, 0u, 0u, 0u, srcTex, mipLevel, nullptr);
 
@@ -7191,9 +7279,9 @@ bool D3D11Backend::ReadbackTexture2D(
     hr = context_->Map(staging, 0u, D3D11_MAP_READ, 0u, &mapped);
     if (FAILED(hr) || !mapped.pData) {
         CheckDeviceRemoved(hr);
-        SafeRelease(staging);
         return false;
     }
+    ScopedContextUnmap unmapGuard(context_, staging, 0u);
 
     outWidth = mw;
     outHeight = mh;
@@ -7217,8 +7305,6 @@ bool D3D11Backend::ReadbackTexture2D(
         }
     }
 
-    context_->Unmap(staging, 0u);
-    SafeRelease(staging);
     return true;
 }
 
@@ -7235,10 +7321,9 @@ bool D3D11Backend::ReadbackSwapChainBackBuffer(
     if (FAILED(hr) || !backBuf) {
         return false;
     }
+    ScopedTexture2DRelease backBufGuard(backBuf);
 
-    const bool ok = ReadbackTexture2D(backBuf, 0u, outRgba8, outWidth, outHeight);
-    SafeRelease(backBuf);
-    return ok;
+    return ReadbackTexture2D(backBuf, 0u, outRgba8, outWidth, outHeight);
 }
 
 } // namespace bw::dx7

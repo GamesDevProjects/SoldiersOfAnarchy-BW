@@ -3960,36 +3960,41 @@ float4 InstMeshPSMain(InstMeshVSOut i) : SV_Target
     }
     float skyOcc = lerp(1.0f - shadowStrength * (isFoliage ? 0.18f : 0.35f), 1.0f, csmVis);
 
+    const bool hasDirSun = (gInstSunDiffuse.w > 0.5f);
     float3 ambientSrgb = max(gInstSunAmbient.rgb, 0.0f);
-    float3 sunDiffSrgb = max(gInstSunDiffuse.rgb, 0.0f);
     float3 sunAmbientLin = PbrSrgbToLinear(min(ambientSrgb, 1.08f));
-    float3 peakLitLin = PbrSrgbToLinear(min(ambientSrgb + sunDiffSrgb, 1.12f));
-    float3 sunDiffOnlyLin = PbrSrgbToLinear(min(sunDiffSrgb, 1.12f));
-    float3 sunRadiance = PBR_PI * max(peakLitLin - sunAmbientLin, sunDiffOnlyLin);
 
-    float3 Lsun = float3(0.45f, -0.55f, 0.70f);
-    float sunLenSq = dot(gInstSunDir.xyz, gInstSunDir.xyz);
-    if (sunLenSq > 1.0e-6f)
+    float3 directLit = float3(0.0f, 0.0f, 0.0f);
+    if (hasDirSun)
     {
-        Lsun = -gInstSunDir.xyz * rsqrt(sunLenSq);
-    }
+        float3 sunDiffSrgb = max(gInstSunDiffuse.rgb, 0.0f);
+        float3 peakLitLin = PbrSrgbToLinear(min(ambientSrgb + sunDiffSrgb, 1.12f));
+        float3 sunDiffOnlyLin = PbrSrgbToLinear(min(sunDiffSrgb, 1.12f));
+        float3 sunRadiance = PBR_PI * max(peakLitLin - sunAmbientLin, sunDiffOnlyLin);
 
-    float3 directLit;
-    if (isFoliage)
-    {
-        // Pure matte wrapped foliage diffuse (zero direct Cook-Torrance specular, zero Fresnel kD loss)
-        // plus restrained albedo-tinted backlit translucency, preventing sunset grazing mirror glare
-        // on outward canopy-bent cards where dot(N, V) <= 0.
-        float rawNdotL = dot(N, Lsun);
-        float wrapDiff = saturate((rawNdotL + 0.55f) / 1.55f);
-        float sssStrength = max(gInstFoliageParams.x, 0.0f);
-        float backScatter = pow(saturate(dot(V, -Lsun)), 3.0f) * sssStrength;
-        float3 sssTint = albedoLin * float3(1.18f, 1.32f, 0.72f);
-        directLit = (albedoLin * wrapDiff + sssTint * (backScatter * 0.28f)) * (sunRadiance / PBR_PI) * sunVis;
-    }
-    else
-    {
-        directLit = InstMeshEvalOpaqueDirect(N, V, Lsun, albedoLin, effRough, metal, F0) * sunRadiance * sunVis;
+        float3 Lsun = float3(0.45f, -0.55f, 0.70f);
+        float sunLenSq = dot(gInstSunDir.xyz, gInstSunDir.xyz);
+        if (sunLenSq > 1.0e-6f)
+        {
+            Lsun = -gInstSunDir.xyz * rsqrt(sunLenSq);
+        }
+
+        if (isFoliage)
+        {
+            // Pure matte wrapped foliage diffuse (zero direct Cook-Torrance specular, zero Fresnel kD loss)
+            // plus restrained albedo-tinted backlit translucency, preventing sunset grazing mirror glare
+            // on outward canopy-bent cards where dot(N, V) <= 0.
+            float rawNdotL = dot(N, Lsun);
+            float wrapDiff = saturate((rawNdotL + 0.55f) / 1.55f);
+            float sssStrength = max(gInstFoliageParams.x, 0.0f);
+            float backScatter = pow(saturate(dot(V, -Lsun)), 3.0f) * sssStrength;
+            float3 sssTint = albedoLin * float3(1.18f, 1.32f, 0.72f);
+            directLit = (albedoLin * wrapDiff + sssTint * (backScatter * 0.28f)) * (sunRadiance / PBR_PI) * sunVis;
+        }
+        else
+        {
+            directLit = InstMeshEvalOpaqueDirect(N, V, Lsun, albedoLin, effRough, metal, F0) * sunRadiance * sunVis;
+        }
     }
 
     float3 dynLit = float3(0.0f, 0.0f, 0.0f);
@@ -4261,22 +4266,28 @@ float4 SkinnedCharPSMain(SkinnedCharVSOut i) : SV_Target
     float sunVis = lerp(1.0f - shadowStrength, 1.0f, csmVis);
     float skyOcc = lerp(1.0f - shadowStrength * 0.35f, 1.0f, csmVis);
 
+    const bool hasDirSun = (gCharSunDiffuse.w > 0.5f);
     float3 ambientSrgb = max(gCharSunAmbient.rgb, 0.0f);
-    float3 sunDiffSrgb = max(gCharSunDiffuse.rgb, 0.0f);
     float3 sunAmbientLin = PbrSrgbToLinear(min(ambientSrgb, 1.08f));
-    float3 peakLitLin = PbrSrgbToLinear(min(ambientSrgb + sunDiffSrgb, 1.12f));
-    float3 sunDiffOnlyLin = PbrSrgbToLinear(min(sunDiffSrgb, 1.12f));
-    float3 sunRadiance = PBR_PI * max(peakLitLin - sunAmbientLin, sunDiffOnlyLin);
 
-    float3 Lsun = float3(0.45f, -0.55f, 0.70f);
-    float sunLenSq = dot(gCharSunDir.xyz, gCharSunDir.xyz);
-    if (sunLenSq > 1.0e-6f)
+    float3 directLit = float3(0.0f, 0.0f, 0.0f);
+    if (hasDirSun)
     {
-        Lsun = -gCharSunDir.xyz * rsqrt(sunLenSq);
-    }
+        float3 sunDiffSrgb = max(gCharSunDiffuse.rgb, 0.0f);
+        float3 peakLitLin = PbrSrgbToLinear(min(ambientSrgb + sunDiffSrgb, 1.12f));
+        float3 sunDiffOnlyLin = PbrSrgbToLinear(min(sunDiffSrgb, 1.12f));
+        float3 sunRadiance = PBR_PI * max(peakLitLin - sunAmbientLin, sunDiffOnlyLin);
 
-    float3 directLit = PbrEvalCookTorrance(N, V, Lsun, albedoLin, rough, metal, F0) *
-                       sunRadiance * sunVis;
+        float3 Lsun = float3(0.45f, -0.55f, 0.70f);
+        float sunLenSq = dot(gCharSunDir.xyz, gCharSunDir.xyz);
+        if (sunLenSq > 1.0e-6f)
+        {
+            Lsun = -gCharSunDir.xyz * rsqrt(sunLenSq);
+        }
+
+        directLit = PbrEvalCookTorrance(N, V, Lsun, albedoLin, rough, metal, F0) *
+                    sunRadiance * sunVis;
+    }
 
     float3 dynLit = float3(0.0f, 0.0f, 0.0f);
     if (dynLightsActive && gDynLightInfo.x > 0u && (gDynLightInfo.y & DYN_LIGHT_FLAG_ENABLED) != 0u)

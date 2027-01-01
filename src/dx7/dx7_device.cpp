@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 
 namespace bw::dx7 {
 
@@ -879,7 +880,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
     return kD3D_OK;
 }
 
-HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
+HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
     const DWORD curTid = GetCurrentThreadId();
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
@@ -889,7 +890,10 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
     }
 
     HRESULT result = kD3D_OK;
-    D3D11Backend* backend = ddraw_ ? ddraw_->EnsureD3D11Backend() : nullptr;
+    D3D11Backend* backend = nullptr;
+
+    try {
+        backend = ddraw_ ? ddraw_->EnsureD3D11Backend() : nullptr;
 
 #ifdef BW_ENABLE_CAPTURE_AB
     auto finalizeMainSceneCaptureGuards = [&]() noexcept {
@@ -1037,6 +1041,17 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
 #ifdef BW_ENABLE_CAPTURE_AB
     finalizeMainSceneCaptureGuards();
 #endif
+    } catch (const std::exception& ex) {
+        BW_LOG_ERROR("Dx7Direct3DDevice::EndScene caught C++ exception: %s", ex.what());
+        ClearRecordedFrame();
+        SetBridgeCsmReady(false);
+        result = kDDERR_GENERIC;
+    } catch (...) {
+        BW_LOG_ERROR("Dx7Direct3DDevice::EndScene caught unknown C++ exception");
+        ClearRecordedFrame();
+        SetBridgeCsmReady(false);
+        result = kDDERR_GENERIC;
+    }
 
     if (renderTarget_ == mainBackbuffer_) {
         SetBridgeDualPassRecording(false);
@@ -1058,6 +1073,12 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() {
     devLock.unlock();
     deviceTurnCv_.notify_all();
     return result;
+} catch (const std::exception& ex) {
+    BW_LOG_ERROR("Dx7Direct3DDevice::EndScene outer barrier caught C++ exception: %s", ex.what());
+    return kDDERR_GENERIC;
+} catch (...) {
+    BW_LOG_ERROR("Dx7Direct3DDevice::EndScene outer barrier caught unknown C++ exception");
+    return kDDERR_GENERIC;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetDirect3D(IDirect3D7** lplpD3D) {
@@ -1718,11 +1739,12 @@ uint32_t Dx7Direct3DDevice::AppendToRecordedArena(
 }
 
 void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* userData) noexcept {
-    auto* self = static_cast<Dx7Direct3DDevice*>(userData);
-    if (!self) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(self->deviceMutex_);
+    try {
+        auto* self = static_cast<Dx7Direct3DDevice*>(userData);
+        if (!self) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(self->deviceMutex_);
     if (!self->inScene_) {
         return;
     }
@@ -1923,6 +1945,11 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
             }
         }
         self->worldEndFlushedInScene_ = true;
+    }
+    } catch (const std::exception& ex) {
+        BW_LOG_ERROR("Dx7Direct3DDevice::OnBridgeBoundaryEvent caught C++ exception: %s", ex.what());
+    } catch (...) {
+        BW_LOG_ERROR("Dx7Direct3DDevice::OnBridgeBoundaryEvent caught unknown C++ exception");
     }
 }
 
@@ -3093,7 +3120,7 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     return replayHr;
 }
 
-HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene, bool vanillaOverride) {
+HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene, bool vanillaOverride) try {
     if (!backend || !renderTarget_) {
         ClearRecordedFrame();
         SetBridgeCsmReady(false);
@@ -3607,6 +3634,34 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         SetBridgeCsmReady(false);
     }
     return replayHr;
+} catch (const std::exception& ex) {
+    BW_LOG_ERROR("Dx7Direct3DDevice::FlushRecordedFrame caught C++ exception: %s", ex.what());
+    if (backend) {
+        backend->GetInstancedMeshPass().ClearFrameBatches();
+        backend->ClearQueuedSkinnedChars();
+        backend->ClearBlastMaskConstantsIfActive();
+        backend->ClearRotorShadowConstantsIfActive();
+    }
+    ClearRecordedFrame();
+    capturedCameraPriority_ = 0u;
+    worldGeometryEndCmdIndex_ = kInvalidRecordedCmdIndex;
+    worldEndCmdIndex_ = kInvalidRecordedCmdIndex;
+    SetBridgeCsmReady(false);
+    return kDDERR_GENERIC;
+} catch (...) {
+    BW_LOG_ERROR("Dx7Direct3DDevice::FlushRecordedFrame caught unknown C++ exception");
+    if (backend) {
+        backend->GetInstancedMeshPass().ClearFrameBatches();
+        backend->ClearQueuedSkinnedChars();
+        backend->ClearBlastMaskConstantsIfActive();
+        backend->ClearRotorShadowConstantsIfActive();
+    }
+    ClearRecordedFrame();
+    capturedCameraPriority_ = 0u;
+    worldGeometryEndCmdIndex_ = kInvalidRecordedCmdIndex;
+    worldEndCmdIndex_ = kInvalidRecordedCmdIndex;
+    SetBridgeCsmReady(false);
+    return kDDERR_GENERIC;
 }
 
 HRESULT Dx7Direct3DDevice::SubmitRawDraw(

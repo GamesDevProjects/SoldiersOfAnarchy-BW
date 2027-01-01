@@ -257,6 +257,8 @@ bool Dx7BlastMask::StampCircleLocked(const BwDx7BlastStamp& stamp) noexcept {
     }
 
     const float clampedStrength = std::clamp(stamp.strength, 0.0f, 1.0f);
+    const float maxBlastRadius = std::max(worldWidth_, worldHeight_) * 2.0f;
+    const float clampedRadius = std::clamp(stamp.radius, 0.0f, maxBlastRadius);
     const float sx = static_cast<float>(kBlastMaskSize) / worldWidth_;
     const float sy = static_cast<float>(kBlastMaskSize) / worldHeight_;
     const float invSx = worldWidth_ / static_cast<float>(kBlastMaskSize);
@@ -264,18 +266,23 @@ bool Dx7BlastMask::StampCircleLocked(const BwDx7BlastStamp& stamp) noexcept {
 
     const float cx = stamp.pos[0] * sx;
     const float cy = stamp.pos[1] * sy;
-    const float padX = stamp.radius * sx * 1.22f + 1.0f;
-    const float padY = stamp.radius * sy * 1.22f + 1.0f;
+    const float padX = clampedRadius * sx * 1.22f + 1.0f;
+    const float padY = clampedRadius * sy * 1.22f + 1.0f;
+
+    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(padX) || !std::isfinite(padY)) {
+        return false;
+    }
 
     if ((cx + padX) < 0.0f || (cx - padX) >= static_cast<float>(kBlastMaskSize) ||
         (cy + padY) < 0.0f || (cy - padY) >= static_cast<float>(kBlastMaskSize)) {
         return true;
     }
 
-    const int minX = std::clamp(static_cast<int>(std::floor(cx - padX)), 0, static_cast<int>(kBlastMaskSize - 1u));
-    const int maxX = std::clamp(static_cast<int>(std::ceil(cx + padX)), 0, static_cast<int>(kBlastMaskSize - 1u));
-    const int minY = std::clamp(static_cast<int>(std::floor(cy - padY)), 0, static_cast<int>(kBlastMaskSize - 1u));
-    const int maxY = std::clamp(static_cast<int>(std::ceil(cy + padY)), 0, static_cast<int>(kBlastMaskSize - 1u));
+    const float maxTexelF = static_cast<float>(kBlastMaskSize - 1u);
+    const int minX = static_cast<int>(std::clamp(std::floor(cx - padX), 0.0f, maxTexelF));
+    const int maxX = static_cast<int>(std::clamp(std::ceil(cx + padX), 0.0f, maxTexelF));
+    const int minY = static_cast<int>(std::clamp(std::floor(cy - padY), 0.0f, maxTexelF));
+    const int maxY = static_cast<int>(std::clamp(std::ceil(cy + padY), 0.0f, maxTexelF));
 
     bool wroteAny = false;
     uint32_t wMinX = kBlastMaskSize;
@@ -295,7 +302,7 @@ bool Dx7BlastMask::StampCircleLocked(const BwDx7BlastStamp& stamp) noexcept {
             const float wx = (static_cast<float>(tx) + 0.5f) * invSx;
             const float dx = wx - stamp.pos[0];
             const float distSq = dx * dx + dy * dy;
-            const float maxEffR = stamp.radius * 1.18f;
+            const float maxEffR = clampedRadius * 1.18f;
             if (distSq >= maxEffR * maxEffR) {
                 continue;
             }
@@ -307,7 +314,7 @@ bool Dx7BlastMask::StampCircleLocked(const BwDx7BlastStamp& stamp) noexcept {
                 0.35f * PeriodicAngularNoise(angle, seedAng2, 22u);
             const float spatNoise = SpatialValueNoise(wx * 1.35f, wy * 1.35f, seedSpat);
             const float combined = std::clamp(0.70f * angNoise + 0.30f * spatNoise, -1.0f, 1.0f);
-            const float effRadius = stamp.radius * (1.0f + 0.18f * combined);
+            const float effRadius = clampedRadius * (1.0f + 0.18f * combined);
             if (effRadius <= 1.0e-6f) {
                 continue;
             }

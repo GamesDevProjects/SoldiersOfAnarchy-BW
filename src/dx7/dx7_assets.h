@@ -20,6 +20,7 @@ struct TextureLoadOptions {
     bool generateMips = true;
     bool preserveAlphaCoverage = false;
     float alphaCoverageRef = 0.38f;
+    bool weightMipsByAlpha = true;
 };
 
 struct DecodedTexture2D {
@@ -105,6 +106,7 @@ public:
     void ReleaseAll() noexcept;
 
     size_t GetCachedEntryCount() const noexcept;
+    uint64_t GetLoadAttemptCountForTest() const noexcept;
 
     bool TryGetTextureInfo(
         const std::wstring& baseDir,
@@ -123,6 +125,7 @@ private:
         bool srgb = false;
         bool generateMips = true;
         bool preserveAlphaCoverage = false;
+        bool weightMipsByAlpha = true;
         uint32_t alphaCoverageRefBits = 0u;
 
         bool operator<(const CacheKey& rhs) const noexcept;
@@ -140,6 +143,7 @@ private:
         uint32_t mipCount = 0u;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
         bool missing = true;
+        bool loadFailed = false;
     };
 
     static CacheKey MakeCacheKey(
@@ -162,6 +166,7 @@ private:
     mutable std::mutex mutex_;
     ID3D11Device* ownerDevice_ = nullptr;
     std::map<CacheKey, CachedTextureEntry> cache_;
+    uint64_t loadAttemptCount_ = 0u;
 };
 
 } // namespace bw::dx7

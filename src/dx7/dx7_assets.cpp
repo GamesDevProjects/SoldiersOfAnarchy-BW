@@ -247,7 +247,7 @@ void BuildMipChainAndCoverage(DecodedTexture2D& tex, const TextureLoadOptions& o
                 uint8_t* dst = &next.data[(static_cast<size_t>(y) * next.width + x) * 4u];
                 for (int c = 0; c < 3; ++c) {
                     float val = 0.0f;
-                    if (alphaSum > 1e-6f) {
+                    if (opts.weightMipsByAlpha && alphaSum > 1e-6f) {
                         float weightedSum = 0.0f;
                         for (int t = 0; t < 4; ++t) {
                             const float ch = srgbColor ? SrgbByteToLinear(taps[t][c])
@@ -913,6 +913,7 @@ bool Dx7AssetManager::CacheKey::operator<(const CacheKey& rhs) const noexcept {
     if (srgb != rhs.srgb) return srgb < rhs.srgb;
     if (generateMips != rhs.generateMips) return generateMips < rhs.generateMips;
     if (preserveAlphaCoverage != rhs.preserveAlphaCoverage) return preserveAlphaCoverage < rhs.preserveAlphaCoverage;
+    if (weightMipsByAlpha != rhs.weightMipsByAlpha) return weightMipsByAlpha < rhs.weightMipsByAlpha;
     return alphaCoverageRefBits < rhs.alphaCoverageRefBits;
 }
 
@@ -927,6 +928,7 @@ Dx7AssetManager::CacheKey Dx7AssetManager::MakeCacheKey(
     key.srgb = opts.srgb;
     key.generateMips = opts.generateMips;
     key.preserveAlphaCoverage = opts.preserveAlphaCoverage;
+    key.weightMipsByAlpha = opts.weightMipsByAlpha;
     const float canonicalRef = opts.preserveAlphaCoverage
         ? std::clamp(opts.alphaCoverageRef, 0.01f, 0.99f)
         : 0.0f;
@@ -957,10 +959,15 @@ bool Dx7AssetManager::LoadOrReloadEntryLocked(
             entry.mipCount = 0u;
             entry.format = DXGI_FORMAT_UNKNOWN;
             entry.missing = true;
+            entry.loadFailed = false;
             BW_LOG_INFO("Dx7AssetManager: asset '%s' removed from disk; unloaded GPU texture", key.logicalKey.c_str());
             return true;
         }
+        entry.resolvedPath.clear();
+        entry.lastWriteTime = {};
+        entry.fileSize = 0u;
         entry.missing = true;
+        entry.loadFailed = false;
         return false;
     }
 
@@ -970,31 +977,37 @@ bool Dx7AssetManager::LoadOrReloadEntryLocked(
         return false;
     }
 
-    const bool unchanged =
+    const bool sameMeta =
         !isInitialLoad &&
-        !entry.missing &&
-        entry.srv != nullptr &&
         entry.resolvedPath == resolvedPath &&
         FileTimeEquals(entry.lastWriteTime, writeTime) &&
         entry.fileSize == fileSize;
-    if (unchanged) {
+    if (sameMeta && ((!entry.missing && !entry.loadFailed && entry.srv != nullptr) || entry.loadFailed)) {
         return false;
     }
 
-    std::vector<uint8_t> fileBytes;
-    if (!ReadFileToMemory(resolvedPath, fileBytes)) {
-        if (isInitialLoad || entry.missing) {
+    ++loadAttemptCount_;
+
+    auto markLoadFailed = [&]() noexcept {
+        entry.resolvedPath = resolvedPath;
+        entry.lastWriteTime = writeTime;
+        entry.fileSize = fileSize;
+        entry.loadFailed = true;
+        if (isInitialLoad || entry.missing || entry.srv == nullptr) {
             entry.missing = true;
         }
+    };
+
+    std::vector<uint8_t> fileBytes;
+    if (!ReadFileToMemory(resolvedPath, fileBytes)) {
+        markLoadFailed();
         BW_LOG_WARN("Dx7AssetManager: failed to read asset '%s'", key.logicalKey.c_str());
         return false;
     }
 
     DecodedTexture2D decoded{};
     if (!DecodeImageFromMemory(fileBytes.data(), fileBytes.size(), opts, decoded)) {
-        if (isInitialLoad || entry.missing) {
-            entry.missing = true;
-        }
+        markLoadFailed();
         BW_LOG_WARN("Dx7AssetManager: failed to decode asset '%s'", key.logicalKey.c_str());
         return false;
     }
@@ -1002,9 +1015,7 @@ bool Dx7AssetManager::LoadOrReloadEntryLocked(
     ID3D11Texture2D* newTex = nullptr;
     ID3D11ShaderResourceView* newSrv = nullptr;
     if (!UploadDecodedTextureToD3D11(device, decoded, newTex, newSrv)) {
-        if (isInitialLoad || entry.missing) {
-            entry.missing = true;
-        }
+        markLoadFailed();
         return false;
     }
 
@@ -1021,6 +1032,7 @@ bool Dx7AssetManager::LoadOrReloadEntryLocked(
     entry.mipCount = decoded.mipCount;
     entry.format = decoded.format;
     entry.missing = false;
+    entry.loadFailed = false;
 
     BW_LOG_INFO(
         "Dx7AssetManager: %s '%s' (%ux%u, mips=%u, fmt=%u)",
@@ -1120,6 +1132,7 @@ bool Dx7AssetManager::MaybeHotReloadTextureAt(
         opts.srgb = key.srgb;
         opts.generateMips = key.generateMips;
         opts.preserveAlphaCoverage = key.preserveAlphaCoverage;
+        opts.weightMipsByAlpha = key.weightMipsByAlpha;
         if (opts.preserveAlphaCoverage) {
             std::memcpy(&opts.alphaCoverageRef, &key.alphaCoverageRefBits, sizeof(opts.alphaCoverageRef));
         }
@@ -1147,6 +1160,11 @@ void Dx7AssetManager::ReleaseAll() noexcept {
 size_t Dx7AssetManager::GetCachedEntryCount() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return cache_.size();
+}
+
+uint64_t Dx7AssetManager::GetLoadAttemptCountForTest() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return loadAttemptCount_;
 }
 
 bool Dx7AssetManager::TryGetTextureInfo(
