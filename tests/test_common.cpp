@@ -5184,7 +5184,7 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
             // Verify RU==EN particle FX vtable RVAs in .rdata all dispatch slot +0x14 to 0x689D60.
             if (rdataSec) {
                 const uint32_t rdataBaseVa = rdataSec->imageBase + rdataSec->virtualAddress;
-                const uint32_t rvasToCheck[7] = {
+                const uint32_t rvasToCheck[16] = {
                     bw::kVtableRvaExpPart01,
                     bw::kVtableRvaFire01,
                     bw::kVtableRvaFlameThrower,
@@ -5192,6 +5192,15 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
                     bw::kVtableRvaExplosionJunk,
                     bw::kVtableRvaShellHit,
                     bw::kVtableRvaBloodSplash,
+                    bw::kVfxVtableRvaRocketSmoke1,
+                    bw::kVfxVtableRvaRocketSmoke2,
+                    bw::kVfxVtableRvaSmoke01,
+                    bw::kVfxVtableRvaSmoke03,
+                    bw::kVfxVtableRvaGasCloud,
+                    bw::kVfxVtableRvaVehicleSmoke01,
+                    bw::kVfxVtableRvaVehicleSmoke02,
+                    bw::kVfxVtableRvaBloodSplash,
+                    bw::kVfxVtableRvaFlyingJunk,
                 };
                 for (uint32_t rva : rvasToCheck) {
                     const uint32_t vtVa = rdataSec->imageBase + rva;
@@ -14670,10 +14679,54 @@ void TestStage9VfxBridgeLogic() {
         EXPECT(rocket1.classIdHash == HashVfxClassIdAscii("rocketsmoke", 11u));
         EXPECT(rocket2.classIdHash == rocket1.classIdHash);
 
-        // Non-Wave-1 particle classes must remain unclassified (None).
-        EXPECT(bw::ClassifyVfxParticleVtableRva(bw::kVtableRvaBloodSplash).kind == bw::VfxParticleClass::None);
+        // Wave 2B ParticleWrapper vtable RVA classification (RU == EN).
+        const auto smoke01 = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaSmoke01);
+        EXPECT(smoke01.kind == bw::VfxParticleClass::Smoke01);
+        EXPECT(smoke01.className != nullptr && std::strcmp(smoke01.className, "smoke01") == 0);
+        EXPECT(smoke01.classIdHash == HashVfxClassIdAscii("smoke01", 7u));
+        EXPECT(smoke01.isSustained);
+
+        const auto smoke03 = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaSmoke03);
+        EXPECT(smoke03.kind == bw::VfxParticleClass::Smoke03);
+        EXPECT(smoke03.className != nullptr && std::strcmp(smoke03.className, "smoke03") == 0);
+        EXPECT(smoke03.classIdHash == HashVfxClassIdAscii("smoke03", 7u));
+        EXPECT(smoke03.isSustained);
+
+        const auto gasCloud = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaGasCloud);
+        EXPECT(gasCloud.kind == bw::VfxParticleClass::GasCloud);
+        EXPECT(gasCloud.className != nullptr && std::strcmp(gasCloud.className, "gascloud") == 0);
+        EXPECT(gasCloud.classIdHash == HashVfxClassIdAscii("gascloud", 8u));
+        EXPECT(gasCloud.isSustained);
+
+        const auto vehSmoke01 = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaVehicleSmoke01);
+        EXPECT(vehSmoke01.kind == bw::VfxParticleClass::VehicleSmoke01);
+        EXPECT(vehSmoke01.className != nullptr && std::strcmp(vehSmoke01.className, "vehiclesmoke01") == 0);
+        EXPECT(vehSmoke01.classIdHash == HashVfxClassIdAscii("vehiclesmoke01", 14u));
+        EXPECT(vehSmoke01.isSustained);
+
+        const auto vehSmoke02 = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaVehicleSmoke02);
+        EXPECT(vehSmoke02.kind == bw::VfxParticleClass::VehicleSmoke02);
+        EXPECT(vehSmoke02.className != nullptr && std::strcmp(vehSmoke02.className, "vehiclesmoke02") == 0);
+        EXPECT(vehSmoke02.classIdHash == HashVfxClassIdAscii("vehiclesmoke02", 14u));
+        EXPECT(vehSmoke02.isSustained);
+
+        const auto bloodSplash = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaBloodSplash);
+        EXPECT(bw::kVfxVtableRvaBloodSplash == bw::kVtableRvaBloodSplash);
+        EXPECT(bloodSplash.kind == bw::VfxParticleClass::BloodSplash);
+        EXPECT(bloodSplash.className != nullptr && std::strcmp(bloodSplash.className, "bloodsplash") == 0);
+        EXPECT(bloodSplash.classIdHash == HashVfxClassIdAscii("bloodsplash", 11u));
+        EXPECT(!bloodSplash.isSustained);
+
+        const auto flyingJunk = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaFlyingJunk);
+        EXPECT(flyingJunk.kind == bw::VfxParticleClass::FlyingJunk);
+        EXPECT(flyingJunk.className != nullptr && std::strcmp(flyingJunk.className, "flyingjunk") == 0);
+        EXPECT(flyingJunk.classIdHash == HashVfxClassIdAscii("flyingjunk", 10u));
+        EXPECT(!flyingJunk.isSustained);
+
+        // Unmapped particle classes must remain unclassified (None).
         EXPECT(bw::ClassifyVfxParticleVtableRva(0u).kind == bw::VfxParticleClass::None);
-        EXPECT(bw::ClassifyVfxParticleVtableRva(0x003D1E40u).kind == bw::VfxParticleClass::None);
+        EXPECT(bw::ClassifyVfxParticleVtableRva(0x003D0000u).kind == bw::VfxParticleClass::None);
+        EXPECT(bw::ClassifyVfxParticleVtableRva(0xFFFFFFFFu).kind == bw::VfxParticleClass::None);
     }
 
     // 2. TracerAmmo color classification (ballistic vs Unborn plasma: B > R + 40).
@@ -14846,6 +14899,113 @@ void TestStage9VfxBridgeLogic() {
         EXPECT(std::fabs(flameEm.origin[0] - 20.0f) < 1e-3f);
         EXPECT((flameEm.flags & kVfxFlagHasForward) != 0u);
         EXPECT(flameEm.forward[0] < -0.99f);
+
+        // 5b. Wave 2B sustained BaseSmoke emitters (Smoke01, Smoke03, GasCloud, VehicleSmoke01, VehicleSmoke02):
+        //     lead-particle origin tracking (x = 20), effectSize (+0xB0) clamping, and effectColorRgb (+0xAC) tint gating.
+        auto setBaseSmokeParams = [&](uint32_t colorRgb, float effectSize) {
+            std::memcpy(fxObj + bw::kVfxBaseSmokeColorRgbOffset, &colorRgb, sizeof(colorRgb));
+            std::memcpy(fxObj + bw::kVfxBaseSmokeSizeOffset, &effectSize, sizeof(effectSize));
+        };
+
+        // VehicleSmoke01 / VehicleSmoke02 / Smoke01 / Smoke03 propagate valid tint (>= 48) and lead origin.
+        const uint32_t tintableRvas[4] = {
+            bw::kVfxVtableRvaSmoke01,
+            bw::kVfxVtableRvaSmoke03,
+            bw::kVfxVtableRvaVehicleSmoke01,
+            bw::kVfxVtableRvaVehicleSmoke02,
+        };
+        for (uint32_t rva : tintableRvas) {
+            const auto cls = bw::ClassifyVfxParticleVtableRva(rva);
+            setBaseSmokeParams(0x00D84820u, 1.65f);
+            BwDx7VfxEmitter em{};
+            EXPECT(bw::BuildParticleWrapperVfxEmitter(cls, fxObj, fxObj + 0x48u, em));
+            EXPECT(em.classIdHash == cls.classIdHash);
+            EXPECT(em.emitterKey == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fxObj)));
+            EXPECT(std::fabs(em.origin[0] - 20.0f) < 1e-3f);
+            EXPECT(std::fabs(em.endPos[0] - 20.0f) < 1e-3f);
+            EXPECT(std::fabs(em.scale - 1.65f) < 1e-4f);
+            EXPECT(em.colorRgb == 0x00D84820u);
+            EXPECT((em.flags & kVfxFlagHasColorRgb) != 0u);
+        }
+
+        // Tint gating edge cases on Smoke03:
+        const auto clsSmoke03 = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaSmoke03);
+        {
+            BwDx7VfxEmitter em{};
+            // Exact threshold (max channel == 48) -> accepted.
+            setBaseSmokeParams(0x00003000u, 0.20f); // size clamps to 0.45f
+            EXPECT(bw::BuildParticleWrapperVfxEmitter(clsSmoke03, fxObj, fxObj + 0x48u, em));
+            EXPECT(std::fabs(em.scale - 0.45f) < 1e-4f);
+            EXPECT(em.colorRgb == 0x00003000u && (em.flags & kVfxFlagHasColorRgb) != 0u);
+
+            // Near-black (max channel == 47 < 48) -> ignored.
+            setBaseSmokeParams(0x002F2F2Fu, 5.0f); // size clamps to 2.5f
+            EXPECT(bw::BuildParticleWrapperVfxEmitter(clsSmoke03, fxObj, fxObj + 0x48u, em));
+            EXPECT(std::fabs(em.scale - 2.5f) < 1e-4f);
+            EXPECT(em.colorRgb == 0u && (em.flags & kVfxFlagHasColorRgb) == 0u);
+
+            // Zero color & non-positive / NaN effectSize -> untinted, scale fallback 1.0f.
+            setBaseSmokeParams(0u, 0.04f);
+            EXPECT(bw::BuildParticleWrapperVfxEmitter(clsSmoke03, fxObj, fxObj + 0x48u, em));
+            EXPECT(std::fabs(em.scale - 1.0f) < 1e-4f);
+            EXPECT(em.colorRgb == 0u && (em.flags & kVfxFlagHasColorRgb) == 0u);
+
+            setBaseSmokeParams(0xFFAA8866u, std::numeric_limits<float>::quiet_NaN()); // > 0x00FFFFFF rejected
+            EXPECT(bw::BuildParticleWrapperVfxEmitter(clsSmoke03, fxObj, fxObj + 0x48u, em));
+            EXPECT(std::fabs(em.scale - 1.0f) < 1e-4f);
+            EXPECT(em.colorRgb == 0u && (em.flags & kVfxFlagHasColorRgb) == 0u);
+        }
+
+        // GasCloud tracks lead particle & scales by effectSize, but NEVER propagates effectColorRgb.
+        {
+            const auto clsGas = bw::ClassifyVfxParticleVtableRva(bw::kVfxVtableRvaGasCloud);
+            setBaseSmokeParams(0x00FF4020u, 1.35f);
+            BwDx7VfxEmitter gasEm{};
+            EXPECT(bw::BuildParticleWrapperVfxEmitter(clsGas, fxObj, fxObj + 0x48u, gasEm));
+            EXPECT(gasEm.classIdHash == HashVfxClassIdAscii("gascloud", 8u));
+            EXPECT(std::fabs(gasEm.origin[0] - 20.0f) < 1e-3f);
+            EXPECT(std::fabs(gasEm.scale - 1.35f) < 1e-4f);
+            EXPECT(gasEm.colorRgb == 0u);
+            EXPECT((gasEm.flags & kVfxFlagHasColorRgb) == 0u);
+        }
+
+        // 5c. Wave 2B one-shot BaseSmoke events (BloodSplash, FlyingJunk):
+        //     deterministic eventKey, centroid origin (x = 10), effectSize clamp [0.5, 2.2], always untinted.
+        const uint32_t wave2bOneShotRvas[2] = {
+            bw::kVfxVtableRvaBloodSplash,
+            bw::kVfxVtableRvaFlyingJunk,
+        };
+        for (uint32_t rva : wave2bOneShotRvas) {
+            const auto cls = bw::ClassifyVfxParticleVtableRva(rva);
+            BwDx7VfxEvent ev{};
+
+            setBaseSmokeParams(0x00CC2020u, 1.45f);
+            EXPECT(bw::BuildParticleWrapperVfxEvent(cls, fxObj, fxObj + 0x48u, ev));
+            EXPECT(ev.classIdHash == cls.classIdHash);
+            EXPECT(ev.eventKey == bw::MakeVfxOneShotEventKey(fxObj, startTime));
+            EXPECT(std::fabs(ev.origin[0] - 10.0f) < 1e-3f);
+            EXPECT(std::fabs(ev.scale - 1.45f) < 1e-4f);
+            EXPECT(ev.colorRgb == 0u && ev.flags == 0u);
+
+            setBaseSmokeParams(0x00FFFFFFu, 0.20f); // clamps to 0.5f
+            EXPECT(bw::BuildParticleWrapperVfxEvent(cls, fxObj, fxObj + 0x48u, ev));
+            EXPECT(std::fabs(ev.scale - 0.5f) < 1e-4f);
+            EXPECT(ev.colorRgb == 0u && ev.flags == 0u);
+
+            setBaseSmokeParams(0x00FFFFFFu, 4.50f); // clamps to 2.2f
+            EXPECT(bw::BuildParticleWrapperVfxEvent(cls, fxObj, fxObj + 0x48u, ev));
+            EXPECT(std::fabs(ev.scale - 2.2f) < 1e-4f);
+            EXPECT(ev.colorRgb == 0u && ev.flags == 0u);
+
+            setBaseSmokeParams(0u, 0.05f); // <= 0.05f falls back to 1.0f
+            EXPECT(bw::BuildParticleWrapperVfxEvent(cls, fxObj, fxObj + 0x48u, ev));
+            EXPECT(std::fabs(ev.scale - 1.0f) < 1e-4f);
+            EXPECT(ev.colorRgb == 0u && ev.flags == 0u);
+
+            setBaseSmokeParams(0u, std::numeric_limits<float>::quiet_NaN());
+            EXPECT(bw::BuildParticleWrapperVfxEvent(cls, fxObj, fxObj + 0x48u, ev));
+            EXPECT(std::fabs(ev.scale - 1.0f) < 1e-4f);
+        }
     }
 
     // 6. WeaponFlash event builder and FoW-safe owner visibility gating

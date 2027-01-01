@@ -72,6 +72,45 @@ constexpr uint32_t kClassHashBulletHitLs       = dx7_bridge::HashVfxClassIdAscii
 constexpr uint32_t kClassHashTracerAmmo        = dx7_bridge::HashVfxClassIdAscii("tracerammo", 10u);
 constexpr uint32_t kClassHashTracerUnborn      = dx7_bridge::HashVfxClassIdAscii("tracerunborn", 12u);
 constexpr uint32_t kClassHashWeaponFlash       = dx7_bridge::HashVfxClassIdAscii("weaponflash", 11u);
+constexpr uint32_t kClassHashSmoke01           = dx7_bridge::HashVfxClassIdAscii("smoke01", 7u);
+constexpr uint32_t kClassHashSmoke03           = dx7_bridge::HashVfxClassIdAscii("smoke03", 7u);
+constexpr uint32_t kClassHashGasCloud          = dx7_bridge::HashVfxClassIdAscii("gascloud", 8u);
+constexpr uint32_t kClassHashVehicleSmoke01    = dx7_bridge::HashVfxClassIdAscii("vehiclesmoke01", 14u);
+constexpr uint32_t kClassHashVehicleSmoke02    = dx7_bridge::HashVfxClassIdAscii("vehiclesmoke02", 14u);
+constexpr uint32_t kClassHashBloodSplash       = dx7_bridge::HashVfxClassIdAscii("bloodsplash", 11u);
+constexpr uint32_t kClassHashFlyingJunk        = dx7_bridge::HashVfxClassIdAscii("flyingjunk", 10u);
+
+constexpr uint32_t kWave2BMinTintChannel       = 48u;
+
+bool IsWave2BSustainedClass(VfxParticleClass kind) noexcept {
+    switch (kind) {
+        case VfxParticleClass::Smoke01:
+        case VfxParticleClass::Smoke03:
+        case VfxParticleClass::GasCloud:
+        case VfxParticleClass::VehicleSmoke01:
+        case VfxParticleClass::VehicleSmoke02:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool IsWave2BOneShotClass(VfxParticleClass kind) noexcept {
+    return (kind == VfxParticleClass::BloodSplash) ||
+           (kind == VfxParticleClass::FlyingJunk);
+}
+
+bool AllowsWave2BBaseSmokeTint(VfxParticleClass kind) noexcept {
+    switch (kind) {
+        case VfxParticleClass::Smoke01:
+        case VfxParticleClass::Smoke03:
+        case VfxParticleClass::VehicleSmoke01:
+        case VfxParticleClass::VehicleSmoke02:
+            return true;
+        default:
+            return false;
+    }
+}
 
 struct PendingWeaponFlashVfx {
     const void* weaponPtr = nullptr;
@@ -104,6 +143,9 @@ struct RawParticleSummary {
     bool hasYoungest = false;
     float youngestPos[3]{};
     float youngestTangent[3]{};
+    bool hasBaseSmokeParams = false;
+    uint32_t effectColorRgb = 0u;
+    float effectSize = 0.0f;
 };
 
 struct RawWeatherFxSnapshot {
@@ -427,6 +469,7 @@ bool SafeSummarizeParticleSystemSeh(
     const void* fxPtr,
     const void* particleSystemPtr,
     bool needLeadParticle,
+    bool readBaseSmokeParams,
     RawParticleSummary& out
 ) noexcept {
     if (!fxPtr || !particleSystemPtr) {
@@ -435,6 +478,11 @@ bool SafeSummarizeParticleSystemSeh(
     __try {
         const auto* fxBytes = static_cast<const uint8_t*>(fxPtr);
         std::memcpy(&out.startTime, fxBytes + kFxStartTimeOffset, sizeof(out.startTime));
+        if (readBaseSmokeParams) {
+            std::memcpy(&out.effectColorRgb, fxBytes + kVfxBaseSmokeColorRgbOffset, sizeof(out.effectColorRgb));
+            std::memcpy(&out.effectSize, fxBytes + kVfxBaseSmokeSizeOffset, sizeof(out.effectSize));
+            out.hasBaseSmokeParams = true;
+        }
 
         const auto* ps = static_cast<const uint8_t*>(particleSystemPtr);
         const uint8_t* particles = nullptr;
@@ -720,6 +768,20 @@ VfxParticleClassification ClassifyVfxParticleVtableRva(uint32_t vtableRva) noexc
         case kVfxVtableRvaRocketSmoke1:
         case kVfxVtableRvaRocketSmoke2:
             return {VfxParticleClass::RocketSmoke, "rocketsmoke", kClassHashRocketSmoke, true};
+        case kVfxVtableRvaSmoke01:
+            return {VfxParticleClass::Smoke01, "smoke01", kClassHashSmoke01, true};
+        case kVfxVtableRvaSmoke03:
+            return {VfxParticleClass::Smoke03, "smoke03", kClassHashSmoke03, true};
+        case kVfxVtableRvaGasCloud:
+            return {VfxParticleClass::GasCloud, "gascloud", kClassHashGasCloud, true};
+        case kVfxVtableRvaVehicleSmoke01:
+            return {VfxParticleClass::VehicleSmoke01, "vehiclesmoke01", kClassHashVehicleSmoke01, true};
+        case kVfxVtableRvaVehicleSmoke02:
+            return {VfxParticleClass::VehicleSmoke02, "vehiclesmoke02", kClassHashVehicleSmoke02, true};
+        case kVfxVtableRvaBloodSplash:
+            return {VfxParticleClass::BloodSplash, "bloodsplash", kClassHashBloodSplash, false};
+        case kVfxVtableRvaFlyingJunk:
+            return {VfxParticleClass::FlyingJunk, "flyingjunk", kClassHashFlyingJunk, false};
         default:
             return {};
     }
@@ -925,9 +987,16 @@ bool BuildParticleWrapperVfxEvent(
         return false;
     }
 
+    const bool readBaseSmokeParams = IsWave2BOneShotClass(cls.kind);
     RawParticleSummary sum{};
-    if (!SafeSummarizeParticleSystemSeh(fxPtr, particleSystemPtr, /*needLeadParticle=*/false, sum)) {
+    if (!SafeSummarizeParticleSystemSeh(fxPtr, particleSystemPtr, /*needLeadParticle=*/false, readBaseSmokeParams, sum)) {
         return false;
+    }
+
+    float scale = 1.0f;
+    if (readBaseSmokeParams && sum.hasBaseSmokeParams &&
+        std::isfinite(sum.effectSize) && sum.effectSize > 0.05f) {
+        scale = std::clamp(sum.effectSize, 0.5f, 2.2f);
     }
 
     outEvent.structSize = sizeof(BwDx7VfxEvent);
@@ -940,7 +1009,7 @@ bool BuildParticleWrapperVfxEvent(
     outEvent.forward[0] = 0.0f;
     outEvent.forward[1] = 0.0f;
     outEvent.forward[2] = 1.0f;
-    outEvent.scale = 1.0f;
+    outEvent.scale = scale;
     outEvent.startTimeSec = static_cast<float>(sum.startTime) * 0.001f;
     outEvent.colorRgb = 0u;
     return true;
@@ -962,11 +1031,13 @@ bool BuildParticleWrapperVfxEmitter(
         return false;
     }
 
+    const bool isWave2BSustained = IsWave2BSustainedClass(cls.kind);
     const bool needLead =
         (cls.kind == VfxParticleClass::RocketSmoke) ||
-        (cls.kind == VfxParticleClass::FlameThrower);
+        (cls.kind == VfxParticleClass::FlameThrower) ||
+        isWave2BSustained;
     RawParticleSummary sum{};
-    if (!SafeSummarizeParticleSystemSeh(fxPtr, particleSystemPtr, needLead, sum)) {
+    if (!SafeSummarizeParticleSystemSeh(fxPtr, particleSystemPtr, needLead, isWave2BSustained, sum)) {
         return false;
     }
 
@@ -1013,6 +1084,29 @@ bool BuildParticleWrapperVfxEmitter(
             outEmitter.forward[1] = fwd[1];
             outEmitter.forward[2] = fwd[2];
             outEmitter.flags |= dx7_bridge::kVfxFlagHasForward;
+        }
+    } else if (isWave2BSustained) {
+        const float* emitPos = sum.hasYoungest ? sum.youngestPos : sum.centroid;
+        outEmitter.origin[0] = emitPos[0];
+        outEmitter.origin[1] = emitPos[1];
+        outEmitter.origin[2] = emitPos[2];
+        if (sum.hasBaseSmokeParams && std::isfinite(sum.effectSize) && sum.effectSize > 0.05f) {
+            outEmitter.scale = std::clamp(sum.effectSize, 0.45f, 2.5f);
+        } else {
+            outEmitter.scale = 1.0f;
+        }
+        if (AllowsWave2BBaseSmokeTint(cls.kind) &&
+            sum.hasBaseSmokeParams &&
+            sum.effectColorRgb != 0u &&
+            sum.effectColorRgb <= 0x00FFFFFFu) {
+            const uint32_t r = (sum.effectColorRgb >> 16u) & 0xFFu;
+            const uint32_t g = (sum.effectColorRgb >> 8u) & 0xFFu;
+            const uint32_t b = sum.effectColorRgb & 0xFFu;
+            const uint32_t maxCh = std::max(r, std::max(g, b));
+            if (maxCh >= kWave2BMinTintChannel) {
+                outEmitter.colorRgb = sum.effectColorRgb;
+                outEmitter.flags |= dx7_bridge::kVfxFlagHasColorRgb;
+            }
         }
     } else {
         outEmitter.origin[0] = sum.centroid[0];

@@ -31345,6 +31345,178 @@ void TestStage9Wave2WeatherVolumeAndWarp() {
     std::filesystem::remove_all(tempDir, ec);
 }
 
+void TestStage9Wave2BSecondaryCatalogAndSim() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // Locate the real repo root containing bw_assets/vfx/catalog.json (executable ancestors first, then CWD fallbacks).
+    std::filesystem::path repoRoot;
+    {
+        std::wstring exePath(MAX_PATH, L'\0');
+        DWORD len = 0u;
+        while (true) {
+            len = GetModuleFileNameW(nullptr, exePath.data(), static_cast<DWORD>(exePath.size()));
+            if (len == 0u || len < exePath.size()) {
+                exePath.resize(len);
+                break;
+            }
+            exePath.resize(exePath.size() * 2u);
+        }
+        if (!exePath.empty()) {
+            std::filesystem::path cur = std::filesystem::path(exePath).parent_path();
+            for (int depth = 0; depth < 6 && !cur.empty(); ++depth) {
+                if (std::filesystem::exists(cur / L"bw_assets\\vfx\\catalog.json")) {
+                    repoRoot = cur;
+                    break;
+                }
+                const auto parent = cur.parent_path();
+                if (parent == cur) {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        if (repoRoot.empty()) {
+            const std::filesystem::path fallbacks[] = {
+                std::filesystem::path(L"."),
+                std::filesystem::path(L".."),
+                std::filesystem::path(L"..\\.."),
+                std::filesystem::path(L"repos\\SoldiersOfAnarchy-BW"),
+            };
+            for (const auto& candidate : fallbacks) {
+                if (std::filesystem::exists(candidate / L"bw_assets\\vfx\\catalog.json")) {
+                    repoRoot = std::filesystem::weakly_canonical(candidate);
+                    break;
+                }
+            }
+        }
+    }
+
+    EXPECT(!repoRoot.empty());
+    if (repoRoot.empty()) {
+        return;
+    }
+
+    // Verify new Wave 2B blood droplet texture exists alongside catalog.json.
+    EXPECT(std::filesystem::exists(repoRoot / L"bw_assets\\vfx\\textures\\vfx_blood_droplets.dds"));
+
+    // 1. Load real bw_assets/vfx/catalog.json + all presets via Dx7VfxPass::EnsureAssetsLoaded.
+    Dx7VfxPass vfx;
+    EXPECT(vfx.EnsureAssetsLoaded(repoRoot.wstring()));
+    EXPECT(vfx.HasLoadedAssets());
+    EXPECT(vfx.GetCatalogMappingCount() >= 26u);
+
+    // 2. Verify ResolveCatalogMapping resolves all 7 Wave 2B retail classes to their expected presets.
+    struct Wave2BExpectedMapping {
+        const char* retailClass;
+        const char* expectedPreset;
+        bool isSustained;
+    };
+    const Wave2BExpectedMapping expectedMappings[7] = {
+        {"Smoke01",        "smoke_ambient",   true},
+        {"Smoke03",        "smoke_screen",    true},
+        {"GasCloud",       "gas_cloud",       true},
+        {"VehicleSmoke01", "vehicle_dust",    true},
+        {"VehicleSmoke02", "vehicle_exhaust", true},
+        {"BloodSplash",    "blood_splash",    false},
+        {"FlyingJunk",     "flying_junk",     false},
+    };
+    for (const auto& entry : expectedMappings) {
+        const uint32_t classHash = HashVfxClassIdAscii(entry.retailClass, std::strlen(entry.retailClass));
+        const VfxCatalogLookupResult res = vfx.ResolveCatalogMapping(classHash, 1.0f);
+        EXPECT(res.action == VfxCatalogLookupResult::Action::SpawnPreset);
+        EXPECT(res.preset != nullptr);
+        if (res.preset != nullptr) {
+            EXPECT(res.preset->id == entry.expectedPreset);
+        }
+    }
+
+    // 3. Sustained Wave 2B simulation smoke tests (Smoke01, Smoke03, GasCloud, VehicleSmoke01, VehicleSmoke02).
+    const char* sustainedClasses[5] = {
+        "Smoke01",
+        "Smoke03",
+        "GasCloud",
+        "VehicleSmoke01",
+        "VehicleSmoke02",
+    };
+    std::vector<BwDx7VfxEvent> noEvents;
+    std::vector<BwDx7DynamicLight> dynLights;
+    for (size_t i = 0u; i < 5u; ++i) {
+        vfx.ResetSimulation();
+
+        BwDx7VfxEmitter em{};
+        em.structSize = sizeof(BwDx7VfxEmitter);
+        em.emitterKey = 0x9200ull + static_cast<uint64_t>(i);
+        em.classIdHash = HashVfxClassIdAscii(sustainedClasses[i], std::strlen(sustainedClasses[i]));
+        em.origin[0] = 10.0f * static_cast<float>(i);
+        em.origin[1] = 4.0f;
+        em.origin[2] = 0.5f;
+        em.endPos[0] = em.origin[0];
+        em.endPos[1] = em.origin[1];
+        em.endPos[2] = em.origin[2];
+        em.forward[2] = 1.0f;
+        em.scale = 1.15f;
+        if (std::strcmp(sustainedClasses[i], "Smoke03") == 0 ||
+            std::strcmp(sustainedClasses[i], "VehicleSmoke01") == 0) {
+            em.colorRgb = 0x00C8A070u;
+            em.flags |= kVfxFlagHasColorRgb;
+        }
+
+        const std::vector<BwDx7VfxEmitter> ems{em};
+        float simT = 1.00f;
+        vfx.PrepareFrame(repoRoot.wstring(), simT, noEvents, ems, dynLights);
+        for (int step = 0; step < 8; ++step) {
+            simT += 0.05f;
+            vfx.PrepareFrame(repoRoot.wstring(), simT, noEvents, ems, dynLights);
+        }
+        EXPECT(vfx.GetActiveInstanceCount() == 1u);
+        EXPECT(vfx.GetActiveParticleCount() > 0u);
+        if (std::strcmp(sustainedClasses[i], "VehicleSmoke02") == 0) {
+            // exhaust_shimmer distortion_ring layer has spawnRate 3.5 -> spawns within 0.40s.
+            EXPECT(vfx.GetActiveDistortionCount() > 0u);
+        }
+    }
+
+    // 4. One-shot Wave 2B simulation smoke tests (BloodSplash, FlyingJunk).
+    const char* oneShotClasses[2] = {
+        "BloodSplash",
+        "FlyingJunk",
+    };
+    std::vector<BwDx7VfxEmitter> noEmitters;
+    for (size_t i = 0u; i < 2u; ++i) {
+        vfx.ResetSimulation();
+
+        BwDx7VfxEvent ev{};
+        ev.structSize = sizeof(BwDx7VfxEvent);
+        ev.eventKey = 0x9300ull + static_cast<uint64_t>(i);
+        ev.classIdHash = HashVfxClassIdAscii(oneShotClasses[i], std::strlen(oneShotClasses[i]));
+        ev.origin[0] = 5.0f;
+        ev.origin[1] = 8.0f;
+        ev.origin[2] = 0.0f;
+        ev.forward[2] = 1.0f;
+        ev.scale = 1.2f;
+
+        const std::vector<BwDx7VfxEvent> evs{ev};
+        vfx.PrepareFrame(repoRoot.wstring(), 2.00f, evs, noEmitters, dynLights);
+        vfx.PrepareFrame(repoRoot.wstring(), 2.04f, evs, noEmitters, dynLights);
+        EXPECT(vfx.GetActiveInstanceCount() == 1u);
+        const size_t burstParticles = vfx.GetActiveParticleCount();
+        EXPECT(burstParticles > 0u);
+
+        // Duplicate submission of the same eventKey must NOT double-spawn.
+        vfx.PrepareFrame(repoRoot.wstring(), 2.08f, evs, noEmitters, dynLights);
+        EXPECT(vfx.GetActiveInstanceCount() == 1u);
+        EXPECT(vfx.GetActiveParticleCount() <= burstParticles);
+
+        // StepSimulation advances cleanly past one-shot lifetime and expires the instance.
+        for (int s = 0; s < 50; ++s) {
+            vfx.StepSimulation(0.05f);
+        }
+        EXPECT(vfx.GetActiveInstanceCount() == 0u);
+        EXPECT(vfx.GetActiveParticleCount() == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -31434,6 +31606,7 @@ int main() {
     TestStage9VfxSchemaValidationSplitMixAndCatalog();
     TestStage9VfxWarpPipelineAndDualPass();
     TestStage9Wave2WeatherVolumeAndWarp();
+    TestStage9Wave2BSecondaryCatalogAndSim();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

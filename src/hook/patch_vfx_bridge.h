@@ -19,6 +19,19 @@ inline constexpr uint32_t kVfxVtableRvaFlameThrower  = 0x003D172Cu; // 0x7D172C
 inline constexpr uint32_t kVfxVtableRvaRocketSmoke1  = 0x003D1B90u; // 0x7D1B90
 inline constexpr uint32_t kVfxVtableRvaRocketSmoke2  = 0x003D1C08u; // 0x7D1C08
 
+// Verified RU == EN vtable RVAs (relative to PE ImageBase 0x00400000) for Wave 2B ParticleWrapper classes.
+inline constexpr uint32_t kVfxVtableRvaSmoke01        = 0x003D1A4Cu; // 0x7D1A4C, retail FX IDs 13-15, sustained ("smoke01")
+inline constexpr uint32_t kVfxVtableRvaSmoke03        = 0x003D1AE0u; // 0x7D1AE0, retail FX IDs 20-23, sustained ("smoke03")
+inline constexpr uint32_t kVfxVtableRvaGasCloud       = 0x003D1CB8u; // 0x7D1CB8, retail FX ID 19, sustained ("gascloud")
+inline constexpr uint32_t kVfxVtableRvaVehicleSmoke01 = 0x003D1DACu; // 0x7D1DAC, retail FX ID 24, sustained ("vehiclesmoke01")
+inline constexpr uint32_t kVfxVtableRvaVehicleSmoke02 = 0x003D1E40u; // 0x7D1E40, retail FX ID 17, sustained ("vehiclesmoke02")
+inline constexpr uint32_t kVfxVtableRvaBloodSplash    = 0x003D1158u; // 0x7D1158, retail FX ID 53, one-shot ("bloodsplash")
+inline constexpr uint32_t kVfxVtableRvaFlyingJunk     = 0x003D1ED8u; // 0x7D1ED8, retail FX ID 25, one-shot ("flyingjunk")
+
+// Verified RU == EN retail CY2K_FX_BaseSmoke struct offsets (inherited by all 7 Wave 2B classes).
+inline constexpr size_t kVfxBaseSmokeColorRgbOffset = 0xACu; // uint32_t 0x00RRGGBB ("effect color", 0 when untinted)
+inline constexpr size_t kVfxBaseSmokeSizeOffset     = 0xB0u; // float ("effect size", default 1.0f)
+
 // Verified RU == EN retail struct offsets for FoW-safe WeaponFlash owner visibility checks.
 inline constexpr size_t kVfxWeaponOwnerOffset            = 0x80u;  // CY2KWeapon::owner (CY2KKIBasicObject*)
 inline constexpr size_t kVfxBasicObjClassTypeOffset      = 0x08u;  // 4 = CY2KKIChar
@@ -49,6 +62,13 @@ enum class VfxParticleClass : uint8_t {
     Fire01,
     FlameThrower,
     RocketSmoke,
+    Smoke01,
+    Smoke03,
+    GasCloud,
+    VehicleSmoke01,
+    VehicleSmoke02,
+    BloodSplash,
+    FlyingJunk,
 };
 
 struct VfxParticleClassification {
