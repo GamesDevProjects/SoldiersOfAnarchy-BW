@@ -72,6 +72,7 @@ struct ActiveWeaponFlash {
 
 std::atomic<bool> g_installed{false};
 std::atomic<uintptr_t> g_moduleBase{0u};
+std::atomic<uintptr_t> g_playerLibrarySlotAddr{0u};
 
 void* g_light27RenderTarget = nullptr;
 void* g_light27LoadTarget = nullptr;
@@ -146,28 +147,22 @@ void UnpackRgb24Normalized(
     }
 }
 
-bool TransformPointHierarchy(const void* startNode, float pt[3]) noexcept {
-    if (!startNode) {
-        return false;
-    }
-    const void* cur = startNode;
-    for (int depth = 0; cur != nullptr && depth < kMaxHierarchyDepth; ++depth) {
-        const auto* const* vtable = *reinterpret_cast<const void* const* const*>(cur);
-        if (!vtable) {
-            return false;
-        }
-        const void* fnPtr = vtable[kNodeVfuncTransformPointSlot];
-        if (!fnPtr) {
-            return false;
-        }
-        auto fn = reinterpret_cast<TransformPointVfuncFn>(const_cast<void*>(fnPtr));
-        fn(const_cast<void*>(cur), pt);
-        cur = *reinterpret_cast<const void* const*>(
-            static_cast<const uint8_t*>(cur) + kNodeParentOffset
-        );
-    }
-    return IsFinite3(pt);
-}
+struct RawParticleSystemLightData {
+    uint32_t count = 0u;
+    uint32_t validSamples = 0u;
+    float centroid[3]{};
+    float spread = 0.0f;
+    float avgRemain = 0.0f;
+};
+
+struct RawQuadFxLightSnapshot {
+    uint32_t curTime = 0u;
+    uint32_t startTime = 0u;
+    uint32_t endTime = 0u;
+    float scale = 0.0f;
+    float center[3]{};
+    float halfDiag = 0.0f;
+};
 
 bool ReadQuadWorldCenterAndHalfDiag(
     const uint8_t* fxBytes,
@@ -199,6 +194,356 @@ bool ReadQuadWorldCenterAndHalfDiag(
     const float dz = v2[2] - v0[2];
     outHalfDiag = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
     return std::isfinite(outHalfDiag);
+}
+
+bool SafeTransformPointHierarchySeh(const void* startNode, float pt[3]) noexcept {
+    if (!startNode || !pt) {
+        return false;
+    }
+    __try {
+        const void* cur = startNode;
+        for (int depth = 0; cur != nullptr && depth < kMaxHierarchyDepth; ++depth) {
+            const auto* const* vtable = *reinterpret_cast<const void* const* const*>(cur);
+            if (!vtable) {
+                return false;
+            }
+            const void* fnPtr = vtable[kNodeVfuncTransformPointSlot];
+            if (!fnPtr) {
+                return false;
+            }
+            auto fn = reinterpret_cast<TransformPointVfuncFn>(const_cast<void*>(fnPtr));
+            fn(const_cast<void*>(cur), pt);
+            cur = *reinterpret_cast<const void* const*>(
+                static_cast<const uint8_t*>(cur) + kNodeParentOffset
+            );
+        }
+        return (cur == nullptr) && IsFinite3(pt);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TransformPointHierarchy(const void* startNode, float pt[3]) noexcept {
+    if (!startNode || !pt) {
+        return false;
+    }
+    float tmp[3] = {pt[0], pt[1], pt[2]};
+    if (!SafeTransformPointHierarchySeh(startNode, tmp)) {
+        return false;
+    }
+    std::memcpy(pt, tmp, sizeof(tmp));
+    return true;
+}
+
+bool SafeReadVtableAddrSeh(const void* obj, uintptr_t& outVtableAddr) noexcept {
+    outVtableAddr = 0u;
+    if (!obj) {
+        return false;
+    }
+    __try {
+        outVtableAddr = reinterpret_cast<uintptr_t>(*reinterpret_cast<const void* const*>(obj));
+        return outVtableAddr != 0u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outVtableAddr = 0u;
+        return false;
+    }
+}
+
+bool SafeReadLight27DiffuseSeh(const void* self, uint32_t& outRawRgb) noexcept {
+    outRawRgb = 0x00808080u;
+    if (!self) {
+        return false;
+    }
+    __try {
+        std::memcpy(&outRawRgb, static_cast<const uint8_t*>(self) + kLight27DiffuseOffset, sizeof(outRawRgb));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void SafeClearLight27AlphaSeh(void* self) noexcept {
+    if (!self) {
+        return;
+    }
+    __try {
+        uint8_t* diffusePtr = static_cast<uint8_t*>(self) + kLight27DiffuseOffset;
+        uint32_t preColor = 0u;
+        std::memcpy(&preColor, diffusePtr, sizeof(preColor));
+        preColor &= 0x00FFFFFFu;
+        std::memcpy(diffusePtr, &preColor, sizeof(preColor));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool SafeReadLight27PostRenderSeh(
+    const void* self,
+    uint32_t& outRenderedDiffuse,
+    float& outSpotSize,
+    float outGroundCenter[3],
+    float& outGroundHalfDiag
+) noexcept {
+    if (!self || !outGroundCenter) {
+        return false;
+    }
+    __try {
+        const auto* fxBytes = static_cast<const uint8_t*>(self);
+        std::memcpy(&outRenderedDiffuse, fxBytes + kLight27DiffuseOffset, sizeof(outRenderedDiffuse));
+        if (((outRenderedDiffuse >> 24u) & 0xFFu) != 0xFFu) {
+            return false;
+        }
+        std::memcpy(&outSpotSize, fxBytes + kLight27SpotSizeOffset, sizeof(outSpotSize));
+        return ReadQuadWorldCenterAndHalfDiag(
+            fxBytes, kLight27VertexBaseOffset, kLight27VertexStride, outGroundCenter, outGroundHalfDiag
+        );
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeReadLight29FieldsSeh(const void* self, float& outEffectSize, uint32_t& outRawColorRgb) noexcept {
+    if (!self) {
+        return false;
+    }
+    __try {
+        const auto* fxBytes = static_cast<const uint8_t*>(self);
+        std::memcpy(&outEffectSize, fxBytes + kLight29EffectSizeOffset, sizeof(outEffectSize));
+        std::memcpy(&outRawColorRgb, fxBytes + kLight29DiffuseOffset, sizeof(outRawColorRgb));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeReadQuadFxLightSnapshotSeh(
+    const void* fxPtr,
+    bool readScale,
+    RawQuadFxLightSnapshot& out
+) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    if (!fxPtr) {
+        return false;
+    }
+    __try {
+        const auto* fxBytes = static_cast<const uint8_t*>(fxPtr);
+        std::memcpy(&out.curTime, fxBytes + kFxCurTimeOffset, sizeof(out.curTime));
+        std::memcpy(&out.startTime, fxBytes + kFxStartTimeOffset, sizeof(out.startTime));
+        std::memcpy(&out.endTime, fxBytes + kFxEndTimeOffset, sizeof(out.endTime));
+        if (readScale) {
+            std::memcpy(&out.scale, fxBytes + kFireShapeScaleOffset, sizeof(out.scale));
+        }
+        return ReadQuadWorldCenterAndHalfDiag(
+            fxBytes, kFxQuadVertexBaseOffset, kFxQuadVertexStride, out.center, out.halfDiag
+        );
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        std::memset(&out, 0, sizeof(out));
+        return false;
+    }
+}
+
+bool SafeReadParticleSystemLightDataSeh(
+    const void* particleSystemPtr,
+    RawParticleSystemLightData& out
+) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    if (!particleSystemPtr) {
+        return false;
+    }
+    __try {
+        const auto* ps = static_cast<const uint8_t*>(particleSystemPtr);
+        const uint8_t* particles = nullptr;
+        uint32_t count = 0u;
+        std::memcpy(&particles, ps + kParticleSysArrayPtrOffset, sizeof(particles));
+        std::memcpy(&count, ps + kParticleSysCountOffset, sizeof(count));
+
+        if (!particles || count == 0u || count > kMaxSaneParticleCount) {
+            return false;
+        }
+
+        const uint32_t step = (count + kMaxParticleSamples - 1u) / kMaxParticleSamples;
+        const uint32_t safeStep = (step > 0u) ? step : 1u;
+        float sumPos[3] = {0.0f, 0.0f, 0.0f};
+        float minPos[3] = {1.0e30f, 1.0e30f, 1.0e30f};
+        float maxPos[3] = {-1.0e30f, -1.0e30f, -1.0e30f};
+        float lifeSum = 0.0f;
+        uint32_t validSamples = 0u;
+
+        for (uint32_t i = 0u; i < count; i += safeStep) {
+            const uint8_t* p = particles + static_cast<size_t>(i) * kParticleStride;
+            float p0[3]{}, p1[3]{}, p3[3]{}, p2[3]{};
+            uint32_t age = 0u;
+            uint32_t life = 0u;
+            std::memcpy(p0, p + 0x00u, sizeof(p0));
+            std::memcpy(p1, p + 0x0Cu, sizeof(p1));
+            std::memcpy(p3, p + 0x18u, sizeof(p3));
+            std::memcpy(p2, p + 0x24u, sizeof(p2));
+            std::memcpy(&age, p + 0x30u, sizeof(age));
+            std::memcpy(&life, p + 0x34u, sizeof(life));
+
+            if (!IsFinite3(p0) || !IsFinite3(p1) || !IsFinite3(p2) || !IsFinite3(p3)) {
+                continue;
+            }
+            float t = 0.0f;
+            if (life > 0u) {
+                t = static_cast<float>(age) / static_cast<float>(life);
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+            }
+            const float u = 1.0f - t;
+            const float w0 = u * u * u;
+            const float w1 = 3.0f * u * u * t;
+            const float w2 = 3.0f * u * t * t;
+            const float w3 = t * t * t;
+
+            const float pos[3]{
+                w0 * p0[0] + w1 * p1[0] + w2 * p2[0] + w3 * p3[0],
+                w0 * p0[1] + w1 * p1[1] + w2 * p2[1] + w3 * p3[1],
+                w0 * p0[2] + w1 * p1[2] + w2 * p2[2] + w3 * p3[2],
+            };
+            if (!IsFinite3(pos)) {
+                continue;
+            }
+
+            sumPos[0] += pos[0];
+            sumPos[1] += pos[1];
+            sumPos[2] += pos[2];
+            for (int a = 0; a < 3; ++a) {
+                if (pos[a] < minPos[a]) minPos[a] = pos[a];
+                if (pos[a] > maxPos[a]) maxPos[a] = pos[a];
+            }
+            lifeSum += (1.0f - t);
+            ++validSamples;
+        }
+
+        if (validSamples == 0u) {
+            return false;
+        }
+
+        const float invSamples = 1.0f / static_cast<float>(validSamples);
+        const float cx = sumPos[0] * invSamples;
+        const float cy = sumPos[1] * invSamples;
+        const float cz = sumPos[2] * invSamples;
+        const float ex = maxPos[0] - minPos[0];
+        const float ey = maxPos[1] - minPos[1];
+        const float ez = maxPos[2] - minPos[2];
+        const float spread = 0.5f * std::sqrt(ex * ex + ey * ey + ez * ez);
+        float avgRemain = lifeSum * invSamples;
+        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) ||
+            !std::isfinite(spread) || !std::isfinite(avgRemain)) {
+            return false;
+        }
+        if (avgRemain < 0.15f) avgRemain = 0.15f;
+        if (avgRemain > 1.0f) avgRemain = 1.0f;
+
+        out.count = count;
+        out.validSamples = validSamples;
+        out.centroid[0] = cx;
+        out.centroid[1] = cy;
+        out.centroid[2] = cz;
+        out.spread = spread;
+        out.avgRemain = avgRemain;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        std::memset(&out, 0, sizeof(out));
+        return false;
+    }
+}
+
+bool SafeExtractWeaponFlashActivePositionSeh(const void* weaponPtr, float outWorldPos[3]) noexcept {
+    if (!weaponPtr || !outWorldPos) {
+        return false;
+    }
+    __try {
+        const auto* wBytes = static_cast<const uint8_t*>(weaponPtr);
+        const uint8_t* beginPtr = nullptr;
+        const uint8_t* endPtr = nullptr;
+        std::memcpy(&beginPtr, wBytes + kWeaponFlashVecBeginOffset, sizeof(beginPtr));
+        std::memcpy(&endPtr, wBytes + kWeaponFlashVecEndOffset, sizeof(endPtr));
+
+        if (!beginPtr || !endPtr || endPtr <= beginPtr) {
+            return false;
+        }
+        const uintptr_t beginAddr = reinterpret_cast<uintptr_t>(beginPtr);
+        if ((beginAddr % sizeof(void*)) != 0u) {
+            return false;
+        }
+        const uintptr_t byteSpan = static_cast<uintptr_t>(endPtr - beginPtr);
+        if ((byteSpan % sizeof(void*)) != 0u) {
+            return false;
+        }
+        const size_t count = byteSpan / sizeof(void*);
+        if (count == 0u || count > kMaxWeaponFlashEntries) {
+            return false;
+        }
+
+        const auto* entries = reinterpret_cast<const void* const*>(beginPtr);
+        float sumPos[3] = {0.0f, 0.0f, 0.0f};
+        uint32_t attachedCount = 0u;
+
+        for (size_t i = 0u; i < count; ++i) {
+            const void* entry = entries[i];
+            if (!entry) {
+                continue;
+            }
+            const void* childNode = *reinterpret_cast<const void* const*>(
+                static_cast<const uint8_t*>(entry) + kWeaponFlashEntryChildOffset
+            );
+            if (!childNode) {
+                continue;
+            }
+            // Retail 0x5E4B70 calls childNode->vfunc(+0x48) (0x62A460: returns [childNode+0x34] parent).
+            // Non-null parent means the muzzle flash node is currently attached and visible.
+            const void* parentNode = *reinterpret_cast<const void* const*>(
+                static_cast<const uint8_t*>(childNode) + kNodeParentOffset
+            );
+            if (!parentNode) {
+                continue;
+            }
+            float pt[3] = {0.0f, 0.0f, 0.0f};
+            if (!SafeTransformPointHierarchySeh(childNode, pt)) {
+                continue;
+            }
+            sumPos[0] += pt[0];
+            sumPos[1] += pt[1];
+            sumPos[2] += pt[2];
+            ++attachedCount;
+        }
+
+        if (attachedCount == 0u) {
+            return false;
+        }
+        const float inv = 1.0f / static_cast<float>(attachedCount);
+        const float res[3] = {
+            sumPos[0] * inv,
+            sumPos[1] * inv,
+            sumPos[2] * inv,
+        };
+        if (!IsFinite3(res)) {
+            return false;
+        }
+        std::memcpy(outWorldPos, res, sizeof(res));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeIsWeaponFlashOwnerVisibleFromSlotSeh(
+    const void* weaponPtr,
+    uintptr_t playerLibSlotAddr
+) noexcept {
+    if (!weaponPtr || playerLibSlotAddr == 0u) {
+        return false;
+    }
+    __try {
+        const void* const playerLibrary = *reinterpret_cast<const void* const*>(playerLibSlotAddr);
+        if (!playerLibrary) {
+            return false;
+        }
+        return IsWeaponOwnerVisibleToPlayer(weaponPtr, playerLibrary);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 void EmitPendingWeaponFlashesForFrame() noexcept {
@@ -249,9 +594,8 @@ HRESULT __fastcall HookedLight27Load(void* self, void* /*edx*/, void* file) {
         return E_FAIL;
     }
     const HRESULT hr = orig(self, file);
-    if (SUCCEEDED(hr) && self != nullptr) {
-        uint32_t rawRgb = 0x00808080u;
-        std::memcpy(&rawRgb, static_cast<const uint8_t*>(self) + kLight27DiffuseOffset, sizeof(rawRgb));
+    uint32_t rawRgb = 0x00808080u;
+    if (SUCCEEDED(hr) && self != nullptr && SafeReadLight27DiffuseSeh(self, rawRgb)) {
         std::lock_guard<std::mutex> lock(g_cacheMutex);
         if (g_light27ColorCache.size() >= kMaxCachedLight27Colors) {
             g_light27ColorCache.clear();
@@ -268,39 +612,24 @@ HRESULT __fastcall HookedLight27Render(void* self, void* /*edx*/, uint32_t flag)
     }
     // Clear alpha byte of [self + 0x54] pre-call: retail writes 0xFFgggggg only when it actively
     // renders, and early-returns without touching +0x54 when above the >11m ground cutoff.
-    if (self != nullptr) {
-        uint8_t* diffusePtr = static_cast<uint8_t*>(self) + kLight27DiffuseOffset;
-        uint32_t preColor = 0u;
-        std::memcpy(&preColor, diffusePtr, sizeof(preColor));
-        preColor &= 0x00FFFFFFu;
-        std::memcpy(diffusePtr, &preColor, sizeof(preColor));
-    }
+    SafeClearLight27AlphaSeh(self);
 
     const HRESULT hr = orig(self, flag);
     if (!SUCCEEDED(hr) || !self || !IsDynamicLightsSceneActive()) {
         return hr;
     }
 
-    const auto* fxBytes = static_cast<const uint8_t*>(self);
     uint32_t renderedDiffuse = 0u;
-    std::memcpy(&renderedDiffuse, fxBytes + kLight27DiffuseOffset, sizeof(renderedDiffuse));
-    if (((renderedDiffuse >> 24u) & 0xFFu) != 0xFFu) {
+    float spotSize = 0.0f;
+    float groundCenter[3]{};
+    float groundHalfDiag = 0.0f;
+    if (!SafeReadLight27PostRenderSeh(self, renderedDiffuse, spotSize, groundCenter, groundHalfDiag)) {
         return hr;
     }
 
     float p[3] = {0.0f, 0.0f, 0.0f};
     float q[3] = {0.0f, 1.0f, 0.0f};
     if (!TransformPointHierarchy(self, p) || !TransformPointHierarchy(self, q)) {
-        return hr;
-    }
-
-    float spotSize = 0.0f;
-    std::memcpy(&spotSize, fxBytes + kLight27SpotSizeOffset, sizeof(spotSize));
-
-    float groundCenter[3]{};
-    float groundHalfDiag = 0.0f;
-    if (!ReadQuadWorldCenterAndHalfDiag(
-            fxBytes, kLight27VertexBaseOffset, kLight27VertexStride, groundCenter, groundHalfDiag)) {
         return hr;
     }
 
@@ -346,12 +675,12 @@ HRESULT __fastcall HookedLight29Render(void* self, void* /*edx*/, uint32_t flag)
         return hr;
     }
 
-    const auto* fxBytes = static_cast<const uint8_t*>(self);
     Light29HarvestInput in{};
     in.fxPtr = self;
     std::memcpy(in.pos, p, sizeof(p));
-    std::memcpy(&in.effectSize, fxBytes + kLight29EffectSizeOffset, sizeof(in.effectSize));
-    std::memcpy(&in.rawColorRgb, fxBytes + kLight29DiffuseOffset, sizeof(in.rawColorRgb));
+    if (!SafeReadLight29FieldsSeh(self, in.effectSize, in.rawColorRgb)) {
+        return hr;
+    }
 
     BwDx7DynamicLight light{};
     if (BuildLight29DynamicLight(in, light)) {
@@ -380,8 +709,8 @@ HRESULT __fastcall HookedParticleWrapperRender(void* self, void* /*edx*/) {
         return hr;
     }
 
-    const uintptr_t vtableAddr = reinterpret_cast<uintptr_t>(*reinterpret_cast<const void* const*>(self));
-    if (vtableAddr <= base) {
+    uintptr_t vtableAddr = 0u;
+    if (!SafeReadVtableAddrSeh(self, vtableAddr) || vtableAddr <= base) {
         return hr;
     }
 
@@ -466,8 +795,16 @@ void __fastcall HookedWeaponFlashToggle(void* self, void* /*edx*/) {
     if (active) {
         QueueWeaponFlashVfxOnActivation(self, worldPos);
     }
+
+    // Strict Fog-of-War guard: evaluate shooter visibility synchronously while self is live
+    // and fail closed when PlayerLibrary or local player cannot be resolved.
+    const bool visible = active && SafeIsWeaponFlashOwnerVisibleFromSlotSeh(
+        self,
+        g_playerLibrarySlotAddr.load(std::memory_order_acquire)
+    );
+
     std::lock_guard<std::mutex> lock(g_cacheMutex);
-    if (!active) {
+    if (!visible) {
         g_activeWeaponFlashes.erase(self);
         return;
     }
@@ -606,112 +943,47 @@ bool BuildParticleSystemDynamicLight(
         return false;
     }
 
-    const auto* ps = static_cast<const uint8_t*>(particleSystemPtr);
-    const uint8_t* particles = nullptr;
-    uint32_t count = 0u;
-    std::memcpy(&particles, ps + kParticleSysArrayPtrOffset, sizeof(particles));
-    std::memcpy(&count, ps + kParticleSysCountOffset, sizeof(count));
-
-    if (!particles || count == 0u || count > kMaxSaneParticleCount) {
+    RawParticleSystemLightData data{};
+    if (!SafeReadParticleSystemLightDataSeh(particleSystemPtr, data)) {
         return false;
     }
-
-    const uint32_t step = std::max<uint32_t>(1u, (count + kMaxParticleSamples - 1u) / kMaxParticleSamples);
-    float sumPos[3] = {0.0f, 0.0f, 0.0f};
-    float minPos[3] = {1.0e30f, 1.0e30f, 1.0e30f};
-    float maxPos[3] = {-1.0e30f, -1.0e30f, -1.0e30f};
-    float lifeSum = 0.0f;
-    uint32_t validSamples = 0u;
-
-    for (uint32_t i = 0u; i < count; i += step) {
-        const uint8_t* p = particles + static_cast<size_t>(i) * kParticleStride;
-        float p0[3]{}, p1[3]{}, p3[3]{}, p2[3]{};
-        uint32_t age = 0u;
-        uint32_t life = 0u;
-        std::memcpy(p0, p + 0x00u, sizeof(p0));
-        std::memcpy(p1, p + 0x0Cu, sizeof(p1));
-        std::memcpy(p3, p + 0x18u, sizeof(p3));
-        std::memcpy(p2, p + 0x24u, sizeof(p2));
-        std::memcpy(&age, p + 0x30u, sizeof(age));
-        std::memcpy(&life, p + 0x34u, sizeof(life));
-
-        if (!IsFinite3(p0) || !IsFinite3(p1) || !IsFinite3(p2) || !IsFinite3(p3)) {
-            continue;
-        }
-        const float t = (life > 0u) ? std::clamp(static_cast<float>(age) / static_cast<float>(life), 0.0f, 1.0f) : 0.0f;
-        const float u = 1.0f - t;
-        const float w0 = u * u * u;
-        const float w1 = 3.0f * u * u * t;
-        const float w2 = 3.0f * u * t * t;
-        const float w3 = t * t * t;
-
-        float pos[3]{
-            w0 * p0[0] + w1 * p1[0] + w2 * p2[0] + w3 * p3[0],
-            w0 * p0[1] + w1 * p1[1] + w2 * p2[1] + w3 * p3[1],
-            w0 * p0[2] + w1 * p1[2] + w2 * p2[2] + w3 * p3[2],
-        };
-        if (!IsFinite3(pos)) {
-            continue;
-        }
-
-        sumPos[0] += pos[0];
-        sumPos[1] += pos[1];
-        sumPos[2] += pos[2];
-        for (int a = 0; a < 3; ++a) {
-            minPos[a] = std::min(minPos[a], pos[a]);
-            maxPos[a] = std::max(maxPos[a], pos[a]);
-        }
-        lifeSum += (1.0f - t);
-        ++validSamples;
-    }
-
-    if (validSamples == 0u) {
-        return false;
-    }
-
-    const float invSamples = 1.0f / static_cast<float>(validSamples);
-    const float cx = sumPos[0] * invSamples;
-    const float cy = sumPos[1] * invSamples;
-    const float cz = sumPos[2] * invSamples;
-    const float ex = maxPos[0] - minPos[0];
-    const float ey = maxPos[1] - minPos[1];
-    const float ez = maxPos[2] - minPos[2];
-    const float spread = 0.5f * std::sqrt(ex * ex + ey * ey + ez * ez);
-    const float avgRemain = std::clamp(lifeSum * invSamples, 0.15f, 1.0f);
 
     outLight.type = dx7_bridge::kDynamicLightTypePoint;
-    outLight.pos[0] = cx;
-    outLight.pos[1] = cy;
-    outLight.pos[2] = cz;
+    outLight.pos[0] = data.centroid[0];
+    outLight.pos[1] = data.centroid[1];
+    outLight.pos[2] = data.centroid[2];
 
     switch (kind) {
         case ParticleLightKind::ExpPart01: {
             outLight.sourceId = MakeDynamicLightSourceId(DynamicLightEmitterCategory::ExpPart01, fxPtr);
-            outLight.radius = std::clamp(9.0f + spread * 1.4f, 9.0f, 24.0f);
+            outLight.radius = std::clamp(9.0f + data.spread * 1.4f, 9.0f, 24.0f);
             outLight.color[0] = 1.0f;
             outLight.color[1] = 0.62f;
             outLight.color[2] = 0.20f;
-            outLight.intensity = std::clamp((1.15f + 0.03f * static_cast<float>(count)) * avgRemain, 0.65f, 2.0f);
+            outLight.intensity = std::clamp(
+                (1.15f + 0.03f * static_cast<float>(data.count)) * data.avgRemain, 0.65f, 2.0f);
             return true;
         }
         case ParticleLightKind::Fire01: {
             const float flicker = ComputeDeterministicFlicker(tickMs, fxPtr, 0.16f);
             outLight.sourceId = MakeDynamicLightSourceId(DynamicLightEmitterCategory::Fire01, fxPtr);
-            outLight.radius = std::clamp(6.5f + spread * 1.25f, 6.5f, 15.0f);
+            outLight.radius = std::clamp(6.5f + data.spread * 1.25f, 6.5f, 15.0f);
             outLight.color[0] = 1.0f;
             outLight.color[1] = 0.48f;
             outLight.color[2] = 0.14f;
-            outLight.intensity = std::clamp((0.80f + 0.02f * static_cast<float>(count)) * flicker, 0.60f, 1.40f);
+            outLight.intensity = std::clamp(
+                (0.80f + 0.02f * static_cast<float>(data.count)) * flicker, 0.60f, 1.40f);
             return true;
         }
         case ParticleLightKind::FlameThrower: {
             const float flicker = ComputeDeterministicFlicker(tickMs, fxPtr, 0.12f);
             outLight.sourceId = MakeDynamicLightSourceId(DynamicLightEmitterCategory::FlameThrower, fxPtr);
-            outLight.radius = std::clamp(7.5f + spread * 1.3f, 7.5f, 17.0f);
+            outLight.radius = std::clamp(7.5f + data.spread * 1.3f, 7.5f, 17.0f);
             outLight.color[0] = 1.0f;
             outLight.color[1] = 0.56f;
             outLight.color[2] = 0.18f;
-            outLight.intensity = std::clamp((1.05f + 0.025f * static_cast<float>(count)) * flicker, 0.80f, 1.65f);
+            outLight.intensity = std::clamp(
+                (1.05f + 0.025f * static_cast<float>(data.count)) * flicker, 0.80f, 1.65f);
             return true;
         }
         default:
@@ -721,46 +993,31 @@ bool BuildParticleSystemDynamicLight(
 
 bool BuildFireShape01DynamicLight(const void* fxPtr, uint32_t tickMs, BwDx7DynamicLight& outLight) noexcept {
     std::memset(&outLight, 0, sizeof(outLight));
-    if (!fxPtr) {
+    RawQuadFxLightSnapshot snap{};
+    if (!SafeReadQuadFxLightSnapshotSeh(fxPtr, /*readScale=*/true, snap)) {
         return false;
     }
 
-    const auto* fxBytes = static_cast<const uint8_t*>(fxPtr);
-    uint32_t curTime = 0u;
-    uint32_t startTime = 0u;
-    uint32_t endTime = 0u;
-    float scale = 0.0f;
-    std::memcpy(&curTime, fxBytes + kFxCurTimeOffset, sizeof(curTime));
-    std::memcpy(&startTime, fxBytes + kFxStartTimeOffset, sizeof(startTime));
-    std::memcpy(&endTime, fxBytes + kFxEndTimeOffset, sizeof(endTime));
-    std::memcpy(&scale, fxBytes + kFireShapeScaleOffset, sizeof(scale));
-
-    if (curTime <= startTime || curTime > endTime) {
-        return false;
-    }
-
-    float center[3]{};
-    float halfDiag = 0.0f;
-    if (!ReadQuadWorldCenterAndHalfDiag(
-            fxBytes, kFxQuadVertexBaseOffset, kFxQuadVertexStride, center, halfDiag)) {
+    if (snap.curTime <= snap.startTime || snap.curTime > snap.endTime) {
         return false;
     }
 
     float fade = 1.0f;
-    const uint32_t remain = endTime - curTime;
+    const uint32_t remain = snap.endTime - snap.curTime;
     if (remain < 500u) {
         fade = std::clamp(static_cast<float>(remain) / 500.0f, 0.05f, 1.0f);
     }
 
-    const float safeScale = (std::isfinite(scale) && scale > 0.0f) ? std::clamp(scale, 0.25f, 10.0f) : 1.0f;
+    const float safeScale =
+        (std::isfinite(snap.scale) && snap.scale > 0.0f) ? std::clamp(snap.scale, 0.25f, 10.0f) : 1.0f;
     const float flicker = ComputeDeterministicFlicker(tickMs, fxPtr, 0.18f);
 
     outLight.type = dx7_bridge::kDynamicLightTypePoint;
     outLight.sourceId = MakeDynamicLightSourceId(DynamicLightEmitterCategory::FireShape01, fxPtr);
-    outLight.pos[0] = center[0];
-    outLight.pos[1] = center[1];
-    outLight.pos[2] = center[2];
-    outLight.radius = std::clamp(7.0f + std::max(safeScale * 2.5f, halfDiag * 2.0f), 7.0f, 16.0f);
+    outLight.pos[0] = snap.center[0];
+    outLight.pos[1] = snap.center[1];
+    outLight.pos[2] = snap.center[2];
+    outLight.radius = std::clamp(7.0f + std::max(safeScale * 2.5f, snap.halfDiag * 2.0f), 7.0f, 16.0f);
     outLight.color[0] = 1.0f;
     outLight.color[1] = 0.45f;
     outLight.color[2] = 0.12f;
@@ -770,44 +1027,32 @@ bool BuildFireShape01DynamicLight(const void* fxPtr, uint32_t tickMs, BwDx7Dynam
 
 bool BuildEx01DynamicLight(const void* fxPtr, BwDx7DynamicLight& outLight) noexcept {
     std::memset(&outLight, 0, sizeof(outLight));
-    if (!fxPtr) {
+    RawQuadFxLightSnapshot snap{};
+    if (!SafeReadQuadFxLightSnapshotSeh(fxPtr, /*readScale=*/false, snap)) {
         return false;
     }
 
-    const auto* fxBytes = static_cast<const uint8_t*>(fxPtr);
-    uint32_t curTime = 0u;
-    uint32_t startTime = 0u;
-    uint32_t endTime = 0u;
-    std::memcpy(&curTime, fxBytes + kFxCurTimeOffset, sizeof(curTime));
-    std::memcpy(&startTime, fxBytes + kFxStartTimeOffset, sizeof(startTime));
-    std::memcpy(&endTime, fxBytes + kFxEndTimeOffset, sizeof(endTime));
-
     float lifeFade = 1.0f;
-    if (endTime > startTime) {
-        if (curTime <= startTime || curTime > endTime) {
+    if (snap.endTime > snap.startTime) {
+        if (snap.curTime <= snap.startTime || snap.curTime > snap.endTime) {
             return false;
         }
         const float progress =
-            static_cast<float>(curTime - startTime) / static_cast<float>(endTime - startTime);
+            static_cast<float>(snap.curTime - snap.startTime) /
+            static_cast<float>(snap.endTime - snap.startTime);
         lifeFade = std::clamp(1.0f - progress * 0.65f, 0.25f, 1.0f);
     }
 
-    float center[3]{};
-    float halfDiag = 0.0f;
-    if (!ReadQuadWorldCenterAndHalfDiag(
-            fxBytes, kFxQuadVertexBaseOffset, kFxQuadVertexStride, center, halfDiag)) {
-        return false;
-    }
-    if (halfDiag <= 0.05f) {
+    if (snap.halfDiag <= 0.05f) {
         return false;
     }
 
     outLight.type = dx7_bridge::kDynamicLightTypePoint;
     outLight.sourceId = MakeDynamicLightSourceId(DynamicLightEmitterCategory::Ex01, fxPtr);
-    outLight.pos[0] = center[0];
-    outLight.pos[1] = center[1];
-    outLight.pos[2] = center[2];
-    outLight.radius = std::clamp(10.0f + halfDiag * 3.0f, 10.0f, 24.0f);
+    outLight.pos[0] = snap.center[0];
+    outLight.pos[1] = snap.center[1];
+    outLight.pos[2] = snap.center[2];
+    outLight.radius = std::clamp(10.0f + snap.halfDiag * 3.0f, 10.0f, 24.0f);
     outLight.color[0] = 1.0f;
     outLight.color[1] = 0.68f;
     outLight.color[2] = 0.24f;
@@ -816,68 +1061,7 @@ bool BuildEx01DynamicLight(const void* fxPtr, BwDx7DynamicLight& outLight) noexc
 }
 
 bool ExtractWeaponFlashActivePosition(const void* weaponPtr, float outWorldPos[3]) noexcept {
-    if (!weaponPtr || !outWorldPos) {
-        return false;
-    }
-    const auto* wBytes = static_cast<const uint8_t*>(weaponPtr);
-    const uint8_t* beginPtr = nullptr;
-    const uint8_t* endPtr = nullptr;
-    std::memcpy(&beginPtr, wBytes + kWeaponFlashVecBeginOffset, sizeof(beginPtr));
-    std::memcpy(&endPtr, wBytes + kWeaponFlashVecEndOffset, sizeof(endPtr));
-
-    if (!beginPtr || !endPtr || endPtr <= beginPtr) {
-        return false;
-    }
-    const uintptr_t byteSpan = static_cast<uintptr_t>(endPtr - beginPtr);
-    if ((byteSpan % sizeof(void*)) != 0u) {
-        return false;
-    }
-    const size_t count = byteSpan / sizeof(void*);
-    if (count == 0u || count > kMaxWeaponFlashEntries) {
-        return false;
-    }
-
-    const auto* entries = reinterpret_cast<const void* const*>(beginPtr);
-    float sumPos[3] = {0.0f, 0.0f, 0.0f};
-    uint32_t attachedCount = 0u;
-
-    for (size_t i = 0u; i < count; ++i) {
-        const void* entry = entries[i];
-        if (!entry) {
-            continue;
-        }
-        const void* childNode = *reinterpret_cast<const void* const*>(
-            static_cast<const uint8_t*>(entry) + kWeaponFlashEntryChildOffset
-        );
-        if (!childNode) {
-            continue;
-        }
-        // Retail 0x5E4B70 calls childNode->vfunc(+0x48) (0x62A460: returns [childNode+0x34] parent).
-        // Non-null parent means the muzzle flash node is currently attached and visible!
-        const void* parentNode = *reinterpret_cast<const void* const*>(
-            static_cast<const uint8_t*>(childNode) + kNodeParentOffset
-        );
-        if (!parentNode) {
-            continue;
-        }
-        float pt[3] = {0.0f, 0.0f, 0.0f};
-        if (!TransformPointHierarchy(childNode, pt)) {
-            continue;
-        }
-        sumPos[0] += pt[0];
-        sumPos[1] += pt[1];
-        sumPos[2] += pt[2];
-        ++attachedCount;
-    }
-
-    if (attachedCount == 0u) {
-        return false;
-    }
-    const float inv = 1.0f / static_cast<float>(attachedCount);
-    outWorldPos[0] = sumPos[0] * inv;
-    outWorldPos[1] = sumPos[1] * inv;
-    outWorldPos[2] = sumPos[2] * inv;
-    return IsFinite3(outWorldPos);
+    return SafeExtractWeaponFlashActivePositionSeh(weaponPtr, outWorldPos);
 }
 
 bool BuildWeaponFlashDynamicLight(
@@ -902,6 +1086,25 @@ bool BuildWeaponFlashDynamicLight(
     return true;
 }
 
+bool TryBuildVisibleWeaponFlashDynamicLight(
+    const void* weaponPtr,
+    const void* playerLibrary,
+    BwDx7DynamicLight& outLight
+) noexcept {
+    std::memset(&outLight, 0, sizeof(outLight));
+    if (!weaponPtr || !playerLibrary) {
+        return false;
+    }
+    float worldPos[3]{};
+    if (!ExtractWeaponFlashActivePosition(weaponPtr, worldPos)) {
+        return false;
+    }
+    if (!IsWeaponOwnerVisibleToPlayer(weaponPtr, playerLibrary)) {
+        return false;
+    }
+    return BuildWeaponFlashDynamicLight(weaponPtr, worldPos, outLight);
+}
+
 void ClearDynamicLightsRuntimeCaches() noexcept {
     std::lock_guard<std::mutex> lock(g_cacheMutex);
     g_light27ColorCache.clear();
@@ -924,6 +1127,31 @@ bool InstallDynamicLightsPatch(const Config& cfg) {
 
     void* const exeBase = GetModuleHandleW(nullptr);
     g_moduleBase.store(reinterpret_cast<uintptr_t>(exeBase), std::memory_order_release);
+
+    // Resolve global PlayerLibrary slot for FoW-safe WeaponFlash dynamic light gating.
+    uintptr_t resolvedPlayerLibSlot = 0u;
+    const auto playerLibMatch = ScanModuleSectionUnique(
+        exeBase, sig::kPlayerLibrarySlot.section, sig::kPlayerLibrarySlot.pattern);
+    const auto dataSection = FindModuleSection(exeBase, ".data");
+    if (playerLibMatch && dataSection && dataSection->size >= sizeof(void*)) {
+        const auto playerLibSlotVa = sig::DecodePlayerLibrarySlotVa(
+            reinterpret_cast<const uint8_t*>(*playerLibMatch),
+            16u
+        );
+        if (playerLibSlotVa) {
+            const uintptr_t dataStart = reinterpret_cast<uintptr_t>(dataSection->start);
+            const uintptr_t dataEnd = dataStart + dataSection->size;
+            const uintptr_t maxSlotAddr = dataEnd - sizeof(void*);
+            const uintptr_t slotAddr = static_cast<uintptr_t>(*playerLibSlotVa);
+            if (dataEnd >= dataStart && slotAddr >= dataStart && slotAddr <= maxSlotAddr) {
+                resolvedPlayerLibSlot = slotAddr;
+            }
+        }
+    }
+    g_playerLibrarySlotAddr.store(resolvedPlayerLibSlot, std::memory_order_release);
+    if (resolvedPlayerLibSlot == 0u) {
+        BW_LOG_WARN("DynamicLights: PlayerLibrary slot unavailable; WeaponFlash dynamic lights will fail closed for FoW safety.");
+    }
 
     const auto light27RenderAddr =
         ScanModuleSectionUnique(exeBase, sig::kFxLight27Render.section, sig::kFxLight27Render.pattern);
@@ -957,6 +1185,8 @@ bool InstallDynamicLightsPatch(const Config& cfg) {
             ex01Addr.has_value() ? 1 : 0,
             weaponFlashAddr.has_value() ? 1 : 0
         );
+        g_playerLibrarySlotAddr.store(0u, std::memory_order_release);
+        g_moduleBase.store(0u, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
         return false;
     }
@@ -999,14 +1229,15 @@ bool InstallDynamicLightsPatch(const Config& cfg) {
 
     BW_LOG_INFO(
         "DynamicLights: FX harvesters active (L27=0x%08X, L27Load=0x%08X, L29=0x%08X, "
-        "Particle=0x%08X, FireShape=0x%08X, Ex01=0x%08X, Flash=0x%08X).",
+        "Particle=0x%08X, FireShape=0x%08X, Ex01=0x%08X, Flash=0x%08X, PlayerLibSlot=0x%08X).",
         static_cast<unsigned>(*light27RenderAddr),
         static_cast<unsigned>(*light27LoadAddr),
         static_cast<unsigned>(*light29RenderAddr),
         static_cast<unsigned>(*particleWrapperAddr),
         static_cast<unsigned>(*fireShape01Addr),
         static_cast<unsigned>(*ex01Addr),
-        static_cast<unsigned>(*weaponFlashAddr)
+        static_cast<unsigned>(*weaponFlashAddr),
+        static_cast<unsigned>(resolvedPlayerLibSlot)
     );
     return true;
 }
@@ -1037,6 +1268,7 @@ void UninstallDynamicLightsPatch() {
     removeOne(g_light27LoadTarget, g_origLight27Load);
 
     ClearDynamicLightsRuntimeCaches();
+    g_playerLibrarySlotAddr.store(0u, std::memory_order_release);
     g_moduleBase.store(0u, std::memory_order_release);
 }
 

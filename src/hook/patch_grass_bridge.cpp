@@ -27,6 +27,7 @@ using MissionStartFinalFn = void(__thiscall*)(void* mission);
 
 std::atomic<bool> g_installed{false};
 std::atomic<uintptr_t> g_objectLibrarySlotAddr{0u};
+std::atomic<uintptr_t> g_playerLibrarySlotAddr{0u};
 
 void* g_landscapeTickTarget = nullptr;
 void* g_missionStartFinalTarget = nullptr;
@@ -195,8 +196,47 @@ float ReadHeliRotorRpmNorm(const uint8_t* heliBytes) noexcept {
     return std::clamp(currentSpeed / maxSpeed, 0.0f, 1.0f);
 }
 
+bool IsGrassObjectVisibleToPlayer(const uint8_t* objBytes, const void* localPlayer) noexcept {
+    if (!objBytes || !localPlayer) {
+        return false;
+    }
+    const uint8_t visibleFlag = ReadPodField<uint8_t>(objBytes, kGrassObjVisibleFlagOffset);
+    if (visibleFlag == 0u) {
+        return false;
+    }
+    const RetailVisibilityList visList =
+        ReadPodField<RetailVisibilityList>(objBytes, kGrassObjVisibilityListOffset);
+    if (!VisibilityListContains(&visList, localPlayer)) {
+        return false;
+    }
+    const void* const renderItem = ReadPodField<const void*>(objBytes, kGrassObjRenderItemOffset);
+    if (!renderItem) {
+        return false;
+    }
+    const float fadeAlpha = ReadPodField<float>(
+        static_cast<const uint8_t*>(renderItem),
+        kGrassRenderItemFadeAlphaOffset
+    );
+    if (!std::isfinite(fadeAlpha) || fadeAlpha <= kGrassMinVisibleFadeAlpha) {
+        return false;
+    }
+    return true;
+}
+
+const void* SafeResolveLocalPlayerSeh(const void* playerLibrary) noexcept {
+    if (!playerLibrary) {
+        return nullptr;
+    }
+    __try {
+        return ResolveLocalPlayer(playerLibrary);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
 void CollectVehicleVectorBenders(
     const uint8_t* libBytes,
+    const void* localPlayer,
     const void* landscapeWorld,
     BwDx7GrassBender* outBenders,
     uint32_t& outCount,
@@ -239,6 +279,11 @@ void CollectVehicleVectorBenders(
         // Accept CY2KKIUnit / Y2KKIUnitHeli (typeId == 0); skip airstrike jets (typeId == 13) and other types.
         const uint32_t typeId = ReadPodField<uint32_t>(objBytes, kGrassObjTypeIdOffset);
         if (typeId != kGrassUnitTypeVehicle) {
+            continue;
+        }
+
+        // Strict Fog-of-War filter: hidden enemy units must not bend grass.
+        if (!IsGrassObjectVisibleToPlayer(objBytes, localPlayer)) {
             continue;
         }
 
@@ -342,6 +387,7 @@ void CollectVehicleVectorBenders(
 
 void CollectInfantryListBenders(
     const uint8_t* libBytes,
+    const void* localPlayer,
     BwDx7GrassBender* outBenders,
     uint32_t& outCount,
     uint32_t cap
@@ -381,6 +427,11 @@ void CollectInfantryListBenders(
             continue;
         }
 
+        // Strict Fog-of-War filter: hidden enemy infantry must not rustle grass.
+        if (!IsGrassObjectVisibleToPlayer(objBytes, localPlayer)) {
+            continue;
+        }
+
         // Only moving infantry rustles grass/bushes; stationary/prone soldiers leave foliage undisturbed.
         const int32_t movingState = ReadPodField<int32_t>(objBytes, kGrassCharMovingStateOffset);
         if (movingState <= 0) {
@@ -411,6 +462,7 @@ void CollectInfantryListBenders(
 
 void SafeCollectVehicleVectorBenders(
     const uint8_t* libBytes,
+    const void* localPlayer,
     const void* landscapeWorld,
     BwDx7GrassBender* outBenders,
     uint32_t& outCount,
@@ -418,7 +470,7 @@ void SafeCollectVehicleVectorBenders(
 ) noexcept {
     const uint32_t savedCount = outCount;
     __try {
-        CollectVehicleVectorBenders(libBytes, landscapeWorld, outBenders, outCount, cap);
+        CollectVehicleVectorBenders(libBytes, localPlayer, landscapeWorld, outBenders, outCount, cap);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         outCount = savedCount;
     }
@@ -426,13 +478,14 @@ void SafeCollectVehicleVectorBenders(
 
 void SafeCollectInfantryListBenders(
     const uint8_t* libBytes,
+    const void* localPlayer,
     BwDx7GrassBender* outBenders,
     uint32_t& outCount,
     uint32_t cap
 ) noexcept {
     const uint32_t savedCount = outCount;
     __try {
-        CollectInfantryListBenders(libBytes, outBenders, outCount, cap);
+        CollectInfantryListBenders(libBytes, localPlayer, outBenders, outCount, cap);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         outCount = savedCount;
     }
@@ -451,18 +504,21 @@ const void* SafeReadPointerSlot(uintptr_t slotAddr) noexcept {
 
 uint32_t SafeCollectGrassBendersFromSlot(
     uintptr_t objectLibrarySlotAddr,
+    uintptr_t playerLibrarySlotAddr,
     BwDx7GrassBender* outBenders,
     uint32_t maxBenders,
     const void* landscapeWorld
 ) noexcept {
-    if (objectLibrarySlotAddr == 0u || !outBenders || maxBenders == 0u) {
+    if (objectLibrarySlotAddr == 0u || playerLibrarySlotAddr == 0u ||
+        !outBenders || maxBenders == 0u) {
         return 0u;
     }
     const void* const objectLibrary = SafeReadPointerSlot(objectLibrarySlotAddr);
-    if (!objectLibrary) {
+    const void* const playerLibrary = SafeReadPointerSlot(playerLibrarySlotAddr);
+    if (!objectLibrary || !playerLibrary) {
         return 0u;
     }
-    return CollectGrassBenders(objectLibrary, outBenders, maxBenders, landscapeWorld);
+    return CollectGrassBenders(objectLibrary, playerLibrary, outBenders, maxBenders, landscapeWorld);
 }
 
 void __fastcall HookedLandscapeTick(void* landscape, void* /*edx*/, uint32_t dt) {
@@ -496,7 +552,8 @@ void OnPreWorldGeometryEndGrass(dx7_bridge::SceneMode mode) noexcept {
     bridge.SetSimTime(GetMissionSimTimeSec());
 
     const uintptr_t objLibSlot = g_objectLibrarySlotAddr.load(std::memory_order_acquire);
-    if (objLibSlot == 0u) {
+    const uintptr_t playerLibSlot = g_playerLibrarySlotAddr.load(std::memory_order_acquire);
+    if (objLibSlot == 0u || playerLibSlot == 0u) {
         bridge.SubmitGrassBenders(nullptr, 0u);
         return;
     }
@@ -504,6 +561,7 @@ void OnPreWorldGeometryEndGrass(dx7_bridge::SceneMode mode) noexcept {
     BwDx7GrassBender benders[dx7_bridge::kMaxSubmittedGrassBenders]{};
     const uint32_t count = SafeCollectGrassBendersFromSlot(
         objLibSlot,
+        playerLibSlot,
         benders,
         dx7_bridge::kMaxSubmittedGrassBenders,
         GetObservedLandscapeWorld()
@@ -567,11 +625,17 @@ const void* MissionSimClock::GetLastLandscape() const noexcept {
 
 uint32_t CollectGrassBenders(
     const void* objectLibrary,
+    const void* playerLibrary,
     BwDx7GrassBender* outBenders,
     uint32_t maxBenders,
     const void* landscapeWorld
 ) noexcept {
-    if (!objectLibrary || !outBenders || maxBenders == 0u) {
+    if (!objectLibrary || !playerLibrary || !outBenders || maxBenders == 0u) {
+        return 0u;
+    }
+
+    const void* const localPlayer = SafeResolveLocalPlayerSeh(playerLibrary);
+    if (!localPlayer) {
         return 0u;
     }
 
@@ -579,9 +643,9 @@ uint32_t CollectGrassBenders(
     const auto* const libBytes = static_cast<const uint8_t*>(objectLibrary);
     uint32_t outCount = 0u;
 
-    SafeCollectVehicleVectorBenders(libBytes, landscapeWorld, outBenders, outCount, cap);
+    SafeCollectVehicleVectorBenders(libBytes, localPlayer, landscapeWorld, outBenders, outCount, cap);
     if (outCount < cap) {
-        SafeCollectInfantryListBenders(libBytes, outBenders, outCount, cap);
+        SafeCollectInfantryListBenders(libBytes, localPlayer, outBenders, outCount, cap);
     }
     return outCount;
 }
@@ -624,29 +688,43 @@ bool InstallGrassBridgePatch(const Config& cfg) {
         exeBase, sig::kMissionStartFinal.section, sig::kMissionStartFinal.pattern);
 
     uintptr_t resolvedObjSlot = 0u;
+    uintptr_t resolvedPlayerSlot = 0u;
     const auto dataSection = FindModuleSection(exeBase, ".data");
     const auto objLibMatch = ScanModuleSectionUnique(
         exeBase, sig::kObjectLibrarySlot.section, sig::kObjectLibrarySlot.pattern);
-    if (dataSection && dataSection->size >= sizeof(void*) && objLibMatch) {
-        const auto objSlotVa = sig::DecodeObjectLibrarySlotVa(
-            reinterpret_cast<const uint8_t*>(*objLibMatch), 16u);
+    const auto playerLibMatch = ScanModuleSectionUnique(
+        exeBase, sig::kPlayerLibrarySlot.section, sig::kPlayerLibrarySlot.pattern);
+    if (dataSection && dataSection->size >= sizeof(void*)) {
         const uintptr_t dataStart = reinterpret_cast<uintptr_t>(dataSection->start);
         const uintptr_t dataEnd = dataStart + dataSection->size;
         const uintptr_t maxSlotAddr = dataEnd - sizeof(void*);
-        if (objSlotVa && dataEnd >= dataStart &&
-            *objSlotVa >= dataStart && *objSlotVa <= maxSlotAddr) {
-            resolvedObjSlot = static_cast<uintptr_t>(*objSlotVa);
+        if (dataEnd >= dataStart) {
+            if (objLibMatch) {
+                const auto objSlotVa = sig::DecodeObjectLibrarySlotVa(
+                    reinterpret_cast<const uint8_t*>(*objLibMatch), 16u);
+                if (objSlotVa && *objSlotVa >= dataStart && *objSlotVa <= maxSlotAddr) {
+                    resolvedObjSlot = static_cast<uintptr_t>(*objSlotVa);
+                }
+            }
+            if (playerLibMatch) {
+                const auto playerSlotVa = sig::DecodePlayerLibrarySlotVa(
+                    reinterpret_cast<const uint8_t*>(*playerLibMatch), 16u);
+                if (playerSlotVa && *playerSlotVa >= dataStart && *playerSlotVa <= maxSlotAddr) {
+                    resolvedPlayerSlot = static_cast<uintptr_t>(*playerSlotVa);
+                }
+            }
         }
     }
 
-    if (!landscapeTickAddr && resolvedObjSlot == 0u) {
-        BW_LOG_WARN("GrassBridge: failed to resolve both CLandscape::Tick and ObjectLibrary slot.");
+    if (!landscapeTickAddr && (resolvedObjSlot == 0u || resolvedPlayerSlot == 0u)) {
+        BW_LOG_WARN("GrassBridge: failed to resolve both CLandscape::Tick and ObjectLibrary/PlayerLibrary slots.");
         g_installed.store(false, std::memory_order_release);
         return false;
     }
 
     g_simClock.Reset();
     g_objectLibrarySlotAddr.store(resolvedObjSlot, std::memory_order_release);
+    g_playerLibrarySlotAddr.store(resolvedPlayerSlot, std::memory_order_release);
 
     auto installOne = [](uintptr_t addr, void* detour, void*& targetSlot, auto& origAtomic, const char* label) -> bool {
         void* const target = reinterpret_cast<void*>(addr);
@@ -691,8 +769,12 @@ bool InstallGrassBridgePatch(const Config& cfg) {
         BW_LOG_WARN("GrassBridge: OnMissionStartFinal signature not found; in-place mission restart clock reset unavailable.");
     }
 
-    if (resolvedObjSlot == 0u) {
-        BW_LOG_WARN("GrassBridge: ObjectLibrary slot not resolved; interactive grass bending disabled.");
+    if (resolvedObjSlot == 0u || resolvedPlayerSlot == 0u) {
+        BW_LOG_WARN(
+            "GrassBridge: library slot unavailable (ObjectLib=0x%08X, PlayerLib=0x%08X); interactive grass bending disabled (fail-closed for FoW safety).",
+            static_cast<unsigned>(resolvedObjSlot),
+            static_cast<unsigned>(resolvedPlayerSlot)
+        );
     }
 
     // Ensure MissionTracker (Mission::Tick, MissionCleanup, MissionDestructor) is active
@@ -704,10 +786,11 @@ bool InstallGrassBridgePatch(const Config& cfg) {
     RegisterPreWorldGeometryEndCallback(&OnPreWorldGeometryEndGrass);
 
     BW_LOG_INFO(
-        "GrassBridge: active (LandscapeTick=0x%08X, MissionStartFinal=0x%08X, ObjectLibSlot=0x%08X).",
+        "GrassBridge: active (LandscapeTick=0x%08X, MissionStartFinal=0x%08X, ObjectLibSlot=0x%08X, PlayerLibSlot=0x%08X).",
         landscapeTickAddr ? static_cast<unsigned>(*landscapeTickAddr) : 0u,
         missionStartFinalAddr ? static_cast<unsigned>(*missionStartFinalAddr) : 0u,
-        static_cast<unsigned>(resolvedObjSlot)
+        static_cast<unsigned>(resolvedObjSlot),
+        static_cast<unsigned>(resolvedPlayerSlot)
     );
     return true;
 }
@@ -734,6 +817,7 @@ void UninstallGrassBridgePatch() {
     }
     g_origLandscapeTick.store(nullptr, std::memory_order_release);
     g_objectLibrarySlotAddr.store(0u, std::memory_order_release);
+    g_playerLibrarySlotAddr.store(0u, std::memory_order_release);
     g_simClock.Reset();
 
     RenderPassBridgeClient& bridge = GetRenderPassBridgeClient();

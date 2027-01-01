@@ -27,7 +27,12 @@ inline constexpr size_t kGrassObjPosYOffset              = 0x58u; // float
 inline constexpr size_t kGrassObjPosZOffset              = 0x5Cu; // float
 inline constexpr size_t kGrassObjYawRadiansOffset        = 0x98u; // float    Z-axis yaw; local +Y hull axis -> (sin(yaw), cos(yaw))
 inline constexpr size_t kGrassObjScaleOffset             = 0x9Cu; // float    object scale multiplier (default 1.0f)
+inline constexpr size_t kGrassObjRenderItemOffset        = 0xB0u; // CY2KItem*
 inline constexpr size_t kGrassObjActiveFlagOffset        = 0xB4u; // uint8_t  != 0 = active on map
+inline constexpr size_t kGrassObjVisibleFlagOffset       = 0xB5u; // uint8_t  != 0 = visible (cleared by FoW)
+inline constexpr size_t kGrassObjVisibilityListOffset    = 0xE8u; // RetailVisibilityList {head +0xE8, size +0xEC}
+inline constexpr size_t kGrassRenderItemFadeAlphaOffset  = 0x8Cu; // float fadeAlpha
+inline constexpr float  kGrassMinVisibleFadeAlpha        = 0.01f;
 
 // Verified subclass POD offsets (identical in RU & EN v1.1.2.178):
 // - Char::IsMoving (vfunc+0x304 @ 0x6FE8B0 RU / 0x6FE8F0 EN): *(int32_t*)(char + 0x310) > 0
@@ -120,7 +125,8 @@ private:
     double accumSec_ = 0.0;
 };
 
-// Pure read-only SEH-guarded collector harvesting:
+// Pure read-only SEH-guarded collector harvesting FoW-visible bending sources (fails closed
+// when playerLibrary or local player cannot be resolved):
 //   - Ground vehicles (typeId == 0 from std::vector<Obj*> [lib+0x88/+0x8C], skipping airstrike jets
 //     typeId == 13 and classId 2/10/22)
 //     -> 1, 2, or 3 hull-calibrated lengthwise Push benders along (sin(yaw), cos(yaw)) with signed centerOffset.
@@ -132,6 +138,7 @@ private:
 //     -> 1 Rustle bender (no flattening).
 uint32_t CollectGrassBenders(
     const void* objectLibrary,
+    const void* playerLibrary,
     BwDx7GrassBender* outBenders,
     uint32_t maxBenders,
     const void* landscapeWorld = nullptr

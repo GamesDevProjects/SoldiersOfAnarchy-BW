@@ -79,6 +79,12 @@ bool BuildWeaponFlashDynamicLight(
     const float worldPos[3],
     BwDx7DynamicLight& outLight
 ) noexcept;
+// FoW-filtered muzzle flash extraction and dynamic light builder (SEH-guarded, fail-closed).
+bool TryBuildVisibleWeaponFlashDynamicLight(
+    const void* weaponPtr,
+    const void* playerLibrary,
+    BwDx7DynamicLight& outLight
+) noexcept;
 
 // Clears per-object descriptor caches and active muzzle-flash entries (called on mission teardown).
 void ClearDynamicLightsRuntimeCaches() noexcept;

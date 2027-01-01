@@ -47,6 +47,29 @@ void* SelectMaxDetailObjectLod(
     float* outAlpha
 ) noexcept;
 
+// Returns true when CY2K3DObject has a forced-mesh override ([self + 0x80] != nullptr),
+// in which case both HookedObjectGetActiveLod and HookedObjectGetRenderLod defer to retail.
+bool HasObjectForcedMeshOverride(const void* obj3d) noexcept;
+
+// Testable core dispatch of HookedObjectGetRenderLod: delegates to fallbackFn when
+// self is null, multiplayer is active, forcedMesh override is set, or LOD span is invalid.
+using ObjectRenderLodFallbackFn = void*(*)(void* self, float* outAlpha, void* userCtx);
+void* ResolveObjectRenderLodWithFallback(
+    void* self,
+    float* outAlpha,
+    bool isMultiplayer,
+    ObjectRenderLodFallbackFn fallbackFn,
+    void* userCtx
+) noexcept;
+
+// Pure configuration gating plan for InstallLodPatch.
+struct LodPatchPlan {
+    bool disableObjectLod = false;
+    bool disableTerrainLod = false;
+    bool patchTerrainTileBakeLimit = false;
+};
+LodPatchPlan ComputeLodPatchPlan(const Config& cfg) noexcept;
+
 // Validates "D9 05 <expectedStockVa>" (fld dword ptr [25.0f]) at kTerrainLodThreshold + 0x0F.
 bool VerifyTerrainLodFldSite(
     const uint8_t* fldBytes,

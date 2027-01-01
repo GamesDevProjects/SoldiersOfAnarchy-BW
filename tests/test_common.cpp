@@ -11641,9 +11641,49 @@ void TestGrassBridgeLogic() {
         struct FakeWorld {
             uint8_t bytes[0x40]{};
         };
+        struct FakeRenderItem {
+            uint8_t bytes[0xA0]{};
+        };
+        struct FakePlayer {
+            uint8_t bytes[0x80]{};
+        };
+        struct FakePlayerLib {
+            uint8_t bytes[0x40]{};
+        };
 
-        auto initObj = [](FakeObj& o, uint32_t classId, uint32_t typeId, uint8_t active, uint8_t dead,
-                          float x, float y, float z, float yawRad = 0.0f, float scale = 1.0f) {
+        FakePlayer localPlayer{};
+        {
+            const uint32_t isLocal = 1u;
+            std::memcpy(localPlayer.bytes + bw::kPlayerIsLocalFlagOffset, &isLocal, sizeof(isLocal));
+        }
+        const void* playerPtrs[1] = {&localPlayer};
+        FakePlayerLib playerLib{};
+        {
+            const void* cached = &localPlayer;
+            const uintptr_t pBegin = reinterpret_cast<uintptr_t>(&playerPtrs[0]);
+            const uintptr_t pEnd = reinterpret_cast<uintptr_t>(&playerPtrs[1]);
+            std::memcpy(playerLib.bytes + bw::kPlayerLibraryCachedLocalOffset, &cached, sizeof(cached));
+            std::memcpy(playerLib.bytes + bw::kPlayerLibraryVecBeginOffset, &pBegin, sizeof(pBegin));
+            std::memcpy(playerLib.bytes + bw::kPlayerLibraryVecEndOffset, &pEnd, sizeof(pEnd));
+        }
+
+        FakeRenderItem visibleItem{};
+        {
+            const float fullAlpha = 1.0f;
+            std::memcpy(visibleItem.bytes + bw::kGrassRenderItemFadeAlphaOffset, &fullAlpha, sizeof(fullAlpha));
+        }
+
+        bw::RetailVisibilityNode visibleVisHead{};
+        bw::RetailVisibilityNode visibleVisNode{};
+        visibleVisHead.next = &visibleVisNode;
+        visibleVisHead.prev = &visibleVisNode;
+        visibleVisNode.prev = &visibleVisHead;
+        visibleVisNode.next = &visibleVisHead;
+        visibleVisNode.value = &localPlayer;
+        const bw::RetailVisibilityList visibleVisList{&visibleVisHead, 1u};
+
+        auto initObj = [&](FakeObj& o, uint32_t classId, uint32_t typeId, uint8_t active, uint8_t dead,
+                           float x, float y, float z, float yawRad = 0.0f, float scale = 1.0f) {
             std::memset(o.bytes, 0, sizeof(o.bytes));
             std::memcpy(o.bytes + bw::kGrassObjClassIdOffset, &classId, sizeof(classId));
             std::memcpy(o.bytes + bw::kGrassObjTypeIdOffset, &typeId, sizeof(typeId));
@@ -11653,7 +11693,11 @@ void TestGrassBridgeLogic() {
             std::memcpy(o.bytes + bw::kGrassObjPosZOffset, &z, sizeof(z));
             std::memcpy(o.bytes + bw::kGrassObjYawRadiansOffset, &yawRad, sizeof(yawRad));
             std::memcpy(o.bytes + bw::kGrassObjScaleOffset, &scale, sizeof(scale));
+            const void* itemPtr = &visibleItem;
+            std::memcpy(o.bytes + bw::kGrassObjRenderItemOffset, &itemPtr, sizeof(itemPtr));
             o.bytes[bw::kGrassObjActiveFlagOffset] = active;
+            o.bytes[bw::kGrassObjVisibleFlagOffset] = 1u;
+            std::memcpy(o.bytes + bw::kGrassObjVisibilityListOffset, &visibleVisList, sizeof(visibleVisList));
         };
 
         auto setInfantryMoving = [](FakeObj& o, int32_t state) {
@@ -11790,7 +11834,7 @@ void TestGrassBridgeLogic() {
         const uintptr_t endAddr = reinterpret_cast<uintptr_t>(vehPtrs.data() + vehPtrs.size());
 
         BwDx7GrassBender out[16]{};
-        const uint32_t count = bw::CollectGrassBenders(&lib, out, 16u, &flatWorld);
+        const uint32_t count = bw::CollectGrassBenders(&lib, &playerLib, out, 16u, &flatWorld);
         // Expected: 2 Hummer hull Push points (from +0x88/+0x8C vector) + 2 moving infantry Rustle points
         // (from +0x30/+0x34 list) = 4. Stationary infantry, airstrike jets (typeId == 13 & classId 2/10/22),
         // dead/inactive/NaN/Inf/loot are all skipped.
@@ -11874,7 +11918,7 @@ void TestGrassBridgeLogic() {
                 if (s.isHeli) {
                     setHeliRotor(unit, &fullRotor);
                 }
-                const uint32_t cn = bw::CollectGrassBenders(&unitLib, out, 16u, &flatWorld);
+                const uint32_t cn = bw::CollectGrassBenders(&unitLib, &playerLib, out, 16u, &flatWorld);
                 const uint32_t expectedCount = s.isHeli ? (s.pts + 2u) : s.pts;
                 EXPECT(cn == expectedCount);
                 if (cn == expectedCount) {
@@ -11906,7 +11950,7 @@ void TestGrassBridgeLogic() {
 
             // Explicit rotated 3-point check on T-80 (yaw = pi/2 -> fwd = (1, 0), center = +0.1393, half = 0.931).
             initObj(unit, bw::kGrassVehClassT80, bw::kGrassUnitTypeVehicle, 1u, 0u, 50.0f, 60.0f, 3.0f, kHalfPi, 1.0f);
-            const uint32_t cT80 = bw::CollectGrassBenders(&unitLib, out, 16u, &flatWorld);
+            const uint32_t cT80 = bw::CollectGrassBenders(&unitLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(cT80 == 3u);
             if (cT80 == 3u) {
                 EXPECT(std::fabs(out[0].pos[0] - (50.0f + 0.1393f - 0.931f)) < 1e-4f);
@@ -11934,7 +11978,7 @@ void TestGrassBridgeLogic() {
             initRotor(rotor, 100.0f, 0.0f);
             setHeliRotor(hind, &rotor);
             setHeliFlight(hind, 0u, 1.5f, 1.5f);
-            const uint32_t c1 = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t c1 = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(c1 == 3u);
             if (c1 == 3u) {
                 EXPECT(out[0].flags == kGrassBenderFlagPush &&
@@ -11953,7 +11997,7 @@ void TestGrassBridgeLogic() {
             // Phase 2a: Intermediate RPM on ground (speed = 62.5 -> rpmNorm = 0.5)
             // -> 3 hull Push + 1 rotor Push (halfway hull->4.263) + 1 rotor Rustle (halfway hull->6.589).
             initRotor(rotor, 100.0f, 62.5f);
-            const uint32_t c2a = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t c2a = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(c2a == 5u);
             if (c2a == 5u) {
                 EXPECT(out[3].flags == kGrassBenderFlagPush);
@@ -11969,7 +12013,7 @@ void TestGrassBridgeLogic() {
             // Phase 2b: Max RPM on ground (alt = 0, speed = 125 = maxRpm*1.25 -> rpmNorm = 1.0)
             // -> 3 hull Push + 1 rotor Push (r=4.263, str=0.60) + 1 rotor Rustle (r=6.589, str=1.15).
             initRotor(rotor, 100.0f, 125.0f);
-            const uint32_t c2 = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t c2 = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(c2 == 5u);
             if (c2 == 5u) {
                 EXPECT(out[3].flags == kGrassBenderFlagPush);
@@ -11987,7 +12031,7 @@ void TestGrassBridgeLogic() {
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.0f, 0.0f, 1.0f);
             setHeliRotor(hind, &rotor);
             setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 1.75f, 1.5f);
-            const uint32_t cTakeOffEarly = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t cTakeOffEarly = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(cTakeOffEarly == 5u);
             if (cTakeOffEarly == 5u) {
                 EXPECT(out[0].flags == kGrassBenderFlagPush &&
@@ -12004,7 +12048,7 @@ void TestGrassBridgeLogic() {
             // 1) animLift = 2.2 - 1.5 = 0.70 -> hull gone (>= 0.50), rotor Push attenuated at midpoint
             //    of 0.15..1.25 (strength = 0.5 * PushMax), rotor Rustle full.
             setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 2.2f, 1.5f);
-            const uint32_t cTakeOffMid = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t cTakeOffMid = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(cTakeOffMid == 2u);
             if (cTakeOffMid == 2u) {
                 EXPECT(out[0].flags == kGrassBenderFlagPush);
@@ -12020,7 +12064,7 @@ void TestGrassBridgeLogic() {
 
             // 2) animLift = 3.0 - 1.5 = 1.50 -> rotor Push gone (>= 1.25) BEFORE z jumps, rotor Rustle full.
             setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 3.0f, 1.5f);
-            const uint32_t cTakeOffHigh = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t cTakeOffHigh = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(cTakeOffHigh == 1u);
             if (cTakeOffHigh == 1u) {
                 EXPECT(out[0].flags == kGrassBenderFlagRustle);
@@ -12035,7 +12079,7 @@ void TestGrassBridgeLogic() {
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 13.2f, 0.0f, 1.0f);
             setHeliRotor(hind, &rotor);
             setHeliFlight(hind, 2u, 4.5f, 1.5f);
-            const uint32_t cHandoff = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t cHandoff = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(cHandoff == 1u);
             if (cHandoff == 1u) {
                 EXPECT(out[0].flags == kGrassBenderFlagRustle);
@@ -12046,20 +12090,20 @@ void TestGrassBridgeLogic() {
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.0f, 0.0f, 1.0f);
             setHeliRotor(hind, &rotor);
             setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, nanVal, 1.5f);
-            EXPECT(bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld) == 5u);
+            EXPECT(bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld) == 5u);
             setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 2.5f, nanVal);
-            EXPECT(bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld) == 5u);
+            EXPECT(bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld) == 5u);
             setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 1.0f, 1.5f); // negative animLift
-            EXPECT(bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld) == 5u);
+            EXPECT(bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld) == 5u);
             setHeliFlight(hind, bw::kGrassHeliFlightStateTakeOff, 25.0f, 1.5f); // >= 20.0 max animLift
-            EXPECT(bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld) == 5u);
+            EXPECT(bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld) == 5u);
 
             // Phase 3: Liftoff climb via z (z = 10.70 -> alt = 0.70) -> 0 hull (>= 0.50),
             // attenuated rotor Push (midpoint of 0.15..1.25) + full rotor Rustle at groundZ=10.
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.70f, 0.0f, 1.0f);
             setHeliRotor(hind, &rotor);
             setHeliFlight(hind, 2u, 1.5f, 1.5f);
-            const uint32_t c3 = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t c3 = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(c3 == 2u);
             if (c3 == 2u) {
                 EXPECT(out[0].flags == kGrassBenderFlagPush);
@@ -12074,7 +12118,7 @@ void TestGrassBridgeLogic() {
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 13.5f, 0.0f, 1.0f);
             setHeliRotor(hind, &rotor);
             setHeliFlight(hind, 2u, 1.5f, 1.5f);
-            const uint32_t c4 = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t c4 = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(c4 == 1u);
             if (c4 == 1u) {
                 EXPECT(out[0].flags == kGrassBenderFlagRustle);
@@ -12087,7 +12131,7 @@ void TestGrassBridgeLogic() {
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 18.5f, 0.0f, 1.0f);
             setHeliRotor(hind, &rotor);
             setHeliFlight(hind, 2u, 4.5f, 1.5f);
-            const uint32_t c4mid = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t c4mid = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(c4mid == 1u);
             if (c4mid == 1u) {
                 EXPECT(out[0].flags == kGrassBenderFlagRustle);
@@ -12100,12 +12144,12 @@ void TestGrassBridgeLogic() {
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 21.5f, 0.0f, 1.0f);
             setHeliRotor(hind, &rotor);
             setHeliFlight(hind, 2u, 1.5f, 1.5f);
-            EXPECT(bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld) == 0u);
+            EXPECT(bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld) == 0u);
 
             // Edge case: null rotor pointer -> Phase 1 grounded 3-point hull Push only (0 rotor Push/Rustle).
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.0f, 0.0f, 1.0f);
             setHeliRotor(hind, nullptr);
-            const uint32_t cNullRotor = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t cNullRotor = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(cNullRotor == 3u);
             if (cNullRotor == 3u) {
                 EXPECT(out[0].flags == kGrassBenderFlagPush &&
@@ -12118,7 +12162,7 @@ void TestGrassBridgeLogic() {
             // Edge case: rotor with maxRpm == 0 -> Phase 1 grounded 3-point hull Push only (0 rotor Push/Rustle).
             initRotor(rotor, 0.0f, 125.0f);
             setHeliRotor(hind, &rotor);
-            const uint32_t cZeroMaxRpm = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t cZeroMaxRpm = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(cZeroMaxRpm == 3u);
             if (cZeroMaxRpm == 3u) {
                 EXPECT(out[0].flags == kGrassBenderFlagPush &&
@@ -12132,7 +12176,7 @@ void TestGrassBridgeLogic() {
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 25.0f, 0.0f, 1.0f);
             initRotor(rotor, 100.0f, 125.0f);
             setHeliRotor(hind, &rotor);
-            const uint32_t cNullWorld = bw::CollectGrassBenders(&heliLib, out, 16u, nullptr);
+            const uint32_t cNullWorld = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, nullptr);
             EXPECT(cNullWorld == 5u);
             if (cNullWorld == 5u) {
                 EXPECT(out[0].flags == kGrassBenderFlagPush &&
@@ -12150,7 +12194,7 @@ void TestGrassBridgeLogic() {
             initObj(hind, bw::kGrassVehClassHindHeli, bw::kGrassUnitTypeVehicle, 1u, 0u, 8.0f, 8.0f, 10.0f, 0.0f, 1.5f);
             initRotor(rotor, 100.0f, 125.0f);
             setHeliRotor(hind, &rotor);
-            const uint32_t cScaled = bw::CollectGrassBenders(&heliLib, out, 16u, &flatWorld);
+            const uint32_t cScaled = bw::CollectGrassBenders(&heliLib, &playerLib, out, 16u, &flatWorld);
             EXPECT(cScaled == 5u);
             if (cScaled == 5u) {
                 EXPECT(out[0].flags == kGrassBenderFlagPush &&
@@ -12172,49 +12216,50 @@ void TestGrassBridgeLogic() {
         }
 
         // Output cap respected (small maxBenders and kMaxSubmittedGrassBenders on both vehicle vector & infantry list).
-        EXPECT(bw::CollectGrassBenders(&lib, out, 2u, &flatWorld) == 2u);
+        EXPECT(bw::CollectGrassBenders(&lib, &playerLib, out, 2u, &flatWorld) == 2u);
         std::vector<const void*> manyVehPtrs(300u, &hummer);
         FakeObjLib manyVehLib{};
         attachVehicleVector(manyVehLib, manyVehPtrs);
         std::vector<BwDx7GrassBender> manyOut(300u);
-        EXPECT(bw::CollectGrassBenders(&manyVehLib, manyOut.data(), 300u) == kMaxSubmittedGrassBenders);
+        EXPECT(bw::CollectGrassBenders(&manyVehLib, &playerLib, manyOut.data(), 300u) == kMaxSubmittedGrassBenders);
 
         std::vector<const void*> manyInfPtrs(300u, &movingInfantry);
         FakeObjLib manyInfLib{};
         bw::RetailVisibilityNode manyInfHead{};
         std::vector<bw::RetailVisibilityNode> manyInfNodes;
         attachInfantryList(manyInfLib, manyInfHead, manyInfNodes, manyInfPtrs);
-        EXPECT(bw::CollectGrassBenders(&manyInfLib, manyOut.data(), 300u) == kMaxSubmittedGrassBenders);
+        EXPECT(bw::CollectGrassBenders(&manyInfLib, &playerLib, manyOut.data(), 300u) == kMaxSubmittedGrassBenders);
 
         // Corrupt / malformed vector & list bounds rejected cleanly.
-        EXPECT(bw::CollectGrassBenders(nullptr, out, 16u) == 0u);
-        EXPECT(bw::CollectGrassBenders(&lib, nullptr, 16u) == 0u);
-        EXPECT(bw::CollectGrassBenders(&lib, out, 0u) == 0u);
+        EXPECT(bw::CollectGrassBenders(nullptr, &playerLib, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&lib, nullptr, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&lib, &playerLib, nullptr, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&lib, &playerLib, out, 0u) == 0u);
 
         FakeObjLib badLib{};
         // Inverted begin > end.
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &endAddr, sizeof(endAddr));
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &beginAddr, sizeof(beginAddr));
-        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&badLib, &playerLib, out, 16u) == 0u);
 
         // Misaligned begin.
         const uintptr_t misalignedBegin = beginAddr + 1u;
         const uintptr_t misalignedEnd = endAddr + 1u;
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &misalignedBegin, sizeof(misalignedBegin));
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &misalignedEnd, sizeof(misalignedEnd));
-        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&badLib, &playerLib, out, 16u) == 0u);
 
         // Unaligned span.
         const uintptr_t badSpanEnd = beginAddr + 6u;
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &beginAddr, sizeof(beginAddr));
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &badSpanEnd, sizeof(badSpanEnd));
-        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&badLib, &playerLib, out, 16u) == 0u);
 
         // Oversized vector (> kGrassMaxObjectLibraryEntries).
         const uintptr_t hugeEnd = beginAddr + (bw::kGrassMaxObjectLibraryEntries + 1u) * sizeof(void*);
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &beginAddr, sizeof(beginAddr));
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &hugeEnd, sizeof(hugeEnd));
-        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&badLib, &playerLib, out, 16u) == 0u);
 
         // Broken infantry list tail backlink (valid node 0 followed by broken node 1) rolls back
         // ALL infantry benders from the corrupted list while leaving valid vehicles from +0x88/+0x8C intact.
@@ -12238,17 +12283,17 @@ void TestGrassBridgeLogic() {
             std::memcpy(badListLib.bytes + bw::kGrassObjLibInfantryListOffset, &badList, sizeof(badList));
 
             // Should keep 2 Hummer Push benders and roll back the corrupted infantry list.
-            EXPECT(bw::CollectGrassBenders(&badListLib, out, 16u) == 2u);
+            EXPECT(bw::CollectGrassBenders(&badListLib, &playerLib, out, 16u) == 2u);
             EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
 
             // Even when cap == 3 is reached on goodNode, tail corruption on node 1 must still be detected and rolled back.
-            EXPECT(bw::CollectGrassBenders(&badListLib, out, 3u) == 2u);
+            EXPECT(bw::CollectGrassBenders(&badListLib, &playerLib, out, 3u) == 2u);
             EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
 
             // Also verify non-circular tail (cur != head at end of size) rolls back cleanly.
             brokenTail.prev = &goodNode;
             brokenTail.next = &goodNode; // cycle instead of returning to head!
-            EXPECT(bw::CollectGrassBenders(&badListLib, out, 16u) == 2u);
+            EXPECT(bw::CollectGrassBenders(&badListLib, &playerLib, out, 16u) == 2u);
             EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
         }
 
@@ -12259,7 +12304,7 @@ void TestGrassBridgeLogic() {
             FakeObjLib nanVehLib{};
             std::vector<const void*> nanVehPtrs = {&nanYawVeh};
             attachVehicleVector(nanVehLib, nanVehPtrs);
-            const uint32_t cn = bw::CollectGrassBenders(&nanVehLib, out, 16u);
+            const uint32_t cn = bw::CollectGrassBenders(&nanVehLib, &playerLib, out, 16u);
             EXPECT(cn == 2u);
             if (cn == 2u) {
                 // yaw fallback 0 -> fwd = (0, 1), scale fallback 1 -> Hummer center=-0.7697, half=0.488, r=0.876.
@@ -12274,21 +12319,22 @@ void TestGrassBridgeLogic() {
         // SEH safety: unreadable objectLibrary, unreadable vector buffer, unreadable object entry,
         // and unreadable infantry list head.
         const void* const badLibPtr = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x100u));
-        EXPECT(bw::CollectGrassBenders(badLibPtr, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(badLibPtr, &playerLib, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&lib, badLibPtr, out, 16u) == 0u);
 
         std::memset(badLib.bytes, 0, sizeof(badLib.bytes));
         const uintptr_t unmappedBegin = 0x1000u;
         const uintptr_t unmappedEnd = unmappedBegin + 4u * sizeof(void*);
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &unmappedBegin, sizeof(unmappedBegin));
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &unmappedEnd, sizeof(unmappedEnd));
-        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&badLib, &playerLib, out, 16u) == 0u);
 
         const void* corruptEntryPtrs[2] = { &hummer, reinterpret_cast<const void*>(static_cast<uintptr_t>(0x200u)) };
         const uintptr_t corruptBegin = reinterpret_cast<uintptr_t>(corruptEntryPtrs);
         const uintptr_t corruptEnd = reinterpret_cast<uintptr_t>(corruptEntryPtrs + 2);
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecBeginOffset, &corruptBegin, sizeof(corruptBegin));
         std::memcpy(badLib.bytes + bw::kGrassObjLibVehicleVecEndOffset, &corruptEnd, sizeof(corruptEnd));
-        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&badLib, &playerLib, out, 16u) == 0u);
 
         std::memset(badLib.bytes, 0, sizeof(badLib.bytes));
         const bw::RetailVisibilityList unmappedList{
@@ -12296,7 +12342,7 @@ void TestGrassBridgeLogic() {
             1u
         };
         std::memcpy(badLib.bytes + bw::kGrassObjLibInfantryListOffset, &unmappedList, sizeof(unmappedList));
-        EXPECT(bw::CollectGrassBenders(&badLib, out, 16u) == 0u);
+        EXPECT(bw::CollectGrassBenders(&badLib, &playerLib, out, 16u) == 0u);
 
         // Container SEH isolation: unmapped infantry list pointer preserves valid vehicle benders,
         // and a corrupt vehicle vector AV rolls back partial vehicle benders while preserving valid infantry.
@@ -12305,7 +12351,7 @@ void TestGrassBridgeLogic() {
             std::vector<const void*> oneVehPtr = {&hummer};
             attachVehicleVector(isoLib, oneVehPtr);
             std::memcpy(isoLib.bytes + bw::kGrassObjLibInfantryListOffset, &unmappedList, sizeof(unmappedList));
-            const uint32_t cIsoVeh = bw::CollectGrassBenders(&isoLib, out, 16u);
+            const uint32_t cIsoVeh = bw::CollectGrassBenders(&isoLib, &playerLib, out, 16u);
             EXPECT(cIsoVeh == 2u);
             if (cIsoVeh == 2u) {
                 EXPECT(out[0].flags == kGrassBenderFlagPush && out[1].flags == kGrassBenderFlagPush);
@@ -12320,7 +12366,7 @@ void TestGrassBridgeLogic() {
             std::vector<bw::RetailVisibilityNode> isoInfNodes;
             std::vector<const void*> oneInfPtr = {&movingInfantry};
             attachInfantryList(isoLib2, isoInfHead, isoInfNodes, oneInfPtr);
-            const uint32_t cIsoInf = bw::CollectGrassBenders(&isoLib2, out, 16u);
+            const uint32_t cIsoInf = bw::CollectGrassBenders(&isoLib2, &playerLib, out, 16u);
             EXPECT(cIsoInf == 1u);
             if (cIsoInf == 1u) {
                 EXPECT(out[0].flags == kGrassBenderFlagRustle);
@@ -16040,6 +16086,521 @@ void TestBatchRuntimeSafety() {
     std::filesystem::remove_all(tempDir, ec);
 }
 
+void TestBatchHooksFowSehLauncher() {
+    using namespace bw;
+
+    // 1. patch_lod: forced-mesh override in HookedObjectGetRenderLod & TerrainTileBakeLimit gating.
+    {
+        int meshH = 1, meshM = 2, meshL = 3, forcedMesh = 99;
+        const ObjectLodEntry entries[3] = {
+            {30.0f, &meshH},
+            {70.0f, &meshM},
+            {1000.0f, &meshL},
+        };
+
+        alignas(16) uint8_t obj3d[0x90]{};
+        const ObjectLodEntry* beginPtr = entries;
+        const ObjectLodEntry* endPtr = entries + 3;
+        const float dist = 150.0f;
+        std::memcpy(obj3d + k3dObjCameraDistOffset, &dist, sizeof(dist));
+        std::memcpy(obj3d + k3dObjLodBeginOffset, &beginPtr, sizeof(beginPtr));
+        std::memcpy(obj3d + k3dObjLodEndOffset, &endPtr, sizeof(endPtr));
+
+        struct FallbackCtx {
+            int calls = 0;
+            void* retMesh = nullptr;
+            float retAlpha = 0.77f;
+        };
+        auto fallbackFn = [](void* /*self*/, float* outAlpha, void* userCtx) -> void* {
+            auto* ctx = static_cast<FallbackCtx*>(userCtx);
+            ++ctx->calls;
+            if (outAlpha) {
+                *outAlpha = ctx->retAlpha;
+            }
+            return ctx->retMesh;
+        };
+
+        // 1a. No forced mesh in SP -> overrides to meshH without calling fallback.
+        EXPECT(!HasObjectForcedMeshOverride(nullptr));
+        EXPECT(!HasObjectForcedMeshOverride(obj3d));
+        FallbackCtx fb{};
+        fb.retMesh = &forcedMesh;
+        float alpha = 0.0f;
+        void* mesh = ResolveObjectRenderLodWithFallback(obj3d, &alpha, /*isMultiplayer=*/false, fallbackFn, &fb);
+        EXPECT(mesh == &meshH);
+        EXPECT(std::fabs(alpha - 1.0f) < 1e-6f);
+        EXPECT(fb.calls == 0);
+
+        // 1b. Non-null forcedMesh at +0x80 -> must defer to retail fallback (never clobber forcedMesh).
+        void* forcedPtr = &forcedMesh;
+        std::memcpy(obj3d + k3dObjForcedMeshOffset, &forcedPtr, sizeof(forcedPtr));
+        EXPECT(HasObjectForcedMeshOverride(obj3d));
+        alpha = 0.0f;
+        mesh = ResolveObjectRenderLodWithFallback(obj3d, &alpha, /*isMultiplayer=*/false, fallbackFn, &fb);
+        EXPECT(mesh == &forcedMesh);
+        EXPECT(std::fabs(alpha - 0.77f) < 1e-6f);
+        EXPECT(fb.calls == 1);
+
+        // 1c. Clear forcedMesh, multiplayer active -> must defer to retail fallback.
+        forcedPtr = nullptr;
+        std::memcpy(obj3d + k3dObjForcedMeshOffset, &forcedPtr, sizeof(forcedPtr));
+        fb.retMesh = &meshL;
+        mesh = ResolveObjectRenderLodWithFallback(obj3d, &alpha, /*isMultiplayer=*/true, fallbackFn, &fb);
+        EXPECT(mesh == &meshL);
+        EXPECT(fb.calls == 2);
+
+        // 1d. Invalid LOD span in SP -> must defer to retail fallback.
+        std::memcpy(obj3d + k3dObjLodEndOffset, &beginPtr, sizeof(beginPtr));
+        mesh = ResolveObjectRenderLodWithFallback(obj3d, &alpha, /*isMultiplayer=*/false, fallbackFn, &fb);
+        EXPECT(mesh == &meshL);
+        EXPECT(fb.calls == 3);
+
+        // 1e. Config gating plan & TerrainTileBakeLimit gating.
+        Config cfgDisabled{};
+        cfgDisabled.enabled = false;
+        cfgDisabled.graphics.objectLod = false;
+        cfgDisabled.graphics.terrainLod = false;
+        const LodPatchPlan planDisabled = ComputeLodPatchPlan(cfgDisabled);
+        EXPECT(!planDisabled.disableObjectLod);
+        EXPECT(!planDisabled.disableTerrainLod);
+        EXPECT(!planDisabled.patchTerrainTileBakeLimit);
+        EXPECT(!InstallLodPatch(cfgDisabled));
+
+        Config cfgStockBoth{};
+        cfgStockBoth.enabled = true;
+        cfgStockBoth.graphics.objectLod = true;
+        cfgStockBoth.graphics.terrainLod = true;
+        const LodPatchPlan planStock = ComputeLodPatchPlan(cfgStockBoth);
+        EXPECT(!planStock.disableObjectLod);
+        EXPECT(!planStock.disableTerrainLod);
+        EXPECT(!planStock.patchTerrainTileBakeLimit);
+        EXPECT(!InstallLodPatch(cfgStockBoth));
+
+        Config cfgOnlyObj{};
+        cfgOnlyObj.enabled = true;
+        cfgOnlyObj.graphics.objectLod = false;
+        cfgOnlyObj.graphics.terrainLod = true;
+        const LodPatchPlan planOnlyObj = ComputeLodPatchPlan(cfgOnlyObj);
+        EXPECT(planOnlyObj.disableObjectLod);
+        EXPECT(!planOnlyObj.disableTerrainLod);
+        EXPECT(!planOnlyObj.patchTerrainTileBakeLimit);
+
+        Config cfgOnlyTerrain{};
+        cfgOnlyTerrain.enabled = true;
+        cfgOnlyTerrain.graphics.objectLod = true;
+        cfgOnlyTerrain.graphics.terrainLod = false;
+        const LodPatchPlan planOnlyTerrain = ComputeLodPatchPlan(cfgOnlyTerrain);
+        EXPECT(!planOnlyTerrain.disableObjectLod);
+        EXPECT(planOnlyTerrain.disableTerrainLod);
+        EXPECT(planOnlyTerrain.patchTerrainTileBakeLimit);
+
+        Config cfgBothDisabled{};
+        cfgBothDisabled.enabled = true;
+        cfgBothDisabled.graphics.objectLod = false;
+        cfgBothDisabled.graphics.terrainLod = false;
+        const LodPatchPlan planBoth = ComputeLodPatchPlan(cfgBothDisabled);
+        EXPECT(planBoth.disableObjectLod);
+        EXPECT(planBoth.disableTerrainLod);
+        EXPECT(planBoth.patchTerrainTileBakeLimit);
+    }
+
+    // 2. patch_dynamic_lights: POD SEH guards on malformed inputs & WeaponFlash FoW visibility filter.
+    {
+        BwDx7DynamicLight light{};
+        const void* const unmappedPtr = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x100u));
+
+        // 2a. Unmapped pointers into BuildParticleSystemDynamicLight / FireShape01 / Ex01 / WeaponFlash.
+        EXPECT(!BuildParticleSystemDynamicLight(ParticleLightKind::ExpPart01, unmappedPtr, unmappedPtr, 1000u, light));
+        EXPECT(!BuildFireShape01DynamicLight(unmappedPtr, 1000u, light));
+        EXPECT(!BuildEx01DynamicLight(unmappedPtr, light));
+
+        // Valid particle system struct pointing to unmapped particle array.
+        alignas(16) uint8_t badPs[0x30]{};
+        const uint8_t* badArr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(0x200u));
+        const uint32_t badCount = 8u;
+        std::memcpy(badPs + 0x0Cu, &badArr, sizeof(badArr));
+        std::memcpy(badPs + 0x24u, &badCount, sizeof(badCount));
+        EXPECT(!BuildParticleSystemDynamicLight(ParticleLightKind::Fire01, badPs, badPs, 1000u, light));
+
+        float worldPos[3]{};
+        EXPECT(!ExtractWeaponFlashActivePosition(unmappedPtr, worldPos));
+
+        // Weapon with unmapped flash entry vector.
+        alignas(16) uint8_t badWeapon[0xF8]{};
+        const uintptr_t badVecBegin = 0x1000u;
+        const uintptr_t badVecEnd = 0x1008u;
+        std::memcpy(badWeapon + 0xE8u, &badVecBegin, sizeof(badVecBegin));
+        std::memcpy(badWeapon + 0xECu, &badVecEnd, sizeof(badVecEnd));
+        EXPECT(!ExtractWeaponFlashActivePosition(badWeapon, worldPos));
+
+        // Weapon with unmapped entry pointer, unmapped childNode, and unmapped vtable.
+        void* badEntries[1] = {reinterpret_cast<void*>(static_cast<uintptr_t>(0x200u))};
+        void** vBeg = &badEntries[0];
+        void** vEnd = &badEntries[1];
+        std::memcpy(badWeapon + 0xE8u, &vBeg, sizeof(vBeg));
+        std::memcpy(badWeapon + 0xECu, &vEnd, sizeof(vEnd));
+        EXPECT(!ExtractWeaponFlashActivePosition(badWeapon, worldPos));
+
+        struct FakeSceneNode {
+            void* const* vtable = nullptr;
+            uint8_t pad[0x30]{};
+            void* parent = nullptr; // +0x34
+            float offset[3]{};
+
+            static void __thiscall TransformPoint(void* self, float* pt) {
+                const auto* n = static_cast<const FakeSceneNode*>(self);
+                pt[0] += n->offset[0];
+                pt[1] += n->offset[1];
+                pt[2] += n->offset[2];
+            }
+        };
+        struct FakeFlashEntry {
+            uint32_t unused = 0u;
+            void* childNode = nullptr;
+            void* parentNode = nullptr;
+        };
+
+        void* fakeNodeVt[0x60 / sizeof(void*)]{};
+        fakeNodeVt[0x58 / sizeof(void*)] = reinterpret_cast<void*>(&FakeSceneNode::TransformPoint);
+
+        FakeSceneNode rootNode{};
+        rootNode.vtable = fakeNodeVt;
+        rootNode.parent = nullptr;
+        rootNode.offset[0] = 5.0f; rootNode.offset[1] = 10.0f; rootNode.offset[2] = 1.0f;
+
+        FakeSceneNode badVtableNode{};
+        badVtableNode.vtable = reinterpret_cast<void* const*>(static_cast<uintptr_t>(0x400u));
+        badVtableNode.parent = &rootNode;
+        FakeFlashEntry badVtEntry{0u, &badVtableNode, &rootNode};
+        badEntries[0] = &badVtEntry;
+        EXPECT(!ExtractWeaponFlashActivePosition(badWeapon, worldPos));
+
+        // Cyclic parent chain (self-parent) must fail closed instead of accepting truncated walk.
+        FakeSceneNode cyclicNode{};
+        cyclicNode.vtable = fakeNodeVt;
+        cyclicNode.parent = &cyclicNode;
+        FakeFlashEntry cyclicEntry{0u, &cyclicNode, &cyclicNode};
+        badEntries[0] = &cyclicEntry;
+        EXPECT(!ExtractWeaponFlashActivePosition(badWeapon, worldPos));
+
+        // 2b. WeaponFlash FoW visibility filter (TryBuildVisibleWeaponFlashDynamicLight).
+        alignas(16) uint8_t localPlayer[0x80]{};
+        alignas(16) uint8_t enemyPlayer[0x80]{};
+        {
+            const uint32_t one = 1u;
+            std::memcpy(localPlayer + kPlayerIsLocalFlagOffset, &one, sizeof(one));
+        }
+        const void* players[2] = {localPlayer, enemyPlayer};
+        alignas(16) uint8_t playerLib[0x40]{};
+        {
+            const void* cached = localPlayer;
+            const uintptr_t pb = reinterpret_cast<uintptr_t>(&players[0]);
+            const uintptr_t pe = reinterpret_cast<uintptr_t>(&players[2]);
+            std::memcpy(playerLib + kPlayerLibraryCachedLocalOffset, &cached, sizeof(cached));
+            std::memcpy(playerLib + kPlayerLibraryVecBeginOffset, &pb, sizeof(pb));
+            std::memcpy(playerLib + kPlayerLibraryVecEndOffset, &pe, sizeof(pe));
+        }
+
+        RetailVisibilityNode visHead{};
+        RetailVisibilityNode visNode{};
+        visHead.next = &visNode;
+        visHead.prev = &visNode;
+        visNode.prev = &visHead;
+        visNode.next = &visHead;
+        visNode.value = localPlayer;
+        const RetailVisibilityList visibleList{&visHead, 1u};
+
+        RetailVisibilityNode emptyHead{};
+        emptyHead.next = &emptyHead;
+        emptyHead.prev = &emptyHead;
+        const RetailVisibilityList emptyList{&emptyHead, 0u};
+
+        alignas(16) uint8_t renderItem[0xA0]{};
+        float alpha = 1.0f;
+        std::memcpy(renderItem + kVfxRenderItemFadeAlphaOffset, &alpha, sizeof(alpha));
+
+        alignas(16) uint8_t shooterChar[0x400]{};
+        const uint32_t charType = kVfxBasicObjClassTypeChar;
+        const void* itemPtr = renderItem;
+        std::memcpy(shooterChar + kVfxBasicObjClassTypeOffset, &charType, sizeof(charType));
+        std::memcpy(shooterChar + kVfxBasicObjRenderItemOffset, &itemPtr, sizeof(itemPtr));
+        shooterChar[kVfxBasicObjActiveFlagOffset] = 1u;
+        shooterChar[kVfxBasicObjVisibleFlagOffset] = 1u;
+        std::memcpy(shooterChar + kVfxBasicObjVisibilityListOffset, &visibleList, sizeof(visibleList));
+
+        FakeSceneNode flashNode{};
+        flashNode.vtable = fakeNodeVt;
+        flashNode.parent = &rootNode;
+        flashNode.offset[0] = 3.0f; flashNode.offset[1] = 4.0f; flashNode.offset[2] = 0.5f;
+        FakeFlashEntry goodEntry{0u, &flashNode, &rootNode};
+        void* goodEntries[1] = {&goodEntry};
+        void** gBeg = &goodEntries[0];
+        void** gEnd = &goodEntries[1];
+
+        alignas(16) uint8_t weapon[0xF8]{};
+        const void* ownerPtr = shooterChar;
+        std::memcpy(weapon + kVfxWeaponOwnerOffset, &ownerPtr, sizeof(ownerPtr));
+        std::memcpy(weapon + 0xE8u, &gBeg, sizeof(gBeg));
+        std::memcpy(weapon + 0xECu, &gEnd, sizeof(gEnd));
+
+        // Visible shooter -> builds muzzle flash dynamic light at (8, 14, 1.5).
+        EXPECT(TryBuildVisibleWeaponFlashDynamicLight(weapon, playerLib, light));
+        EXPECT(std::fabs(light.pos[0] - 8.0f) < 1e-4f);
+        EXPECT(std::fabs(light.pos[1] - 14.0f) < 1e-4f);
+        EXPECT(std::fabs(light.pos[2] - 1.5f) < 1e-4f);
+
+        // Hidden via visibleFlag == 0 -> blocked.
+        shooterChar[kVfxBasicObjVisibleFlagOffset] = 0u;
+        EXPECT(!TryBuildVisibleWeaponFlashDynamicLight(weapon, playerLib, light));
+        shooterChar[kVfxBasicObjVisibleFlagOffset] = 1u;
+
+        // Hidden via visibility list not containing localPlayer -> blocked.
+        std::memcpy(shooterChar + kVfxBasicObjVisibilityListOffset, &emptyList, sizeof(emptyList));
+        EXPECT(!TryBuildVisibleWeaponFlashDynamicLight(weapon, playerLib, light));
+        std::memcpy(shooterChar + kVfxBasicObjVisibilityListOffset, &visibleList, sizeof(visibleList));
+
+        // Hidden via fadeAlpha <= 0.01f -> blocked.
+        alpha = 0.0f;
+        std::memcpy(renderItem + kVfxRenderItemFadeAlphaOffset, &alpha, sizeof(alpha));
+        EXPECT(!TryBuildVisibleWeaponFlashDynamicLight(weapon, playerLib, light));
+        alpha = 1.0f;
+        std::memcpy(renderItem + kVfxRenderItemFadeAlphaOffset, &alpha, sizeof(alpha));
+
+        // Boarded shooter checks vehicle FoW instead of soldier FoW.
+        alignas(16) uint8_t vehicle[0x200]{};
+        std::memcpy(vehicle + kVfxBasicObjRenderItemOffset, &itemPtr, sizeof(itemPtr));
+        vehicle[kVfxBasicObjActiveFlagOffset] = 1u;
+        vehicle[kVfxBasicObjVisibleFlagOffset] = 0u; // vehicle hidden in FoW
+        std::memcpy(vehicle + kVfxBasicObjVisibilityListOffset, &emptyList, sizeof(emptyList));
+        const void* vehPtr = vehicle;
+        std::memcpy(shooterChar + kVfxCharBoardedVehicleOffset, &vehPtr, sizeof(vehPtr));
+        EXPECT(!TryBuildVisibleWeaponFlashDynamicLight(weapon, playerLib, light));
+
+        vehicle[kVfxBasicObjVisibleFlagOffset] = 1u;
+        std::memcpy(vehicle + kVfxBasicObjVisibilityListOffset, &visibleList, sizeof(visibleList));
+        EXPECT(TryBuildVisibleWeaponFlashDynamicLight(weapon, playerLib, light));
+
+        // Fail-closed when playerLibrary is null or unmapped.
+        EXPECT(!TryBuildVisibleWeaponFlashDynamicLight(weapon, nullptr, light));
+        EXPECT(!TryBuildVisibleWeaponFlashDynamicLight(weapon, unmappedPtr, light));
+
+        // Detached flash -> blocked even when owner is visible.
+        flashNode.parent = nullptr;
+        EXPECT(!TryBuildVisibleWeaponFlashDynamicLight(weapon, playerLib, light));
+    }
+
+    // 3. patch_grass_bridge: FoW visibility filtering for vehicles, helicopters, and infantry.
+    {
+        struct FakeObj { uint8_t bytes[0x500]{}; };
+        struct FakeRotor { uint8_t bytes[0x80]{}; };
+        struct FakeObjLib { uint8_t bytes[0x100]{}; };
+        struct FakeRenderItem { uint8_t bytes[0xA0]{}; };
+        struct FakePlayer { uint8_t bytes[0x80]{}; };
+        struct FakePlayerLib { uint8_t bytes[0x40]{}; };
+
+        FakePlayer localPlayer{};
+        FakePlayer enemyPlayer{};
+        {
+            const uint32_t one = 1u;
+            std::memcpy(localPlayer.bytes + kPlayerIsLocalFlagOffset, &one, sizeof(one));
+        }
+        const void* players[2] = {&localPlayer, &enemyPlayer};
+        FakePlayerLib playerLib{};
+        {
+            const void* cached = &localPlayer;
+            const uintptr_t pb = reinterpret_cast<uintptr_t>(&players[0]);
+            const uintptr_t pe = reinterpret_cast<uintptr_t>(&players[2]);
+            std::memcpy(playerLib.bytes + kPlayerLibraryCachedLocalOffset, &cached, sizeof(cached));
+            std::memcpy(playerLib.bytes + kPlayerLibraryVecBeginOffset, &pb, sizeof(pb));
+            std::memcpy(playerLib.bytes + kPlayerLibraryVecEndOffset, &pe, sizeof(pe));
+        }
+
+        FakeRenderItem visibleItem{};
+        FakeRenderItem fadedItem{};
+        FakeRenderItem nanAlphaItem{};
+        {
+            const float a1 = 1.0f;
+            const float a0 = 0.005f;
+            const float aNan = std::numeric_limits<float>::quiet_NaN();
+            std::memcpy(visibleItem.bytes + kGrassRenderItemFadeAlphaOffset, &a1, sizeof(a1));
+            std::memcpy(fadedItem.bytes + kGrassRenderItemFadeAlphaOffset, &a0, sizeof(a0));
+            std::memcpy(nanAlphaItem.bytes + kGrassRenderItemFadeAlphaOffset, &aNan, sizeof(aNan));
+        }
+
+        RetailVisibilityNode visHead{};
+        RetailVisibilityNode visNode{};
+        visHead.next = &visNode;
+        visHead.prev = &visNode;
+        visNode.prev = &visHead;
+        visNode.next = &visHead;
+        visNode.value = &localPlayer;
+        const RetailVisibilityList visibleList{&visHead, 1u};
+
+        RetailVisibilityNode enemyOnlyHead{};
+        RetailVisibilityNode enemyOnlyNode{};
+        enemyOnlyHead.next = &enemyOnlyNode;
+        enemyOnlyHead.prev = &enemyOnlyNode;
+        enemyOnlyNode.prev = &enemyOnlyHead;
+        enemyOnlyNode.next = &enemyOnlyHead;
+        enemyOnlyNode.value = &enemyPlayer;
+        const RetailVisibilityList enemyOnlyList{&enemyOnlyHead, 1u};
+
+        const RetailVisibilityList corruptList{nullptr, 1u};
+
+        auto makeUnit = [&](FakeObj& o, uint32_t classId, uint32_t typeId, float x, float y, float z,
+                            uint8_t visibleFlag, const RetailVisibilityList& vlist, const void* itemPtr) {
+            std::memset(o.bytes, 0, sizeof(o.bytes));
+            std::memcpy(o.bytes + kGrassObjClassIdOffset, &classId, sizeof(classId));
+            std::memcpy(o.bytes + kGrassObjTypeIdOffset, &typeId, sizeof(typeId));
+            std::memcpy(o.bytes + kGrassObjPosXOffset, &x, sizeof(x));
+            std::memcpy(o.bytes + kGrassObjPosYOffset, &y, sizeof(y));
+            std::memcpy(o.bytes + kGrassObjPosZOffset, &z, sizeof(z));
+            const float scale = 1.0f;
+            std::memcpy(o.bytes + kGrassObjScaleOffset, &scale, sizeof(scale));
+            std::memcpy(o.bytes + kGrassObjRenderItemOffset, &itemPtr, sizeof(itemPtr));
+            o.bytes[kGrassObjActiveFlagOffset] = 1u;
+            o.bytes[kGrassObjVisibleFlagOffset] = visibleFlag;
+            std::memcpy(o.bytes + kGrassObjVisibilityListOffset, &vlist, sizeof(vlist));
+            if (typeId == kGrassUnitTypeInfantry) {
+                const int32_t moving = 1;
+                std::memcpy(o.bytes + kGrassCharMovingStateOffset, &moving, sizeof(moving));
+            }
+        };
+
+        FakeRotor rotor{};
+        {
+            const float maxRpm = 100.0f;
+            const float curSpeed = 125.0f;
+            std::memcpy(rotor.bytes + kGrassRotorMaxRpmOffset, &maxRpm, sizeof(maxRpm));
+            std::memcpy(rotor.bytes + kGrassRotorCurrentSpeedOffset, &curSpeed, sizeof(curSpeed));
+        }
+
+        FakeObj visHummer{}, hidFlagHummer{}, hidListHummer{}, hidCorruptHummer{}, hidNullItemHummer{},
+                hidFadeHummer{}, hidNanFadeHummer{}, hidHeli{};
+        makeUnit(visHummer,         kGrassVehClassHummer, kGrassUnitTypeVehicle, 10.0f, 10.0f, 1.0f, 1u, visibleList,   &visibleItem);
+        makeUnit(hidFlagHummer,     kGrassVehClassHummer, kGrassUnitTypeVehicle, 20.0f, 20.0f, 1.0f, 0u, visibleList,   &visibleItem);
+        makeUnit(hidListHummer,     kGrassVehClassHummer, kGrassUnitTypeVehicle, 30.0f, 30.0f, 1.0f, 1u, enemyOnlyList, &visibleItem);
+        makeUnit(hidCorruptHummer,  kGrassVehClassHummer, kGrassUnitTypeVehicle, 40.0f, 40.0f, 1.0f, 1u, corruptList,   &visibleItem);
+        makeUnit(hidNullItemHummer, kGrassVehClassHummer, kGrassUnitTypeVehicle, 50.0f, 50.0f, 1.0f, 1u, visibleList,   nullptr);
+        makeUnit(hidFadeHummer,     kGrassVehClassHummer, kGrassUnitTypeVehicle, 60.0f, 60.0f, 1.0f, 1u, visibleList,   &fadedItem);
+        makeUnit(hidNanFadeHummer,  kGrassVehClassHummer, kGrassUnitTypeVehicle, 70.0f, 70.0f, 1.0f, 1u, visibleList,   &nanAlphaItem);
+        makeUnit(hidHeli,           kGrassVehClassHindHeli, kGrassUnitTypeVehicle, 80.0f, 80.0f, 1.0f, 1u, enemyOnlyList, &visibleItem);
+        {
+            const FakeRotor* rp = &rotor;
+            std::memcpy(hidHeli.bytes + kGrassHeliMainRotorOffset, &rp, sizeof(rp));
+        }
+
+        FakeObj visInf{}, hidFlagInf{}, hidListInf{}, hidFadeInf{};
+        makeUnit(visInf,     0xBBCu, kGrassUnitTypeInfantry, 15.0f, 25.0f, 1.0f, 1u, visibleList,   &visibleItem);
+        makeUnit(hidFlagInf, 0xBBCu, kGrassUnitTypeInfantry, 25.0f, 35.0f, 1.0f, 0u, visibleList,   &visibleItem);
+        makeUnit(hidListInf, 0xBBCu, kGrassUnitTypeInfantry, 35.0f, 45.0f, 1.0f, 1u, enemyOnlyList, &visibleItem);
+        makeUnit(hidFadeInf, 0xBBCu, kGrassUnitTypeInfantry, 45.0f, 55.0f, 1.0f, 1u, visibleList,   &fadedItem);
+
+        std::vector<const void*> vehPtrs = {
+            &hidFlagHummer, &hidListHummer, &hidCorruptHummer,
+            &hidNullItemHummer, &hidFadeHummer, &hidNanFadeHummer,
+            &hidHeli, &visHummer,
+        };
+        std::vector<const void*> infPtrs = {
+            &hidFlagInf, &hidListInf, &hidFadeInf, &visInf,
+        };
+
+        FakeObjLib objLib{};
+        {
+            const uintptr_t vb = reinterpret_cast<uintptr_t>(vehPtrs.data());
+            const uintptr_t ve = reinterpret_cast<uintptr_t>(vehPtrs.data() + vehPtrs.size());
+            std::memcpy(objLib.bytes + kGrassObjLibVehicleVecBeginOffset, &vb, sizeof(vb));
+            std::memcpy(objLib.bytes + kGrassObjLibVehicleVecEndOffset, &ve, sizeof(ve));
+        }
+        RetailVisibilityNode infHead{};
+        std::vector<RetailVisibilityNode> infNodes(infPtrs.size());
+        infHead.next = &infHead;
+        infHead.prev = &infHead;
+        RetailVisibilityNode* prev = &infHead;
+        for (size_t i = 0u; i < infPtrs.size(); ++i) {
+            infNodes[i].value = infPtrs[i];
+            infNodes[i].prev = prev;
+            infNodes[i].next = &infHead;
+            prev->next = &infNodes[i];
+            infHead.prev = &infNodes[i];
+            prev = &infNodes[i];
+        }
+        const RetailVisibilityList infList{&infHead, static_cast<uint32_t>(infPtrs.size())};
+        std::memcpy(objLib.bytes + kGrassObjLibInfantryListOffset, &infList, sizeof(infList));
+
+        // Only visHummer (2 Push points) + visInf (1 Rustle point) = 3 benders.
+        BwDx7GrassBender benders[16]{};
+        const uint32_t count = CollectGrassBenders(&objLib, &playerLib, benders, 16u);
+        EXPECT(count == 3u);
+        if (count == 3u) {
+            EXPECT(benders[0].flags == dx7_bridge::kGrassBenderFlagPush);
+            EXPECT(std::fabs(benders[0].pos[0] - 10.0f) < 1e-4f);
+            EXPECT(benders[1].flags == dx7_bridge::kGrassBenderFlagPush);
+            EXPECT(std::fabs(benders[1].pos[0] - 10.0f) < 1e-4f);
+            EXPECT(benders[2].flags == dx7_bridge::kGrassBenderFlagRustle);
+            EXPECT(std::fabs(benders[2].pos[0] - 15.0f) < 1e-4f);
+            EXPECT(std::fabs(benders[2].pos[1] - 25.0f) < 1e-4f);
+        }
+
+        // Fail-closed when playerLibrary has 0 local players or 2 local players.
+        const uint32_t zero = 0u;
+        const uint32_t one = 1u;
+        std::memcpy(localPlayer.bytes + kPlayerIsLocalFlagOffset, &zero, sizeof(zero));
+        EXPECT(CollectGrassBenders(&objLib, &playerLib, benders, 16u) == 0u);
+        std::memcpy(localPlayer.bytes + kPlayerIsLocalFlagOffset, &one, sizeof(one));
+        std::memcpy(enemyPlayer.bytes + kPlayerIsLocalFlagOffset, &one, sizeof(one));
+        EXPECT(CollectGrassBenders(&objLib, &playerLib, benders, 16u) == 0u);
+        std::memcpy(enemyPlayer.bytes + kPlayerIsLocalFlagOffset, &zero, sizeof(zero));
+    }
+
+    // 4. ddraw_proxy: bw_dx7_get_abi_version stays pure while bw_dx7_* bridge exports trigger EnsureDx7Initialized.
+    {
+        wchar_t exePath[MAX_PATH]{};
+        const DWORD pathLen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        if (pathLen > 0u && pathLen < MAX_PATH) {
+            const std::filesystem::path srcDdraw = std::filesystem::path(exePath).parent_path() / L"ddraw.dll";
+            if (std::filesystem::exists(srcDdraw)) {
+                const auto tempDir = MakeUniqueTempDir(L"b2_ddraw_init");
+                const auto tmpDdraw = tempDir / L"ddraw.dll";
+                const auto tmpLog = tempDir / L"soa_bw_dx7.log";
+                std::error_code copyEc;
+                std::filesystem::copy_file(srcDdraw, tmpDdraw, std::filesystem::copy_options::overwrite_existing, copyEc);
+                EXPECT(!copyEc);
+                if (!copyEc) {
+                    HMODULE mod = LoadLibraryW(tmpDdraw.c_str());
+                    EXPECT(mod != nullptr);
+                    if (mod) {
+                        using GetAbiFn = uint32_t(WINAPI*)();
+                        using IsCsmActiveFn = uint32_t(WINAPI*)();
+                        const auto getAbi = reinterpret_cast<GetAbiFn>(
+                            GetProcAddress(mod, dx7_bridge::kExportGetAbiVersion));
+                        const auto isCsmActive = reinterpret_cast<IsCsmActiveFn>(
+                            GetProcAddress(mod, dx7_bridge::kExportIsCsmActive));
+                        EXPECT(getAbi != nullptr);
+                        EXPECT(isCsmActive != nullptr);
+                        if (getAbi && isCsmActive) {
+                            EXPECT(getAbi() == dx7_bridge::kBwDx7BridgeAbiVersion);
+                            // Pure ABI version check must NOT initialize DX7 runtime or create soa_bw_dx7.log.
+                            EXPECT(!std::filesystem::exists(tmpLog));
+
+                            // Calling a bridge export before DirectDrawCreate must trigger EnsureDx7Initialized().
+                            EXPECT(isCsmActive() == 0u);
+                            EXPECT(std::filesystem::exists(tmpLog));
+                        }
+                        FreeLibrary(mod);
+                    }
+                    if (std::filesystem::exists(tmpLog)) {
+                        const std::string logText = ReadTextFile(tmpLog);
+                        EXPECT(logText.find("ddraw.dll) initialized") != std::string::npos);
+                    }
+                }
+                std::error_code rmEc;
+                std::filesystem::remove_all(tempDir, rmEc);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -16083,6 +16644,7 @@ int main() {
     TestStage9VfxBridgeLogic();
     TestAchievementsSystemLogic();
     TestBatchRuntimeSafety();
+    TestBatchHooksFowSehLauncher();
     TestOfflinePeAoBVerification();
 
     if (g_failures > 0) {

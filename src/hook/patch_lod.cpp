@@ -75,7 +75,7 @@ void* __fastcall HookedObjectGetActiveLod(void* self, void* /*edx*/) {
         return orig(self);
     }
 
-    if (ReadField<void*>(self, k3dObjForcedMeshOffset) != nullptr) {
+    if (HasObjectForcedMeshOverride(self)) {
         return orig(self);
     }
 
@@ -98,6 +98,17 @@ void* __fastcall HookedObjectGetActiveLod(void* self, void* /*edx*/) {
     return orig(self);
 }
 
+void* CallOrigGetRenderLod(void* self, float* outAlpha, void* userCtx) {
+    auto orig = reinterpret_cast<ObjectGetRenderLodFn>(userCtx);
+    if (!orig) {
+        if (outAlpha) {
+            *outAlpha = 1.0f;
+        }
+        return nullptr;
+    }
+    return orig(self, outAlpha);
+}
+
 void* __fastcall HookedObjectGetRenderLod(void* self, void* /*edx*/, float* outAlpha) {
     ObjectGetRenderLodFn orig = g_origGetRenderLod.load(std::memory_order_acquire);
     if (!orig) {
@@ -106,21 +117,65 @@ void* __fastcall HookedObjectGetRenderLod(void* self, void* /*edx*/, float* outA
         }
         return nullptr;
     }
-    if (!self || QueryIsMultiplayerSession()) {
-        return orig(self, outAlpha);
+    return ResolveObjectRenderLodWithFallback(
+        self,
+        outAlpha,
+        QueryIsMultiplayerSession(),
+        &CallOrigGetRenderLod,
+        reinterpret_cast<void*>(orig)
+    );
+}
+
+} // namespace
+
+bool HasObjectForcedMeshOverride(const void* obj3d) noexcept {
+    if (!obj3d) {
+        return false;
+    }
+    return ReadField<void*>(obj3d, k3dObjForcedMeshOffset) != nullptr;
+}
+
+void* ResolveObjectRenderLodWithFallback(
+    void* self,
+    float* outAlpha,
+    bool isMultiplayer,
+    ObjectRenderLodFallbackFn fallbackFn,
+    void* userCtx
+) noexcept {
+    auto invokeFallback = [&]() -> void* {
+        if (fallbackFn) {
+            return fallbackFn(self, outAlpha, userCtx);
+        }
+        if (outAlpha) {
+            *outAlpha = 1.0f;
+        }
+        return nullptr;
+    };
+
+    if (!self || isMultiplayer || HasObjectForcedMeshOverride(self)) {
+        return invokeFallback();
     }
 
     const auto* begin = ReadField<const ObjectLodEntry*>(self, k3dObjLodBeginOffset);
     const auto* end = ReadField<const ObjectLodEntry*>(self, k3dObjLodEndOffset);
     if (!HasValidLodSpan(begin, end)) {
-        return orig(self, outAlpha);
+        return invokeFallback();
     }
 
     const float cameraDist = ReadField<float>(self, k3dObjCameraDistOffset);
     return SelectMaxDetailObjectLod(begin, end, cameraDist, outAlpha);
 }
 
-} // namespace
+LodPatchPlan ComputeLodPatchPlan(const Config& cfg) noexcept {
+    LodPatchPlan plan{};
+    if (!cfg.enabled) {
+        return plan;
+    }
+    plan.disableObjectLod = !cfg.graphics.objectLod;
+    plan.disableTerrainLod = !cfg.graphics.terrainLod;
+    plan.patchTerrainTileBakeLimit = plan.disableTerrainLod;
+    return plan;
+}
 
 float ComputeObjectRenderLodFadeAlpha(float cameraDist, float outerMaxDist) noexcept {
     if (!std::isfinite(cameraDist) || !std::isfinite(outerMaxDist) || outerMaxDist <= 0.0f) {
@@ -200,8 +255,10 @@ bool VerifyTerrainTileBakeLimitSite(
 }
 
 bool InstallLodPatch(const Config& cfg) {
-    const bool disableObjectLod = !cfg.graphics.objectLod;
-    const bool disableTerrainLod = !cfg.graphics.terrainLod;
+    const LodPatchPlan plan = ComputeLodPatchPlan(cfg);
+    if (!plan.disableObjectLod && !plan.disableTerrainLod && !plan.patchTerrainTileBakeLimit) {
+        return false;
+    }
 
     bool expected = false;
     if (!g_installed.compare_exchange_strong(expected, true)) {
@@ -211,7 +268,7 @@ bool InstallLodPatch(const Config& cfg) {
     void* const exeBase = GetModuleHandleW(nullptr);
     bool anyActive = false;
 
-    if (disableObjectLod) {
+    if (plan.disableObjectLod) {
         // Ensure multiplayer session guard bindings are resolved for network sync safety.
         ResolveGameNetworkBindings();
 
@@ -273,7 +330,7 @@ bool InstallLodPatch(const Config& cfg) {
         }
     }
 
-    if (disableTerrainLod) {
+    if (plan.disableTerrainLod) {
         const auto terrainAddr = ScanModuleSectionUnique(
             exeBase, sig::kTerrainLodThreshold.section, sig::kTerrainLodThreshold.pattern);
         if (!terrainAddr) {
@@ -315,8 +372,9 @@ bool InstallLodPatch(const Config& cfg) {
     }
 
     // Raise Y2K_LS_AreaTree per-frame 256x256 tile bake budget from 4 to 10 (using all 10
-    // pre-allocated slots at [areaTree+0x0C1C]) so rapid camera rotation doesn't stall on 16x16 fallbacks.
-    {
+    // pre-allocated slots at [areaTree+0x0C1C]) only when terrain LOD override is enabled,
+    // so rapid camera rotation doesn't stall on 16x16 fallbacks while leaving stock TerrainLod=1 untouched.
+    if (plan.patchTerrainTileBakeLimit) {
         const auto bakeLimitAddr = ScanModuleSectionUnique(
             exeBase, sig::kTerrainTileBakeLimit.section, sig::kTerrainTileBakeLimit.pattern);
         if (!bakeLimitAddr) {

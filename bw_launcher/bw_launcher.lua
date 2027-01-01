@@ -49,10 +49,14 @@ local COPY_DIR_SKIP_LIST = {
   "links.txt",
   "bw_launcher/",
   "bw_launcher.exe",
+  "bw_assets/",
   "version.dll",
   "ddraw.dll",
+  "D3DImm.dll",
+  "dgVoodoo.conf",
   "soa_bw.ini",
   "soa_bw.log",
+  "soa_bw_dx7.log",
 }
 
 local function is_verified_soa_sha(sha)
@@ -491,8 +495,8 @@ local function show_unverified_112178_step(res, allow_choose_other)
       ru = "Нестандартный файл soa.exe",
     },
     body = {
-      en = "Found a soa.exe with an unrecognized checksum (not the verified Russobit-M or English v1.1.2.178 build), but its file size matches (4,706,304 bytes) and no legacy disc protection (SecuROM / ProtectCD) was detected.\n\nWhat happens if you click Continue:\n• Your game files on disk will not be modified: Basov Works patches the game in memory on launch.\n• When you start the game, the patch module will verify all engine signatures inside soa.exe.\n• If your build is compatible, the game will launch normally with all fixes active.\n• If critical code differs, the patch will safely abort launch or skip affected fixes (details are written to bw_patch.log). In that case, a standard v1.1.2.178 build is required.",
-      ru = "Найден файл soa.exe с неизвестной контрольной суммой (это не эталонная копия Руссобит-М и не проверенная английская v1.1.2.178), но размер файла совпадает (4 706 304 байт), а дисковых защит (SecuROM / ProtectCD) не обнаружено.\n\nЧто произойдёт, если нажать «Продолжить»:\n• Файлы игры на диске не изменятся: патч Basov Works работает только в памяти при запуске.\n• При старте игры патч проверит все ключевые сигнатуры движка внутри soa.exe.\n• Если сборка совместима, игра запустится в обычном режиме со всеми исправлениями.\n• Если код игры отличается в критичных местах, патч безопасно прервёт запуск или пропустит часть исправлений (подробности запишутся в bw_patch.log). В этом случае понадобится стандартная копия v1.1.2.178.",
+      en = "Found a soa.exe with an unrecognized checksum (not the verified Russobit-M or English v1.1.2.178 build), but its file size matches (4,706,304 bytes) and no legacy disc protection (SecuROM / ProtectCD) was detected.\n\nWhat happens if you click Continue:\n• Your game files on disk will not be modified: Basov Works patches the game in memory on launch.\n• When you start the game, the patch module will verify all engine signatures inside soa.exe.\n• If your build is compatible, the game will launch normally with all fixes active.\n• If critical code differs, the patch will safely abort launch or skip affected fixes (details are written to soa_bw.log). In that case, a standard v1.1.2.178 build is required.",
+      ru = "Найден файл soa.exe с неизвестной контрольной суммой (это не эталонная копия Руссобит-М и не проверенная английская v1.1.2.178), но размер файла совпадает (4 706 304 байт), а дисковых защит (SecuROM / ProtectCD) не обнаружено.\n\nЧто произойдёт, если нажать «Продолжить»:\n• Файлы игры на диске не изменятся: патч Basov Works работает только в памяти при запуске.\n• При старте игры патч проверит все ключевые сигнатуры движка внутри soa.exe.\n• Если сборка совместима, игра запустится в обычном режиме со всеми исправлениями.\n• Если код игры отличается в критичных местах, патч безопасно прервёт запуск или пропустит часть исправлений (подробности запишутся в soa_bw.log). В этом случае понадобится стандартная копия v1.1.2.178.",
     },
     status = {
       en = string.format("SHA-256: %s... (4,706,304 bytes)", short_sha),
@@ -1079,7 +1083,7 @@ local function build_resolution_options()
     if not w or not h then return end
     w = math.floor(w)
     h = math.floor(h)
-    if w < 800 or h < 600 or w > 16384 or h > 16384 then return end
+    if w < 640 or h < 480 or w > 16384 or h > 16384 then return end
     local key = string.format("%dx%d", w, h)
     if not seen[key] then
       seen[key] = true
@@ -1158,15 +1162,72 @@ local function build_resolution_options()
   return options
 end
 
-local function write_settings_to_ini(values)
-  local ini = bw.config.read_ini(ini_path) or {}
+local function parse_max_fps(raw)
+  if raw == nil then return nil end
+  local int_str = string.match(tostring(raw), "^%s*([+-]?%d+)%s*$")
+  local n = int_str and tonumber(int_str) or nil
+  if n == nil then return nil end
+  if n < 0 then
+    n = 0
+  elseif n > 500 then
+    n = 500
+  end
+  return math.floor(n)
+end
 
-  -- Ensure core compatibility flags are present if creating soa_bw.ini from scratch.
+local function build_max_fps_options()
+  local seen = {}
+  local fps_values = {}
+
+  local function add_fps(v)
+    if v and v > 0 and v <= 500 and not seen[v] then
+      seen[v] = true
+      fps_values[#fps_values + 1] = v
+    end
+  end
+
+  local presets = { 60, 90, 120, 144, 165, 240 }
+  for i = 1, #presets do
+    add_fps(presets[i])
+  end
+
+  -- Preserve any custom hand-edited MaxFps value already written to soa_bw.ini.
+  local existing_ini = bw.config.read_ini(ini_path)
+  if existing_ini then
+    local custom_fps = parse_max_fps(ini_get(existing_ini, "Graphics", "MaxFps"))
+    if custom_fps and custom_fps > 0 then
+      add_fps(custom_fps)
+    end
+  end
+
+  table.sort(fps_values)
+
+  local options = {
+    { value = "0", label = { en = "Uncapped", ru = "Без лимита" } },
+  }
+  for i = 1, #fps_values do
+    local s = tostring(fps_values[i])
+    options[#options + 1] = {
+      value = s,
+      label = s .. " FPS",
+    }
+  end
+  return options
+end
+
+local function write_settings_to_ini(values, reset_all)
+  local ini = reset_all and {} or (bw.config.read_ini(ini_path) or {})
+
+  -- Ensure core compatibility flags are present if creating soa_bw.ini from scratch
+  -- or resetting non-UI INI overrides back to clean defaults.
   if ini_get(ini, "General", "Enabled") == nil then
     ini_set(ini, "General", "Enabled", "1")
   end
   if ini_get(ini, "General", "LiveLog") == nil then
     ini_set(ini, "General", "LiveLog", "1")
+  end
+  if reset_all then
+    ini_set(ini, "General", "LogVerbose", "0")
   end
   if ini_get(ini, "Display", "KeepFocus") == nil then
     ini_set(ini, "Display", "KeepFocus", "1")
@@ -1182,6 +1243,30 @@ local function write_settings_to_ini(values)
   end
   if ini_get(ini, "QoL", "FixMission5bVoice") == nil then
     ini_set(ini, "QoL", "FixMission5bVoice", "1")
+  end
+
+  if reset_all then
+    ini_set(ini, "Graphics", "SsaoStrength", "0.55")
+    ini_set(ini, "Graphics", "DynamicLightIntensity", "1.0")
+    ini_set(ini, "Graphics", "VfxWeather", "1")
+    ini_set(ini, "Controls", "LootHighlightKey", "18")
+    ini_set(ini, "Camera", "CameraMinHeight", "1.5")
+    ini_set(ini, "Camera", "CameraMaxHeight", "150.0")
+    ini_set(ini, "Camera", "CameraFixZoomDrift", "1")
+    ini_set(ini, "Camera", "CameraFastMultiplier", "5.0")
+    ini_set(ini, "Pathfinding", "RouterStepsPerTick", "16")
+    ini_set(ini, "Pathfinding", "MaxJobsPerTick", "4")
+    ini_set(ini, "Pathfinding", "FixNodeDropBug", "1")
+    ini_set(ini, "Pathfinding", "SmartAStar", "1")
+    ini_set(ini, "Pathfinding", "VehicleWaitTimeoutMs", "2000")
+    ini_set(ini, "Pathfinding", "DeadlockStagger", "1")
+    ini_set(ini, "Pathfinding", "AntiOscillation", "1")
+    ini_set(ini, "Pathfinding", "InfantryYieldRetries", "2")
+    ini_set(ini, "Terrain", "GrassBlastCutout", "1")
+    ini_set(ini, "Terrain", "GrassBlastRadiusScale", "1.0")
+    ini_set(ini, "Terrain", "TerrainScorchStrength", "0.45")
+    ini_set(ini, "Terrain", "BlastPersistence", "1")
+    ini_set(ini, "Terrain", "BlastDebugLog", "0")
   end
 
   -- Display tab
@@ -1209,9 +1294,8 @@ local function write_settings_to_ini(values)
 
   ini_set(ini, "Renderer", "VSync", values.vsync and "1" or "0")
 
-  local max_fps = tonumber(values.max_fps) or 0
-  if max_fps < 0 or max_fps > 500 then max_fps = 0 end
-  ini_set(ini, "Graphics", "MaxFps", tostring(math.floor(max_fps)))
+  local max_fps = parse_max_fps(values.max_fps) or 0
+  ini_set(ini, "Graphics", "MaxFps", tostring(max_fps))
 
   -- Graphics tab
   local sh = tostring(values.shadows or "4096")
@@ -1310,10 +1394,9 @@ local function load_settings_from_ini(defaults)
 
   out.vsync = parse_bool(ini_get(ini, "Renderer", "VSync"), out.vsync)
 
-  local fps_raw = tonumber(ini_get(ini, "Graphics", "MaxFps"))
-  if fps_raw then
-    local valid_fps = { [0] = "0", [60] = "60", [90] = "90", [120] = "120", [144] = "144", [165] = "165", [240] = "240" }
-    out.max_fps = valid_fps[math.floor(fps_raw)] or "0"
+  local fps_val = parse_max_fps(ini_get(ini, "Graphics", "MaxFps"))
+  if fps_val ~= nil then
+    out.max_fps = tostring(fps_val)
   end
 
   -- Graphics tab
@@ -1691,15 +1774,7 @@ return {
               ru = "Необязательный ограничитель частоты кадров для ровного фреймтайма и снижения нагрузки на GPU.",
             },
             default = "0",
-            options = {
-              { value = "0",   label = { en = "Uncapped", ru = "Без лимита" } },
-              { value = "60",  label = "60 FPS" },
-              { value = "90",  label = "90 FPS" },
-              { value = "120", label = "120 FPS" },
-              { value = "144", label = "144 FPS" },
-              { value = "165", label = "165 FPS" },
-              { value = "240", label = "240 FPS" },
-            },
+            options = build_max_fps_options(),
           },
         },
       },
@@ -1936,7 +2011,7 @@ return {
   end,
 
   reset_settings = function(defaults)
-    write_settings_to_ini(defaults)
+    write_settings_to_ini(defaults, true)
     return defaults
   end,
 
