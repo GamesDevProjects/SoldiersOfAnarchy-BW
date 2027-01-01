@@ -90,6 +90,12 @@ enum class VfxSpawnShape : uint8_t {
     Ring,
 };
 
+enum class VfxWeatherMode : uint8_t {
+    None = 0,
+    Rain = 1,
+    Snow = 2,
+};
+
 struct VfxRange {
     float minVal = 0.0f;
     float maxVal = 0.0f;
@@ -185,6 +191,52 @@ struct VfxLayerSpec {
     VfxScalarCurve radiusOverLife{};
 };
 
+struct VfxWeatherVolumeSpec {
+    VfxWeatherMode mode = VfxWeatherMode::None;
+
+    std::string streakTex = "vfx_weather_rain_streak";
+    std::string splashTex = "vfx_weather_splash_ring";
+    std::string flakeTex = "vfx_weather_snow_sheet";
+    uint32_t flakeGridCols = 4u;
+    uint32_t flakeGridRows = 4u;
+
+    uint32_t nearCount = 560u;
+    float nearBox[3]{26.0f, 26.0f, 20.0f};
+    uint32_t farCount = 680u;
+    float farBox[3]{48.0f, 48.0f, 24.0f};
+
+    VfxRange fallSpeed{22.0f, 22.0f};
+    float windScale = 4.8f;
+    VfxRange flutterAmp{0.48f, 1.05f};
+    VfxRange flutterFreq{1.1f, 2.3f};
+
+    VfxRange streakLength{1.25f, 2.20f};
+    VfxRange streakWidth{0.032f, 0.052f};
+    VfxRange flakeSize{0.13f, 0.26f};
+    VfxRange farFlakeSize{0.18f, 0.34f};
+
+    float nearAlpha = 0.39f;
+    float farAlpha = 0.26f;
+    float color[3]{0.84f, 0.90f, 0.98f};
+    float sunWeight = 0.95f;
+    float ambientWeight = 0.95f;
+    float dynLightWeight = 2.70f;
+    float camFadeNear = 2.2f;
+    float camFadeSpan = 2.0f;
+    float softFadeDist = 0.32f;
+
+    bool splashEnabled = true;
+    float splashGridExtent = 22.0f;
+    float splashCellSize = 2.3f;
+    float splashCycleSec = 0.38f;
+    VfxRange splashSize{0.10f, 0.44f};
+    float splashAlpha = 0.32f;
+    float splashProbability = 0.64f;
+
+    static VfxWeatherVolumeSpec MakeDefaultRain();
+    static VfxWeatherVolumeSpec MakeDefaultSnow();
+};
+
 struct VfxPresetSpec {
     uint32_t schemaVersion = 0u;
     std::string id;
@@ -192,6 +244,8 @@ struct VfxPresetSpec {
     bool looping = false;
     float duration = 3.0f;
     float defaultScale = 1.0f;
+    bool hasWeatherVolume = false;
+    VfxWeatherVolumeSpec weatherVolume{};
     std::vector<VfxLayerSpec> layers;
     std::vector<uint32_t> sortedLayerIndices; // pre-sorted by layer.sortOrder ascending
     uint32_t primarySegmentLayerIdx = 0xFFFFFFFFu; // primary SparkStreak bolt for hasEndPos emitters
@@ -238,6 +292,10 @@ bool ParseVfxCatalogJson(
     std::string* outError = nullptr
 );
 
+// Pure bilinear terrain height lookup from a submitted 17x17 BwDx7WeatherState height patch
+// (clamped to grid edges; falls back to terrainFallbackZ when hasTerrainGrid is unset).
+float SampleWeatherTerrainZ(const BwDx7WeatherState& state, float wx, float wy) noexcept;
+
 // Per-vertex layout shared by VFX billboards, sparks, ribbons, and distortion rings (52 bytes).
 struct VfxVertex {
     float pos[3];     // POSITION0: world-space XYZ
@@ -273,6 +331,7 @@ struct VfxFrameInput {
     bool enableBloom = true;
     float bloomStrength = 0.45f;
     bool enableHeatHaze = true;
+    bool enableWeather = true;
 };
 
 struct VfxPassStats {
@@ -283,6 +342,8 @@ struct VfxPassStats {
     uint64_t bloomPassesRendered = 0u;
     uint64_t distortionPassesRendered = 0u;
     uint64_t activeDynamicLightsExported = 0u;
+    uint64_t weatherQuadsRendered = 0u;
+    uint64_t weatherPassesRendered = 0u;
 };
 
 // Clean-room Stage 9 Tier-3 D3D11 VFX engine (Soft Particles, 6-point lit smoke,
@@ -324,7 +385,8 @@ public:
         const std::vector<BwDx7VfxEvent>& events,
         const std::vector<BwDx7VfxEmitter>& emitters,
         std::vector<BwDx7DynamicLight>& outDynamicLights,
-        float windStrength = 0.35f
+        float windStrength = 0.35f,
+        const BwDx7WeatherState* weatherState = nullptr
     );
 
     // Direct simulation entry points for deterministic unit testing.
@@ -350,7 +412,16 @@ public:
     size_t GetLoadedPresetCount() const noexcept { return presets_.size(); }
     size_t GetCatalogMappingCount() const noexcept { return catalog_.mappings.size(); }
     bool HasLoadedAssets() const noexcept { return !presets_.empty() && !catalog_.mappings.empty(); }
+    bool HasWeatherPresets() const noexcept;
+    bool IsWeatherReady(
+        uint32_t weatherType,
+        Dx7AssetManager* assetManager,
+        const std::wstring& baseDir
+    ) const noexcept;
     const VfxPresetSpec* FindPreset(std::string_view id) const noexcept;
+    const BwDx7WeatherState& GetActiveWeatherState() const noexcept { return activeWeather_; }
+    void SetActiveWeatherState(const BwDx7WeatherState* weatherState) noexcept;
+    float GetSimElapsedSec() const noexcept { return simElapsedSec_; }
 
     size_t GetActiveParticleCount() const noexcept { return activeParticleCount_; }
     size_t GetActiveRibbonCount() const noexcept { return activeRibbonCount_; }
@@ -594,6 +665,8 @@ private:
     bool hasLastSimTime_ = false;
     float lastSimTimeSec_ = 0.0f;
     float simElapsedSec_ = 0.0f;
+    BwDx7WeatherState activeWeather_{};
+    float weatherWindStrength_ = 0.35f;
 
     // Reusable per-frame CPU vertex & sorting scratch buffers
     std::vector<VfxVertex> vertScratch_;

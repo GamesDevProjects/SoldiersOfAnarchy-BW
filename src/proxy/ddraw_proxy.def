@@ -32,3 +32,4 @@ EXPORTS
     bw_dx7_submit_vfx_emitter
     bw_dx7_set_vfx_vanilla_tag
     bw_dx7_is_vfx_active
+    bw_dx7_submit_weather

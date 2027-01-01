@@ -185,6 +185,10 @@ extern "C" uint32_t WINAPI bw_dx7_is_vfx_active(void) {
     return bw::dx7::IsBridgeVfxActive() ? 1u : 0u;
 }
 
+extern "C" uint32_t WINAPI bw_dx7_submit_weather(const BwDx7WeatherState* state) {
+    return bw::dx7::SubmitBridgeWeather(state) ? 1u : 0u;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);

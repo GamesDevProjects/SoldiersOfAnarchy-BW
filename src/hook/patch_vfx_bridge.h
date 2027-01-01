@@ -31,6 +31,15 @@ inline constexpr size_t kVfxRenderItemFadeAlphaOffset    = 0x8Cu;  // float fade
 inline constexpr uint32_t kVfxBasicObjClassTypeChar      = 4u;
 inline constexpr float kVfxMinVisibleFadeAlpha           = 0.01f;
 
+// Verified RU == EN retail CDXAWeatherFX_Rain struct offsets (0x0064F390; rain + snow).
+inline constexpr size_t kVfxWeatherDropCountOffset       = 0x08u; // int32_t (> 0 && <= 65536)
+inline constexpr size_t kVfxWeatherVelPerMsOffset        = 0x0Cu; // float[3] (world units/ms)
+inline constexpr size_t kVfxWeatherIsStreakModeOffset    = 0x18u; // uint8_t (1 = Rain, 0 = Snow)
+inline constexpr size_t kVfxWeatherDropHalfSizeOffset    = 0x20u; // float (> 0 finite)
+inline constexpr size_t kVfxWeatherPositionsPtrOffset    = 0x28u; // const float (*)[3]
+inline constexpr size_t kVfxWeatherBoxSizeOffset         = 0x2Cu; // float (> 0 finite)
+inline constexpr int32_t kVfxWeatherMaxDropCount         = 65536;
+
 enum class VfxParticleClass : uint8_t {
     None = 0,
     ExpPart01,
@@ -82,6 +91,20 @@ bool BuildWeaponFlashVfxEvent(
     uint32_t shotSequence,
     const float worldPos[3],
     BwDx7VfxEvent& outEvent
+) noexcept;
+bool BuildWeatherState(
+    const void* weatherFxPtr,
+    const void* landscapeWorld,
+    BwDx7WeatherState& outState
+) noexcept;
+
+// Testable Stage 9 Wave 2 weather submission helper (checks Mission + IsVfxActive +
+// vfxWeatherEnabled, builds BwDx7WeatherState with 17x17 terrain height patch, and submits).
+bool TrySubmitWeatherVfxWithClient(
+    void* self,
+    const void* landscapeWorld,
+    bool vfxWeatherEnabled,
+    RenderPassBridgeClient& bridge
 ) noexcept;
 
 // SEH-guarded, fail-closed Fog-of-War visibility check for a firing CY2KWeapon*.

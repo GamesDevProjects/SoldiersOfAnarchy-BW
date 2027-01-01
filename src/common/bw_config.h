@@ -47,6 +47,7 @@ struct GraphicsConfig {
     bool hdContent = true;              // enables HD PBR textures, future HD models & terrain
     bool objectLod = false;             // false = LOD disabled (max detail); true = stock 2002 LOD switching
     bool terrainLod = false;            // false = terrain LOD disabled (max detail); true = stock 2002 terrain LOD
+    bool vfxWeather = true;             // Stage 9 Wave 2 3D weather overhaul (rain, splashes, snow)
 };
 
 struct ControlsConfig {

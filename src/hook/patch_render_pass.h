@@ -40,6 +40,7 @@ struct Dx7BridgeDispatch {
     dx7_bridge::SubmitVfxEmitterFn submitVfxEmitter = nullptr;
     dx7_bridge::SetVfxVanillaTagFn setVfxVanillaTag = nullptr;
     dx7_bridge::IsVfxActiveFn isVfxActive = nullptr;
+    dx7_bridge::SubmitWeatherFn submitWeather = nullptr;
 
     bool HasAnyExport() const noexcept {
         return setSceneMode != nullptr ||
@@ -68,7 +69,8 @@ struct Dx7BridgeDispatch {
                submitVfxEvent != nullptr ||
                submitVfxEmitter != nullptr ||
                setVfxVanillaTag != nullptr ||
-               isVfxActive != nullptr;
+               isVfxActive != nullptr ||
+               submitWeather != nullptr;
     }
 };
 
@@ -166,10 +168,11 @@ public:
     void RestoreCharVanillaTag(bool previous) noexcept;
     bool IsDualPassRecording() const noexcept;
 
-    // Stage 9 Tier-3 VFX active query, event/emitter submission & vanilla draw tagging (null-safe on ABI <= v8).
+    // Stage 9 Tier-3 VFX active query, event/emitter/weather submission & vanilla draw tagging (null-safe on ABI <= v8/v9).
     bool IsVfxActive() const noexcept;
     bool SubmitVfxEvent(const BwDx7VfxEvent& evt) const noexcept;
     bool SubmitVfxEmitter(const BwDx7VfxEmitter& emitter) const noexcept;
+    bool SubmitWeather(const BwDx7WeatherState& state) const noexcept;
     void SetVfxVanillaTag(bool enabled) noexcept;
     bool PushVfxVanillaTag(bool enabled) noexcept;
     void RestoreVfxVanillaTag(bool previous) noexcept;
@@ -213,6 +216,7 @@ private:
     mutable std::atomic<dx7_bridge::SubmitVfxEmitterFn> fnSubmitVfxEmitter_{nullptr};
     mutable std::atomic<dx7_bridge::SetVfxVanillaTagFn> fnSetVfxVanillaTag_{nullptr};
     mutable std::atomic<dx7_bridge::IsVfxActiveFn> fnIsVfxActive_{nullptr};
+    mutable std::atomic<dx7_bridge::SubmitWeatherFn> fnSubmitWeather_{nullptr};
     mutable std::atomic<uint32_t> resolveCount_{0u};
 
     std::atomic<uint32_t> currentSceneMode_{static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown)};

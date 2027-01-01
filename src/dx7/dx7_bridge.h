@@ -50,6 +50,7 @@ using SkinnedCharEvalSocketCallback = bool(*)(
 );
 
 using VfxResolveClassCallback = bool(*)(void* ctx, uint32_t classIdHash, float scale);
+using VfxResolveWeatherCallback = bool(*)(void* ctx, uint32_t weatherType);
 
 // Lock-free atomic scene mode and pass tag state shared between ddraw.dll C ABI exports
 // and the D3D7/D3D11 renderer (Dx7Direct3DDevice / D3D11Backend).
@@ -160,6 +161,15 @@ bool IsBridgeVfxActive();
 void SetVfxResolveCallback(void* ctx, VfxResolveClassCallback resolveCb) noexcept;
 void ClearVfxResolveCallback(void* expectedCtx) noexcept;
 
+// Stage 9 Wave 2 per-frame weather volume submission (ABI v10).
+// Cleared on BeginBridgeFrame() and ResetBridgeState().
+// Returns true ONLY when weather overhaul is active (VfxOverhaul && VfxWeather &&
+// SceneMode == Mission && weather assets ready) and state was accepted; false otherwise.
+bool SubmitBridgeWeather(const BwDx7WeatherState* state) noexcept;
+bool CopyBridgeSubmittedWeather(BwDx7WeatherState& outState) noexcept;
+void SetVfxWeatherResolveCallback(void* ctx, VfxResolveWeatherCallback resolveCb) noexcept;
+void ClearVfxWeatherResolveCallback(void* expectedCtx) noexcept;
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept;
 BwDx7PauseBannerState GetBridgePauseBanner() noexcept;
 std::vector<BwDx7DynamicLight> CopyBridgeSubmittedLights();
@@ -184,5 +194,7 @@ void ClearBridgeShadowConfigOverrideForTest() noexcept;
 // Test-only lightweight VFX config override for IsBridgeVfxActive() gating tests.
 void SetBridgeVfxConfigOverrideForTest(bool vfxActive) noexcept;
 void ClearBridgeVfxConfigOverrideForTest() noexcept;
+void SetBridgeVfxWeatherConfigOverrideForTest(bool weatherEnabled) noexcept;
+void ClearBridgeVfxWeatherConfigOverrideForTest() noexcept;
 
 } // namespace bw::dx7

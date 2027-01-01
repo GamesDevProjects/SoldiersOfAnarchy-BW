@@ -69,6 +69,7 @@ struct D3D11SurfaceSyncStats {
     uint64_t vfxParticlesRendered = 0;
     uint64_t vfxBloomPassesRendered = 0;
     uint64_t vfxDistortionPassesRendered = 0;
+    uint64_t vfxWeatherQuadsRendered = 0;
     uint64_t assetCacheClears = 0;
 };
 
@@ -229,7 +230,16 @@ public:
     }
     bool IsVfxAssetsAvailable() const noexcept {
         std::lock_guard<std::recursive_mutex> lock(contextMutex_);
-        return vfxPass_.IsReady() && vfxPass_.HasLoadedAssets();
+        if (!vfxPass_.IsReady()) {
+            return false;
+        }
+        if (vfxPass_.HasLoadedAssets()) {
+            return true;
+        }
+        const GraphicsConfig effGraphics = overrideGraphicsConfig_
+            ? graphicsConfigOverride_
+            : GetDx7Config().graphics;
+        return effGraphics.vfxWeather && vfxPass_.HasWeatherPresets();
     }
     bool AreLootOverlayShadersReady() const noexcept {
         return lootOverlayVs_ != nullptr && lootOverlayPs_ != nullptr &&
@@ -580,8 +590,10 @@ public:
         const std::vector<BwDx7VfxEvent>& events,
         const std::vector<BwDx7VfxEmitter>& emitters,
         std::vector<BwDx7DynamicLight>& outDynamicLights,
-        float windStrength = 0.35f
+        float windStrength = 0.35f,
+        const BwDx7WeatherState* weatherState = nullptr
     );
+    void SetVfxWeatherState(const BwDx7WeatherState* weatherState) noexcept;
     bool ExecuteVfxPass(
         Dx7Surface* targetSurface,
         Dx7Surface* depthSurface,
@@ -764,6 +776,7 @@ private:
         float outMatrix16[16]
     );
     static bool OnBridgeResolveVfxClass(void* ctx, uint32_t classIdHash, float scale);
+    static bool OnBridgeResolveVfxWeather(void* ctx, uint32_t weatherType);
 
     D3D11BackendOptions options_{};
 

@@ -620,6 +620,95 @@ bool ParseSpawnShapeEnum(std::string_view s, VfxSpawnShape& outShape) noexcept {
     return false;
 }
 
+bool ReadOptVec3(
+    const VfxJsonValue& obj,
+    const char* key,
+    float outVec[3],
+    float minAllowed,
+    float maxAllowed,
+    std::string* outErr
+) {
+    const VfxJsonValue* v = obj.Find(key);
+    if (!v) {
+        return true;
+    }
+    if (v->type != VfxJsonValue::Type::Array || v->arrVal.size() != 3u) {
+        return FailVfxStr(outErr, std::string("Field '") + key + "' must be a 3-element array");
+    }
+    for (int i = 0; i < 3; ++i) {
+        const auto& elem = v->arrVal[static_cast<size_t>(i)];
+        if (elem.type != VfxJsonValue::Type::Number || !IsFiniteFloat(elem.numVal)) {
+            return FailVfxStr(outErr, std::string("Field '") + key + "' elements must be finite numbers");
+        }
+        const float f = static_cast<float>(elem.numVal);
+        if (!std::isfinite(f) || f < minAllowed || f > maxAllowed) {
+            return FailVfxStr(outErr, std::string("Field '") + key + "' element out of bounds");
+        }
+        outVec[i] = f;
+    }
+    return true;
+}
+
+bool ReadOptUint(
+    const VfxJsonValue& obj,
+    const char* key,
+    uint32_t& outVal,
+    uint32_t minAllowed,
+    uint32_t maxAllowed,
+    std::string* outErr
+) {
+    const VfxJsonValue* v = obj.Find(key);
+    if (!v) {
+        return true;
+    }
+    if (v->type != VfxJsonValue::Type::Number || !IsFiniteFloat(v->numVal)) {
+        return FailVfxStr(outErr, std::string("Field '") + key + "' must be a finite number");
+    }
+    const long long iv = std::llround(v->numVal);
+    if (iv < static_cast<long long>(minAllowed) || iv > static_cast<long long>(maxAllowed)) {
+        return FailVfxStr(outErr, std::string("Field '") + key + "' out of bounds");
+    }
+    outVal = static_cast<uint32_t>(iv);
+    return true;
+}
+
+bool ReadOptSafeId(
+    const VfxJsonValue& obj,
+    const char* key,
+    std::string& outVal,
+    std::string* outErr
+) {
+    const VfxJsonValue* v = obj.Find(key);
+    if (!v) {
+        return true;
+    }
+    if (v->type != VfxJsonValue::Type::String || !IsSafeVfxIdentifier(v->strVal)) {
+        return FailVfxStr(outErr, std::string("Field '") + key + "' must be a valid identifier");
+    }
+    outVal = v->strVal;
+    return true;
+}
+
+float PosMod(float v, float m) noexcept {
+    const float r = std::fmod(v, m);
+    return (r < 0.0f) ? (r + m) : r;
+}
+
+float Smooth01(float edge0, float edge1, float x) noexcept {
+    const float t = std::clamp((x - edge0) / std::max(1.0e-5f, edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+float CellHash01(int32_t ix, int32_t iy, int32_t salt) noexcept {
+    uint32_t h =
+        (static_cast<uint32_t>(ix) * 374761393u) ^
+        (static_cast<uint32_t>(iy) * 668265263u) ^
+        (static_cast<uint32_t>(salt) * 1442695041u);
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return static_cast<float>(h) * (1.0f / 4294967296.0f);
+}
+
 void Vec3Normalize(const float in[3], float out[3]) noexcept {
     const float lenSq = in[0] * in[0] + in[1] * in[1] + in[2] * in[2];
     if (lenSq <= 1.0e-12f || !std::isfinite(lenSq)) {
@@ -1256,6 +1345,113 @@ void VfxVec3Curve::Eval(float u, const float defVal[3], float out[3]) const noex
 }
 
 // ---------------------------------------------------------------------------
+// Weather Volume Defaults & Terrain Height Lookup
+// ---------------------------------------------------------------------------
+
+VfxWeatherVolumeSpec VfxWeatherVolumeSpec::MakeDefaultRain() {
+    VfxWeatherVolumeSpec s{};
+    s.mode = VfxWeatherMode::Rain;
+    s.streakTex = "vfx_weather_rain_streak";
+    s.splashTex = "vfx_weather_splash_ring";
+    s.flakeTex = "vfx_weather_snow_sheet";
+    s.flakeGridCols = 1u;
+    s.flakeGridRows = 1u;
+    s.nearCount = 560u;
+    s.nearBox[0] = 26.0f; s.nearBox[1] = 26.0f; s.nearBox[2] = 20.0f;
+    s.farCount = 680u;
+    s.farBox[0] = 48.0f; s.farBox[1] = 48.0f; s.farBox[2] = 24.0f;
+    s.fallSpeed = VfxRange{22.0f, 22.0f};
+    s.windScale = 4.8f;
+    s.streakLength = VfxRange{1.25f, 2.20f};
+    s.streakWidth = VfxRange{0.032f, 0.052f};
+    s.nearAlpha = 0.39f;
+    s.farAlpha = 0.26f;
+    s.color[0] = 0.84f; s.color[1] = 0.90f; s.color[2] = 0.98f;
+    s.sunWeight = 0.95f;
+    s.ambientWeight = 0.95f;
+    s.dynLightWeight = 2.70f;
+    s.camFadeNear = 2.2f;
+    s.camFadeSpan = 2.0f;
+    s.softFadeDist = 0.32f;
+    s.splashEnabled = true;
+    s.splashGridExtent = 22.0f;
+    s.splashCellSize = 2.3f;
+    s.splashCycleSec = 0.38f;
+    s.splashSize = VfxRange{0.10f, 0.44f};
+    s.splashAlpha = 0.32f;
+    s.splashProbability = 0.64f;
+    return s;
+}
+
+VfxWeatherVolumeSpec VfxWeatherVolumeSpec::MakeDefaultSnow() {
+    VfxWeatherVolumeSpec s{};
+    s.mode = VfxWeatherMode::Snow;
+    s.streakTex = "vfx_weather_rain_streak";
+    s.splashTex = "vfx_weather_splash_ring";
+    s.flakeTex = "vfx_weather_snow_sheet";
+    s.flakeGridCols = 4u;
+    s.flakeGridRows = 4u;
+    s.nearCount = 560u;
+    s.nearBox[0] = 24.0f; s.nearBox[1] = 24.0f; s.nearBox[2] = 18.0f;
+    s.farCount = 760u;
+    s.farBox[0] = 48.0f; s.farBox[1] = 48.0f; s.farBox[2] = 22.0f;
+    s.fallSpeed = VfxRange{1.85f, 3.15f};
+    s.windScale = 3.8f;
+    s.flutterAmp = VfxRange{0.48f, 1.05f};
+    s.flutterFreq = VfxRange{1.1f, 2.3f};
+    s.flakeSize = VfxRange{0.13f, 0.26f};
+    s.farFlakeSize = VfxRange{0.18f, 0.34f};
+    s.nearAlpha = 0.82f;
+    s.farAlpha = 0.56f;
+    s.color[0] = 0.86f; s.color[1] = 0.91f; s.color[2] = 0.98f;
+    s.sunWeight = 0.82f;
+    s.ambientWeight = 0.85f;
+    s.dynLightWeight = 2.10f;
+    s.camFadeNear = 2.2f;
+    s.camFadeSpan = 2.2f;
+    s.softFadeDist = 0.40f;
+    s.splashEnabled = false;
+    return s;
+}
+
+float SampleWeatherTerrainZ(const BwDx7WeatherState& state, float wx, float wy) noexcept {
+    const float fallback = std::isfinite(state.terrainFallbackZ) ? state.terrainFallbackZ : 0.0f;
+    if ((state.flags & dx7_bridge::kWeatherFlagHasTerrainGrid) == 0u) {
+        return fallback;
+    }
+    if (!std::isfinite(wx) || !std::isfinite(wy) ||
+        !std::isfinite(state.terrainCenterX) || !std::isfinite(state.terrainCenterY) ||
+        !std::isfinite(state.terrainHalfExtent) || state.terrainHalfExtent <= 1.0e-4f) {
+        return fallback;
+    }
+    constexpr uint32_t kDim = dx7_bridge::kWeatherTerrainGridDim;
+    constexpr float kMaxIdx = static_cast<float>(kDim - 1u);
+    const float invSpan = 1.0f / (2.0f * state.terrainHalfExtent);
+    const float u = std::clamp((wx - (state.terrainCenterX - state.terrainHalfExtent)) * invSpan, 0.0f, 1.0f);
+    const float v = std::clamp((wy - (state.terrainCenterY - state.terrainHalfExtent)) * invSpan, 0.0f, 1.0f);
+
+    const float fx = u * kMaxIdx;
+    const float fy = v * kMaxIdx;
+    const uint32_t x0 = std::min<uint32_t>(static_cast<uint32_t>(fx), kDim - 1u);
+    const uint32_t y0 = std::min<uint32_t>(static_cast<uint32_t>(fy), kDim - 1u);
+    const uint32_t x1 = std::min<uint32_t>(x0 + 1u, kDim - 1u);
+    const uint32_t y1 = std::min<uint32_t>(y0 + 1u, kDim - 1u);
+    const float tx = fx - static_cast<float>(x0);
+    const float ty = fy - static_cast<float>(y0);
+
+    const float z00 = state.terrainZ[y0 * kDim + x0];
+    const float z10 = state.terrainZ[y0 * kDim + x1];
+    const float z01 = state.terrainZ[y1 * kDim + x0];
+    const float z11 = state.terrainZ[y1 * kDim + x1];
+    if (!std::isfinite(z00) || !std::isfinite(z10) || !std::isfinite(z01) || !std::isfinite(z11)) {
+        return fallback;
+    }
+    const float z0 = z00 + (z10 - z00) * tx;
+    const float z1 = z01 + (z11 - z01) * tx;
+    return z0 + (z1 - z0) * ty;
+}
+
+// ---------------------------------------------------------------------------
 // Pure Fail-Closed vfx_schema_v1 Parsers
 // ---------------------------------------------------------------------------
 
@@ -1303,9 +1499,77 @@ bool ParseVfxPresetJson(
     if (!ReadOptFloat(root, "duration", outPreset.duration, 1.0e-3f, 600.0f, outError)) return false;
     if (!ReadOptFloat(root, "defaultScale", outPreset.defaultScale, 1.0e-3f, 100.0f, outError)) return false;
 
+    if (const VfxJsonValue* wvVal = root.Find("weatherVolume")) {
+        if (wvVal->type != VfxJsonValue::Type::Object) {
+            return FailVfx(outError, "VFX preset 'weatherVolume' must be an object");
+        }
+        const VfxJsonValue* modeVal = wvVal->Find("mode");
+        if (!modeVal || modeVal->type != VfxJsonValue::Type::String) {
+            return FailVfx(outError, "VFX weatherVolume requires string 'mode'");
+        }
+        if (modeVal->strVal == "rain") {
+            outPreset.weatherVolume = VfxWeatherVolumeSpec::MakeDefaultRain();
+        } else if (modeVal->strVal == "snow") {
+            outPreset.weatherVolume = VfxWeatherVolumeSpec::MakeDefaultSnow();
+        } else {
+            return FailVfx(outError, "VFX weatherVolume 'mode' must be 'rain' or 'snow'");
+        }
+        outPreset.hasWeatherVolume = true;
+        VfxWeatherVolumeSpec& wv = outPreset.weatherVolume;
+
+        if (!ReadOptSafeId(*wvVal, "streakTex", wv.streakTex, outError)) return false;
+        if (!ReadOptSafeId(*wvVal, "splashTex", wv.splashTex, outError)) return false;
+        if (!ReadOptSafeId(*wvVal, "flakeTex", wv.flakeTex, outError)) return false;
+        if (const VfxJsonValue* fgVal = wvVal->Find("flakeGrid")) {
+            if (fgVal->type != VfxJsonValue::Type::Array || fgVal->arrVal.size() != 2u ||
+                fgVal->arrVal[0].type != VfxJsonValue::Type::Number ||
+                fgVal->arrVal[1].type != VfxJsonValue::Type::Number ||
+                !IsFiniteFloat(fgVal->arrVal[0].numVal) ||
+                !IsFiniteFloat(fgVal->arrVal[1].numVal)) {
+                return FailVfx(outError, "VFX weatherVolume 'flakeGrid' must be [cols, rows]");
+            }
+            const int cols = static_cast<int>(std::lround(fgVal->arrVal[0].numVal));
+            const int rows = static_cast<int>(std::lround(fgVal->arrVal[1].numVal));
+            if (cols < 1 || cols > 64 || rows < 1 || rows > 64) {
+                return FailVfx(outError, "VFX weatherVolume 'flakeGrid' out of [1..64]");
+            }
+            wv.flakeGridCols = static_cast<uint32_t>(cols);
+            wv.flakeGridRows = static_cast<uint32_t>(rows);
+        }
+        if (!ReadOptUint(*wvVal, "nearCount", wv.nearCount, 0u, 4096u, outError)) return false;
+        if (!ReadOptVec3(*wvVal, "nearBox", wv.nearBox, 0.5f, 500.0f, outError)) return false;
+        if (!ReadOptUint(*wvVal, "farCount", wv.farCount, 0u, 4096u, outError)) return false;
+        if (!ReadOptVec3(*wvVal, "farBox", wv.farBox, 0.5f, 500.0f, outError)) return false;
+        if (!ReadOptRange(*wvVal, "fallSpeed", wv.fallSpeed, 0.05f, 200.0f, nullptr, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "windScale", wv.windScale, 0.0f, 50.0f, outError)) return false;
+        if (!ReadOptRange(*wvVal, "flutterAmp", wv.flutterAmp, 0.0f, 20.0f, nullptr, outError)) return false;
+        if (!ReadOptRange(*wvVal, "flutterFreq", wv.flutterFreq, 0.0f, 30.0f, nullptr, outError)) return false;
+        if (!ReadOptRange(*wvVal, "streakLength", wv.streakLength, 0.05f, 20.0f, nullptr, outError)) return false;
+        if (!ReadOptRange(*wvVal, "streakWidth", wv.streakWidth, 0.005f, 5.0f, nullptr, outError)) return false;
+        if (!ReadOptRange(*wvVal, "flakeSize", wv.flakeSize, 0.01f, 5.0f, nullptr, outError)) return false;
+        if (!ReadOptRange(*wvVal, "farFlakeSize", wv.farFlakeSize, 0.01f, 5.0f, nullptr, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "nearAlpha", wv.nearAlpha, 0.0f, 2.0f, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "farAlpha", wv.farAlpha, 0.0f, 2.0f, outError)) return false;
+        if (!ReadOptVec3(*wvVal, "color", wv.color, 0.0f, 4.0f, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "sunWeight", wv.sunWeight, 0.0f, 16.0f, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "ambientWeight", wv.ambientWeight, 0.0f, 16.0f, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "dynLightWeight", wv.dynLightWeight, 0.0f, 16.0f, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "camFadeNear", wv.camFadeNear, 0.0f, 50.0f, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "camFadeSpan", wv.camFadeSpan, 0.01f, 50.0f, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "softFadeDist", wv.softFadeDist, 0.0f, 100.0f, outError)) return false;
+        if (!ReadOptBool(*wvVal, "splashEnabled", wv.splashEnabled, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "splashGridExtent", wv.splashGridExtent, 1.0f, 200.0f, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "splashCellSize", wv.splashCellSize, 0.5f, 50.0f, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "splashCycleSec", wv.splashCycleSec, 0.05f, 10.0f, outError)) return false;
+        if (!ReadOptRange(*wvVal, "splashSize", wv.splashSize, 0.01f, 10.0f, nullptr, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "splashAlpha", wv.splashAlpha, 0.0f, 2.0f, outError)) return false;
+        if (!ReadOptFloat(*wvVal, "splashProbability", wv.splashProbability, 0.0f, 1.0f, outError)) return false;
+    }
+
     const VfxJsonValue* layersVal = root.Find("layers");
     if (!layersVal || layersVal->type != VfxJsonValue::Type::Array ||
-        layersVal->arrVal.empty() || layersVal->arrVal.size() > kVfxMaxLayersPerPreset) {
+        (!outPreset.hasWeatherVolume && layersVal->arrVal.empty()) ||
+        layersVal->arrVal.size() > kVfxMaxLayersPerPreset) {
         return FailVfx(outError, "VFX preset 'layers' must be a non-empty array (<= 32 layers)");
     }
 
@@ -2129,6 +2393,62 @@ const VfxPresetSpec* Dx7VfxPass::FindPreset(std::string_view id) const noexcept 
     return (idx < presets_.size()) ? &presets_[idx] : nullptr;
 }
 
+bool Dx7VfxPass::HasWeatherPresets() const noexcept {
+    const VfxPresetSpec* rain = FindPreset("weather_rain");
+    if (rain && rain->hasWeatherVolume && rain->weatherVolume.mode == VfxWeatherMode::Rain) {
+        return true;
+    }
+    const VfxPresetSpec* snow = FindPreset("weather_snow");
+    if (snow && snow->hasWeatherVolume && snow->weatherVolume.mode == VfxWeatherMode::Snow) {
+        return true;
+    }
+    return false;
+}
+
+bool Dx7VfxPass::IsWeatherReady(
+    uint32_t weatherType,
+    Dx7AssetManager* assetManager,
+    const std::wstring& baseDir
+) const noexcept {
+    if (!IsReady() || !assetManager || !device_) {
+        return false;
+    }
+    TextureLoadOptions opts{};
+    opts.srgb = false;
+    opts.generateMips = true;
+
+    if (weatherType == dx7_bridge::kWeatherTypeRain) {
+        const VfxPresetSpec* preset = FindPreset("weather_rain");
+        if (!preset || !preset->hasWeatherVolume ||
+            preset->weatherVolume.mode != VfxWeatherMode::Rain) {
+            return false;
+        }
+        const VfxWeatherVolumeSpec& wv = preset->weatherVolume;
+        const std::string streakKey = "vfx/textures/" + wv.streakTex;
+        if (assetManager->GetOrLoadTexture(device_, baseDir, streakKey, opts) == nullptr) {
+            return false;
+        }
+        if (wv.splashEnabled) {
+            const std::string splashKey = "vfx/textures/" + wv.splashTex;
+            if (assetManager->GetOrLoadTexture(device_, baseDir, splashKey, opts) == nullptr) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (weatherType == dx7_bridge::kWeatherTypeSnow) {
+        const VfxPresetSpec* preset = FindPreset("weather_snow");
+        if (!preset || !preset->hasWeatherVolume ||
+            preset->weatherVolume.mode != VfxWeatherMode::Snow) {
+            return false;
+        }
+        const VfxWeatherVolumeSpec& wv = preset->weatherVolume;
+        const std::string flakeKey = "vfx/textures/" + wv.flakeTex;
+        return assetManager->GetOrLoadTexture(device_, baseDir, flakeKey, opts) != nullptr;
+    }
+    return false;
+}
+
 bool Dx7VfxPass::HasValidExplosionReplacement() const noexcept {
     static constexpr uint32_t kHashEx01 = dx7_bridge::HashVfxClassIdAscii("ex01", 4u);
     static constexpr uint32_t kHashExpPart01 = dx7_bridge::HashVfxClassIdAscii("exppart01", 9u);
@@ -2224,6 +2544,7 @@ void Dx7VfxPass::ResetSimulation() noexcept {
     hasLastSimTime_ = false;
     lastSimTimeSec_ = 0.0f;
     simElapsedSec_ = 0.0f;
+    activeWeather_ = BwDx7WeatherState{};
 }
 
 void Dx7VfxPass::ClearAssetCache() noexcept {
@@ -2237,6 +2558,11 @@ void Dx7VfxPass::ClearAssetCache() noexcept {
 }
 
 bool Dx7VfxPass::HasActiveVisuals() const noexcept {
+    if ((activeWeather_.weatherType == dx7_bridge::kWeatherTypeRain ||
+         activeWeather_.weatherType == dx7_bridge::kWeatherTypeSnow) &&
+        activeWeather_.intensity > 0.01f) {
+        return true;
+    }
     if (activeParticleCount_ > 0u || activeRibbonCount_ > 0u || activeDistortionCount_ > 0u) {
         return true;
     }
@@ -2960,13 +3286,27 @@ void Dx7VfxPass::GatherActiveDynamicLights(std::vector<BwDx7DynamicLight>& outLi
     }
 }
 
+void Dx7VfxPass::SetActiveWeatherState(const BwDx7WeatherState* weatherState) noexcept {
+    if (weatherState != nullptr &&
+        (weatherState->weatherType == dx7_bridge::kWeatherTypeRain ||
+         weatherState->weatherType == dx7_bridge::kWeatherTypeSnow) &&
+        std::isfinite(weatherState->intensity) &&
+        weatherState->intensity > 0.01f) {
+        activeWeather_ = *weatherState;
+        activeWeather_.intensity = std::clamp(activeWeather_.intensity, 0.0f, 1.5f);
+    } else {
+        activeWeather_ = BwDx7WeatherState{};
+    }
+}
+
 void Dx7VfxPass::PrepareFrame(
     const std::wstring& baseDir,
     float simTimeSec,
     const std::vector<BwDx7VfxEvent>& events,
     const std::vector<BwDx7VfxEmitter>& emitters,
     std::vector<BwDx7DynamicLight>& outDynamicLights,
-    float windStrength
+    float windStrength,
+    const BwDx7WeatherState* weatherState
 ) {
     outDynamicLights.clear();
     (void)EnsureAssetsLoaded(baseDir);
@@ -2989,6 +3329,9 @@ void Dx7VfxPass::PrepareFrame(
             simDeltaSec = (rawDt > 0.0f) ? std::clamp(rawDt, 0.0f, 0.05f) : 0.0f;
         }
     }
+
+    weatherWindStrength_ = std::isfinite(windStrength) ? std::clamp(windStrength, 0.0f, 2.0f) : 0.35f;
+    SetActiveWeatherState(weatherState);
 
     // Active Pause freeze: when simDeltaSec == 0.0f, freeze emitter expiration and particle/ribbon/light simulation.
     IngestFrameInputs(events, emitters, /*advanceMissedFrames=*/(simDeltaSec > 0.0f));
@@ -3084,6 +3427,28 @@ bool Dx7VfxPass::Execute(const VfxFrameInput& input) {
     }
     if (!HasActiveVisuals()) {
         return false;
+    }
+
+    const bool wantWeather =
+        input.enableWeather &&
+        (activeWeather_.weatherType == dx7_bridge::kWeatherTypeRain ||
+         activeWeather_.weatherType == dx7_bridge::kWeatherTypeSnow) &&
+        activeWeather_.intensity > 0.01f;
+    const bool hasRegularVisuals =
+        activeParticleCount_ > 0u || activeRibbonCount_ > 0u || activeDistortionCount_ > 0u;
+    bool hasDirectSegmentVisual = false;
+    if (!hasRegularVisuals && !wantWeather) {
+        for (const VfxInstance& inst : instances_) {
+            if (inst.active && inst.isSustained && inst.hasEndPos &&
+                inst.presetIndex < presets_.size() &&
+                presets_[inst.presetIndex].primarySegmentLayerIdx < presets_[inst.presetIndex].layers.size()) {
+                hasDirectSegmentVisual = true;
+                break;
+            }
+        }
+        if (!hasDirectSegmentVisual) {
+            return false;
+        }
     }
 
     ID3D11DeviceContext* ctx = input.context;
@@ -3256,15 +3621,30 @@ bool Dx7VfxPass::Execute(const VfxFrameInput& input) {
         ctx->PSSetShaderResources(2u, 1u, &activeDepthSrv);
     }
 
+    auto submitChunkedDraw = [&](const std::vector<VfxVertex>& verts) {
+        if (verts.empty()) return;
+        constexpr uint32_t kMaxBatchVerts = 12000u; // multiple of 6 (2000 quads)
+        const uint32_t totalVerts = static_cast<uint32_t>(verts.size());
+        const UINT stride = static_cast<UINT>(sizeof(VfxVertex));
+        const UINT offset = 0u;
+        uint32_t cursor = 0u;
+        while (cursor < totalVerts) {
+            const uint32_t chunk = std::min<uint32_t>(kMaxBatchVerts, totalVerts - cursor);
+            uint32_t startVert = 0u;
+            if (!UploadVertices(ctx, verts.data() + cursor, chunk, startVert)) {
+                break;
+            }
+            ctx->IASetVertexBuffers(0u, 1u, &vertexBuf_, &stride, &offset);
+            ctx->Draw(chunk, startVert);
+            cursor += chunk;
+        }
+    };
+
     auto submitVfxBatch = [&](
         const VfxLayerSpec& layer,
         const std::vector<VfxVertex>& verts
     ) {
         if (verts.empty()) return;
-        uint32_t startVert = 0u;
-        if (!UploadVertices(ctx, verts.data(), static_cast<uint32_t>(verts.size()), startVert)) {
-            return;
-        }
 
         const uint32_t blendModeIdx =
             (layer.blend == VfxBlendMode::PremulAlpha) ? 1u :
@@ -3307,10 +3687,7 @@ bool Dx7VfxPass::Execute(const VfxFrameInput& input) {
         };
         ctx->PSSetSamplers(0u, 2u, samps);
 
-        const UINT stride = static_cast<UINT>(sizeof(VfxVertex));
-        const UINT offset = 0u;
-        ctx->IASetVertexBuffers(0u, 1u, &vertexBuf_, &stride, &offset);
-        ctx->Draw(static_cast<UINT>(verts.size()), startVert);
+        submitChunkedDraw(verts);
     };
 
     // Build global sorted draw order across all active preset layers by sortOrder ascending
@@ -3591,6 +3968,385 @@ bool Dx7VfxPass::Execute(const VfxFrameInput& input) {
         }
     }
 
+    // --- PASS 1B: 3D Toroidal Weather Volume (Rain Streaks + Ground Splash Rings / 3D Swirling Snow) ---
+    // Exact parity with tools/vfx_viewer/index.html Section 9B; emissiveBoost = 0.0f so snow never blooms.
+    uint64_t frameWeatherDrawn = 0u;
+    if (wantWeather) {
+        const VfxWeatherVolumeSpec* weatherSpec = nullptr;
+        VfxWeatherVolumeSpec fallbackWeatherSpec{};
+        if (activeWeather_.weatherType == dx7_bridge::kWeatherTypeRain) {
+            const VfxPresetSpec* preset = FindPreset("weather_rain");
+            if (preset && preset->hasWeatherVolume && preset->weatherVolume.mode == VfxWeatherMode::Rain) {
+                weatherSpec = &preset->weatherVolume;
+            } else {
+                fallbackWeatherSpec = VfxWeatherVolumeSpec::MakeDefaultRain();
+                weatherSpec = &fallbackWeatherSpec;
+            }
+        } else if (activeWeather_.weatherType == dx7_bridge::kWeatherTypeSnow) {
+            const VfxPresetSpec* preset = FindPreset("weather_snow");
+            if (preset && preset->hasWeatherVolume && preset->weatherVolume.mode == VfxWeatherMode::Snow) {
+                weatherSpec = &preset->weatherVolume;
+            } else {
+                fallbackWeatherSpec = VfxWeatherVolumeSpec::MakeDefaultSnow();
+                weatherSpec = &fallbackWeatherSpec;
+            }
+        }
+
+        if (weatherSpec != nullptr) {
+            const VfxWeatherVolumeSpec& spec = *weatherSpec;
+            const float inten = std::clamp(activeWeather_.intensity, 0.0f, 1.5f);
+            const float simT = simElapsedSec_;
+            const float col[3] = {spec.color[0], spec.color[1], spec.color[2]};
+            const float camFadeNear = spec.camFadeNear;
+            const float camFadeSpan = std::max(0.01f, spec.camFadeSpan);
+
+            auto getWeatherFocus = [&](float lerpFactor, float outFocus[3]) noexcept {
+                const float groundRefZ = SampleWeatherTerrainZ(
+                    activeWeather_, input.cameraWorldPos[0], input.cameraWorldPos[1]
+                );
+                float fx = input.cameraWorldPos[0] + camFwd[0] * 22.0f;
+                float fy = input.cameraWorldPos[1] + camFwd[1] * 22.0f;
+                if (camFwd[2] < -0.08f) {
+                    const float tHit = std::clamp(
+                        (groundRefZ - input.cameraWorldPos[2]) / camFwd[2], 2.0f, 34.0f
+                    );
+                    fx = input.cameraWorldPos[0] + camFwd[0] * tHit;
+                    fy = input.cameraWorldPos[1] + camFwd[1] * tHit;
+                }
+                outFocus[0] = input.cameraWorldPos[0] + (fx - input.cameraWorldPos[0]) * lerpFactor;
+                outFocus[1] = input.cameraWorldPos[1] + (fy - input.cameraWorldPos[1]) * lerpFactor;
+                outFocus[2] = groundRefZ;
+            };
+
+            float focus[3]{};
+            float nearFocus[3]{};
+            getWeatherFocus(0.76f, focus);
+            getWeatherFocus(0.52f, nearFocus);
+
+            float windX = weatherWindStrength_ * spec.windScale;
+            float windY = windX * 0.32f;
+            if ((activeWeather_.flags & dx7_bridge::kWeatherFlagHasWindVel) != 0u) {
+                const float horizSq =
+                    activeWeather_.windVel[0] * activeWeather_.windVel[0] +
+                    activeWeather_.windVel[1] * activeWeather_.windVel[1];
+                if (std::isfinite(horizSq) && horizSq > 0.0025f) {
+                    windX = std::clamp(activeWeather_.windVel[0], -20.0f, 20.0f);
+                    windY = std::clamp(activeWeather_.windVel[1], -20.0f, 20.0f);
+                }
+            }
+
+            auto submitWeatherBatch = [&](
+                const std::string& texStem,
+                uint32_t gridCols,
+                uint32_t gridRows,
+                float softDist,
+                const std::vector<VfxVertex>& verts
+            ) {
+                if (verts.empty()) return;
+                ctx->OMSetBlendState(bsAlpha_, blendFactor, 0xFFFFFFFFu);
+
+                VfxDrawCb dcb{};
+                dcb.gridAndBoost[0] = static_cast<float>(std::max<uint32_t>(1u, gridCols));
+                dcb.gridAndBoost[1] = static_cast<float>(std::max<uint32_t>(1u, gridRows));
+                dcb.gridAndBoost[2] = 0.0f; // emissiveBoost = 0.0f (snow/rain never bloom)
+                dcb.gridAndBoost[3] = 0.0f;
+                dcb.lightingWeights[0] = spec.sunWeight;
+                dcb.lightingWeights[1] = spec.ambientWeight;
+                dcb.lightingWeights[2] = spec.dynLightWeight;
+                dcb.lightingWeights[3] = 0.52f;
+                dcb.softAndMisc[0] = softDist;
+                dcb.drawFlags[0] = 0u; // frameCrossfade = false
+                dcb.drawFlags[1] = 0u; // blendMode = Alpha
+                dcb.drawFlags[2] = 0u; // hasLightmap = false
+                dcb.drawFlags[3] = 1u; // litSmoke = true (sun + ambient + 32 DynamicLightsCB)
+
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (FAILED(ctx->Map(drawCb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped)) || !mapped.pData) {
+                    return;
+                }
+                std::memcpy(mapped.pData, &dcb, sizeof(dcb));
+                ctx->Unmap(drawCb_, 0u);
+
+                ID3D11ShaderResourceView* srvs[2] = {
+                    ResolveVfxTexture(input, texStem, false),
+                    fallbackLightmapSrv_,
+                };
+                ctx->PSSetShaderResources(0u, 2u, srvs);
+                ID3D11SamplerState* samps[2] = {sampLinearClamp_, sampPointClamp_};
+                ctx->PSSetSamplers(0u, 2u, samps);
+
+                submitChunkedDraw(verts);
+            };
+
+            constexpr uint32_t kWeatherBaseSeed = 1337u;
+
+            if (spec.mode == VfxWeatherMode::Rain) {
+                // 1. World-locked terrain-conforming ground splash rings (drawn before streaks)
+                if (spec.splashEnabled) {
+                    const float cellSz = std::max(1.0f, spec.splashCellSize);
+                    const float ext = spec.splashGridExtent;
+                    const float cycleSec = std::max(0.15f, spec.splashCycleSec);
+                    const float sMin = spec.splashSize.minVal;
+                    const float sMax = spec.splashSize.maxVal;
+                    const float sAlpha = spec.splashAlpha * std::min(1.15f, inten);
+                    const float prob = std::min(1.0f, spec.splashProbability * inten);
+
+                    const int32_t minCx = static_cast<int32_t>(std::floor((focus[0] - ext) / cellSz));
+                    const int32_t maxCx = static_cast<int32_t>(std::ceil((focus[0] + ext) / cellSz));
+                    const int32_t minCy = static_cast<int32_t>(std::floor((focus[1] - ext) / cellSz));
+                    const int32_t maxCy = static_cast<int32_t>(std::ceil((focus[1] + ext) / cellSz));
+
+                    vertScratch_.clear();
+                    for (int32_t cy = minCy; cy <= maxCy; ++cy) {
+                        for (int32_t cx = minCx; cx <= maxCx; ++cx) {
+                            if (CellHash01(cx, cy, 17) > prob) continue;
+                            const float period = cycleSec * (0.80f + 0.40f * CellHash01(cx, cy, 31));
+                            const float phaseOff = CellHash01(cx, cy, 53) * period;
+                            const int32_t cycleIdx = static_cast<int32_t>(std::floor((simT + phaseOff) / period));
+                            const float u = PosMod(simT + phaseOff, period) / period;
+
+                            const float jx = (CellHash01(cx + cycleIdx * 13, cy - cycleIdx * 7, 71) - 0.5f) * cellSz * 0.85f;
+                            const float jy = (CellHash01(cx - cycleIdx * 11, cy + cycleIdx * 19, 97) - 0.5f) * cellSz * 0.85f;
+                            const float wx = (static_cast<float>(cx) + 0.5f) * cellSz + jx;
+                            const float wy = (static_cast<float>(cy) + 0.5f) * cellSz + jy;
+                            const float dx = wx - focus[0];
+                            const float dy = wy - focus[1];
+                            const float distFocus = std::sqrt(dx * dx + dy * dy);
+                            if (distFocus > ext) continue;
+
+                            const float distFade = 1.0f - Smooth01(ext * 0.58f, ext, distFocus);
+                            const float lifeFade = std::sin(u * kVfxPi) * std::pow(std::max(0.0f, 1.0f - u), 0.45f);
+                            const float a = sAlpha * distFade * lifeFade;
+                            if (a < 0.015f) continue;
+
+                            const float halfSz = 0.5f * (sMin + (sMax - sMin) * std::pow(u, 0.72f));
+                            const float rot = CellHash01(cx, cy, cycleIdx + 131) * kVfxTwoPi;
+                            const float ca = std::cos(rot);
+                            const float sa = std::sin(rot);
+                            const float wz = SampleWeatherTerrainZ(activeWeather_, wx, wy) + 0.045f;
+                            const float p0[3] = {wx - ca * halfSz + sa * halfSz, wy - sa * halfSz - ca * halfSz, wz};
+                            const float p1[3] = {wx + ca * halfSz + sa * halfSz, wy + sa * halfSz - ca * halfSz, wz};
+                            const float p2[3] = {wx + ca * halfSz - sa * halfSz, wy + sa * halfSz + ca * halfSz, wz};
+                            const float p3[3] = {wx - ca * halfSz - sa * halfSz, wy - sa * halfSz + ca * halfSz, wz};
+                            const float col4[4] = {col[0], col[1], col[2], a};
+                            PushQuadVerts(vertScratch_, p0, p1, p2, p3, col4, 0.0f, 0.0f, 0.0f, rot);
+                            ++frameWeatherDrawn;
+                        }
+                    }
+                    const std::string& splashTex = spec.splashTex.empty()
+                        ? std::string("vfx_weather_splash_ring")
+                        : spec.splashTex;
+                    submitWeatherBatch(splashTex, 1u, 1u, 0.0f, vertScratch_);
+                }
+
+                // 2. Layered 3D angled rain streaks (Near + Far toroidal volumes)
+                const float fallMin = spec.fallSpeed.minVal;
+                const float fallMax = spec.fallSpeed.maxVal;
+                const float lenMin = spec.streakLength.minVal;
+                const float lenMax = spec.streakLength.maxVal;
+                const float widMin = spec.streakWidth.minVal;
+                const float widMax = spec.streakWidth.maxVal;
+
+                struct RainBand {
+                    uint32_t count;
+                    const float* box;
+                    float alpha;
+                    float lenMul;
+                    float widMul;
+                    const float* center;
+                    uint32_t salt;
+                };
+                const RainBand bands[2] = {
+                    {static_cast<uint32_t>(std::lround(static_cast<float>(spec.nearCount) * inten)), spec.nearBox, spec.nearAlpha, 1.0f, 1.0f, nearFocus, 1009u},
+                    {static_cast<uint32_t>(std::lround(static_cast<float>(spec.farCount) * inten)),  spec.farBox,  spec.farAlpha,  1.25f, 1.22f, focus, 2027u},
+                };
+
+                vertScratch_.clear();
+                for (const RainBand& band : bands) {
+                    const float bx = band.box[0];
+                    const float by = band.box[1];
+                    const float bz = band.box[2];
+                    const float cxB = band.center[0];
+                    const float cyB = band.center[1];
+                    const float ox = cxB - bx * 0.5f;
+                    const float oy = cyB - by * 0.5f;
+                    VfxSplitMix32 rng(kWeatherBaseSeed ^ band.salt);
+
+                    for (uint32_t i = 0u; i < band.count; ++i) {
+                        const float r0 = rng.NextFloat01();
+                        const float r1 = rng.NextFloat01();
+                        const float r2 = rng.NextFloat01();
+                        const float r3 = rng.NextFloat01();
+                        const float r4 = rng.NextFloat01();
+
+                        const float vx = windX * (0.85f + 0.30f * r4);
+                        const float vy = windY * (0.85f + 0.30f * r4);
+                        const float dropFallSpd = (fallMax > fallMin)
+                            ? (fallMin + (fallMax - fallMin) * r3)
+                            : (fallMin * (0.88f + 0.26f * r3));
+                        const float vz = -dropFallSpd;
+
+                        const float wx = ox + PosMod(r0 * bx + vx * simT - ox, bx);
+                        const float wy = oy + PosMod(r1 * by + vy * simT - oy, by);
+                        const float groundZ = SampleWeatherTerrainZ(activeWeather_, wx, wy);
+                        const float oz = groundZ - 0.2f;
+                        const float wz = oz + PosMod(r2 * bz + vz * simT - oz, bz);
+                        const float relZ = wz - groundZ;
+                        if (relZ < 0.08f) continue;
+
+                        const float toCam[3] = {
+                            input.cameraWorldPos[0] - wx,
+                            input.cameraWorldPos[1] - wy,
+                            input.cameraWorldPos[2] - wz,
+                        };
+                        const float distCam = std::sqrt(
+                            toCam[0] * toCam[0] + toCam[1] * toCam[1] + toCam[2] * toCam[2]
+                        );
+                        if (distCam <= 1.0e-4f) continue;
+                        const float camFade = Smooth01(camFadeNear, camFadeNear + camFadeSpan, distCam);
+                        if (camFade <= 0.01f) continue;
+
+                        const float fxEdge = 1.0f - Smooth01(bx * 0.36f, bx * 0.50f, std::fabs(wx - cxB));
+                        const float fyEdge = 1.0f - Smooth01(by * 0.36f, by * 0.50f, std::fabs(wy - cyB));
+                        const float zEdge = Smooth01(0.08f, 0.95f, relZ) * (1.0f - Smooth01(bz - 2.6f, bz, relZ));
+                        const float a = band.alpha * camFade * fxEdge * fyEdge * zEdge * (0.72f + 0.40f * r4);
+                        if (a < 0.012f) continue;
+
+                        const float invSpd = 1.0f / std::max(1.0e-4f, std::sqrt(vx * vx + vy * vy + vz * vz));
+                        const float dir[3] = {vx * invSpd, vy * invSpd, vz * invSpd};
+                        const float toCamNorm[3] = {toCam[0] / distCam, toCam[1] / distCam, toCam[2] / distCam};
+                        float sideRaw[3]{};
+                        Vec3Cross(dir, toCamNorm, sideRaw);
+                        float side[3]{};
+                        const float sideLenSq =
+                            sideRaw[0] * sideRaw[0] + sideRaw[1] * sideRaw[1] + sideRaw[2] * sideRaw[2];
+                        if (sideLenSq > 1.0e-8f) {
+                            const float invS = 1.0f / std::sqrt(sideLenSq);
+                            side[0] = sideRaw[0] * invS;
+                            side[1] = sideRaw[1] * invS;
+                            side[2] = sideRaw[2] * invS;
+                        } else {
+                            side[0] = camRight[0];
+                            side[1] = camRight[1];
+                            side[2] = camRight[2];
+                        }
+
+                        const float hl = 0.5f * (lenMin + (lenMax - lenMin) * r3) * band.lenMul;
+                        const float hw = 0.5f * (widMin + (widMax - widMin) * r4) * band.widMul;
+
+                        const float p0[3] = {wx - dir[0] * hl - side[0] * hw, wy - dir[1] * hl - side[1] * hw, wz - dir[2] * hl - side[2] * hw};
+                        const float p1[3] = {wx + dir[0] * hl - side[0] * hw, wy + dir[1] * hl - side[1] * hw, wz + dir[2] * hl - side[2] * hw};
+                        const float p2[3] = {wx + dir[0] * hl + side[0] * hw, wy + dir[1] * hl + side[1] * hw, wz + dir[2] * hl + side[2] * hw};
+                        const float p3[3] = {wx - dir[0] * hl + side[0] * hw, wy - dir[1] * hl + side[1] * hw, wz - dir[2] * hl + side[2] * hw};
+                        const float col4[4] = {col[0], col[1], col[2], a};
+                        PushQuadVerts(vertScratch_, p0, p1, p2, p3, col4, 0.0f, 0.0f, 0.0f, 0.0f);
+                        ++frameWeatherDrawn;
+                    }
+                }
+                const std::string& streakTex = spec.streakTex.empty()
+                    ? std::string("vfx_weather_rain_streak")
+                    : spec.streakTex;
+                submitWeatherBatch(streakTex, 1u, 1u, spec.softFadeDist, vertScratch_);
+            } else if (spec.mode == VfxWeatherMode::Snow) {
+                const float fMin = spec.fallSpeed.minVal;
+                const float fMax = spec.fallSpeed.maxVal;
+                const float ampMin = spec.flutterAmp.minVal;
+                const float ampMax = spec.flutterAmp.maxVal;
+                const float frqMin = spec.flutterFreq.minVal;
+                const float frqMax = spec.flutterFreq.maxVal;
+                const uint32_t gridCols = std::max<uint32_t>(1u, spec.flakeGridCols);
+                const uint32_t gridRows = std::max<uint32_t>(1u, spec.flakeGridRows);
+                const uint32_t totalCells = std::max<uint32_t>(1u, gridCols * gridRows);
+
+                struct SnowBand {
+                    uint32_t count;
+                    const float* box;
+                    float alpha;
+                    VfxRange sz;
+                    const float* center;
+                    uint32_t salt;
+                };
+                const SnowBand bands[2] = {
+                    {static_cast<uint32_t>(std::lround(static_cast<float>(spec.nearCount) * inten)), spec.nearBox, spec.nearAlpha, spec.flakeSize,    nearFocus, 3049u},
+                    {static_cast<uint32_t>(std::lround(static_cast<float>(spec.farCount) * inten)),  spec.farBox,  spec.farAlpha,  spec.farFlakeSize, focus,     4099u},
+                };
+
+                vertScratch_.clear();
+                for (const SnowBand& band : bands) {
+                    const float bx = band.box[0];
+                    const float by = band.box[1];
+                    const float bz = band.box[2];
+                    const float cxB = band.center[0];
+                    const float cyB = band.center[1];
+                    const float ox = cxB - bx * 0.5f;
+                    const float oy = cyB - by * 0.5f;
+                    VfxSplitMix32 rng(kWeatherBaseSeed ^ band.salt);
+
+                    for (uint32_t i = 0u; i < band.count; ++i) {
+                        const float r0 = rng.NextFloat01();
+                        const float r1 = rng.NextFloat01();
+                        const float r2 = rng.NextFloat01();
+                        const float r3 = rng.NextFloat01();
+                        const float r4 = rng.NextFloat01();
+                        const float r5 = rng.NextFloat01();
+
+                        const float vz = -(fMin + (fMax - fMin) * r3);
+                        const float vx = windX * (0.75f + 0.45f * r4);
+                        const float vy = windY * (0.75f + 0.45f * r4);
+                        const float amp = ampMin + (ampMax - ampMin) * r4;
+                        const float freq = frqMin + (frqMax - frqMin) * r5;
+                        const float ph = r5 * 62.8318f;
+
+                        const float wx = ox + PosMod(r0 * bx + vx * simT - ox, bx) + std::sin(simT * freq + ph) * amp;
+                        const float wy = oy + PosMod(r1 * by + vy * simT - oy, by) + std::cos(simT * freq * 0.87f + ph * 1.31f) * amp;
+                        const float groundZ = SampleWeatherTerrainZ(activeWeather_, wx, wy);
+                        const float wz = groundZ + PosMod(r2 * bz + vz * simT - groundZ, bz);
+                        const float relZ = wz - groundZ;
+                        if (relZ < 0.06f) continue;
+
+                        const float dcx = input.cameraWorldPos[0] - wx;
+                        const float dcy = input.cameraWorldPos[1] - wy;
+                        const float dcz = input.cameraWorldPos[2] - wz;
+                        const float distCam = std::sqrt(dcx * dcx + dcy * dcy + dcz * dcz);
+                        const float camFade = Smooth01(camFadeNear, camFadeNear + camFadeSpan, distCam);
+                        if (camFade <= 0.01f) continue;
+
+                        const float fxEdge = 1.0f - Smooth01(bx * 0.36f, bx * 0.50f, std::fabs(wx - cxB));
+                        const float fyEdge = 1.0f - Smooth01(by * 0.36f, by * 0.50f, std::fabs(wy - cyB));
+                        const float zEdge = Smooth01(0.06f, 0.55f, relZ) * (1.0f - Smooth01(bz - 2.4f, bz, relZ));
+                        const float a = band.alpha * camFade * fxEdge * fyEdge * zEdge * (0.72f + 0.36f * r3);
+                        if (a < 0.015f) continue;
+
+                        const float halfSz = 0.5f * (band.sz.minVal + (band.sz.maxVal - band.sz.minVal) * r3);
+                        const float rot = ph + simT * (r4 - 0.5f) * 1.6f;
+                        const float ca = std::cos(rot);
+                        const float sa = std::sin(rot);
+                        const float rx = camRight[0] * ca + camUp[0] * sa;
+                        const float ry = camRight[1] * ca + camUp[1] * sa;
+                        const float rz = camRight[2] * ca + camUp[2] * sa;
+                        const float ux = -camRight[0] * sa + camUp[0] * ca;
+                        const float uy = -camRight[1] * sa + camUp[1] * ca;
+                        const float uz = -camRight[2] * sa + camUp[2] * ca;
+
+                        const float p0[3] = {wx - rx * halfSz - ux * halfSz, wy - ry * halfSz - uy * halfSz, wz - rz * halfSz - uz * halfSz};
+                        const float p1[3] = {wx + rx * halfSz - ux * halfSz, wy + ry * halfSz - uy * halfSz, wz + rz * halfSz - uz * halfSz};
+                        const float p2[3] = {wx + rx * halfSz + ux * halfSz, wy + ry * halfSz + uy * halfSz, wz + rz * halfSz + uz * halfSz};
+                        const float p3[3] = {wx - rx * halfSz + ux * halfSz, wy - ry * halfSz + uy * halfSz, wz - rz * halfSz + uz * halfSz};
+                        const float col4[4] = {col[0], col[1], col[2], a};
+                        const uint32_t cellIdx =
+                            static_cast<uint32_t>(std::floor(r5 * static_cast<float>(totalCells))) % totalCells;
+                        PushQuadVerts(vertScratch_, p0, p1, p2, p3, col4, static_cast<float>(cellIdx), 0.0f, 0.0f, rot);
+                        ++frameWeatherDrawn;
+                    }
+                }
+                const std::string& flakeTex = spec.flakeTex.empty()
+                    ? std::string("vfx_weather_snow_sheet")
+                    : spec.flakeTex;
+                submitWeatherBatch(flakeTex, gridCols, gridRows, spec.softFadeDist, vertScratch_);
+            }
+        }
+    }
+
     unbindAll();
 
     // --- PASS 2: Quarter-Res R16G16_FLOAT Heat / Shockwave Distortion ---
@@ -3810,6 +4566,10 @@ bool Dx7VfxPass::Execute(const VfxFrameInput& input) {
     stats_.particlesRendered += frameParticlesDrawn;
     stats_.ribbonsRendered += frameRibbonsDrawn;
     stats_.distortionRingsRendered += frameDistortDrawn;
+    stats_.weatherQuadsRendered += frameWeatherDrawn;
+    if (frameWeatherDrawn > 0u) {
+        ++stats_.weatherPassesRendered;
+    }
     return true;
 }
 

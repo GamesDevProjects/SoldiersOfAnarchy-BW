@@ -241,6 +241,7 @@ constexpr const char* kDefaultIni =
     "HdContent=1\n"
     "ObjectLod=0\n"
     "TerrainLod=0\n"
+    "VfxWeather=1\n"
     "\n"
     "[Controls]\n"
     "ControlPreset=modern\n"
@@ -417,6 +418,8 @@ Config ParseConfigText(const std::string& text) {
                 cfg.graphics.objectLod = ParseBool(val, cfg.graphics.objectLod);
             } else if (key == "terrainlod") {
                 cfg.graphics.terrainLod = ParseBool(val, cfg.graphics.terrainLod);
+            } else if (key == "vfxweather") {
+                cfg.graphics.vfxWeather = ParseBool(val, cfg.graphics.vfxWeather);
             }
         } else if (section == "controls") {
             if (key == "controlpreset") {

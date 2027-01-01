@@ -148,6 +148,27 @@ static_assert(sizeof(BwDx7VfxEmitter) == 72, "BwDx7VfxEmitter must be 72 bytes")
 static_assert(std::is_trivially_copyable_v<BwDx7VfxEmitter>, "BwDx7VfxEmitter must be POD");
 static_assert(std::is_standard_layout_v<BwDx7VfxEmitter>, "BwDx7VfxEmitter must have standard layout");
 
+// Stage 9 Wave 2 C ABI POD struct for 3D toroidal weather volume & local 17x17 terrain height patch (ABI v10).
+inline constexpr uint32_t kBwDx7WeatherTerrainGridDim = 17u;
+inline constexpr uint32_t kBwDx7WeatherTerrainGridCount =
+    kBwDx7WeatherTerrainGridDim * kBwDx7WeatherTerrainGridDim;
+
+struct BwDx7WeatherState {
+    uint32_t structSize;        // must equal sizeof(BwDx7WeatherState) (1200)
+    uint32_t weatherType;       // 0 = None, 1 = Rain, 2 = Snow
+    uint32_t flags;             // bit 0 = hasTerrainGrid, bit 1 = hasWindVel
+    float intensity;            // clamped [0..1.5], default 1.0
+    float windVel[3];           // world units/s
+    float terrainCenterX;       // center X of local terrain height grid
+    float terrainCenterY;       // center Y of local terrain height grid
+    float terrainHalfExtent;    // half-width of local terrain height grid (e.g. 48.0f)
+    float terrainFallbackZ;     // fallback terrain height when outside grid or grid absent
+    float terrainZ[kBwDx7WeatherTerrainGridCount]; // 17x17 row-major [iy * 17 + ix]
+};
+static_assert(sizeof(BwDx7WeatherState) == 1200, "BwDx7WeatherState must be 1200 bytes");
+static_assert(std::is_trivially_copyable_v<BwDx7WeatherState>, "BwDx7WeatherState must be POD");
+static_assert(std::is_standard_layout_v<BwDx7WeatherState>, "BwDx7WeatherState must have standard layout");
+
 namespace bw::dx7_bridge {
 
 // Semantic scene modes pushed from version.dll (patch_render_pass) to ddraw.dll.
@@ -172,7 +193,8 @@ inline constexpr uint32_t kBwDx7BridgeAbiVersionCacheClear = 6u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage8 = 7u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage8CharTag = 8u;
 inline constexpr uint32_t kBwDx7BridgeAbiVersionStage9Vfx = 9u;
-inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage9Vfx;
+inline constexpr uint32_t kBwDx7BridgeAbiVersionStage9Weather = 10u;
+inline constexpr uint32_t kBwDx7BridgeAbiVersion = kBwDx7BridgeAbiVersionStage9Weather;
 
 inline constexpr uint32_t kDynamicLightTypePoint = 0u;
 inline constexpr uint32_t kDynamicLightTypeSpot = 1u;
@@ -219,6 +241,16 @@ inline constexpr uint32_t kVfxFlagHasEndPos   = 1u << 1;
 inline constexpr uint32_t kVfxFlagHasColorRgb = 1u << 2;
 inline constexpr uint32_t kVfxFlagAllMask     = kVfxFlagHasForward | kVfxFlagHasEndPos | kVfxFlagHasColorRgb;
 
+inline constexpr uint32_t kWeatherTypeNone = 0u;
+inline constexpr uint32_t kWeatherTypeRain = 1u;
+inline constexpr uint32_t kWeatherTypeSnow = 2u;
+inline constexpr uint32_t kWeatherFlagHasTerrainGrid = 1u << 0;
+inline constexpr uint32_t kWeatherFlagHasWindVel     = 1u << 1;
+inline constexpr uint32_t kWeatherFlagAllMask        = kWeatherFlagHasTerrainGrid | kWeatherFlagHasWindVel;
+inline constexpr uint32_t kWeatherTerrainGridDim     = kBwDx7WeatherTerrainGridDim;
+inline constexpr uint32_t kWeatherTerrainGridCount   = kBwDx7WeatherTerrainGridCount;
+inline constexpr float kWeatherDefaultTerrainHalfExtent = 48.0f;
+
 // Undecorated WINAPI export names exposed by ddraw.dll.
 inline constexpr const char* kExportGetAbiVersion = "bw_dx7_get_abi_version";
 inline constexpr const char* kExportSetSceneMode = "bw_dx7_set_scene_mode";
@@ -249,6 +281,7 @@ inline constexpr const char* kExportSubmitVfxEvent = "bw_dx7_submit_vfx_event";
 inline constexpr const char* kExportSubmitVfxEmitter = "bw_dx7_submit_vfx_emitter";
 inline constexpr const char* kExportSetVfxVanillaTag = "bw_dx7_set_vfx_vanilla_tag";
 inline constexpr const char* kExportIsVfxActive = "bw_dx7_is_vfx_active";
+inline constexpr const char* kExportSubmitWeather = "bw_dx7_submit_weather";
 
 // Win32 x86 __stdcall (WINAPI) function pointer typedefs for dynamic GetProcAddress resolution.
 using GetAbiVersionFn = uint32_t(WINAPI*)(void);
@@ -292,6 +325,7 @@ using SubmitVfxEventFn = uint32_t(WINAPI*)(const BwDx7VfxEvent* evt);
 using SubmitVfxEmitterFn = uint32_t(WINAPI*)(const BwDx7VfxEmitter* emitter);
 using SetVfxVanillaTagFn = void(WINAPI*)(uint32_t enabled);
 using IsVfxActiveFn = uint32_t(WINAPI*)(void);
+using SubmitWeatherFn = uint32_t(WINAPI*)(const BwDx7WeatherState* state);
 
 constexpr bool IsStage4BridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage4;
@@ -323,6 +357,10 @@ constexpr bool IsStage8CharTagBridgeAbiCompatible(uint32_t abiVersion) noexcept 
 
 constexpr bool IsStage9VfxBridgeAbiCompatible(uint32_t abiVersion) noexcept {
     return abiVersion >= kBwDx7BridgeAbiVersionStage9Vfx;
+}
+
+constexpr bool IsStage9WeatherBridgeAbiCompatible(uint32_t abiVersion) noexcept {
+    return abiVersion >= kBwDx7BridgeAbiVersionStage9Weather;
 }
 
 // Deterministic 32-bit FNV-1a lowercase ASCII hash for model tags (0 = untagged / wildcard).

@@ -5590,17 +5590,18 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         }
     }
 
-    // Verify Stage 9 Slice 2 (S9-02): all 3 new Wave 1 VFX Render signatures resolve 1:1
+    // Verify Stage 9 Wave 1 + Wave 2: all 4 VFX/Weather Render signatures resolve 1:1
     // uniquely at exact expected VAs on BOTH RU and EN v1.1.2.178 with zero collisions.
     {
         struct ExpectedStage9Sig {
             const bw::sig::SignatureSpec* spec;
             uint32_t expectedVa;
         };
-        const ExpectedStage9Sig expectedStage9[3] = {
+        const ExpectedStage9Sig expectedStage9[4] = {
             {&bw::sig::kTracerAmmoRender,  0x00695870u},
             {&bw::sig::kBulletHitRender,   0x0068B150u},
             {&bw::sig::kBulletHitLsRender, 0x0068B8D0u},
+            {&bw::sig::kWeatherRainRender, 0x0064F390u},
         };
         std::set<uint32_t> stage9Vas;
         for (const ExpectedStage9Sig& item : expectedStage9) {
@@ -5621,7 +5622,7 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
             }
             EXPECT(stage9Vas.insert(*va).second);
         }
-        EXPECT(stage9Vas.size() == 3u);
+        EXPECT(stage9Vas.size() == 4u);
     }
 
     // Sanity-check .data section scanning on real retail builds.
@@ -5640,12 +5641,13 @@ void TestRenderPassPatchLogic() {
     using namespace bw::dx7_bridge;
 
     // 1. ABI enum sanitization & version compatibility helper.
-    EXPECT(kBwDx7BridgeAbiVersion == 9u);
+    EXPECT(kBwDx7BridgeAbiVersion == 10u);
     EXPECT(kBwDx7BridgeAbiVersionStage56 == 5u);
     EXPECT(kBwDx7BridgeAbiVersionCacheClear == 6u);
     EXPECT(kBwDx7BridgeAbiVersionStage8 == 7u);
     EXPECT(kBwDx7BridgeAbiVersionStage8CharTag == 8u);
     EXPECT(kBwDx7BridgeAbiVersionStage9Vfx == 9u);
+    EXPECT(kBwDx7BridgeAbiVersionStage9Weather == 10u);
     EXPECT(!IsStage4BridgeAbiCompatible(0u));
     EXPECT(!IsStage4BridgeAbiCompatible(1u));
     EXPECT(IsStage4BridgeAbiCompatible(2u));
@@ -5690,6 +5692,12 @@ void TestRenderPassPatchLogic() {
     EXPECT(IsStage9VfxBridgeAbiCompatible(9u));
     EXPECT(IsStage9VfxBridgeAbiCompatible(kBwDx7BridgeAbiVersion));
     EXPECT(IsStage9VfxBridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
+    EXPECT(!IsStage9WeatherBridgeAbiCompatible(0u));
+    EXPECT(!IsStage9WeatherBridgeAbiCompatible(8u));
+    EXPECT(!IsStage9WeatherBridgeAbiCompatible(9u));
+    EXPECT(IsStage9WeatherBridgeAbiCompatible(10u));
+    EXPECT(IsStage9WeatherBridgeAbiCompatible(kBwDx7BridgeAbiVersion));
+    EXPECT(IsStage9WeatherBridgeAbiCompatible(kBwDx7BridgeAbiVersion + 1u));
 
     static_assert(sizeof(BwDx7VfxEvent) == 64, "BwDx7VfxEvent size");
     static_assert(std::is_trivially_copyable_v<BwDx7VfxEvent>, "BwDx7VfxEvent POD");
@@ -5697,6 +5705,9 @@ void TestRenderPassPatchLogic() {
     static_assert(sizeof(BwDx7VfxEmitter) == 72, "BwDx7VfxEmitter size");
     static_assert(std::is_trivially_copyable_v<BwDx7VfxEmitter>, "BwDx7VfxEmitter POD");
     static_assert(std::is_standard_layout_v<BwDx7VfxEmitter>, "BwDx7VfxEmitter standard layout");
+    static_assert(sizeof(BwDx7WeatherState) == 1200, "BwDx7WeatherState size");
+    static_assert(std::is_trivially_copyable_v<BwDx7WeatherState>, "BwDx7WeatherState POD");
+    static_assert(std::is_standard_layout_v<BwDx7WeatherState>, "BwDx7WeatherState standard layout");
     EXPECT(HashVfxClassIdAscii("Ex01", 4u) == HashVfxClassIdAscii("ex01", 4u));
     EXPECT(HashVfxClassIdAscii("ShellHit", 8u) != HashVfxClassIdAscii("BulletHit", 9u));
 
@@ -12351,11 +12362,11 @@ void TestStage6PbrBridgeAndConfig() {
                bw::ComputeDiff3dModelTagHash("Objects\\Units\\Ural\\ural_h.diff3d"));
     }
 
-    // 3. Bridge ABI v9 compatibility predicates, ResolveDx7BridgeExports v4..v9 gating,
-    //    RenderPassBridgeClient Stage 5.6 + cache-clear + Stage 8 forwarding, and mission-exit trigger predicate.
+    // 3. Bridge ABI v10 compatibility predicates, ResolveDx7BridgeExports v4..v10 gating,
+    //    RenderPassBridgeClient Stage 5.6 + cache-clear + Stage 8 + Stage 9 forwarding, and mission-exit trigger predicate.
     {
         using namespace bw::dx7_bridge;
-        EXPECT(kBwDx7BridgeAbiVersion == 9u);
+        EXPECT(kBwDx7BridgeAbiVersion == 10u);
         EXPECT(!IsStage6BridgeAbiCompatible(3u));
         EXPECT(IsStage6BridgeAbiCompatible(4u));
         EXPECT(IsStage6BridgeAbiCompatible(5u));
@@ -12363,30 +12374,38 @@ void TestStage6PbrBridgeAndConfig() {
         EXPECT(IsStage6BridgeAbiCompatible(7u));
         EXPECT(IsStage6BridgeAbiCompatible(8u));
         EXPECT(IsStage6BridgeAbiCompatible(9u));
-        EXPECT(IsStage5BridgeAbiCompatible(9u));
-        EXPECT(IsStage4BridgeAbiCompatible(9u));
+        EXPECT(IsStage6BridgeAbiCompatible(10u));
+        EXPECT(IsStage5BridgeAbiCompatible(10u));
+        EXPECT(IsStage4BridgeAbiCompatible(10u));
         EXPECT(!IsStage56BridgeAbiCompatible(4u));
         EXPECT(IsStage56BridgeAbiCompatible(5u));
         EXPECT(IsStage56BridgeAbiCompatible(6u));
         EXPECT(IsStage56BridgeAbiCompatible(7u));
         EXPECT(IsStage56BridgeAbiCompatible(8u));
         EXPECT(IsStage56BridgeAbiCompatible(9u));
+        EXPECT(IsStage56BridgeAbiCompatible(10u));
         EXPECT(!IsCacheClearBridgeAbiCompatible(5u));
         EXPECT(IsCacheClearBridgeAbiCompatible(6u));
         EXPECT(IsCacheClearBridgeAbiCompatible(7u));
         EXPECT(IsCacheClearBridgeAbiCompatible(8u));
         EXPECT(IsCacheClearBridgeAbiCompatible(9u));
+        EXPECT(IsCacheClearBridgeAbiCompatible(10u));
         EXPECT(!IsStage8BridgeAbiCompatible(5u));
         EXPECT(!IsStage8BridgeAbiCompatible(6u));
         EXPECT(IsStage8BridgeAbiCompatible(7u));
         EXPECT(IsStage8BridgeAbiCompatible(8u));
         EXPECT(IsStage8BridgeAbiCompatible(9u));
+        EXPECT(IsStage8BridgeAbiCompatible(10u));
         EXPECT(!IsStage8CharTagBridgeAbiCompatible(6u));
         EXPECT(!IsStage8CharTagBridgeAbiCompatible(7u));
         EXPECT(IsStage8CharTagBridgeAbiCompatible(8u));
         EXPECT(IsStage8CharTagBridgeAbiCompatible(9u));
+        EXPECT(IsStage8CharTagBridgeAbiCompatible(10u));
         EXPECT(!IsStage9VfxBridgeAbiCompatible(8u));
         EXPECT(IsStage9VfxBridgeAbiCompatible(9u));
+        EXPECT(IsStage9VfxBridgeAbiCompatible(10u));
+        EXPECT(!IsStage9WeatherBridgeAbiCompatible(9u));
+        EXPECT(IsStage9WeatherBridgeAbiCompatible(10u));
 
         // Exercise ResolveDx7BridgeExportsWithLookup gating for ABI v4 vs v5 vs v6 vs v7 vs v8.
         struct AbiGateMock {
@@ -12413,6 +12432,9 @@ void TestStage6PbrBridgeAndConfig() {
             uint32_t vfxActiveRet = 0u;
             uint32_t submitVfxEventRet = 1u;
             uint32_t submitVfxEmitterRet = 1u;
+            uint32_t submitWeatherCalls = 0u;
+            uint32_t lastWeatherType = 0u;
+            uint32_t submitWeatherRet = 1u;
             int submitCharRet = 1;
             int evalSocketRet = 1;
             std::wstring lastSavePath;
@@ -12499,6 +12521,11 @@ void TestStage6PbrBridgeAndConfig() {
             static uint32_t WINAPI OnIsVfxActive() {
                 return s_abi.vfxActiveRet;
             }
+            static uint32_t WINAPI OnSubmitWeather(const BwDx7WeatherState* st) {
+                ++s_abi.submitWeatherCalls;
+                s_abi.lastWeatherType = st ? st->weatherType : 0u;
+                return s_abi.submitWeatherRet;
+            }
 
             static FARPROC Lookup(HMODULE, const char* name) noexcept {
                 if (std::strcmp(name, kExportGetAbiVersion) == 0) return reinterpret_cast<FARPROC>(&GetAbi);
@@ -12529,6 +12556,7 @@ void TestStage6PbrBridgeAndConfig() {
                 if (std::strcmp(name, kExportSubmitVfxEmitter) == 0) return reinterpret_cast<FARPROC>(&OnSubmitVfxEmitter);
                 if (std::strcmp(name, kExportSetVfxVanillaTag) == 0) return reinterpret_cast<FARPROC>(&OnSetVfxVanillaTag);
                 if (std::strcmp(name, kExportIsVfxActive) == 0) return reinterpret_cast<FARPROC>(&OnIsVfxActive);
+                if (std::strcmp(name, kExportSubmitWeather) == 0) return reinterpret_cast<FARPROC>(&OnSubmitWeather);
                 return nullptr;
             }
             static HMODULE QueryV4() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5604u)); }
@@ -12537,6 +12565,7 @@ void TestStage6PbrBridgeAndConfig() {
             static HMODULE QueryV7() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5607u)); }
             static HMODULE QueryV8() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5608u)); }
             static HMODULE QueryV9() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x5609u)); }
+            static HMODULE QueryV10() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x560Au)); }
             static bw::Dx7BridgeDispatch ResolveViaLookup(HMODULE m) noexcept {
                 return bw::ResolveDx7BridgeExportsWithLookup(m, &Lookup);
             }
@@ -12713,15 +12742,23 @@ void TestStage6PbrBridgeAndConfig() {
         v8Client.SetVfxVanillaTag(true);
         EXPECT(s_abi.submitVfxEventCalls == 0u && s_abi.submitVfxEmitterCalls == 0u && s_abi.setVfxTagCalls == 0u);
 
-        // ABI v9: all 4 Stage 9 VFX exports resolve, validate structSize, and dispatch cleanly.
+        // ABI v9: all 4 Stage 9 VFX exports resolve, validate structSize, and dispatch cleanly,
+        // while ABI v10 bw_dx7_submit_weather stays gated off (nullptr).
         s_abi.reportedAbi = 9u;
         const bw::Dx7BridgeDispatch d9 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
         EXPECT(d9.submitVfxEvent != nullptr);
         EXPECT(d9.submitVfxEmitter != nullptr);
         EXPECT(d9.setVfxVanillaTag != nullptr);
         EXPECT(d9.isVfxActive != nullptr);
+        EXPECT(d9.submitWeather == nullptr);
 
         bw::RenderPassBridgeClient v9Client(&AbiGateFns::QueryV9, &AbiGateFns::ResolveViaLookup);
+        BwDx7WeatherState weatherSt{};
+        weatherSt.structSize = sizeof(BwDx7WeatherState);
+        weatherSt.weatherType = kWeatherTypeRain;
+        weatherSt.intensity = 1.0f;
+        EXPECT(!v9Client.SubmitWeather(weatherSt));
+        EXPECT(s_abi.submitWeatherCalls == 0u);
         s_abi.vfxActiveRet = 0u;
         EXPECT(!v9Client.IsVfxActive());
         s_abi.vfxActiveRet = 1u;
@@ -12765,6 +12802,22 @@ void TestStage6PbrBridgeAndConfig() {
             EXPECT(s_abi.lastVfxTag == 1u);
         }
         EXPECT(s_abi.lastVfxTag == 0u);
+
+        // ABI v10: bw_dx7_submit_weather resolves, validates structSize, and dispatches cleanly.
+        s_abi.reportedAbi = 10u;
+        const bw::Dx7BridgeDispatch d10 = bw::ResolveDx7BridgeExportsWithLookup(fakeMod, &AbiGateFns::Lookup);
+        EXPECT(d10.submitWeather != nullptr);
+        bw::RenderPassBridgeClient v10Client(&AbiGateFns::QueryV10, &AbiGateFns::ResolveViaLookup);
+        BwDx7WeatherState badWeatherSt = weatherSt;
+        badWeatherSt.structSize = 32u;
+        EXPECT(!v10Client.SubmitWeather(badWeatherSt));
+        EXPECT(s_abi.submitWeatherCalls == 0u);
+        s_abi.submitWeatherRet = 1u;
+        EXPECT(v10Client.SubmitWeather(weatherSt));
+        EXPECT(s_abi.submitWeatherCalls == 1u && s_abi.lastWeatherType == kWeatherTypeRain);
+        s_abi.submitWeatherRet = 0u;
+        EXPECT(!v10Client.SubmitWeather(weatherSt));
+        EXPECT(s_abi.submitWeatherCalls == 2u);
 
         // 4. Mission-exit trigger predicate for per-level D3D11 asset cache clearing.
         void* const m1 = reinterpret_cast<void*>(static_cast<uintptr_t>(0x10010u));
@@ -14992,6 +15045,163 @@ void TestStage9VfxBridgeLogic() {
         s_ex01.vfxActive = 0u;
         EXPECT(!bw::TrySubmitEx01VfxWithClient(exBuf, exClient));
         bw::ClearVfxBridgeRuntimeCaches();
+    }
+
+    // 8. Stage 9 Wave 2 Weather: bw_config VfxWeather parsing, ABI v10 dispatch,
+    //    BuildWeatherState (rain/snow + 17x17 terrain height grid), and fail-closed client gating.
+    {
+        // Config default & override
+        const bw::Config defCfg = bw::ParseConfigText("");
+        EXPECT(defCfg.graphics.vfxWeather);
+        const bw::Config offCfg = bw::ParseConfigText("[Graphics]\nVfxWeather=0\n");
+        EXPECT(!offCfg.graphics.vfxWeather);
+        const bw::Config onCfg = bw::ParseConfigText("[Graphics]\nVfxWeather=true\n");
+        EXPECT(onCfg.graphics.vfxWeather);
+
+        // BuildWeatherState validation & synthetic landscape heightmap sampling
+        alignas(16) uint8_t weatherObj[0x40]{};
+        float positions[64][3]{};
+        positions[0][0] = std::numeric_limits<float>::quiet_NaN();
+        positions[1][0] = std::numeric_limits<float>::quiet_NaN();
+        for (int i = 2; i < 33; ++i) {
+            positions[i][0] = 100.0f;
+            positions[i][1] = 180.0f;
+            positions[i][2] = 10.0f;
+        }
+        for (int i = 33; i < 64; ++i) {
+            positions[i][0] = 140.0f;
+            positions[i][1] = 220.0f;
+            positions[i][2] = 20.0f;
+        }
+        auto setWeatherObj = [&](
+            int32_t dropCount,
+            float vxMs, float vyMs, float vzMs,
+            uint8_t isStreak,
+            float dropHalf,
+            const float (*posPtr)[3],
+            float boxSz
+        ) {
+            std::memset(weatherObj, 0, sizeof(weatherObj));
+            std::memcpy(weatherObj + bw::kVfxWeatherDropCountOffset, &dropCount, sizeof(dropCount));
+            const float v[3] = {vxMs, vyMs, vzMs};
+            std::memcpy(weatherObj + bw::kVfxWeatherVelPerMsOffset, v, sizeof(v));
+            std::memcpy(weatherObj + bw::kVfxWeatherIsStreakModeOffset, &isStreak, sizeof(isStreak));
+            std::memcpy(weatherObj + bw::kVfxWeatherDropHalfSizeOffset, &dropHalf, sizeof(dropHalf));
+            std::memcpy(weatherObj + bw::kVfxWeatherPositionsPtrOffset, &posPtr, sizeof(posPtr));
+            std::memcpy(weatherObj + bw::kVfxWeatherBoxSizeOffset, &boxSz, sizeof(boxSz));
+        };
+
+        // Synthetic CLandscape world: 512x512 map, height(x, y) = 0.02 * x + 0.01 * y
+        // Retail CLandscape offsets verified in patch_active_pause: +0x10 width, +0x14 height, +0x18 int16_t* heightmap
+        constexpr uint32_t kMapW = 512u;
+        constexpr uint32_t kMapH = 512u;
+        std::vector<int16_t> heightmap(static_cast<size_t>(kMapW) * kMapH, 0);
+        for (uint32_t y = 0u; y < kMapH; ++y) {
+            for (uint32_t x = 0u; x < kMapW; ++x) {
+                const float h = 0.02f * static_cast<float>(x) + 0.01f * static_cast<float>(y);
+                heightmap[static_cast<size_t>(y) * kMapW + x] =
+                    static_cast<int16_t>(std::lround(h * 256.0f));
+            }
+        }
+        alignas(16) uint8_t fakeWorld[0x40]{};
+        const int16_t* hmPtr = heightmap.data();
+        std::memcpy(fakeWorld + bw::kPauseWorldHmWidthOffset, &kMapW, sizeof(kMapW));
+        std::memcpy(fakeWorld + bw::kPauseWorldHmHeightOffset, &kMapH, sizeof(kMapH));
+        std::memcpy(fakeWorld + bw::kPauseWorldHmDataOffset, &hmPtr, sizeof(hmPtr));
+
+        BwDx7WeatherState st{};
+        EXPECT(!bw::BuildWeatherState(nullptr, fakeWorld, st));
+
+        // Reject invalid dropCount / boxSize / NaN velocity
+        setWeatherObj(0, 0.004f, 0.0f, -0.022f, 1u, 0.08f, positions, 40.0f);
+        EXPECT(!bw::BuildWeatherState(weatherObj, fakeWorld, st));
+        setWeatherObj(70000, 0.004f, 0.0f, -0.022f, 1u, 0.08f, positions, 40.0f);
+        EXPECT(!bw::BuildWeatherState(weatherObj, fakeWorld, st));
+        setWeatherObj(1000, 0.004f, 0.0f, -0.022f, 1u, 0.0f, positions, 40.0f);
+        EXPECT(!bw::BuildWeatherState(weatherObj, fakeWorld, st));
+        setWeatherObj(1000, 0.004f, 0.0f, -0.022f, 1u, 0.08f, positions, -1.0f);
+        EXPECT(!bw::BuildWeatherState(weatherObj, fakeWorld, st));
+        setWeatherObj(1000, std::numeric_limits<float>::quiet_NaN(), 0.0f, -0.022f, 1u, 0.08f, positions, 40.0f);
+        EXPECT(!bw::BuildWeatherState(weatherObj, fakeWorld, st));
+
+        // Valid Rain with terrain patch
+        setWeatherObj(1000, 0.004f, -0.001f, -0.022f, 1u, 0.08f, positions, 40.0f);
+        EXPECT(bw::BuildWeatherState(weatherObj, fakeWorld, st));
+        EXPECT(st.structSize == sizeof(BwDx7WeatherState));
+        EXPECT(st.weatherType == kWeatherTypeRain);
+        EXPECT((st.flags & kWeatherFlagHasWindVel) != 0u);
+        EXPECT((st.flags & kWeatherFlagHasTerrainGrid) != 0u);
+        EXPECT(std::fabs(st.intensity - 1.0f) < 1.0e-5f);
+        EXPECT(std::fabs(st.windVel[0] - 4.0f) < 1.0e-4f);
+        EXPECT(std::fabs(st.windVel[1] - (-1.0f)) < 1.0e-4f);
+        EXPECT(std::fabs(st.windVel[2] - (-22.0f)) < 1.0e-4f);
+        EXPECT(std::fabs(st.terrainCenterX - 120.0f) < 1.0e-4f);
+        EXPECT(std::fabs(st.terrainCenterY - 200.0f) < 1.0e-4f);
+        EXPECT(std::fabs(st.terrainHalfExtent - 48.0f) < 1.0e-4f);
+        // Center cell [8 * 17 + 8] at (120, 200): h = 0.02*120 + 0.01*200 = 4.4
+        EXPECT(std::fabs(st.terrainZ[8u * 17u + 8u] - 4.4f) < 0.05f);
+        // Corner [0] at (72, 152): h = 0.02*72 + 0.01*152 = 2.96
+        EXPECT(std::fabs(st.terrainZ[0u] - 2.96f) < 0.05f);
+
+        // Valid Snow without landscape world
+        setWeatherObj(500, 0.002f, 0.001f, -0.003f, 0u, 0.12f, nullptr, 35.0f);
+        EXPECT(bw::BuildWeatherState(weatherObj, nullptr, st));
+        EXPECT(st.weatherType == kWeatherTypeSnow);
+        EXPECT((st.flags & kWeatherFlagHasTerrainGrid) == 0u);
+        EXPECT(std::fabs(st.intensity - 0.5f) < 1.0e-5f);
+
+        // TrySubmitWeatherVfxWithClient gating (ABI v10, Mission, IsVfxActive, VfxWeather, SubmitWeather)
+        struct WeatherMock {
+            uint32_t vfxActive = 1u;
+            uint32_t submitRet = 1u;
+            uint32_t submitCalls = 0u;
+            uint32_t lastType = 0u;
+        };
+        static WeatherMock s_wm;
+        s_wm = WeatherMock{};
+        struct WeatherFns {
+            static HMODULE Query() noexcept { return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x6910u)); }
+            static uint32_t WINAPI IsActive() { return s_wm.vfxActive; }
+            static uint32_t WINAPI SubmitWeather(const BwDx7WeatherState* s) {
+                ++s_wm.submitCalls;
+                s_wm.lastType = s ? s->weatherType : 0u;
+                return s_wm.submitRet;
+            }
+            static bw::Dx7BridgeDispatch Resolve(HMODULE) noexcept {
+                bw::Dx7BridgeDispatch d{};
+                d.isVfxActive = &IsActive;
+                d.submitWeather = &SubmitWeather;
+                return d;
+            }
+        };
+
+        bw::RenderPassBridgeClient wClient(&WeatherFns::Query, &WeatherFns::Resolve);
+        setWeatherObj(1000, 0.004f, 0.0f, -0.022f, 1u, 0.08f, positions, 40.0f);
+
+        // Outside Mission -> rejected
+        EXPECT(!bw::TrySubmitWeatherVfxWithClient(weatherObj, fakeWorld, true, wClient));
+        {
+            bw::ScopedSceneMode bunkerScope(wClient, SceneMode::Bunker);
+            EXPECT(!bw::TrySubmitWeatherVfxWithClient(weatherObj, fakeWorld, true, wClient));
+        }
+        {
+            bw::ScopedSceneMode missionScope(wClient, SceneMode::Mission);
+            // VfxWeather disabled -> rejected
+            EXPECT(!bw::TrySubmitWeatherVfxWithClient(weatherObj, fakeWorld, false, wClient));
+            // IsVfxActive == 0 -> rejected
+            s_wm.vfxActive = 0u;
+            EXPECT(!bw::TrySubmitWeatherVfxWithClient(weatherObj, fakeWorld, true, wClient));
+            EXPECT(s_wm.submitCalls == 0u);
+            // Active -> accepted
+            s_wm.vfxActive = 1u;
+            s_wm.submitRet = 1u;
+            EXPECT(bw::TrySubmitWeatherVfxWithClient(weatherObj, fakeWorld, true, wClient));
+            EXPECT(s_wm.submitCalls == 1u && s_wm.lastType == kWeatherTypeRain);
+            // Backend returns 0 (missing assets) -> fail-closed false
+            s_wm.submitRet = 0u;
+            EXPECT(!bw::TrySubmitWeatherVfxWithClient(weatherObj, fakeWorld, true, wClient));
+            EXPECT(s_wm.submitCalls == 2u);
+        }
     }
 }
 

@@ -1951,6 +1951,9 @@ void Dx7Direct3DDevice::ExecuteWorldEndVfx(D3D11Backend* backend) noexcept {
                 const TerrainConfig terrainCfg = backend->GetEffectiveTerrainConfig();
                 const std::vector<BwDx7VfxEvent> vfxEvents = CopyBridgeSubmittedVfxEvents();
                 const std::vector<BwDx7VfxEmitter> vfxEmitters = CopyBridgeSubmittedVfxEmitters();
+                BwDx7WeatherState submittedWeather{};
+                const bool hasWeather =
+                    graphicsCfg.vfxWeather && CopyBridgeSubmittedWeather(submittedWeather);
                 const float windStr = std::clamp(terrainCfg.grassWind * 0.35f, 0.0f, 1.5f);
                 vfxDynLightsScratch_.clear();
                 backend->PrepareVfxFrame(
@@ -1958,7 +1961,8 @@ void Dx7Direct3DDevice::ExecuteWorldEndVfx(D3D11Backend* backend) noexcept {
                     vfxEvents,
                     vfxEmitters,
                     vfxDynLightsScratch_,
-                    windStr
+                    windStr,
+                    hasWeather ? &submittedWeather : nullptr
                 );
                 if (graphicsCfg.dynamicLights && graphicsCfg.dynamicLightIntensity > 0.0f &&
                     !vfxDynLightsScratch_.empty()) {
@@ -1988,6 +1992,14 @@ void Dx7Direct3DDevice::ExecuteWorldEndVfx(D3D11Backend* backend) noexcept {
                         true,
                         *lastWorldDynLightsCb_
                     );
+                }
+            } else if (graphicsCfg.vfxWeather &&
+                       backend->GetVfxPass().GetActiveWeatherState().weatherType == dx7_bridge::kWeatherTypeNone) {
+                // If an earlier flush prepared VFX before CDXAWeatherFX_Rain::Render ran
+                // (post-WorldGeometryEnd), latch the weather state submitted before WorldEnd.
+                BwDx7WeatherState lateWeather{};
+                if (CopyBridgeSubmittedWeather(lateWeather)) {
+                    backend->SetVfxWeatherState(&lateWeather);
                 }
             }
 
@@ -3377,9 +3389,14 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
 
     // Pass 2: Prepare Stage 9 VFX simulation (once per Mission scene) and inject active VFX
     // dynamic lights into DynamicLightsCB (up to 32 lights) before replaying recorded commands.
+    // Gate on (worldGeometryEndSeenInScene_ || worldEndSeenInScene_ || isEndOfScene) so early
+    // mid-scene SetRenderTarget flushes (e.g. StockShadowRttGen after SkyBox2::RenderPass1 when
+    // Shadows=0 or SkipStockShadowRtt=0) never prematurely latch vfxPreparedThisScene_ before
+    // Y2KRenderList::Render and CDXAWeatherFX_Rain::Render submit VFX/weather.
     const bool allowVfxForFlush =
         !vanillaOverride &&
         isMissionFlush &&
+        (worldGeometryEndSeenInScene_ || worldEndSeenInScene_ || isEndOfScene) &&
         graphicsCfg.hdContent &&
         graphicsCfg.vfxOverhaul &&
         (renderTarget_ == mainBackbuffer_) &&
@@ -3389,13 +3406,17 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         vfxPreparedThisScene_ = true;
         const std::vector<BwDx7VfxEvent> vfxEvents = CopyBridgeSubmittedVfxEvents();
         const std::vector<BwDx7VfxEmitter> vfxEmitters = CopyBridgeSubmittedVfxEmitters();
+        BwDx7WeatherState submittedWeather{};
+        const bool hasWeather =
+            graphicsCfg.vfxWeather && CopyBridgeSubmittedWeather(submittedWeather);
         const float windStr = std::clamp(terrainCfg.grassWind * 0.35f, 0.0f, 1.5f);
         backend->PrepareVfxFrame(
             GetBridgeSimTime(),
             vfxEvents,
             vfxEmitters,
             vfxDynLightsScratch_,
-            windStr
+            windStr,
+            hasWeather ? &submittedWeather : nullptr
         );
     }
 

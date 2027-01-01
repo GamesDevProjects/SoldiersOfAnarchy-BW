@@ -24,6 +24,8 @@ std::atomic<bool> g_shadowOverrideSkipStockShadowRtt{false};
 std::atomic<bool> g_vfxReady{false};
 std::atomic<bool> g_vfxConfigOverrideActive{false};
 std::atomic<bool> g_vfxOverrideEnabled{false};
+std::atomic<bool> g_vfxWeatherConfigOverrideActive{false};
+std::atomic<bool> g_vfxWeatherOverrideEnabled{false};
 
 std::atomic<bool> g_worldGeometryEndMarked{false};
 std::atomic<bool> g_worldEndMarked{false};
@@ -38,6 +40,8 @@ std::vector<BwDx7PauseMarker> g_submittedPauseMarkers;
 std::vector<BwDx7GrassBender> g_submittedGrassBenders;
 std::vector<BwDx7VfxEvent> g_submittedVfxEvents;
 std::vector<BwDx7VfxEmitter> g_submittedVfxEmitters;
+bool g_hasSubmittedWeather = false;
+BwDx7WeatherState g_submittedWeather{};
 std::atomic<uint32_t> g_pauseBannerActive{0u};
 std::atomic<uint32_t> g_pauseBannerLanguage{dx7_bridge::kPauseBannerLangEn};
 std::atomic<float> g_simTimeSec{0.0f};
@@ -71,6 +75,9 @@ std::mutex g_vfxCbMutex;
 void* g_vfxCbCtx = nullptr;
 VfxResolveClassCallback g_vfxResolveCb = nullptr;
 std::atomic<bool> g_vfxResolveCbRegistered{false};
+void* g_vfxWeatherCbCtx = nullptr;
+VfxResolveWeatherCallback g_vfxWeatherResolveCb = nullptr;
+std::atomic<bool> g_vfxWeatherResolveCbRegistered{false};
 
 bool IsFiniteVec3(const float v[3]) noexcept {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
@@ -193,6 +200,8 @@ void BeginBridgeFrame() noexcept {
     g_submittedGrassBenders.clear();
     g_submittedVfxEvents.clear();
     g_submittedVfxEmitters.clear();
+    g_hasSubmittedWeather = false;
+    g_submittedWeather = BwDx7WeatherState{};
 }
 
 void MarkBridgeWorldGeometryEnd() noexcept {
@@ -826,6 +835,127 @@ void ClearVfxResolveCallback(void* expectedCtx) noexcept {
     }
 }
 
+bool SubmitBridgeWeather(const BwDx7WeatherState* state) noexcept {
+    if (!state || state->structSize != sizeof(BwDx7WeatherState)) {
+        return false;
+    }
+    if (state->weatherType != dx7_bridge::kWeatherTypeRain &&
+        state->weatherType != dx7_bridge::kWeatherTypeSnow) {
+        return false;
+    }
+    if (!std::isfinite(state->intensity)) {
+        return false;
+    }
+    const float clampedIntensity = std::clamp(state->intensity, 0.0f, 1.5f);
+    if (clampedIntensity <= 0.0f) {
+        return false;
+    }
+
+    if (!IsBridgeVfxActive()) {
+        return false;
+    }
+    if (g_vfxWeatherConfigOverrideActive.load(std::memory_order_acquire) &&
+        !g_vfxWeatherOverrideEnabled.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    if (g_vfxWeatherResolveCbRegistered.load(std::memory_order_acquire)) {
+        bool handled = false;
+        {
+            std::lock_guard<std::mutex> cbLock(g_vfxCbMutex);
+            if (!g_vfxWeatherResolveCb) {
+                return false;
+            }
+            try {
+                handled = g_vfxWeatherResolveCb(g_vfxWeatherCbCtx, state->weatherType);
+            } catch (...) {
+                return false;
+            }
+        }
+        if (!handled) {
+            return false;
+        }
+    } else if (!g_vfxWeatherConfigOverrideActive.load(std::memory_order_acquire)) {
+        const Dx7Config cfg = GetDx7Config();
+        if (!cfg.graphics.vfxWeather) {
+            return false;
+        }
+    }
+
+    BwDx7WeatherState clean = *state;
+    clean.intensity = clampedIntensity;
+    clean.flags &= dx7_bridge::kWeatherFlagAllMask;
+
+    if ((clean.flags & dx7_bridge::kWeatherFlagHasWindVel) != 0u) {
+        if (!IsFiniteVec3(clean.windVel)) {
+            clean.flags &= ~dx7_bridge::kWeatherFlagHasWindVel;
+            clean.windVel[0] = 0.0f;
+            clean.windVel[1] = 0.0f;
+            clean.windVel[2] = 0.0f;
+        }
+    } else {
+        clean.windVel[0] = 0.0f;
+        clean.windVel[1] = 0.0f;
+        clean.windVel[2] = 0.0f;
+    }
+
+    if (!std::isfinite(clean.terrainFallbackZ)) {
+        clean.terrainFallbackZ = 0.0f;
+    }
+    if ((clean.flags & dx7_bridge::kWeatherFlagHasTerrainGrid) != 0u) {
+        if (!std::isfinite(clean.terrainCenterX) ||
+            !std::isfinite(clean.terrainCenterY) ||
+            !std::isfinite(clean.terrainHalfExtent) ||
+            clean.terrainHalfExtent <= 1.0e-4f) {
+            clean.flags &= ~dx7_bridge::kWeatherFlagHasTerrainGrid;
+            clean.terrainCenterX = 0.0f;
+            clean.terrainCenterY = 0.0f;
+            clean.terrainHalfExtent = 0.0f;
+        } else {
+            for (uint32_t i = 0u; i < dx7_bridge::kWeatherTerrainGridCount; ++i) {
+                if (!std::isfinite(clean.terrainZ[i])) {
+                    clean.terrainZ[i] = clean.terrainFallbackZ;
+                }
+            }
+        }
+    }
+
+    try {
+        std::lock_guard<std::mutex> lock(g_stage4DataMutex);
+        g_submittedWeather = clean;
+        g_hasSubmittedWeather = true;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool CopyBridgeSubmittedWeather(BwDx7WeatherState& outState) noexcept {
+    std::lock_guard<std::mutex> lock(g_stage4DataMutex);
+    if (!g_hasSubmittedWeather) {
+        outState = BwDx7WeatherState{};
+        return false;
+    }
+    outState = g_submittedWeather;
+    return true;
+}
+
+void SetVfxWeatherResolveCallback(void* ctx, VfxResolveWeatherCallback resolveCb) noexcept {
+    std::lock_guard<std::mutex> lock(g_vfxCbMutex);
+    g_vfxWeatherCbCtx = ctx;
+    g_vfxWeatherResolveCb = resolveCb;
+    g_vfxWeatherResolveCbRegistered.store(resolveCb != nullptr, std::memory_order_release);
+}
+
+void ClearVfxWeatherResolveCallback(void* expectedCtx) noexcept {
+    std::lock_guard<std::mutex> lock(g_vfxCbMutex);
+    if (expectedCtx == nullptr || g_vfxWeatherCbCtx == expectedCtx) {
+        g_vfxWeatherCbCtx = nullptr;
+        g_vfxWeatherResolveCb = nullptr;
+        g_vfxWeatherResolveCbRegistered.store(false, std::memory_order_release);
+    }
+}
+
 BridgeFrameMarkers GetBridgeFrameMarkers() noexcept {
     BridgeFrameMarkers out{};
     out.worldGeometryEndMarked = g_worldGeometryEndMarked.load(std::memory_order_acquire);
@@ -902,6 +1032,8 @@ void ResetBridgeState() noexcept {
         g_submittedGrassBenders.clear();
         g_submittedVfxEvents.clear();
         g_submittedVfxEmitters.clear();
+        g_hasSubmittedWeather = false;
+        g_submittedWeather = BwDx7WeatherState{};
     }
     {
         std::lock_guard<std::mutex> lock(g_blastDataMutex);
@@ -913,6 +1045,7 @@ void ResetBridgeState() noexcept {
     }
     ClearBridgeShadowConfigOverrideForTest();
     ClearBridgeVfxConfigOverrideForTest();
+    ClearBridgeVfxWeatherConfigOverrideForTest();
 }
 
 void SetBridgeShadowConfigOverrideForTest(bool shadowsEnabled, bool skipStockShadowRtt) noexcept {
@@ -935,6 +1068,16 @@ void SetBridgeVfxConfigOverrideForTest(bool vfxActive) noexcept {
 void ClearBridgeVfxConfigOverrideForTest() noexcept {
     g_vfxConfigOverrideActive.store(false, std::memory_order_release);
     g_vfxOverrideEnabled.store(false, std::memory_order_release);
+}
+
+void SetBridgeVfxWeatherConfigOverrideForTest(bool weatherEnabled) noexcept {
+    g_vfxWeatherOverrideEnabled.store(weatherEnabled, std::memory_order_release);
+    g_vfxWeatherConfigOverrideActive.store(true, std::memory_order_release);
+}
+
+void ClearBridgeVfxWeatherConfigOverrideForTest() noexcept {
+    g_vfxWeatherConfigOverrideActive.store(false, std::memory_order_release);
+    g_vfxWeatherOverrideEnabled.store(false, std::memory_order_release);
 }
 
 } // namespace bw::dx7

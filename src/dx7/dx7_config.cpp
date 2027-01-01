@@ -461,6 +461,8 @@ Dx7Config ParseDx7ConfigText(const std::string& text) {
                 cfg.graphics.vfxBloomStrength = ParseFloat(val, cfg.graphics.vfxBloomStrength);
             } else if (key == "vfxheathaze") {
                 cfg.graphics.vfxHeatHaze = ParseBool(val, cfg.graphics.vfxHeatHaze);
+            } else if (key == "vfxweather") {
+                cfg.graphics.vfxWeather = ParseBool(val, cfg.graphics.vfxWeather);
             }
 #ifdef BW_ENABLE_CAPTURE_AB
         } else if (section == "capture") {
@@ -513,10 +515,10 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         "GrassQ=%u, GrassH=%.2f, GrassDens=%.2f, GrassDist=%.1f, GrassWind=%.2f, GrassCrack=%.2f, GrassInt=%d, "
         "BlastCut=%d, Scorch=%.2f) "
 #ifdef BW_ENABLE_CAPTURE_AB
-        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d, Vfx=%d, VfxBloom=%d, VfxBloomStr=%.2f, VfxHeat=%d) "
+        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d, Vfx=%d, VfxBloom=%d, VfxBloomStr=%.2f, VfxHeat=%d, VfxWeather=%d) "
         "Capture(Enabled=%d, HelpKey=%d, SpawnKey=%d, ToggleKey=%d, ShotKey=%d, VideoKey=%d, Video=%dp@%dfps)",
 #else
-        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d, Vfx=%d, VfxBloom=%d, VfxBloomStr=%.2f, VfxHeat=%d)",
+        "Graphics(MaxFps=%d, Fxaa=%d, Ssao=%d, SsaoStr=%.2f, DynLights=%d, DynLightInt=%.2f, AdaptiveFog=%d, HdContent=%d, Vfx=%d, VfxBloom=%d, VfxBloomStr=%.2f, VfxHeat=%d, VfxWeather=%d)",
 #endif
         cfg.renderer.anisotropy,
         cfg.renderer.vsync ? 1 : 0,
@@ -555,7 +557,8 @@ std::string FormatDx7ConfigSummary(const Dx7Config& cfg) {
         cfg.graphics.vfxOverhaul ? 1 : 0,
         cfg.graphics.vfxBloom ? 1 : 0,
         cfg.graphics.vfxBloomStrength,
-        cfg.graphics.vfxHeatHaze ? 1 : 0
+        cfg.graphics.vfxHeatHaze ? 1 : 0,
+        cfg.graphics.vfxWeather ? 1 : 0
 #ifdef BW_ENABLE_CAPTURE_AB
         ,
         cfg.capture.enabled ? 1 : 0,

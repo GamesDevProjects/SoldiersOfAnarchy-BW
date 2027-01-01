@@ -4,7 +4,9 @@
 #include "common/bw_logger.h"
 #include "common/bw_signatures.h"
 #include "hook/bw_runtime.h"
+#include "hook/patch_active_pause.h"
 #include "hook/patch_dynamic_lights.h"
+#include "hook/patch_grass_bridge.h"
 #include "hook/patch_loot_highlight.h"
 #include "hook/patch_render_pass.h"
 
@@ -104,7 +106,17 @@ struct RawParticleSummary {
     float youngestTangent[3]{};
 };
 
+struct RawWeatherFxSnapshot {
+    int32_t dropCount = 0;
+    float velPerMs[3]{};
+    uint8_t isStreakMode = 0u;
+    float dropHalfSize = 0.0f;
+    float boxSize = 0.0f;
+    float center[3]{};
+};
+
 std::atomic<bool> g_installed{false};
+std::atomic<bool> g_vfxWeatherEnabled{false};
 std::atomic<uintptr_t> g_moduleBase{0u};
 std::atomic<uintptr_t> g_playerLibrarySlotAddr{0u};
 std::atomic<uint32_t> g_weaponFlashShotSeq{0u};
@@ -112,6 +124,7 @@ std::atomic<uint32_t> g_weaponFlashShotSeq{0u};
 void* g_tracerAmmoTarget = nullptr;
 void* g_bulletHitTarget = nullptr;
 void* g_bulletHitLsTarget = nullptr;
+void* g_weatherRainTarget = nullptr;
 
 // Optional fallback hooks installed ONLY when DynamicLights is disabled so VFX still works
 // with DynamicLights=0 and zero MinHook double-hooking when DynamicLights=1.
@@ -123,6 +136,7 @@ void* g_fallbackWeaponFlashTarget = nullptr;
 std::atomic<RenderVoidMethodFn> g_origTracerAmmo{nullptr};
 std::atomic<RenderVoidMethodFn> g_origBulletHit{nullptr};
 std::atomic<RenderVoidMethodFn> g_origBulletHitLs{nullptr};
+std::atomic<RenderVoidMethodFn> g_origWeatherRainRender{nullptr};
 std::atomic<RenderVoidMethodFn> g_origFallbackEx01{nullptr};
 std::atomic<RenderVoidMethodFn> g_origFallbackFireShape01{nullptr};
 std::atomic<RenderVoidMethodFn> g_origFallbackParticleWrapper{nullptr};
@@ -287,6 +301,100 @@ bool SafeReadTracerSnapshotSeh(const void* fxPtr, RawTracerSnapshot& out) noexce
         std::memcpy(&out.diffuse, bytes + kTracerDiffuseOffset, sizeof(out.diffuse));
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeReadWeatherFxSnapshotSeh(const void* weatherFxPtr, RawWeatherFxSnapshot& out) noexcept {
+    if (!weatherFxPtr) {
+        return false;
+    }
+    __try {
+        const auto* bytes = static_cast<const uint8_t*>(weatherFxPtr);
+        std::memcpy(&out.dropCount, bytes + kVfxWeatherDropCountOffset, sizeof(out.dropCount));
+        if (out.dropCount <= 0 || out.dropCount > kVfxWeatherMaxDropCount) {
+            return false;
+        }
+        std::memcpy(out.velPerMs, bytes + kVfxWeatherVelPerMsOffset, sizeof(out.velPerMs));
+        std::memcpy(&out.isStreakMode, bytes + kVfxWeatherIsStreakModeOffset, sizeof(out.isStreakMode));
+        std::memcpy(&out.dropHalfSize, bytes + kVfxWeatherDropHalfSizeOffset, sizeof(out.dropHalfSize));
+        std::memcpy(&out.boxSize, bytes + kVfxWeatherBoxSizeOffset, sizeof(out.boxSize));
+
+        if (!IsFinite3(out.velPerMs) ||
+            !std::isfinite(out.dropHalfSize) || out.dropHalfSize <= 0.0f ||
+            !std::isfinite(out.boxSize) || out.boxSize <= 0.0f) {
+            return false;
+        }
+
+        out.center[0] = 0.0f;
+        out.center[1] = 0.0f;
+        out.center[2] = 0.0f;
+
+        const float* positions = nullptr;
+        std::memcpy(&positions, bytes + kVfxWeatherPositionsPtrOffset, sizeof(positions));
+        if (positions != nullptr) {
+            const int32_t maxScan = std::min<int32_t>(out.dropCount, 64);
+            double sumX = 0.0;
+            double sumY = 0.0;
+            double sumZ = 0.0;
+            int32_t validCount = 0;
+            for (int32_t i = 0; i < maxScan; ++i) {
+                float p[3]{};
+                std::memcpy(p, positions + static_cast<size_t>(i) * 3u, sizeof(p));
+                if (IsFinite3(p) &&
+                    std::fabs(p[0]) < 1.0e6f &&
+                    std::fabs(p[1]) < 1.0e6f &&
+                    std::fabs(p[2]) < 1.0e6f) {
+                    sumX += static_cast<double>(p[0]);
+                    sumY += static_cast<double>(p[1]);
+                    sumZ += static_cast<double>(p[2]);
+                    ++validCount;
+                }
+            }
+            if (validCount > 0) {
+                const double invCount = 1.0 / static_cast<double>(validCount);
+                out.center[0] = static_cast<float>(sumX * invCount);
+                out.center[1] = static_cast<float>(sumY * invCount);
+                out.center[2] = static_cast<float>(sumZ * invCount);
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeSampleWeatherTerrainGridSeh(
+    const void* landscapeWorld,
+    BwDx7WeatherState& state
+) noexcept {
+    if (!landscapeWorld) {
+        return false;
+    }
+    __try {
+        constexpr uint32_t kDim = dx7_bridge::kWeatherTerrainGridDim;
+        constexpr float kInvSteps = 1.0f / static_cast<float>(kDim - 1u);
+        const float cx = state.terrainCenterX;
+        const float cy = state.terrainCenterY;
+        const float halfExt = state.terrainHalfExtent;
+        const float span = 2.0f * halfExt;
+
+        const float centerZ = SamplePauseTerrainHeight(landscapeWorld, cx, cy, 0.0f);
+        const float fallbackZ = std::isfinite(centerZ) ? centerZ : 0.0f;
+        state.terrainFallbackZ = fallbackZ;
+
+        for (uint32_t iy = 0u; iy < kDim; ++iy) {
+            const float wy = (cy - halfExt) + (static_cast<float>(iy) * kInvSteps) * span;
+            for (uint32_t ix = 0u; ix < kDim; ++ix) {
+                const float wx = (cx - halfExt) + (static_cast<float>(ix) * kInvSteps) * span;
+                const float h = SamplePauseTerrainHeight(landscapeWorld, wx, wy, fallbackZ);
+                state.terrainZ[iy * kDim + ix] = std::isfinite(h) ? h : fallbackZ;
+            }
+        }
+        state.flags |= dx7_bridge::kWeatherFlagHasTerrainGrid;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        state.flags &= ~dx7_bridge::kWeatherFlagHasTerrainGrid;
         return false;
     }
 }
@@ -500,6 +608,24 @@ HRESULT __fastcall HookedBulletHitLsRender(void* self, void* /*edx*/) {
         return E_FAIL;
     }
     if (self != nullptr && TrySubmitBulletHitVfx(self, /*isLandscape=*/true)) {
+        ScopedVfxVanillaTag vfxTag(GetRenderPassBridgeClient(), true);
+        return orig(self);
+    }
+    return orig(self);
+}
+
+HRESULT __fastcall HookedWeatherRainRender(void* self, void* /*edx*/) {
+    RenderVoidMethodFn orig = g_origWeatherRainRender.load(std::memory_order_acquire);
+    if (!orig) {
+        return E_FAIL;
+    }
+    if (self != nullptr &&
+        g_installed.load(std::memory_order_acquire) &&
+        TrySubmitWeatherVfxWithClient(
+            self,
+            GetObservedLandscapeWorld(),
+            g_vfxWeatherEnabled.load(std::memory_order_acquire),
+            GetRenderPassBridgeClient())) {
         ScopedVfxVanillaTag vfxTag(GetRenderPassBridgeClient(), true);
         return orig(self);
     }
@@ -928,6 +1054,65 @@ bool BuildWeaponFlashVfxEvent(
     return true;
 }
 
+bool BuildWeatherState(
+    const void* weatherFxPtr,
+    const void* landscapeWorld,
+    BwDx7WeatherState& outState
+) noexcept {
+    std::memset(&outState, 0, sizeof(outState));
+    RawWeatherFxSnapshot snap{};
+    if (!SafeReadWeatherFxSnapshotSeh(weatherFxPtr, snap)) {
+        return false;
+    }
+
+    const float windSec[3] = {
+        snap.velPerMs[0] * 1000.0f,
+        snap.velPerMs[1] * 1000.0f,
+        snap.velPerMs[2] * 1000.0f,
+    };
+    if (!IsFinite3(windSec)) {
+        return false;
+    }
+
+    outState.structSize = sizeof(BwDx7WeatherState);
+    outState.weatherType = (snap.isStreakMode != 0u)
+        ? dx7_bridge::kWeatherTypeRain
+        : dx7_bridge::kWeatherTypeSnow;
+    outState.flags = dx7_bridge::kWeatherFlagHasWindVel;
+    outState.intensity = std::clamp(static_cast<float>(snap.dropCount) / 1000.0f, 0.35f, 1.5f);
+    outState.windVel[0] = windSec[0];
+    outState.windVel[1] = windSec[1];
+    outState.windVel[2] = windSec[2];
+    outState.terrainCenterX = snap.center[0];
+    outState.terrainCenterY = snap.center[1];
+    outState.terrainHalfExtent = dx7_bridge::kWeatherDefaultTerrainHalfExtent;
+    outState.terrainFallbackZ = 0.0f;
+
+    if (landscapeWorld != nullptr) {
+        (void)SafeSampleWeatherTerrainGridSeh(landscapeWorld, outState);
+    }
+    return true;
+}
+
+bool TrySubmitWeatherVfxWithClient(
+    void* self,
+    const void* landscapeWorld,
+    bool vfxWeatherEnabled,
+    RenderPassBridgeClient& bridge
+) noexcept {
+    if (!self || !vfxWeatherEnabled) {
+        return false;
+    }
+    if (!IsVfxBridgeMissionActive(bridge)) {
+        return false;
+    }
+    BwDx7WeatherState state{};
+    if (!BuildWeatherState(self, landscapeWorld, state)) {
+        return false;
+    }
+    return bridge.SubmitWeather(state);
+}
+
 bool IsWeaponOwnerVisibleToPlayer(const void* weaponPtr, const void* playerLibrary) noexcept {
     if (!weaponPtr || !playerLibrary) {
         return false;
@@ -1218,6 +1403,8 @@ bool InstallVfxBridgePatch(const Config& cfg) {
         ScanModuleSectionUnique(exeBase, sig::kBulletHitRender.section, sig::kBulletHitRender.pattern);
     const auto bulletHitLsAddr =
         ScanModuleSectionUnique(exeBase, sig::kBulletHitLsRender.section, sig::kBulletHitLsRender.pattern);
+    const auto weatherRainAddr =
+        ScanModuleSectionUnique(exeBase, sig::kWeatherRainRender.section, sig::kWeatherRainRender.pattern);
 
     if (!tracerAmmoAddr || !bulletHitAddr || !bulletHitLsAddr) {
         BW_LOG_WARN(
@@ -1280,12 +1467,24 @@ bool InstallVfxBridgePatch(const Config& cfg) {
     };
 
     ClearVfxBridgeRuntimeCaches();
+    g_vfxWeatherEnabled.store(cfg.graphics.vfxWeather, std::memory_order_release);
 
     if (!installOne(*tracerAmmoAddr, reinterpret_cast<void*>(&HookedTracerAmmoRender), g_tracerAmmoTarget, g_origTracerAmmo, "TracerAmmo::Render") ||
         !installOne(*bulletHitAddr, reinterpret_cast<void*>(&HookedBulletHitRender), g_bulletHitTarget, g_origBulletHit, "BulletHit::Render") ||
         !installOne(*bulletHitLsAddr, reinterpret_cast<void*>(&HookedBulletHitLsRender), g_bulletHitLsTarget, g_origBulletHitLs, "BulletHitLS::Render")) {
         UninstallVfxBridgePatch();
         return false;
+    }
+
+    uintptr_t installedWeatherAddr = 0u;
+    if (cfg.graphics.vfxWeather) {
+        if (weatherRainAddr) {
+            if (installOne(*weatherRainAddr, reinterpret_cast<void*>(&HookedWeatherRainRender), g_weatherRainTarget, g_origWeatherRainRender, "CDXAWeatherFX_Rain::Render")) {
+                installedWeatherAddr = *weatherRainAddr;
+            }
+        } else {
+            BW_LOG_WARN("VfxBridge: failed to resolve kWeatherRainRender; Wave 2 weather overhaul disabled (vanilla weather active).");
+        }
     }
 
     if (needFallbackSharedHooks) {
@@ -1303,10 +1502,12 @@ bool InstallVfxBridgePatch(const Config& cfg) {
     RegisterPreWorldGeometryEndCallback(&OnPreWorldGeometryEndVfx);
 
     BW_LOG_INFO(
-        "VfxBridge: Wave 1 FX hooks active (TracerAmmo=0x%08X, BulletHit=0x%08X, BulletHitLS=0x%08X, PlayerLibSlot=0x%08X, SharedViaDynLights=%d).",
+        "VfxBridge: Wave 1+2 FX hooks active (TracerAmmo=0x%08X, BulletHit=0x%08X, BulletHitLS=0x%08X, WeatherRain=0x%08X, VfxWeather=%d, PlayerLibSlot=0x%08X, SharedViaDynLights=%d).",
         static_cast<unsigned>(*tracerAmmoAddr),
         static_cast<unsigned>(*bulletHitAddr),
         static_cast<unsigned>(*bulletHitLsAddr),
+        static_cast<unsigned>(installedWeatherAddr),
+        cfg.graphics.vfxWeather ? 1 : 0,
         static_cast<unsigned>(resolvedPlayerLibSlot),
         needFallbackSharedHooks ? 0 : 1
     );
@@ -1334,11 +1535,13 @@ void UninstallVfxBridgePatch() {
     removeOne(g_fallbackParticleWrapperTarget, g_origFallbackParticleWrapper);
     removeOne(g_fallbackFireShape01Target, g_origFallbackFireShape01);
     removeOne(g_fallbackEx01Target, g_origFallbackEx01);
+    removeOne(g_weatherRainTarget, g_origWeatherRainRender);
     removeOne(g_bulletHitLsTarget, g_origBulletHitLs);
     removeOne(g_bulletHitTarget, g_origBulletHit);
     removeOne(g_tracerAmmoTarget, g_origTracerAmmo);
 
     ClearVfxBridgeRuntimeCaches();
+    g_vfxWeatherEnabled.store(false, std::memory_order_release);
     g_playerLibrarySlotAddr.store(0u, std::memory_order_release);
     g_moduleBase.store(0u, std::memory_order_release);
 }

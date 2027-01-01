@@ -1151,6 +1151,14 @@ inline constexpr SignatureSpec kBulletHitLsRender{
     "83 EC 40 53 56 57 8B F9 8B 47 2C 8B 4F 28 3B C8 74 0E 8B 17 50 8B CF FF 52 64 8B 47 2C 89 47 28 8B 4F 38 8B 57 3C 33 C0 3B CA 0F 86 64 02 00 00"
 };
 
+// Stage 9 Wave 2 retail Weather Render hook (verified 1:1 unique RU == EN v1.1.2.178):
+// - kWeatherRainRender: CDXAWeatherFX_Rain::Render (0x0064F390; renders both rain and snow)
+inline constexpr SignatureSpec kWeatherRainRender{
+    "WEATHER_RAIN_RENDER",
+    ".text",
+    "83 EC 50 A1 ?? ?? ?? ?? 53 55 56 8D 54 24 1C 57 8B F1 C7 44 24 20 00 00 80 3F C7 44 24 24 00 00 00 00 C7 44"
+};
+
 // Decodes the 32-bit global CY2KKIObjectLibrary* slot VA from a kObjectLibrarySlot match.
 inline std::optional<uint32_t> DecodeObjectLibrarySlotVa(
     const uint8_t* matchBytes,
@@ -1280,7 +1288,7 @@ inline std::optional<uint32_t> DecodeCharTexTableVa(
 
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 159> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 160> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -1440,6 +1448,7 @@ inline constexpr std::array<SignatureSpec, 159> kAllSignatures{{
     kTracerAmmoRender,
     kBulletHitRender,
     kBulletHitLsRender,
+    kWeatherRainRender,
 }};
 
 } // namespace bw::sig

@@ -513,6 +513,7 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
         &D3D11Backend::OnBridgeEvalCharSocket
     );
     SetVfxResolveCallback(this, &D3D11Backend::OnBridgeResolveVfxClass);
+    SetVfxWeatherResolveCallback(this, &D3D11Backend::OnBridgeResolveVfxWeather);
     return true;
 }
 
@@ -524,6 +525,7 @@ void D3D11Backend::Shutdown() {
     SetBridgeVfxReady(false);
     ClearSkinnedCharCallbacks(this);
     ClearVfxResolveCallback(this);
+    ClearVfxWeatherResolveCallback(this);
 
 #ifdef BW_ENABLE_CAPTURE_AB
     // Drain remaining async staging slots & finalize video recording while device/context
@@ -5005,7 +5007,8 @@ void D3D11Backend::RefreshSkinnedCharFastFlagsLocked() noexcept {
 #endif
     if (vfxReady) {
         (void)vfxPass_.EnsureAssetsLoaded(GetEffectiveAssetBaseDir());
-        vfxReady = vfxPass_.HasLoadedAssets();
+        vfxReady = vfxPass_.HasLoadedAssets() ||
+                   (effGraphics.vfxWeather && vfxPass_.HasWeatherPresets());
     }
     SetBridgeVfxReady(vfxReady);
     const bool ready = (device_ != nullptr && context_ != nullptr && skinnedCharPass_.IsReady());
@@ -5038,6 +5041,30 @@ bool D3D11Backend::OnBridgeResolveVfxClass(void* ctx, uint32_t classIdHash, floa
     const VfxCatalogLookupResult lookup = self->vfxPass_.ResolveCatalogMapping(classIdHash, scale);
     return lookup.action == VfxCatalogLookupResult::Action::SpawnPreset ||
            lookup.action == VfxCatalogLookupResult::Action::Suppress;
+}
+
+bool D3D11Backend::OnBridgeResolveVfxWeather(void* ctx, uint32_t weatherType) {
+    auto* self = static_cast<D3D11Backend*>(ctx);
+    if (!self) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> ctxLock(self->contextMutex_);
+    if (!self->IsInitialized() || self->IsDeviceLost() || !self->vfxPass_.IsReady()) {
+        return false;
+    }
+    const GraphicsConfig effGraphics = self->GetEffectiveGraphicsConfig();
+    if (!effGraphics.hdContent || !effGraphics.vfxOverhaul || !effGraphics.vfxWeather) {
+        return false;
+    }
+#ifdef BW_ENABLE_CAPTURE_AB
+    const Dx7CaptureConfig effCap = self->GetEffectiveCaptureConfig();
+    if (self->captureController_.IsLiveVanillaPreview(effCap)) {
+        return false;
+    }
+#endif
+    const std::wstring baseDir = self->GetEffectiveAssetBaseDir();
+    (void)self->vfxPass_.EnsureAssetsLoaded(baseDir);
+    return self->vfxPass_.IsWeatherReady(weatherType, &self->assetManager_, baseDir);
 }
 
 bool D3D11Backend::IsSkinnedCharFastPathAllowed() const noexcept {
@@ -5256,15 +5283,35 @@ void D3D11Backend::PrepareVfxFrame(
     const std::vector<BwDx7VfxEvent>& events,
     const std::vector<BwDx7VfxEmitter>& emitters,
     std::vector<BwDx7DynamicLight>& outDynamicLights,
-    float windStrength
+    float windStrength,
+    const BwDx7WeatherState* weatherState
 ) {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     outDynamicLights.clear();
     if (!IsInitialized() || IsDeviceLost() || !vfxPass_.IsReady()) {
         return;
     }
+    const GraphicsConfig effGraphics = GetEffectiveGraphicsConfig();
+    const BwDx7WeatherState* effectiveWeather = effGraphics.vfxWeather ? weatherState : nullptr;
     const std::wstring baseDir = GetEffectiveAssetBaseDir();
-    vfxPass_.PrepareFrame(baseDir, simTimeSec, events, emitters, outDynamicLights, windStrength);
+    vfxPass_.PrepareFrame(
+        baseDir,
+        simTimeSec,
+        events,
+        emitters,
+        outDynamicLights,
+        windStrength,
+        effectiveWeather
+    );
+}
+
+void D3D11Backend::SetVfxWeatherState(const BwDx7WeatherState* weatherState) noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !vfxPass_.IsReady()) {
+        return;
+    }
+    const GraphicsConfig effGraphics = GetEffectiveGraphicsConfig();
+    vfxPass_.SetActiveWeatherState(effGraphics.vfxWeather ? weatherState : nullptr);
 }
 
 bool D3D11Backend::ExecuteVfxPass(
@@ -5355,6 +5402,7 @@ bool D3D11Backend::ExecuteVfxPass(
     vfxIn.enableBloom = graphicsCfg.vfxBloom;
     vfxIn.bloomStrength = graphicsCfg.vfxBloomStrength;
     vfxIn.enableHeatHaze = graphicsCfg.vfxHeatHaze;
+    vfxIn.enableWeather = graphicsCfg.vfxWeather;
 
     UnbindPipelineViews();
     const bool ok = vfxPass_.Execute(vfxIn);
@@ -5367,6 +5415,7 @@ bool D3D11Backend::ExecuteVfxPass(
         stats_.vfxParticlesRendered = vs.particlesRendered;
         stats_.vfxBloomPassesRendered = vs.bloomPassesRendered;
         stats_.vfxDistortionPassesRendered = vs.distortionPassesRendered;
+        stats_.vfxWeatherQuadsRendered = vs.weatherQuadsRendered;
     }
     return ok;
 }

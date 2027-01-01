@@ -1114,6 +1114,7 @@ void TestDdrawDllExports() {
     bool foundSubmitVfxEmitter = false;
     bool foundSetVfxVanillaTag = false;
     bool foundIsVfxActive = false;
+    bool foundSubmitWeather = false;
     if (expDir.VirtualAddress != 0) {
         const auto* exports = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + expDir.VirtualAddress);
         const auto* nameRvas = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
@@ -1142,6 +1143,7 @@ void TestDdrawDllExports() {
             if (std::strcmp(name, bw::dx7_bridge::kExportSubmitVfxEmitter) == 0) foundSubmitVfxEmitter = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportSetVfxVanillaTag) == 0) foundSetVfxVanillaTag = true;
             if (std::strcmp(name, bw::dx7_bridge::kExportIsVfxActive) == 0) foundIsVfxActive = true;
+            if (std::strcmp(name, bw::dx7_bridge::kExportSubmitWeather) == 0) foundSubmitWeather = true;
         }
     }
     EXPECT(foundCreate);
@@ -1167,6 +1169,7 @@ void TestDdrawDllExports() {
     EXPECT(foundSubmitVfxEmitter);
     EXPECT(foundSetVfxVanillaTag);
     EXPECT(foundIsVfxActive);
+    EXPECT(foundSubmitWeather);
 
     using DirectDrawCreateFn = HRESULT(WINAPI*)(GUID*, bw::dx7::IDirectDraw**, IUnknown*);
     using DirectDrawCreateExFn = HRESULT(WINAPI*)(GUID*, LPVOID*, REFIID, IUnknown*);
@@ -1225,6 +1228,8 @@ void TestDdrawDllExports() {
         GetProcAddress(mod, bw::dx7_bridge::kExportSetVfxVanillaTag));
     const auto pIsVfxActive = reinterpret_cast<bw::dx7_bridge::IsVfxActiveFn>(
         GetProcAddress(mod, bw::dx7_bridge::kExportIsVfxActive));
+    const auto pSubmitWeather = reinterpret_cast<bw::dx7_bridge::SubmitWeatherFn>(
+        GetProcAddress(mod, bw::dx7_bridge::kExportSubmitWeather));
     EXPECT(pCreate != nullptr);
     EXPECT(pCreateEx != nullptr);
     EXPECT(pEnumExA != nullptr);
@@ -1256,6 +1261,7 @@ void TestDdrawDllExports() {
     EXPECT(pSubmitVfxEmitter != nullptr);
     EXPECT(pSetVfxVanillaTag != nullptr);
     EXPECT(pIsVfxActive != nullptr);
+    EXPECT(pSubmitWeather != nullptr);
 
     // Bridge exports must operate lock-free before DirectDraw initialization and report 0 when CSM is not ready.
     if (pSetSceneMode && pSetPassTag && pIsCsmActive && pShouldSkipShadowRtt &&
@@ -29735,12 +29741,14 @@ void TestStage9VfxConfigAndBridgeAbiV9() {
     EXPECT(defCfg.graphics.vfxBloom);
     EXPECT(std::fabs(defCfg.graphics.vfxBloomStrength - 0.45f) < 1.0e-5f);
     EXPECT(defCfg.graphics.vfxHeatHaze);
+    EXPECT(defCfg.graphics.vfxWeather);
     const std::string defSummary = FormatDx7ConfigSummary(defCfg);
     EXPECT(!ContainsEmDash(defSummary));
     EXPECT(defSummary.find("Vfx=1") != std::string::npos);
     EXPECT(defSummary.find("VfxBloom=1") != std::string::npos);
     EXPECT(defSummary.find("VfxBloomStr=0.45") != std::string::npos);
     EXPECT(defSummary.find("VfxHeat=1") != std::string::npos);
+    EXPECT(defSummary.find("VfxWeather=1") != std::string::npos);
 
     const Dx7Config customCfg = ParseDx7ConfigText(
         "[Graphics]\n"
@@ -29748,11 +29756,13 @@ void TestStage9VfxConfigAndBridgeAbiV9() {
         "VfxBloom=false\n"
         "VfxBloomStrength=5.5\n"
         "VfxHeatHaze=no\n"
+        "VfxWeather=0\n"
     );
     EXPECT(!customCfg.graphics.vfxOverhaul);
     EXPECT(!customCfg.graphics.vfxBloom);
     EXPECT(std::fabs(customCfg.graphics.vfxBloomStrength - 2.0f) < 1.0e-5f);
     EXPECT(!customCfg.graphics.vfxHeatHaze);
+    EXPECT(!customCfg.graphics.vfxWeather);
 
     const Dx7Config negCfg = ParseDx7ConfigText("[Graphics]\nVfxBloomStrength=-2.0\n");
     EXPECT(std::fabs(negCfg.graphics.vfxBloomStrength - 0.0f) < 1.0e-5f);
@@ -30658,6 +30668,683 @@ void TestStage9VfxWarpPipelineAndDualPass() {
     std::filesystem::remove_all(tempDir, ec);
 }
 
+void TestStage9Wave2WeatherVolumeAndWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineDevs = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurfs = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineVbs = Dx7VertexBuffer::GetLiveVertexBufferCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    // 1. Bridge ABI v10 weather submission, per-frame reset, and fail-closed gating
+    {
+        ResetBridgeState();
+        BwDx7WeatherState rain{};
+        rain.structSize = sizeof(BwDx7WeatherState);
+        rain.weatherType = kWeatherTypeRain;
+        rain.flags = kWeatherFlagHasWindVel;
+        rain.intensity = 1.0f;
+        rain.windVel[0] = 4.0f;
+        rain.windVel[1] = 1.2f;
+        rain.windVel[2] = -22.0f;
+
+        // Fail-closed before Mission/VfxReady
+        EXPECT(!SubmitBridgeWeather(&rain));
+        BwDx7WeatherState out{};
+        EXPECT(!CopyBridgeSubmittedWeather(out));
+
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+        SetBridgeVfxReady(true);
+        SetBridgeVfxConfigOverrideForTest(true);
+        SetBridgeVfxWeatherConfigOverrideForTest(true);
+
+        // Invalid structSize / weatherType / zero intensity rejected
+        BwDx7WeatherState bad = rain;
+        bad.structSize = 64u;
+        EXPECT(!SubmitBridgeWeather(&bad));
+        bad = rain;
+        bad.weatherType = kWeatherTypeNone;
+        EXPECT(!SubmitBridgeWeather(&bad));
+        bad = rain;
+        bad.weatherType = 99u;
+        EXPECT(!SubmitBridgeWeather(&bad));
+        bad = rain;
+        bad.intensity = 0.0f;
+        EXPECT(!SubmitBridgeWeather(&bad));
+
+        // Valid submission with intensity clamping (>1.5 -> 1.5)
+        rain.intensity = 2.5f;
+        EXPECT(SubmitBridgeWeather(&rain));
+        EXPECT(CopyBridgeSubmittedWeather(out));
+        EXPECT(out.weatherType == kWeatherTypeRain);
+        EXPECT(std::fabs(out.intensity - 1.5f) < 1.0e-5f);
+
+        // VfxWeather disabled -> fails closed
+        SetBridgeVfxWeatherConfigOverrideForTest(false);
+        EXPECT(!SubmitBridgeWeather(&rain));
+        SetBridgeVfxWeatherConfigOverrideForTest(true);
+
+        // Non-Mission scene -> fails closed
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Bunker));
+        EXPECT(!SubmitBridgeWeather(&rain));
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+
+        // BeginBridgeFrame clears per-frame weather cleanly
+        BeginBridgeFrame();
+        EXPECT(!CopyBridgeSubmittedWeather(out));
+
+        // Resolve callback gating
+        static bool s_allowWeatherCb = false;
+        auto weatherCb = [](void*, uint32_t) -> bool { return s_allowWeatherCb; };
+        SetVfxWeatherResolveCallback(&s_allowWeatherCb, weatherCb);
+        s_allowWeatherCb = false;
+        EXPECT(!SubmitBridgeWeather(&rain));
+        s_allowWeatherCb = true;
+        EXPECT(SubmitBridgeWeather(&rain));
+        ClearVfxWeatherResolveCallback(&s_allowWeatherCb);
+
+        ResetBridgeState();
+        EXPECT(!CopyBridgeSubmittedWeather(out));
+    }
+
+    // 2. weatherVolume JSON parsing (real committed rain & snow presets + invalid rejection)
+    {
+        const std::string rainJson = R"({
+          "schemaVersion": 1,
+          "id": "weather_rain",
+          "category": "weather",
+          "looping": true,
+          "duration": 6.0,
+          "weatherVolume": {
+            "mode": "rain",
+            "streakTex": "vfx_weather_rain_streak",
+            "splashTex": "vfx_weather_splash_ring",
+            "nearCount": 560,
+            "nearBox": [26.0, 26.0, 20.0],
+            "farCount": 680,
+            "farBox": [48.0, 48.0, 24.0],
+            "fallSpeed": 22.0,
+            "windScale": 4.8,
+            "streakLength": [1.25, 2.20],
+            "streakWidth": [0.032, 0.052],
+            "nearAlpha": 0.39,
+            "farAlpha": 0.26,
+            "color": [0.84, 0.90, 0.98],
+            "sunWeight": 0.95,
+            "ambientWeight": 0.95,
+            "dynLightWeight": 2.70,
+            "camFadeNear": 2.2,
+            "camFadeSpan": 2.0,
+            "softFadeDist": 0.32,
+            "splashEnabled": true,
+            "splashGridExtent": 22.0,
+            "splashCellSize": 2.3,
+            "splashCycleSec": 0.38,
+            "splashSize": [0.10, 0.44],
+            "splashAlpha": 0.32,
+            "splashProbability": 0.64
+          },
+          "layers": []
+        })";
+
+        const std::string snowJson = R"({
+          "schemaVersion": 1,
+          "id": "weather_snow",
+          "category": "weather",
+          "looping": true,
+          "duration": 6.0,
+          "weatherVolume": {
+            "mode": "snow",
+            "flakeTex": "vfx_weather_snow_sheet",
+            "flakeGrid": [4, 4],
+            "nearCount": 560,
+            "nearBox": [24.0, 24.0, 18.0],
+            "farCount": 760,
+            "farBox": [48.0, 48.0, 22.0],
+            "fallSpeed": [1.85, 3.15],
+            "windScale": 3.8,
+            "flutterAmp": [0.48, 1.05],
+            "flutterFreq": [1.1, 2.3],
+            "flakeSize": [0.13, 0.26],
+            "farFlakeSize": [0.18, 0.34],
+            "nearAlpha": 0.82,
+            "farAlpha": 0.56,
+            "color": [0.86, 0.91, 0.98],
+            "sunWeight": 0.82,
+            "ambientWeight": 0.85,
+            "dynLightWeight": 2.1,
+            "camFadeNear": 2.2,
+            "camFadeSpan": 2.2,
+            "softFadeDist": 0.40
+          },
+          "layers": []
+        })";
+
+        VfxPresetSpec pRain{};
+        std::string err;
+        EXPECT(ParseVfxPresetJson(rainJson, pRain, &err));
+        EXPECT(pRain.hasWeatherVolume);
+        EXPECT(pRain.weatherVolume.mode == VfxWeatherMode::Rain);
+        EXPECT(pRain.weatherVolume.nearCount == 560u && pRain.weatherVolume.farCount == 680u);
+        EXPECT(std::fabs(pRain.weatherVolume.fallSpeed.minVal - 22.0f) < 1.0e-4f);
+        EXPECT(std::fabs(pRain.weatherVolume.streakLength.maxVal - 2.20f) < 1.0e-4f);
+        EXPECT(pRain.weatherVolume.splashEnabled);
+        EXPECT(std::fabs(pRain.weatherVolume.splashCycleSec - 0.38f) < 1.0e-4f);
+        EXPECT(std::fabs(pRain.weatherVolume.splashProbability - 0.64f) < 1.0e-4f);
+
+        VfxPresetSpec pSnow{};
+        EXPECT(ParseVfxPresetJson(snowJson, pSnow, &err));
+        EXPECT(pSnow.hasWeatherVolume);
+        EXPECT(pSnow.weatherVolume.mode == VfxWeatherMode::Snow);
+        EXPECT(pSnow.weatherVolume.flakeGridCols == 4u && pSnow.weatherVolume.flakeGridRows == 4u);
+        EXPECT(pSnow.weatherVolume.nearCount == 560u && pSnow.weatherVolume.farCount == 760u);
+        EXPECT(std::fabs(pSnow.weatherVolume.fallSpeed.minVal - 1.85f) < 1.0e-4f);
+        EXPECT(std::fabs(pSnow.weatherVolume.fallSpeed.maxVal - 3.15f) < 1.0e-4f);
+        EXPECT(std::fabs(pSnow.weatherVolume.flutterAmp.maxVal - 1.05f) < 1.0e-4f);
+
+        // Fail-closed on invalid weatherVolume fields
+        VfxPresetSpec badW{};
+        EXPECT(!ParseVfxPresetJson(R"({"schemaVersion":1,"id":"w","weatherVolume":{"mode":"hail"},"layers":[]})", badW, &err));
+        EXPECT(!ParseVfxPresetJson(R"({"schemaVersion":1,"id":"w","weatherVolume":{"mode":"snow","flakeGrid":[0,4]},"layers":[]})", badW, &err));
+        EXPECT(!ParseVfxPresetJson(R"({"schemaVersion":1,"id":"w","weatherVolume":{"mode":"rain","nearBox":[-1,20,20]},"layers":[]})", badW, &err));
+
+        // Also validate actual committed repo presets when present relative to build tree
+        const std::filesystem::path repoPresets[] = {
+            std::filesystem::path(L"bw_assets\\vfx\\presets\\weather_rain.vfx.json"),
+            std::filesystem::path(L"..\\bw_assets\\vfx\\presets\\weather_rain.vfx.json"),
+            std::filesystem::path(L"..\\..\\bw_assets\\vfx\\presets\\weather_rain.vfx.json"),
+        };
+        for (const auto& candidate : repoPresets) {
+            if (std::filesystem::exists(candidate)) {
+                auto readStr = [](const std::filesystem::path& p) {
+                    std::ifstream ifs(p, std::ios::binary);
+                    std::ostringstream oss;
+                    oss << ifs.rdbuf();
+                    return oss.str();
+                };
+                VfxPresetSpec repoRain{};
+                VfxPresetSpec repoSnow{};
+                EXPECT(ParseVfxPresetJson(readStr(candidate), repoRain, &err));
+                EXPECT(repoRain.hasWeatherVolume && repoRain.weatherVolume.mode == VfxWeatherMode::Rain);
+                const auto snowPath = candidate.parent_path() / L"weather_snow.vfx.json";
+                EXPECT(std::filesystem::exists(snowPath));
+                EXPECT(ParseVfxPresetJson(readStr(snowPath), repoSnow, &err));
+                EXPECT(repoSnow.hasWeatherVolume && repoSnow.weatherVolume.mode == VfxWeatherMode::Snow);
+                break;
+            }
+        }
+    }
+
+    // 3. Bilinear terrain height lookup & edge clamping
+    {
+        BwDx7WeatherState st{};
+        st.structSize = sizeof(BwDx7WeatherState);
+        st.weatherType = kWeatherTypeRain;
+        st.terrainFallbackZ = 7.5f;
+        // Without grid flag -> returns fallback
+        EXPECT(std::fabs(SampleWeatherTerrainZ(st, 10.0f, 20.0f) - 7.5f) < 1.0e-5f);
+
+        st.flags = kWeatherFlagHasTerrainGrid;
+        st.terrainCenterX = 100.0f;
+        st.terrainCenterY = 200.0f;
+        st.terrainHalfExtent = 48.0f; // spans [52..148] x [152..248], cell step = 6.0
+        for (uint32_t iy = 0u; iy < 17u; ++iy) {
+            for (uint32_t ix = 0u; ix < 17u; ++ix) {
+                st.terrainZ[iy * 17u + ix] = static_cast<float>(ix) * 2.0f + static_cast<float>(iy) * 3.0f;
+            }
+        }
+        // Exact corners
+        EXPECT(std::fabs(SampleWeatherTerrainZ(st, 52.0f, 152.0f) - 0.0f) < 1.0e-4f);
+        EXPECT(std::fabs(SampleWeatherTerrainZ(st, 148.0f, 248.0f) - (32.0f + 48.0f)) < 1.0e-4f);
+        // Exact bilinear midpoint between (ix=0..1, iy=0..1) -> (55, 155) -> 0.5*2 + 0.5*3 = 2.5
+        EXPECT(std::fabs(SampleWeatherTerrainZ(st, 55.0f, 155.0f) - 2.5f) < 1.0e-4f);
+        // Clamped outside grid
+        EXPECT(std::fabs(SampleWeatherTerrainZ(st, -999.0f, -999.0f) - 0.0f) < 1.0e-4f);
+        EXPECT(std::fabs(SampleWeatherTerrainZ(st, 999.0f, 999.0f) - 80.0f) < 1.0e-4f);
+    }
+
+    // 4. Active Pause simElapsedSec_ freeze & HasActiveVisuals() on calm rainy frame
+    {
+        Dx7VfxPass cpuPass;
+        std::vector<BwDx7VfxEvent> noEvents;
+        std::vector<BwDx7VfxEmitter> noEmitters;
+        std::vector<BwDx7DynamicLight> dynLights;
+
+        EXPECT(!cpuPass.HasActiveVisuals());
+
+        BwDx7WeatherState rain{};
+        rain.structSize = sizeof(BwDx7WeatherState);
+        rain.weatherType = kWeatherTypeRain;
+        rain.intensity = 1.0f;
+        cpuPass.PrepareFrame(L"", 1.00f, noEvents, noEmitters, dynLights, 0.35f, &rain);
+        EXPECT(cpuPass.HasActiveVisuals());
+        EXPECT(std::fabs(cpuPass.GetSimElapsedSec() - 0.0f) < 1.0e-5f);
+
+        cpuPass.PrepareFrame(L"", 1.04f, noEvents, noEmitters, dynLights, 0.35f, &rain);
+        EXPECT(cpuPass.HasActiveVisuals());
+        EXPECT(std::fabs(cpuPass.GetSimElapsedSec() - 0.04f) < 1.0e-5f);
+
+        // Active Pause: repeated frames at identical simTimeSec must freeze simElapsedSec_!
+        const float frozenTime = cpuPass.GetSimElapsedSec();
+        cpuPass.PrepareFrame(L"", 1.04f, noEvents, noEmitters, dynLights, 0.35f, &rain);
+        cpuPass.PrepareFrame(L"", 1.04f, noEvents, noEmitters, dynLights, 0.35f, &rain);
+        EXPECT(std::fabs(cpuPass.GetSimElapsedSec() - frozenTime) < 1.0e-6f);
+        EXPECT(cpuPass.HasActiveVisuals());
+
+        // Clear weather -> HasActiveVisuals() becomes false immediately
+        cpuPass.PrepareFrame(L"", 1.06f, noEvents, noEmitters, dynLights, 0.35f, nullptr);
+        EXPECT(!cpuPass.HasActiveVisuals());
+    }
+
+    // 5. WARP D3D11 end-to-end Rain & Snow execution + missing-asset fail-closed + VfxWeather=0 + F9
+    const auto tempDir = MakeUniqueTempDir(L"stage9_weather_warp");
+    WriteBinaryFileVfx(tempDir / L"bw_assets\\vfx\\textures\\vfx_weather_rain_streak.dds", MakeSyntheticRgba8Dds(16u, 16u, 220u, 235u, 255u, 220u));
+    WriteBinaryFileVfx(tempDir / L"bw_assets\\vfx\\textures\\vfx_weather_splash_ring.dds", MakeSyntheticRgba8Dds(16u, 16u, 220u, 235u, 255u, 200u));
+    WriteBinaryFileVfx(tempDir / L"bw_assets\\vfx\\textures\\vfx_weather_snow_sheet.dds", MakeSyntheticRgba8Dds(32u, 32u, 240u, 245u, 255u, 230u));
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\catalog.json", R"({"schemaVersion":1,"mappings":[]})");
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\weather_rain.vfx.json", R"({
+      "schemaVersion": 1,
+      "id": "weather_rain",
+      "category": "weather",
+      "looping": true,
+      "duration": 6.0,
+      "weatherVolume": {
+        "mode": "rain",
+        "streakTex": "vfx_weather_rain_streak",
+        "splashTex": "vfx_weather_splash_ring",
+        "nearCount": 180,
+        "nearBox": [26.0, 26.0, 20.0],
+        "farCount": 220,
+        "farBox": [48.0, 48.0, 24.0],
+        "fallSpeed": 22.0,
+        "windScale": 4.8,
+        "splashEnabled": true,
+        "splashGridExtent": 18.0,
+        "splashCellSize": 2.4,
+        "splashCycleSec": 0.40,
+        "splashSize": [0.12, 0.45],
+        "splashAlpha": 0.35,
+        "splashProbability": 0.70
+      },
+      "layers": []
+    })");
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\weather_snow.vfx.json", R"({
+      "schemaVersion": 1,
+      "id": "weather_snow",
+      "category": "weather",
+      "looping": true,
+      "duration": 6.0,
+      "weatherVolume": {
+        "mode": "snow",
+        "flakeTex": "vfx_weather_snow_sheet",
+        "flakeGrid": [4, 4],
+        "nearCount": 180,
+        "nearBox": [24.0, 24.0, 18.0],
+        "farCount": 220,
+        "farBox": [48.0, 48.0, 22.0],
+        "fallSpeed": [1.85, 3.15],
+        "windScale": 3.8
+      },
+      "layers": []
+    })");
+
+    ResetBridgeState();
+    bw::dx7::IDirectDraw7* dd7 = nullptr;
+    EXPECT(SUCCEEDED(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr)));
+    if (dd7) {
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+        D3D11BackendOptions warpOpts{};
+        warpOpts.forceWarp = true;
+        warpOpts.overrideVSync = true;
+        warpOpts.vsyncValue = false;
+        ddImpl->ConfigureD3D11Backend(warpOpts);
+
+        bw::dx7::IDirect3D7* d3d = nullptr;
+        EXPECT(SUCCEEDED(dd7->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d))));
+
+        bw::dx7::DDSURFACEDESC2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.dwWidth = 128u;
+        rtDesc.dwHeight = 128u;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_3DDEVICE | kDDSCAPS_OFFSCREENPLAIN;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+
+        bw::dx7::IDirectDrawSurface7* mainRt = nullptr;
+        EXPECT(SUCCEEDED(dd7->CreateSurface(&rtDesc, &mainRt, nullptr)));
+
+        bw::dx7::DDSURFACEDESC2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.dwWidth = 128u;
+        zDesc.dwHeight = 128u;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24);
+
+        bw::dx7::IDirectDrawSurface7* mainZ = nullptr;
+        EXPECT(SUCCEEDED(dd7->CreateSurface(&zDesc, &mainZ, nullptr)));
+        EXPECT(SUCCEEDED(mainRt->AddAttachedSurface(mainZ)));
+
+        bw::dx7::IDirect3DDevice7* dev = nullptr;
+        EXPECT(SUCCEEDED(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &dev)));
+        D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+        EXPECT(backend != nullptr && backend->AreVfxShadersReady());
+
+        if (dev && backend) {
+            backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+            GraphicsConfig gCfg{};
+            gCfg.hdContent = true;
+            gCfg.vfxOverhaul = true;
+            gCfg.vfxWeather = true;
+            gCfg.vfxBloom = true;
+            gCfg.vfxBloomStrength = 0.60f;
+            gCfg.vfxHeatHaze = false;
+            gCfg.fxaa = false;
+            gCfg.ssao = false;
+            gCfg.dynamicLights = true;
+            backend->SetGraphicsConfigOverride(true, gCfg);
+            ShadowsConfig sCfg{};
+            sCfg.enabled = false;
+            backend->SetShadowsConfigOverride(true, sCfg);
+            TerrainConfig tCfg{};
+            tCfg.grassQuality = 0u;
+            tCfg.microDetail = false;
+            backend->SetTerrainConfigOverride(true, tCfg);
+
+            bw::dx7::D3DVIEWPORT7 vp{0u, 0u, 128u, 128u, 0.0f, 1.0f};
+            bw::dx7::D3DMATRIX identity = MakeIdentityD3DMatrix();
+            bw::dx7::D3DMATRIX view = MakeIdentityD3DMatrix();
+            {
+                const float eye[3] = {0.0f, -18.0f, 14.0f};
+                const float at[3] = {0.0f, 0.0f, 0.0f};
+                const float up[3] = {0.0f, 0.0f, 1.0f};
+                float zax[3] = {at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]};
+                const float zl = std::sqrt(zax[0] * zax[0] + zax[1] * zax[1] + zax[2] * zax[2]);
+                zax[0] /= zl; zax[1] /= zl; zax[2] /= zl;
+                float xax[3] = {
+                    up[1] * zax[2] - up[2] * zax[1],
+                    up[2] * zax[0] - up[0] * zax[2],
+                    up[0] * zax[1] - up[1] * zax[0]
+                };
+                const float xl = std::sqrt(xax[0] * xax[0] + xax[1] * xax[1] + xax[2] * xax[2]);
+                xax[0] /= xl; xax[1] /= xl; xax[2] /= xl;
+                float yax[3] = {
+                    zax[1] * xax[2] - zax[2] * xax[1],
+                    zax[2] * xax[0] - zax[0] * xax[2],
+                    zax[0] * xax[1] - zax[1] * xax[0]
+                };
+                view.m[0][0] = xax[0]; view.m[0][1] = yax[0]; view.m[0][2] = zax[0]; view.m[0][3] = 0.0f;
+                view.m[1][0] = xax[1]; view.m[1][1] = yax[1]; view.m[1][2] = zax[1]; view.m[1][3] = 0.0f;
+                view.m[2][0] = xax[2]; view.m[2][1] = yax[2]; view.m[2][2] = zax[2]; view.m[2][3] = 0.0f;
+                view.m[3][0] = -(xax[0] * eye[0] + xax[1] * eye[1] + xax[2] * eye[2]);
+                view.m[3][1] = -(yax[0] * eye[0] + yax[1] * eye[1] + yax[2] * eye[2]);
+                view.m[3][2] = -(zax[0] * eye[0] + zax[1] * eye[1] + zax[2] * eye[2]);
+                view.m[3][3] = 1.0f;
+            }
+            bw::dx7::D3DMATRIX proj{};
+            {
+                const float zn = 0.5f, zf = 120.0f;
+                const float ys = 1.0f / std::tan(0.5f * 1.0472f);
+                proj.m[0][0] = ys;
+                proj.m[1][1] = ys;
+                proj.m[2][2] = zf / (zf - zn);
+                proj.m[2][3] = 1.0f;
+                proj.m[3][2] = (-zn * zf) / (zf - zn);
+            }
+
+            struct TestVert {
+                float x, y, z;
+                uint32_t color;
+            };
+            const TestVert groundQuad[6] = {
+                {-40.0f, -40.0f, 0.0f, 0xFF20262Au}, {40.0f, -40.0f, 0.0f, 0xFF20262Au}, {40.0f, 40.0f, 0.0f, 0xFF20262Au},
+                {-40.0f, -40.0f, 0.0f, 0xFF20262Au}, {40.0f,  40.0f, 0.0f, 0xFF20262Au}, {-40.0f, 40.0f, 0.0f, 0xFF20262Au},
+            };
+
+            auto runWeatherMissionFrame = [&](float simTime, uint32_t weatherType, bool& outAccepted) {
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                SetBridgeSimTime(simTime);
+                EXPECT(SUCCEEDED(dev->BeginScene()));
+                EXPECT(SUCCEEDED(dev->SetViewport(&vp)));
+                EXPECT(SUCCEEDED(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, &identity)));
+                EXPECT(SUCCEEDED(dev->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view)));
+                EXPECT(SUCCEEDED(dev->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj)));
+                EXPECT(SUCCEEDED(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, 0u)));
+                EXPECT(SUCCEEDED(dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE)));
+                EXPECT(SUCCEEDED(dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, 1u)));
+                EXPECT(SUCCEEDED(dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, 1u)));
+                EXPECT(SUCCEEDED(dev->SetTexture(0u, nullptr)));
+                EXPECT(SUCCEEDED(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF101820u, 1.0f, 0u)));
+                EXPECT(SUCCEEDED(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, kD3DFVF_XYZ | kD3DFVF_DIFFUSE, const_cast<TestVert*>(groundQuad), 6u, 0u)));
+                MarkBridgeWorldGeometryEnd();
+
+                outAccepted = false;
+                if (weatherType != kWeatherTypeNone) {
+                    BwDx7WeatherState ws{};
+                    ws.structSize = sizeof(BwDx7WeatherState);
+                    ws.weatherType = weatherType;
+                    ws.flags = kWeatherFlagHasWindVel | kWeatherFlagHasTerrainGrid;
+                    ws.intensity = 1.0f;
+                    ws.windVel[0] = 3.5f;
+                    ws.windVel[1] = 1.0f;
+                    ws.windVel[2] = (weatherType == kWeatherTypeRain) ? -22.0f : -2.5f;
+                    ws.terrainCenterX = 0.0f;
+                    ws.terrainCenterY = 0.0f;
+                    ws.terrainHalfExtent = 48.0f;
+                    ws.terrainFallbackZ = 0.0f;
+                    outAccepted = SubmitBridgeWeather(&ws);
+                }
+
+                MarkBridgeWorldEnd();
+                EXPECT(SUCCEEDED(dev->EndScene()));
+            };
+
+            // 5a. Rain pass (no combat VFX -> HasActiveVisuals triggers ExecuteVfxPass, zero bloom!)
+            bool accepted = false;
+            runWeatherMissionFrame(2.00f, kWeatherTypeRain, accepted);
+            EXPECT(accepted);
+            const VfxPassStats rainStats = backend->GetVfxPass().GetStats();
+            EXPECT(rainStats.passesRendered >= 1u);
+            EXPECT(rainStats.weatherPassesRendered >= 1u);
+            EXPECT(rainStats.weatherQuadsRendered > 0u);
+            EXPECT(rainStats.bloomPassesRendered == 0u);
+            EXPECT(backend->GetStats().vfxWeatherQuadsRendered == rainStats.weatherQuadsRendered);
+
+            // 5b. Snow pass (emissiveBoost == 0 -> zero bloom passes!)
+            const uint64_t quadsAfterRain = rainStats.weatherQuadsRendered;
+            runWeatherMissionFrame(2.04f, kWeatherTypeSnow, accepted);
+            EXPECT(accepted);
+            const VfxPassStats snowStats = backend->GetVfxPass().GetStats();
+            EXPECT(snowStats.passesRendered >= 2u);
+            EXPECT(snowStats.weatherPassesRendered >= 2u);
+            EXPECT(snowStats.weatherQuadsRendered > quadsAfterRain);
+            EXPECT(snowStats.bloomPassesRendered == 0u);
+
+            // 5c. Clear mission frame (no weather submitted -> weather stops cleanly)
+            const uint64_t passesAfterSnow = snowStats.passesRendered;
+            runWeatherMissionFrame(2.08f, kWeatherTypeNone, accepted);
+            EXPECT(!accepted);
+            EXPECT(!backend->GetVfxPass().HasActiveVisuals());
+            EXPECT(backend->GetVfxPass().GetStats().passesRendered == passesAfterSnow);
+
+            // 5d. VfxWeather=0 -> SubmitBridgeWeather returns false and weather does not execute
+            gCfg.vfxWeather = false;
+            backend->SetGraphicsConfigOverride(true, gCfg);
+            runWeatherMissionFrame(2.12f, kWeatherTypeRain, accepted);
+            EXPECT(!accepted);
+            EXPECT(backend->GetVfxPass().GetStats().passesRendered == passesAfterSnow);
+            gCfg.vfxWeather = true;
+            backend->SetGraphicsConfigOverride(true, gCfg);
+
+#ifdef BW_ENABLE_CAPTURE_AB
+            // 5e. F9 Live Vanilla Preview -> SubmitBridgeWeather fails closed
+            Dx7CaptureConfig capCfg{};
+            capCfg.enabled = true;
+            backend->SetCaptureConfigOverride(true, capCfg);
+            backend->GetCaptureController().SetLiveVanillaPreview(true);
+            runWeatherMissionFrame(2.16f, kWeatherTypeRain, accepted);
+            EXPECT(!accepted);
+            EXPECT(backend->GetVfxPass().GetStats().passesRendered == passesAfterSnow);
+            backend->GetCaptureController().SetLiveVanillaPreview(false);
+            backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+#endif
+
+            // 5f. Missing texture asset -> fail-closed (SubmitBridgeWeather returns false)
+            {
+                const auto missingTexDir = MakeUniqueTempDir(L"stage9_weather_missing_tex");
+                WriteTextFileVfx(missingTexDir / L"bw_assets\\vfx\\catalog.json", R"({"schemaVersion":1,"mappings":[]})");
+                WriteTextFileVfx(missingTexDir / L"bw_assets\\vfx\\presets\\weather_snow.vfx.json", R"({
+                  "schemaVersion": 1,
+                  "id": "weather_snow",
+                  "category": "weather",
+                  "weatherVolume": { "mode": "snow", "flakeTex": "vfx_weather_snow_sheet" },
+                  "layers": []
+                })");
+                backend->SetAssetBaseDirOverride(true, missingTexDir.wstring());
+                runWeatherMissionFrame(2.20f, kWeatherTypeSnow, accepted);
+                EXPECT(!accepted);
+                backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+                std::error_code ecMiss;
+                std::filesystem::remove_all(missingTexDir, ecMiss);
+            }
+
+            // 5g. Mid-scene SetRenderTarget(offscreenRtt) regression test (Shadows.enabled = false):
+            // Simulates retail SkyBox2::RenderPass1 -> StockShadowRttGen SetRenderTarget(offscreenRtt) ->
+            // SetRenderTarget(mainRt) -> CLandscape/Y2KRenderList -> WorldGeometryEnd ->
+            // SubmitBridgeWeather(Rain) + tagged cyan vanilla weather quad -> WorldEnd.
+            // Verifies early pre-WorldGeometryEnd RTT flush does NOT prematurely consume
+            // vfxPreparedThisScene_, weather renders (weatherQuadsRendered > 0), and tagged
+            // cyan vanilla weather quad is suppressed in Pass B.
+            {
+                bw::dx7::DDSURFACEDESC2 rttDesc{};
+                rttDesc.dwSize = sizeof(rttDesc);
+                rttDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+                rttDesc.dwWidth = 64u;
+                rttDesc.dwHeight = 64u;
+                rttDesc.ddsCaps.dwCaps = kDDSCAPS_3DDEVICE | kDDSCAPS_TEXTURE | kDDSCAPS_VIDEOMEMORY;
+                rttDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+
+                bw::dx7::IDirectDrawSurface7* offscreenRtt = nullptr;
+                EXPECT(SUCCEEDED(dd7->CreateSurface(&rttDesc, &offscreenRtt, nullptr)));
+                EXPECT(offscreenRtt != nullptr);
+
+                if (offscreenRtt) {
+                    const uint64_t passesBeforeRtt = backend->GetVfxPass().GetStats().passesRendered;
+                    const uint64_t weatherQuadsBeforeRtt = backend->GetVfxPass().GetStats().weatherQuadsRendered;
+
+                    const TestVert skyQuad[6] = {
+                        {-40.0f, 30.0f, -10.0f, 0xFF182230u}, {40.0f, 30.0f, -10.0f, 0xFF182230u}, {40.0f, 30.0f, 30.0f, 0xFF182230u},
+                        {-40.0f, 30.0f, -10.0f, 0xFF182230u}, {40.0f, 30.0f,  30.0f, 0xFF182230u}, {-40.0f, 30.0f, 30.0f, 0xFF182230u},
+                    };
+                    // Bright magenta/cyan windshield quad right in front of camera (tagged as vanilla VFX)
+                    const TestVert vanillaWeatherQuad[6] = {
+                        {-15.0f, -10.0f, -5.0f, 0xFF00FFFFu}, {15.0f, -10.0f, -5.0f, 0xFF00FFFFu}, {15.0f, -10.0f, 20.0f, 0xFF00FFFFu},
+                        {-15.0f, -10.0f, -5.0f, 0xFF00FFFFu}, {15.0f, -10.0f, 20.0f, 0xFF00FFFFu}, {-15.0f, -10.0f, 20.0f, 0xFF00FFFFu},
+                    };
+
+                    SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                    SetBridgeSimTime(2.24f);
+                    EXPECT(SUCCEEDED(dev->BeginScene()));
+                    EXPECT(SUCCEEDED(dev->SetViewport(&vp)));
+                    EXPECT(SUCCEEDED(dev->SetTransform(kD3DTRANSFORMSTATE_WORLD, &identity)));
+                    EXPECT(SUCCEEDED(dev->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view)));
+                    EXPECT(SUCCEEDED(dev->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj)));
+                    EXPECT(SUCCEEDED(dev->SetRenderState(kD3DRENDERSTATE_LIGHTING, 0u)));
+                    EXPECT(SUCCEEDED(dev->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE)));
+                    EXPECT(SUCCEEDED(dev->SetRenderState(kD3DRENDERSTATE_ZENABLE, 1u)));
+                    EXPECT(SUCCEEDED(dev->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, 1u)));
+                    EXPECT(SUCCEEDED(dev->SetTexture(0u, nullptr)));
+                    EXPECT(SUCCEEDED(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF101820u, 1.0f, 0u)));
+
+                    // 1) Initial main-RT skybox draw (SkyBox2::RenderPass1)
+                    EXPECT(SUCCEEDED(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, kD3DFVF_XYZ | kD3DFVF_DIFFUSE, const_cast<TestVert*>(skyQuad), 6u, 0u)));
+
+                    // 2) Mid-scene SetRenderTarget(offscreenRtt) simulating StockShadowRttGen
+                    EXPECT(SUCCEEDED(dev->SetRenderTarget(offscreenRtt, 0u)));
+                    bw::dx7::D3DVIEWPORT7 rttVp{0u, 0u, 64u, 64u, 0.0f, 1.0f};
+                    EXPECT(SUCCEEDED(dev->SetViewport(&rttVp)));
+                    EXPECT(SUCCEEDED(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0u)));
+                    EXPECT(SUCCEEDED(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, kD3DFVF_XYZ | kD3DFVF_DIFFUSE, const_cast<TestVert*>(groundQuad), 6u, 0u)));
+
+                    // 3) Return to mainRt -> terrain draw -> WorldGeometryEnd
+                    EXPECT(SUCCEEDED(dev->SetRenderTarget(mainRt, 0u)));
+                    EXPECT(SUCCEEDED(dev->SetViewport(&vp)));
+                    EXPECT(SUCCEEDED(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, kD3DFVF_XYZ | kD3DFVF_DIFFUSE, const_cast<TestVert*>(groundQuad), 6u, 0u)));
+                    MarkBridgeWorldGeometryEnd();
+
+                    // 4) Post-WorldGeometryEnd CDXAWeatherFX_Rain::Render: SubmitWeather + tagged vanilla quad
+                    BwDx7WeatherState ws{};
+                    ws.structSize = sizeof(BwDx7WeatherState);
+                    ws.weatherType = kWeatherTypeRain;
+                    ws.flags = kWeatherFlagHasWindVel | kWeatherFlagHasTerrainGrid;
+                    ws.intensity = 1.0f;
+                    ws.windVel[0] = 3.5f;
+                    ws.windVel[1] = 1.0f;
+                    ws.windVel[2] = -22.0f;
+                    ws.terrainCenterX = 0.0f;
+                    ws.terrainCenterY = 0.0f;
+                    ws.terrainHalfExtent = 48.0f;
+                    ws.terrainFallbackZ = 0.0f;
+                    const bool rttWeatherAccepted = SubmitBridgeWeather(&ws);
+                    EXPECT(rttWeatherAccepted);
+
+                    SetBridgeVfxVanillaTag(1u);
+                    EXPECT(SUCCEEDED(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, kD3DFVF_XYZ | kD3DFVF_DIFFUSE, const_cast<TestVert*>(vanillaWeatherQuad), 6u, 0u)));
+                    SetBridgeVfxVanillaTag(0u);
+
+                    // 5) WorldEnd + EndScene
+                    MarkBridgeWorldEnd();
+                    EXPECT(SUCCEEDED(dev->EndScene()));
+
+                    const VfxPassStats afterRttStats = backend->GetVfxPass().GetStats();
+                    EXPECT(afterRttStats.passesRendered > passesBeforeRtt);
+                    EXPECT(afterRttStats.weatherQuadsRendered > weatherQuadsBeforeRtt);
+                    EXPECT(afterRttStats.bloomPassesRendered == 0u);
+
+                    // Readback mainRt center pixel to verify tagged bright-cyan vanilla quad was suppressed
+                    Dx7Surface* mainSurf = Dx7Surface::FromInterface(mainRt);
+                    EXPECT(mainSurf != nullptr);
+                    std::vector<uint8_t> rgba;
+                    uint32_t rw = 0u, rh = 0u;
+                    if (mainSurf && mainSurf->GetGpuTexture()) {
+                        EXPECT(backend->ReadbackTexture2D(mainSurf->GetGpuTexture(), 0u, rgba, rw, rh));
+                        if (rgba.size() == 128u * 128u * 4u) {
+                            const size_t cIdx = (64u * 128u + 64u) * 4u;
+                            // Tagged bright-cyan (R~0, G~255, B~255) must NOT be present!
+                            const bool isBrightCyan =
+                                (rgba[cIdx + 0u] < 20u) && (rgba[cIdx + 1u] > 200u) && (rgba[cIdx + 2u] > 200u);
+                            EXPECT(!isBrightCyan);
+                        }
+                    }
+
+                    offscreenRtt->Release();
+                }
+            }
+
+            backend->SetAssetBaseDirOverride(false, L"");
+            backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+            backend->SetTerrainConfigOverride(false, TerrainConfig{});
+            backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+        }
+
+        if (dev) dev->Release();
+        if (mainZ) mainZ->Release();
+        if (mainRt) mainRt->Release();
+        if (d3d) d3d->Release();
+        dd7->Release();
+    }
+
+    ResetBridgeState();
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDevs);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurfs);
+    EXPECT(Dx7VertexBuffer::GetLiveVertexBufferCount() == baselineVbs);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -30746,6 +31433,7 @@ int main() {
     TestStage9VfxConfigAndBridgeAbiV9();
     TestStage9VfxSchemaValidationSplitMixAndCatalog();
     TestStage9VfxWarpPipelineAndDualPass();
+    TestStage9Wave2WeatherVolumeAndWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

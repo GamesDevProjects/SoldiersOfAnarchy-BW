@@ -255,6 +255,10 @@ Dx7BridgeDispatch ResolveDx7BridgeExportsWithLookup(
             dispatch.isVfxActive = reinterpret_cast<dx7_bridge::IsVfxActiveFn>(
                 lookup(ddrawModule, dx7_bridge::kExportIsVfxActive));
         }
+        if (dx7_bridge::IsStage9WeatherBridgeAbiCompatible(abiVersion)) {
+            dispatch.submitWeather = reinterpret_cast<dx7_bridge::SubmitWeatherFn>(
+                lookup(ddrawModule, dx7_bridge::kExportSubmitWeather));
+        }
     } else if (dispatch.HasAnyExport() || getAbiVersion != nullptr) {
         BW_LOG_WARN(
             "RenderPass: ddraw.dll bridge ABI version %u < %u; disabling Stage 4 bridge exports while keeping Stage 1-3 active.",
@@ -313,6 +317,7 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() const noexcept {
                 fnSubmitVfxEmitter_.store(nullptr, std::memory_order_release);
                 fnSetVfxVanillaTag_.store(nullptr, std::memory_order_release);
                 fnIsVfxActive_.store(nullptr, std::memory_order_release);
+                fnSubmitWeather_.store(nullptr, std::memory_order_release);
                 cachedModule_.store(nullptr, std::memory_order_release);
             }
         }
@@ -350,6 +355,7 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() const noexcept {
             fnSubmitVfxEmitter_.store(resolved.submitVfxEmitter, std::memory_order_release);
             fnSetVfxVanillaTag_.store(resolved.setVfxVanillaTag, std::memory_order_release);
             fnIsVfxActive_.store(resolved.isVfxActive, std::memory_order_release);
+            fnSubmitWeather_.store(resolved.submitWeather, std::memory_order_release);
             resolveCount_.fetch_add(1u, std::memory_order_relaxed);
             cachedModule_.store(cur, std::memory_order_release);
         }
@@ -383,6 +389,7 @@ Dx7BridgeDispatch RenderPassBridgeClient::RefreshAndGet() const noexcept {
         fnSubmitVfxEmitter_.load(std::memory_order_acquire),
         fnSetVfxVanillaTag_.load(std::memory_order_acquire),
         fnIsVfxActive_.load(std::memory_order_acquire),
+        fnSubmitWeather_.load(std::memory_order_acquire),
     };
 }
 
@@ -415,6 +422,7 @@ void RenderPassBridgeClient::Reset() noexcept {
     fnSubmitVfxEmitter_.store(nullptr, std::memory_order_release);
     fnSetVfxVanillaTag_.store(nullptr, std::memory_order_release);
     fnIsVfxActive_.store(nullptr, std::memory_order_release);
+    fnSubmitWeather_.store(nullptr, std::memory_order_release);
     cachedModule_.store(nullptr, std::memory_order_release);
     resolveCount_.store(0u, std::memory_order_release);
     currentSceneMode_.store(static_cast<uint32_t>(dx7_bridge::SceneMode::Unknown), std::memory_order_release);
@@ -724,6 +732,14 @@ bool RenderPassBridgeClient::SubmitVfxEmitter(const BwDx7VfxEmitter& emitter) co
     }
     const Dx7BridgeDispatch d = RefreshAndGet();
     return d.submitVfxEmitter ? (d.submitVfxEmitter(&emitter) != 0u) : false;
+}
+
+bool RenderPassBridgeClient::SubmitWeather(const BwDx7WeatherState& state) const noexcept {
+    if (state.structSize != sizeof(BwDx7WeatherState)) {
+        return false;
+    }
+    const Dx7BridgeDispatch d = RefreshAndGet();
+    return d.submitWeather ? (d.submitWeather(&state) != 0u) : false;
 }
 
 void RenderPassBridgeClient::SetVfxVanillaTag(bool enabled) noexcept {
