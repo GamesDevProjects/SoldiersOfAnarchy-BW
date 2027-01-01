@@ -1,0 +1,150 @@
+{
+  "schemaVersion": 1,
+  "id": "smoke_ambient",
+  "category": "smoke",
+  "looping": true,
+  "duration": 5.0,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [
+    0.5,
+    1.4,
+    2.6,
+    4.0
+  ],
+  "layers": [
+    {
+      "name": "smoke_column",
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 10,
+      "timing": {
+        "delay": 0.0,
+        "duration": 5.0,
+        "spawnRate": 6.5
+      },
+      "spawn": {
+        "shape": "disk",
+        "radius": [
+          0.08,
+          0.32
+        ],
+        "zOffset": 0.25,
+        "speed": [
+          0.35,
+          0.85
+        ],
+        "coneAngleDeg": 24,
+        "life": [
+          2.8,
+          4.2
+        ],
+        "size": [
+          1.0,
+          1.55
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -22,
+          22
+        ]
+      },
+      "physics": {
+        "gravity": 0.0,
+        "buoyancy": 0.92,
+        "drag": 0.45,
+        "windFactor": 0.72,
+        "turbulenceAmp": 0.42,
+        "turbulenceFreq": 0.9
+      },
+      "material": {
+        "albedoTex": "vfx_smoke_plume_albedo",
+        "lightmapTex": "vfx_smoke_plume_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          0,
+          16
+        ],
+        "frameRate": 14,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.9,
+        "ambientWeight": 0.58,
+        "dynamicLightWeight": 1.15,
+        "transmissionWeight": 0.32,
+        "softFadeDist": 0.65,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.52
+          ],
+          [
+            0.25,
+            1.0
+          ],
+          [
+            0.65,
+            1.72
+          ],
+          [
+            1.0,
+            2.35
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.12,
+            0.58
+          ],
+          [
+            0.62,
+            0.44
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.56,
+              0.57,
+              0.59
+            ]
+          ],
+          [
+            0.55,
+            [
+              0.66,
+              0.67,
+              0.69
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.74,
+              0.75,
+              0.76
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

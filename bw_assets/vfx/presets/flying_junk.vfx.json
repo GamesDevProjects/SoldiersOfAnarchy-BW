@@ -1,0 +1,257 @@
+{
+  "schemaVersion": 1,
+  "id": "flying_junk",
+  "category": "impact",
+  "looping": false,
+  "duration": 1.9,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [
+    0.08,
+    0.32,
+    0.78,
+    1.35
+  ],
+  "layers": [
+    {
+      "name": "debris_chunks",
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 14,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.25,
+        "burstCount": [
+          16,
+          24
+        ]
+      },
+      "spawn": {
+        "shape": "hemisphere",
+        "radius": [
+          0.15,
+          0.55
+        ],
+        "zOffset": 0.35,
+        "speed": [
+          4.5,
+          11.5
+        ],
+        "coneAngleDeg": 62,
+        "life": [
+          0.95,
+          1.75
+        ],
+        "size": [
+          0.28,
+          0.58
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -420,
+          420
+        ]
+      },
+      "physics": {
+        "gravity": -14.8,
+        "drag": 0.28,
+        "windFactor": 0.12,
+        "terrainBounce": 0.36,
+        "bounceDamping": 0.52
+      },
+      "material": {
+        "albedoTex": "vfx_debris_chunks",
+        "grid": [
+          4,
+          4
+        ],
+        "frameStart": [
+          0,
+          15
+        ],
+        "frameRate": 0,
+        "frameCrossfade": false,
+        "litSmoke": true,
+        "sunLightWeight": 0.92,
+        "ambientWeight": 0.48,
+        "dynamicLightWeight": 0.85,
+        "transmissionWeight": 0.05,
+        "softFadeDist": 0.15,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.82,
+            0.95
+          ],
+          [
+            1.0,
+            0.45
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            0.78,
+            0.92
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.32,
+              0.28,
+              0.24
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.2,
+              0.18,
+              0.16
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "debris_dust",
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 10,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.3,
+        "burstCount": [
+          6,
+          9
+        ]
+      },
+      "spawn": {
+        "shape": "hemisphere",
+        "radius": [
+          0.15,
+          0.65
+        ],
+        "zOffset": 0.28,
+        "speed": [
+          1.8,
+          4.4
+        ],
+        "coneAngleDeg": 66,
+        "life": [
+          0.9,
+          1.55
+        ],
+        "size": [
+          0.85,
+          1.45
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -45,
+          45
+        ]
+      },
+      "physics": {
+        "gravity": -1.2,
+        "buoyancy": 0.42,
+        "drag": 1.3,
+        "windFactor": 0.55
+      },
+      "material": {
+        "albedoTex": "vfx_smoke_plume_albedo",
+        "lightmapTex": "vfx_smoke_plume_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          2,
+          16
+        ],
+        "frameRate": 20,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.88,
+        "ambientWeight": 0.52,
+        "dynamicLightWeight": 0.9,
+        "transmissionWeight": 0.22,
+        "softFadeDist": 0.45,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.5
+          ],
+          [
+            0.35,
+            1.15
+          ],
+          [
+            1.0,
+            1.95
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.1,
+            0.58
+          ],
+          [
+            0.6,
+            0.32
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.5,
+              0.44,
+              0.35
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.6,
+              0.54,
+              0.45
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

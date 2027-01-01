@@ -1,0 +1,287 @@
+{
+  "schemaVersion": 1,
+  "id": "smoke_screen",
+  "category": "smoke",
+  "looping": true,
+  "duration": 6.0,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [
+    0.45,
+    1.35,
+    2.6,
+    4.2
+  ],
+  "layers": [
+    {
+      "name": "ground_curtain",
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 10,
+      "timing": {
+        "delay": 0.0,
+        "duration": 6.0,
+        "spawnRate": 9.5
+      },
+      "spawn": {
+        "shape": "disk",
+        "radius": [
+          0.45,
+          2.1
+        ],
+        "zOffset": 0.45,
+        "speed": [
+          1.1,
+          2.5
+        ],
+        "coneAngleDeg": 72,
+        "life": [
+          3.5,
+          5.2
+        ],
+        "size": [
+          2.25,
+          3.35
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -18,
+          18
+        ]
+      },
+      "physics": {
+        "gravity": 0.0,
+        "buoyancy": 0.42,
+        "drag": 0.85,
+        "windFactor": 1.05,
+        "turbulenceAmp": 0.62,
+        "turbulenceFreq": 0.85
+      },
+      "material": {
+        "albedoTex": "vfx_smoke_plume_albedo",
+        "lightmapTex": "vfx_smoke_plume_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          0,
+          12
+        ],
+        "frameRate": 12,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.92,
+        "ambientWeight": 0.62,
+        "dynamicLightWeight": 1.25,
+        "transmissionWeight": 0.35,
+        "softFadeDist": 0.85,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.55
+          ],
+          [
+            0.22,
+            1.12
+          ],
+          [
+            0.65,
+            1.85
+          ],
+          [
+            1.0,
+            2.4
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.1,
+            0.78
+          ],
+          [
+            0.58,
+            0.66
+          ],
+          [
+            0.85,
+            0.32
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.78,
+              0.8,
+              0.82
+            ]
+          ],
+          [
+            0.55,
+            [
+              0.84,
+              0.86,
+              0.88
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.88,
+              0.9,
+              0.92
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "billowing_core",
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 14,
+      "timing": {
+        "delay": 0.0,
+        "duration": 6.0,
+        "spawnRate": 6.0
+      },
+      "spawn": {
+        "shape": "hemisphere",
+        "radius": [
+          0.15,
+          0.65
+        ],
+        "zOffset": 0.35,
+        "speed": [
+          0.65,
+          1.45
+        ],
+        "coneAngleDeg": 36,
+        "life": [
+          2.8,
+          4.2
+        ],
+        "size": [
+          1.45,
+          2.2
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -26,
+          26
+        ]
+      },
+      "physics": {
+        "gravity": 0.0,
+        "buoyancy": 0.78,
+        "drag": 0.65,
+        "windFactor": 0.78,
+        "turbulenceAmp": 0.48,
+        "turbulenceFreq": 1.0
+      },
+      "material": {
+        "albedoTex": "vfx_smoke_plume_albedo",
+        "lightmapTex": "vfx_smoke_plume_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          6,
+          22
+        ],
+        "frameRate": 14,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.96,
+        "ambientWeight": 0.58,
+        "dynamicLightWeight": 1.3,
+        "transmissionWeight": 0.36,
+        "softFadeDist": 0.75,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.45
+          ],
+          [
+            0.25,
+            1.05
+          ],
+          [
+            0.7,
+            1.75
+          ],
+          [
+            1.0,
+            2.25
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.1,
+            0.84
+          ],
+          [
+            0.6,
+            0.62
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.72,
+              0.74,
+              0.77
+            ]
+          ],
+          [
+            0.5,
+            [
+              0.8,
+              0.82,
+              0.85
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.86,
+              0.88,
+              0.9
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

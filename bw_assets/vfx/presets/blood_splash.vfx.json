@@ -1,0 +1,262 @@
+{
+  "schemaVersion": 1,
+  "id": "blood_splash",
+  "category": "impact",
+  "looping": false,
+  "duration": 0.85,
+  "defaultScale": 1.0,
+  "referenceCamera": "trailer_close",
+  "timelineShots": [
+    0.04,
+    0.14,
+    0.32,
+    0.62
+  ],
+  "layers": [
+    {
+      "name": "crimson_mist",
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 10,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.35,
+        "burstCount": [
+          5,
+          7
+        ]
+      },
+      "spawn": {
+        "shape": "sphere",
+        "radius": [
+          0.04,
+          0.12
+        ],
+        "zOffset": 0.95,
+        "speed": [
+          0.75,
+          1.95
+        ],
+        "life": [
+          0.38,
+          0.65
+        ],
+        "size": [
+          0.62,
+          1.02
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -80,
+          80
+        ]
+      },
+      "physics": {
+        "gravity": -4.8,
+        "drag": 2.4,
+        "windFactor": 0.25,
+        "killBelowGround": true
+      },
+      "material": {
+        "albedoTex": "vfx_blood_droplets",
+        "grid": [
+          4,
+          4
+        ],
+        "frameStart": [
+          0,
+          7
+        ],
+        "frameRate": 0,
+        "frameCrossfade": false,
+        "litSmoke": true,
+        "sunLightWeight": 0.72,
+        "ambientWeight": 0.52,
+        "dynamicLightWeight": 0.95,
+        "transmissionWeight": 0.18,
+        "softFadeDist": 0.25,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.48
+          ],
+          [
+            0.28,
+            1.02
+          ],
+          [
+            1.0,
+            1.52
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.08,
+            0.82
+          ],
+          [
+            0.55,
+            0.46
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.24,
+              0.016,
+              0.015
+            ]
+          ],
+          [
+            0.5,
+            [
+              0.16,
+              0.011,
+              0.011
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.1,
+              0.008,
+              0.009
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "droplet_spray",
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 14,
+      "timing": {
+        "delay": 0.0,
+        "duration": 0.25,
+        "burstCount": [
+          8,
+          12
+        ]
+      },
+      "spawn": {
+        "shape": "hemisphere",
+        "radius": [
+          0.03,
+          0.1
+        ],
+        "zOffset": 1.02,
+        "speed": [
+          1.8,
+          3.8
+        ],
+        "coneAngleDeg": 64,
+        "life": [
+          0.32,
+          0.65
+        ],
+        "size": [
+          0.28,
+          0.54
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -140,
+          140
+        ]
+      },
+      "physics": {
+        "gravity": -10.5,
+        "drag": 1.35,
+        "windFactor": 0.15,
+        "killBelowGround": true
+      },
+      "material": {
+        "albedoTex": "vfx_blood_droplets",
+        "grid": [
+          4,
+          4
+        ],
+        "frameStart": [
+          8,
+          15
+        ],
+        "frameRate": 0,
+        "frameCrossfade": false,
+        "litSmoke": true,
+        "sunLightWeight": 0.78,
+        "ambientWeight": 0.48,
+        "dynamicLightWeight": 0.9,
+        "transmissionWeight": 0.12,
+        "softFadeDist": 0.18,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.65
+          ],
+          [
+            0.35,
+            1.05
+          ],
+          [
+            1.0,
+            0.85
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.92
+          ],
+          [
+            0.65,
+            0.7
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.2,
+              0.012,
+              0.011
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.1,
+              0.008,
+              0.008
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

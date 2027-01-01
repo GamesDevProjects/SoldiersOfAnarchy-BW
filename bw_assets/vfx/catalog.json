@@ -123,6 +123,41 @@
       ],
       "preset": "muzzle_cannon",
       "scaleMul": 1.0
+    },
+    {
+      "retailClass": "Smoke01",
+      "preset": "smoke_ambient",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "Smoke03",
+      "preset": "smoke_screen",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "GasCloud",
+      "preset": "gas_cloud",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "VehicleSmoke01",
+      "preset": "vehicle_dust",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "VehicleSmoke02",
+      "preset": "vehicle_exhaust",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "BloodSplash",
+      "preset": "blood_splash",
+      "scaleMul": 1.0
+    },
+    {
+      "retailClass": "FlyingJunk",
+      "preset": "flying_junk",
+      "scaleMul": 1.0
     }
   ]
 }

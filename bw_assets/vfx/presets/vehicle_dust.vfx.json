@@ -1,0 +1,270 @@
+{
+  "schemaVersion": 1,
+  "id": "vehicle_dust",
+  "category": "vehicle",
+  "looping": true,
+  "duration": 4.0,
+  "defaultScale": 1.0,
+  "referenceCamera": "rts_tactical",
+  "timelineShots": [
+    0.35,
+    0.95,
+    1.8,
+    2.8
+  ],
+  "layers": [
+    {
+      "name": "dust_wake",
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 10,
+      "timing": {
+        "delay": 0.0,
+        "duration": 4.0,
+        "spawnRate": 11.0
+      },
+      "spawn": {
+        "shape": "disk",
+        "radius": [
+          0.25,
+          0.95
+        ],
+        "zOffset": 0.26,
+        "speed": [
+          1.05,
+          2.45
+        ],
+        "coneAngleDeg": 74,
+        "life": [
+          1.55,
+          2.55
+        ],
+        "size": [
+          1.35,
+          2.2
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -32,
+          32
+        ]
+      },
+      "physics": {
+        "gravity": -0.22,
+        "buoyancy": 0.36,
+        "drag": 1.05,
+        "windFactor": 0.85,
+        "turbulenceAmp": 0.48,
+        "turbulenceFreq": 1.25
+      },
+      "material": {
+        "albedoTex": "vfx_smoke_plume_albedo",
+        "lightmapTex": "vfx_smoke_plume_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          4,
+          24
+        ],
+        "frameRate": 18,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.92,
+        "ambientWeight": 0.56,
+        "dynamicLightWeight": 1.05,
+        "transmissionWeight": 0.3,
+        "softFadeDist": 0.55,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.58
+          ],
+          [
+            0.3,
+            1.18
+          ],
+          [
+            0.75,
+            1.82
+          ],
+          [
+            1.0,
+            2.25
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.1,
+            0.56
+          ],
+          [
+            0.55,
+            0.38
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.56,
+              0.49,
+              0.38
+            ]
+          ],
+          [
+            0.55,
+            [
+              0.62,
+              0.55,
+              0.44
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.68,
+              0.62,
+              0.52
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "name": "grit_kickup",
+      "type": "billboard",
+      "blend": "alpha",
+      "sortOrder": 12,
+      "timing": {
+        "delay": 0.0,
+        "duration": 4.0,
+        "spawnRate": 7.0
+      },
+      "spawn": {
+        "shape": "hemisphere",
+        "radius": [
+          0.1,
+          0.45
+        ],
+        "zOffset": 0.16,
+        "speed": [
+          1.2,
+          2.6
+        ],
+        "coneAngleDeg": 62,
+        "life": [
+          0.65,
+          1.15
+        ],
+        "size": [
+          0.65,
+          1.05
+        ],
+        "rotationDeg": [
+          0,
+          360
+        ],
+        "angularVelDeg": [
+          -55,
+          55
+        ]
+      },
+      "physics": {
+        "gravity": -1.8,
+        "buoyancy": 0.0,
+        "drag": 1.4,
+        "windFactor": 0.35,
+        "killBelowGround": false
+      },
+      "material": {
+        "albedoTex": "vfx_dirt_geyser_albedo",
+        "lightmapTex": "vfx_dirt_geyser_lightmap",
+        "grid": [
+          8,
+          8
+        ],
+        "frameStart": [
+          0,
+          12
+        ],
+        "frameRate": 28,
+        "frameCrossfade": true,
+        "litSmoke": true,
+        "sunLightWeight": 0.88,
+        "ambientWeight": 0.5,
+        "dynamicLightWeight": 0.9,
+        "transmissionWeight": 0.15,
+        "softFadeDist": 0.32,
+        "emissiveBoost": 0.0
+      },
+      "curves": {
+        "sizeOverLife": [
+          [
+            0.0,
+            0.5
+          ],
+          [
+            0.45,
+            1.1
+          ],
+          [
+            1.0,
+            1.45
+          ]
+        ],
+        "alphaOverLife": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            0.12,
+            0.52
+          ],
+          [
+            0.65,
+            0.24
+          ],
+          [
+            1.0,
+            0.0
+          ]
+        ],
+        "colorOverLife": [
+          [
+            0.0,
+            [
+              0.44,
+              0.37,
+              0.28
+            ]
+          ],
+          [
+            1.0,
+            [
+              0.54,
+              0.47,
+              0.38
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}
