@@ -1197,13 +1197,23 @@ bool D3D11Backend::MapCaptureRingSlotLocked(
     const size_t totalBytes = rowBytes * static_cast<size_t>(captureRingHeight_);
 
     auto copyStagingToCompact = [&](ID3D11Texture2D* stagingTex, std::vector<uint8_t>& outBuf) -> bool {
+        outBuf.resize(totalBytes);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         const HRESULT hr = context_->Map(stagingTex, 0u, D3D11_MAP_READ, 0u, &mapped);
         if (FAILED(hr) || !mapped.pData) {
             CheckDeviceRemoved(hr);
             return false;
         }
-        outBuf.resize(totalBytes);
+        struct ScopedStagingUnmap {
+            ID3D11DeviceContext* ctx = nullptr;
+            ID3D11Texture2D* tex = nullptr;
+            ~ScopedStagingUnmap() noexcept {
+                if (ctx && tex) {
+                    ctx->Unmap(tex, 0u);
+                }
+            }
+        } unmapGuard{context_, stagingTex};
+
         const auto* srcBytes = static_cast<const uint8_t*>(mapped.pData);
         if (mapped.RowPitch == rowBytes) {
             std::memcpy(outBuf.data(), srcBytes, totalBytes);
@@ -1216,7 +1226,6 @@ bool D3D11Backend::MapCaptureRingSlotLocked(
                 );
             }
         }
-        context_->Unmap(stagingTex, 0u);
         return true;
     };
 

@@ -358,139 +358,144 @@ const char* EncoderModeName(VideoEncoderMode mode) noexcept {
 }
 
 // Manages one hidden ffmpeg.exe child process with an isolated non-inheritable parent stdin write pipe.
-class FfmpegChildProcess final {
+class FfmpegChildProcess final : public IVideoEncoderProcess {
 public:
     FfmpegChildProcess() = default;
-    ~FfmpegChildProcess() { AbortAndClose(); }
+    ~FfmpegChildProcess() override { AbortAndClose(); }
 
     FfmpegChildProcess(const FfmpegChildProcess&) = delete;
     FfmpegChildProcess& operator=(const FfmpegChildProcess&) = delete;
 
-    bool Launch(const std::wstring& cmdLine) noexcept {
-        AbortAndClose();
+    bool Launch(const std::wstring& cmdLine, VideoEncoderMode /*mode*/, bool /*isBwStream*/) noexcept override {
+        try {
+            AbortAndClose();
 
-        SECURITY_ATTRIBUTES saInherit{};
-        saInherit.nLength = sizeof(saInherit);
-        saInherit.bInheritHandle = TRUE;
-        saInherit.lpSecurityDescriptor = nullptr;
+            SECURITY_ATTRIBUTES saInherit{};
+            saInherit.nLength = sizeof(saInherit);
+            saInherit.bInheritHandle = TRUE;
+            saInherit.lpSecurityDescriptor = nullptr;
 
-        HANDLE stdinRead = nullptr;
-        HANDLE stdinWrite = nullptr;
-        // 1 MiB pipe buffer smooths per-frame writes while keeping memory footprint small.
-        if (!CreatePipe(&stdinRead, &stdinWrite, &saInherit, 1024u * 1024u)) {
-            BW_LOG_ERROR("Capture video: CreatePipe failed (err=%lu)", static_cast<unsigned long>(GetLastError()));
-            return false;
-        }
+            HANDLE stdinRead = nullptr;
+            HANDLE stdinWrite = nullptr;
+            // 1 MiB pipe buffer smooths per-frame writes while keeping memory footprint small.
+            if (!CreatePipe(&stdinRead, &stdinWrite, &saInherit, 1024u * 1024u)) {
+                BW_LOG_ERROR("Capture video: CreatePipe failed (err=%lu)", static_cast<unsigned long>(GetLastError()));
+                return false;
+            }
 
-        // Critical: parent write end must NEVER be inherited by any child process
-        // (so child 2 never holds child 1's stdin pipe open after parent closes it).
-        if (!SetHandleInformation(stdinWrite, HANDLE_FLAG_INHERIT, 0u)) {
-            BW_LOG_ERROR("Capture video: SetHandleInformation(HANDLE_FLAG_INHERIT, 0) failed (err=%lu)",
-                         static_cast<unsigned long>(GetLastError()));
-            CloseHandle(stdinRead);
-            CloseHandle(stdinWrite);
-            return false;
-        }
+            // Critical: parent write end must NEVER be inherited by any child process
+            // (so child 2 never holds child 1's stdin pipe open after parent closes it).
+            if (!SetHandleInformation(stdinWrite, HANDLE_FLAG_INHERIT, 0u)) {
+                BW_LOG_ERROR("Capture video: SetHandleInformation(HANDLE_FLAG_INHERIT, 0) failed (err=%lu)",
+                             static_cast<unsigned long>(GetLastError()));
+                CloseHandle(stdinRead);
+                CloseHandle(stdinWrite);
+                return false;
+            }
 
-        // Redirect stdout/stderr to NUL so ffmpeg never blocks on a full console/pipe buffer.
-        HANDLE nulOut = CreateFileW(
-            L"NUL",
-            GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &saInherit,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr
-        );
+            // Redirect stdout/stderr to NUL so ffmpeg never blocks on a full console/pipe buffer.
+            HANDLE nulOut = CreateFileW(
+                L"NUL",
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &saInherit,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr
+            );
 
-        STARTUPINFOEXW siEx{};
-        siEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
-        siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        siEx.StartupInfo.hStdInput = stdinRead;
-        siEx.StartupInfo.hStdOutput = (nulOut != INVALID_HANDLE_VALUE) ? nulOut : nullptr;
-        siEx.StartupInfo.hStdError = (nulOut != INVALID_HANDLE_VALUE) ? nulOut : nullptr;
+            STARTUPINFOEXW siEx{};
+            siEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+            siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            siEx.StartupInfo.hStdInput = stdinRead;
+            siEx.StartupInfo.hStdOutput = (nulOut != INVALID_HANDLE_VALUE) ? nulOut : nullptr;
+            siEx.StartupInfo.hStdError = (nulOut != INVALID_HANDLE_VALUE) ? nulOut : nullptr;
 
-        HANDLE inheritList[2]{};
-        DWORD inheritCount = 0u;
-        inheritList[inheritCount++] = stdinRead;
-        if (nulOut != INVALID_HANDLE_VALUE) {
-            inheritList[inheritCount++] = nulOut;
-        }
+            HANDLE inheritList[2]{};
+            DWORD inheritCount = 0u;
+            inheritList[inheritCount++] = stdinRead;
+            if (nulOut != INVALID_HANDLE_VALUE) {
+                inheritList[inheritCount++] = nulOut;
+            }
 
-        std::vector<uint8_t> attrBuf;
-        bool attrListReady = false;
-        SIZE_T attrSize = 0u;
-        InitializeProcThreadAttributeList(nullptr, 1u, 0u, &attrSize);
-        if (attrSize > 0u) {
-            attrBuf.resize(attrSize);
-            siEx.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
-            if (InitializeProcThreadAttributeList(siEx.lpAttributeList, 1u, 0u, &attrSize)) {
-                if (UpdateProcThreadAttribute(
-                        siEx.lpAttributeList,
-                        0u,
-                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                        inheritList,
-                        inheritCount * sizeof(HANDLE),
-                        nullptr,
-                        nullptr)) {
-                    attrListReady = true;
+            std::vector<uint8_t> attrBuf;
+            bool attrListReady = false;
+            SIZE_T attrSize = 0u;
+            InitializeProcThreadAttributeList(nullptr, 1u, 0u, &attrSize);
+            if (attrSize > 0u) {
+                attrBuf.resize(attrSize);
+                siEx.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+                if (InitializeProcThreadAttributeList(siEx.lpAttributeList, 1u, 0u, &attrSize)) {
+                    if (UpdateProcThreadAttribute(
+                            siEx.lpAttributeList,
+                            0u,
+                            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                            inheritList,
+                            inheritCount * sizeof(HANDLE),
+                            nullptr,
+                            nullptr)) {
+                        attrListReady = true;
+                    } else {
+                        DeleteProcThreadAttributeList(siEx.lpAttributeList);
+                        siEx.lpAttributeList = nullptr;
+                    }
                 } else {
-                    DeleteProcThreadAttributeList(siEx.lpAttributeList);
                     siEx.lpAttributeList = nullptr;
                 }
-            } else {
+            }
+
+            if (!attrListReady) {
+                siEx.StartupInfo.cb = sizeof(STARTUPINFOW);
+            }
+
+            std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
+            mutableCmd.push_back(L'\0');
+
+            PROCESS_INFORMATION pi{};
+            const DWORD creationFlags =
+                CREATE_NO_WINDOW | (attrListReady ? EXTENDED_STARTUPINFO_PRESENT : 0u);
+            const BOOL created = CreateProcessW(
+                nullptr,
+                mutableCmd.data(),
+                nullptr,
+                nullptr,
+                TRUE,
+                creationFlags,
+                nullptr,
+                nullptr,
+                &siEx.StartupInfo,
+                &pi
+            );
+            const DWORD createErr = created ? 0u : GetLastError();
+
+            if (attrListReady && siEx.lpAttributeList != nullptr) {
+                DeleteProcThreadAttributeList(siEx.lpAttributeList);
                 siEx.lpAttributeList = nullptr;
             }
-        }
 
-        if (!attrListReady) {
-            siEx.StartupInfo.cb = sizeof(STARTUPINFOW);
-        }
+            // Immediately close parent copies of child-inherited handles before spawning any sibling process.
+            CloseHandle(stdinRead);
+            if (nulOut != INVALID_HANDLE_VALUE) {
+                CloseHandle(nulOut);
+            }
 
-        std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
-        mutableCmd.push_back(L'\0');
+            if (!created) {
+                CloseHandle(stdinWrite);
+                BW_LOG_ERROR("Capture video: CreateProcessW(ffmpeg) failed (err=%lu)", static_cast<unsigned long>(createErr));
+                return false;
+            }
 
-        PROCESS_INFORMATION pi{};
-        const DWORD creationFlags =
-            CREATE_NO_WINDOW | (attrListReady ? EXTENDED_STARTUPINFO_PRESENT : 0u);
-        const BOOL created = CreateProcessW(
-            nullptr,
-            mutableCmd.data(),
-            nullptr,
-            nullptr,
-            TRUE,
-            creationFlags,
-            nullptr,
-            nullptr,
-            &siEx.StartupInfo,
-            &pi
-        );
-        const DWORD createErr = created ? 0u : GetLastError();
-
-        if (attrListReady && siEx.lpAttributeList != nullptr) {
-            DeleteProcThreadAttributeList(siEx.lpAttributeList);
-            siEx.lpAttributeList = nullptr;
-        }
-
-        // Immediately close parent copies of child-inherited handles before spawning any sibling process.
-        CloseHandle(stdinRead);
-        if (nulOut != INVALID_HANDLE_VALUE) {
-            CloseHandle(nulOut);
-        }
-
-        if (!created) {
-            CloseHandle(stdinWrite);
-            BW_LOG_ERROR("Capture video: CreateProcessW(ffmpeg) failed (err=%lu)", static_cast<unsigned long>(createErr));
+            CloseHandle(pi.hThread);
+            hProcess_ = pi.hProcess;
+            stdinWrite_ = stdinWrite;
+            return true;
+        } catch (...) {
+            AbortAndClose();
             return false;
         }
-
-        CloseHandle(pi.hThread);
-        hProcess_ = pi.hProcess;
-        stdinWrite_ = stdinWrite;
-        return true;
     }
 
-    bool WriteAll(const uint8_t* data, size_t byteCount) noexcept {
+    bool WriteAll(const uint8_t* data, size_t byteCount) noexcept override {
         if (!stdinWrite_ || !data || byteCount == 0u) {
             return false;
         }
@@ -508,23 +513,23 @@ public:
         return true;
     }
 
-    bool HasExited(DWORD waitMs = 0u) const noexcept {
+    bool HasExited(DWORD waitMs = 0u) const noexcept override {
         if (!hProcess_) {
             return true;
         }
         return WaitForSingleObject(hProcess_, waitMs) == WAIT_OBJECT_0;
     }
 
-    void CloseStdin() noexcept {
+    HANDLE WaitHandle() const noexcept override { return hProcess_; }
+
+    void CloseStdin() noexcept override {
         if (stdinWrite_) {
             CloseHandle(stdinWrite_);
             stdinWrite_ = nullptr;
         }
     }
 
-    HANDLE ProcessHandle() const noexcept { return hProcess_; }
-
-    void AbortAndClose() noexcept {
+    void AbortAndClose() noexcept override {
         CloseStdin();
         if (hProcess_) {
             if (WaitForSingleObject(hProcess_, 500u) == WAIT_TIMEOUT) {
@@ -536,19 +541,28 @@ public:
         }
     }
 
-    DWORD FinishAfterWait() noexcept {
-        DWORD exitCode = 0u;
-        if (hProcess_) {
-            if (WaitForSingleObject(hProcess_, 0u) == WAIT_TIMEOUT) {
-                BW_LOG_WARN("Capture video: ffmpeg finalization timed out; terminating child process");
-                TerminateProcess(hProcess_, 1u);
-                WaitForSingleObject(hProcess_, 2000u);
-            }
-            GetExitCodeProcess(hProcess_, &exitCode);
-            CloseHandle(hProcess_);
-            hProcess_ = nullptr;
+    bool FinishAfterWait(DWORD& outExitCode, bool& outTimedOut) noexcept override {
+        outExitCode = 1u;
+        outTimedOut = false;
+        if (!hProcess_) {
+            return false;
         }
-        return exitCode;
+        if (WaitForSingleObject(hProcess_, 0u) == WAIT_TIMEOUT) {
+            outTimedOut = true;
+            BW_LOG_WARN("Capture video: ffmpeg finalization timed out; terminating child process");
+            TerminateProcess(hProcess_, 1u);
+            WaitForSingleObject(hProcess_, 2000u);
+        }
+        DWORD code = 1u;
+        const BOOL gotCode = GetExitCodeProcess(hProcess_, &code);
+        CloseHandle(hProcess_);
+        hProcess_ = nullptr;
+        if (!gotCode || outTimedOut || code == STILL_ACTIVE) {
+            outExitCode = (gotCode && code != STILL_ACTIVE) ? code : 1u;
+            return false;
+        }
+        outExitCode = code;
+        return true;
     }
 
 private:
@@ -556,28 +570,57 @@ private:
     HANDLE stdinWrite_ = nullptr;
 };
 
-void FinalizeDualFfmpegProcesses(
-    FfmpegChildProcess& procA,
-    FfmpegChildProcess& procB,
+bool AreBothEncoderProcessesAlive(
+    const IVideoEncoderProcess& procA,
+    const IVideoEncoderProcess& procB,
+    DWORD waitMs
+) noexcept {
+    HANDLE hA = procA.WaitHandle();
+    HANDLE hB = procB.WaitHandle();
+    if (hA != nullptr && hB != nullptr) {
+        return WaitBothHandlesAlive(hA, hB, waitMs);
+    }
+    return !procA.HasExited(waitMs) && !procB.HasExited(waitMs);
+}
+
+bool FinalizeDualEncoderProcesses(
+    IVideoEncoderProcess& procA,
+    IVideoEncoderProcess& procB,
     DWORD timeoutMs,
     DWORD& outExitA,
     DWORD& outExitB
 ) noexcept {
+    outExitA = 1u;
+    outExitB = 1u;
     procA.CloseStdin();
     procB.CloseStdin();
 
     HANDLE handles[2]{};
     DWORD count = 0u;
-    if (procA.ProcessHandle()) handles[count++] = procA.ProcessHandle();
-    if (procB.ProcessHandle()) handles[count++] = procB.ProcessHandle();
+    if (HANDLE hA = procA.WaitHandle()) handles[count++] = hA;
+    if (HANDLE hB = procB.WaitHandle()) handles[count++] = hB;
 
-    if (count > 0u) {
-        (void)WaitForMultipleObjects(count, handles, TRUE, timeoutMs);
+    if (count == 2u) {
+        (void)WaitForMultipleObjects(2u, handles, TRUE, timeoutMs);
+    } else if (count == 1u) {
+        (void)WaitForSingleObject(handles[0], timeoutMs);
     }
 
-    outExitA = procA.FinishAfterWait();
-    outExitB = procB.FinishAfterWait();
+    bool timedOutA = false;
+    bool timedOutB = false;
+    const bool okA = procA.FinishAfterWait(outExitA, timedOutA);
+    const bool okB = procB.FinishAfterWait(outExitB, timedOutB);
+    return okA && okB && !timedOutA && !timedOutB && (outExitA == 0u) && (outExitB == 0u);
 }
+
+struct ScopedAtomicDoneFlag {
+    std::shared_ptr<std::atomic<bool>> flag;
+    ~ScopedAtomicDoneFlag() noexcept {
+        if (flag) {
+            flag->store(true, std::memory_order_release);
+        }
+    }
+};
 
 } // namespace
 
@@ -785,6 +828,15 @@ std::wstring BuildFfmpegCommandLine(
     cmd.append(videoArgs);
     cmd.append(QuoteWindowsCommandArg(outputPath));
     return cmd;
+}
+
+bool WaitBothHandlesAlive(HANDLE handleA, HANDLE handleB, DWORD waitMs) noexcept {
+    if (!handleA || !handleB) {
+        return false;
+    }
+    HANDLE handles[2] = {handleA, handleB};
+    const DWORD waitRes = WaitForMultipleObjects(2u, handles, FALSE, waitMs);
+    return waitRes == WAIT_TIMEOUT;
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,12 +1265,106 @@ void Dx7CaptureController::SetVideoFrameSinkForTest(VideoFrameSinkFn sink) {
     videoTestSink_ = std::move(sink);
 }
 
+void Dx7CaptureController::SetVideoEncoderProcessFactoryForTest(VideoEncoderProcessFactoryFn factory) {
+    std::lock_guard<std::mutex> lock(videoMutex_);
+    videoProcessFactory_ = std::move(factory);
+}
+
+void Dx7CaptureController::SetForceAcquireBufferBadAllocOnStopForTest(bool force) noexcept {
+    forceAcquireBufferBadAllocOnStop_.store(force, std::memory_order_release);
+}
+
+void Dx7CaptureController::SetNvencProbeTimingsForTest(
+    DWORD launchCheckMs,
+    DWORD firstFrameCheckMs,
+    DWORD probeWindowMs
+) noexcept {
+    nvencLaunchCheckMs_.store(launchCheckMs, std::memory_order_release);
+    nvencFirstFrameCheckMs_.store(firstFrameCheckMs, std::memory_order_release);
+    nvencProbeWindowMs_.store(probeWindowMs, std::memory_order_release);
+}
+
+void Dx7CaptureController::TrackBackgroundThread(
+    std::thread&& thread,
+    std::shared_ptr<std::atomic<bool>> done
+) noexcept {
+    if (!thread.joinable()) {
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(finalizerMutex_);
+        PendingFinalizer entry{};
+        entry.thread = std::move(thread);
+        entry.done = std::move(done);
+        finalizers_.push_back(std::move(entry));
+    } catch (...) {
+        // Never allow a joinable std::thread to unwind and invoke std::terminate().
+        if (thread.joinable()) {
+            try {
+                thread.join();
+            } catch (...) {
+            }
+        }
+    }
+}
+
+void Dx7CaptureController::ReapCompletedVideoFinalizers() noexcept {
+    std::vector<std::thread> readyToJoin;
+    try {
+        std::lock_guard<std::mutex> lock(finalizerMutex_);
+        size_t writeIdx = 0u;
+        for (size_t i = 0u; i < finalizers_.size(); ++i) {
+            PendingFinalizer& entry = finalizers_[i];
+            const bool isDone = !entry.done || entry.done->load(std::memory_order_acquire);
+            if (isDone) {
+                if (entry.thread.joinable()) {
+                    readyToJoin.push_back(std::move(entry.thread));
+                }
+            } else {
+                if (writeIdx != i) {
+                    finalizers_[writeIdx] = std::move(entry);
+                }
+                ++writeIdx;
+            }
+        }
+        finalizers_.resize(writeIdx);
+    } catch (...) {
+    }
+    for (std::thread& t : readyToJoin) {
+        if (t.joinable()) {
+            try {
+                t.join();
+            } catch (...) {
+            }
+        }
+    }
+}
+
+void Dx7CaptureController::WaitForPendingVideoFinalizations() noexcept {
+    std::vector<PendingFinalizer> toJoin;
+    try {
+        std::lock_guard<std::mutex> lock(finalizerMutex_);
+        toJoin.swap(finalizers_);
+    } catch (...) {
+    }
+    for (PendingFinalizer& entry : toJoin) {
+        if (entry.thread.joinable()) {
+            try {
+                entry.thread.join();
+            } catch (...) {
+            }
+        }
+    }
+}
+
 bool Dx7CaptureController::StartVideoRecording(
     D3D11Backend* backend,
     const Dx7CaptureConfig& cfg,
     uint32_t srcW,
     uint32_t srcH
 ) noexcept {
+    std::thread staleThread;
+    std::shared_ptr<std::atomic<bool>> staleDone;
     try {
         if (!cfg.enabled || !backend || backend->IsDeviceLost() || srcW == 0u || srcH == 0u) {
             return false;
@@ -1236,8 +1382,8 @@ bool Dx7CaptureController::StartVideoRecording(
             return false;
         }
 
-        // Join any stale finished writer thread before starting a new session.
-        std::thread staleThread;
+        // Park any stale finished writer thread onto the managed finalizer list without blocking
+        // caller locks (e.g. deviceMutex_ during OnBridgeBoundaryEvent).
         {
             std::lock_guard<std::mutex> lock(videoMutex_);
             if (videoSessionActive_) {
@@ -1245,10 +1391,11 @@ bool Dx7CaptureController::StartVideoRecording(
             }
             if (videoWriterThread_.joinable()) {
                 staleThread = std::move(videoWriterThread_);
+                staleDone = std::move(videoWriterDone_);
             }
         }
         if (staleThread.joinable()) {
-            staleThread.join();
+            TrackBackgroundThread(std::move(staleThread), std::move(staleDone));
         }
 
         // Reset and allocate 3-slot async staging ring before starting the writer thread.
@@ -1260,6 +1407,9 @@ bool Dx7CaptureController::StartVideoRecording(
             return false;
         }
 
+        auto sessionQueue = std::make_shared<PairedFrameQueue>(PairedFrameQueue::kDefaultCapacity);
+        auto writerDone = std::make_shared<std::atomic<bool>>(false);
+
         VideoSessionParams params{};
         params.outputDir = ResolveDx7CaptureOutputDir(cfg);
         params.ffmpegExe = ResolveFfmpegExecutablePath(cfg);
@@ -1267,6 +1417,8 @@ bool Dx7CaptureController::StartVideoRecording(
         params.width = capW;
         params.height = capH;
         params.fps = static_cast<uint32_t>(std::clamp(cfg.videoFps, 15, 120));
+        params.queue = sessionQueue;
+        params.writerDone = writerDone;
 
         {
             std::lock_guard<std::mutex> lock(videoMutex_);
@@ -1274,12 +1426,16 @@ bool Dx7CaptureController::StartVideoRecording(
                 return true;
             }
             params.testSink = videoTestSink_;
-            videoQueue_.Reset(PairedFrameQueue::kDefaultCapacity);
+            params.processFactory = videoProcessFactory_;
+            // Create the thread before flipping session flags so std::system_error leaves clean state.
+            std::thread writer(&Dx7CaptureController::VideoWriterThreadMain, this, std::move(params));
+            activeVideoQueue_ = std::move(sessionQueue);
+            videoWriterDone_ = std::move(writerDone);
             videoCaptureW_ = capW;
             videoCaptureH_ = capH;
             videoSessionActive_ = true;
             videoRecording_.store(true, std::memory_order_release);
-            videoWriterThread_ = std::thread(&Dx7CaptureController::VideoWriterThreadMain, this, std::move(params));
+            videoWriterThread_ = std::move(writer);
         }
 
         {
@@ -1298,22 +1454,31 @@ bool Dx7CaptureController::StartVideoRecording(
         return true;
     } catch (const std::exception& e) {
         BW_LOG_ERROR("Capture: StartVideoRecording threw exception: %s", e.what());
+        if (staleThread.joinable()) {
+            TrackBackgroundThread(std::move(staleThread), std::move(staleDone));
+        }
         videoRecording_.store(false, std::memory_order_release);
         return false;
     } catch (...) {
         BW_LOG_ERROR("Capture: StartVideoRecording threw unknown exception");
+        if (staleThread.joinable()) {
+            TrackBackgroundThread(std::move(staleThread), std::move(staleDone));
+        }
         videoRecording_.store(false, std::memory_order_release);
         return false;
     }
 }
 
-void Dx7CaptureController::StopVideoRecording(D3D11Backend* backend) noexcept {
-    try {
-        bool hadSession = false;
-        uint32_t capW = 0u;
-        uint32_t capH = 0u;
-        std::thread toJoin;
+std::thread Dx7CaptureController::BeginStopVideoRecording(D3D11Backend* backend) noexcept {
+    // Declare toJoin and queue OUTSIDE try so throwing AcquireBuffer() / DrainNextCaptureVideoRingPair()
+    // can NEVER unwind over a joinable std::thread and trigger std::terminate().
+    std::thread toJoin;
+    std::shared_ptr<PairedFrameQueue> queue;
+    bool hadSession = false;
+    uint32_t capW = 0u;
+    uint32_t capH = 0u;
 
+    try {
         {
             std::lock_guard<std::mutex> lock(videoMutex_);
             hadSession = videoSessionActive_;
@@ -1321,25 +1486,32 @@ void Dx7CaptureController::StopVideoRecording(D3D11Backend* backend) noexcept {
             capH = videoCaptureH_;
             videoRecording_.store(false, std::memory_order_release);
             videoSessionActive_ = false;
+            videoCaptureW_ = 0u;
+            videoCaptureH_ = 0u;
+            queue = std::move(activeVideoQueue_);
+            videoWriterDone_.reset();
             if (!hadSession && !videoWriterThread_.joinable()) {
-                return;
+                return {};
             }
             toJoin = std::move(videoWriterThread_);
         }
 
         // Drain the remaining 1-2 in-flight slots from the 3-slot GPU staging ring in exact FIFO order
         // before closing the queue so the final frames are never clipped.
-        if (hadSession && backend != nullptr && !backend->IsDeviceLost() && capW >= 2u && capH >= 2u) {
+        if (hadSession && queue && backend != nullptr && !backend->IsDeviceLost() && capW >= 2u && capH >= 2u) {
             const size_t expectedBytes = static_cast<size_t>(capW) * static_cast<size_t>(capH) * 4u;
             uint32_t drainedCount = 0u;
             for (uint32_t i = 0u; i < D3D11Backend::kCaptureAsyncRingSize; ++i) {
-                std::vector<uint8_t> bufA = videoQueue_.AcquireBuffer(expectedBytes);
-                std::vector<uint8_t> bufB = videoQueue_.AcquireBuffer(expectedBytes);
+                if (forceAcquireBufferBadAllocOnStop_.exchange(false, std::memory_order_acq_rel)) {
+                    throw std::bad_alloc();
+                }
+                std::vector<uint8_t> bufA = queue->AcquireBuffer(expectedBytes);
+                std::vector<uint8_t> bufB = queue->AcquireBuffer(expectedBytes);
                 uint32_t rw = 0u;
                 uint32_t rh = 0u;
                 if (!backend->DrainNextCaptureVideoRingPair(bufA, bufB, rw, rh)) {
-                    videoQueue_.RecycleBuffer(std::move(bufA));
-                    videoQueue_.RecycleBuffer(std::move(bufB));
+                    queue->RecycleBuffer(std::move(bufA));
+                    queue->RecycleBuffer(std::move(bufB));
                     break;
                 }
                 if (rw == capW && rh == capH) {
@@ -1348,7 +1520,7 @@ void Dx7CaptureController::StopVideoRecording(D3D11Backend* backend) noexcept {
                     pair.bwRgba = std::move(bufB);
                     pair.width = rw;
                     pair.height = rh;
-                    if (videoQueue_.PushWait(std::move(pair), 500u)) {
+                    if (queue->PushWait(std::move(pair), 500u)) {
                         std::lock_guard<std::mutex> statLock(queueMutex_);
                         ++stats_.videoPairsQueued;
                     } else {
@@ -1357,39 +1529,55 @@ void Dx7CaptureController::StopVideoRecording(D3D11Backend* backend) noexcept {
                     }
                     ++drainedCount;
                 } else {
-                    videoQueue_.RecycleBuffer(std::move(bufA));
-                    videoQueue_.RecycleBuffer(std::move(bufB));
+                    queue->RecycleBuffer(std::move(bufA));
+                    queue->RecycleBuffer(std::move(bufB));
                 }
             }
             if (drainedCount > 0u) {
                 BW_LOG_INFO("Capture video: drained %u in-flight staging ring slot(s)",
                             static_cast<unsigned>(drainedCount));
             }
-            backend->ReleaseCaptureAsyncRing();
-        } else if (backend != nullptr && !backend->IsDeviceLost()) {
-            backend->ReleaseCaptureAsyncRing();
-        }
-
-        videoQueue_.Close();
-        if (toJoin.joinable()) {
-            toJoin.join();
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(videoMutex_);
-            videoCaptureW_ = 0u;
-            videoCaptureH_ = 0u;
-            videoQueue_.ClearRemaining();
         }
     } catch (const std::exception& e) {
-        BW_LOG_ERROR("Capture: StopVideoRecording threw exception: %s", e.what());
+        BW_LOG_ERROR("Capture: BeginStopVideoRecording caught exception: %s", e.what());
         videoRecording_.store(false, std::memory_order_release);
-        videoQueue_.Close();
     } catch (...) {
-        BW_LOG_ERROR("Capture: StopVideoRecording threw unknown exception");
+        BW_LOG_ERROR("Capture: BeginStopVideoRecording caught unknown exception");
         videoRecording_.store(false, std::memory_order_release);
-        videoQueue_.Close();
     }
+
+    if (backend != nullptr && !backend->IsDeviceLost()) {
+        backend->ReleaseCaptureAsyncRing();
+    }
+    if (queue) {
+        queue->Close();
+    }
+    return toJoin;
+}
+
+void Dx7CaptureController::FinishStopVideoRecording(
+    std::thread& writerThread,
+    bool waitForFinalizers
+) noexcept {
+    if (writerThread.joinable()) {
+        try {
+            writerThread.join();
+        } catch (const std::exception& e) {
+            BW_LOG_ERROR("Capture: FinishStopVideoRecording join threw exception: %s", e.what());
+        } catch (...) {
+            BW_LOG_ERROR("Capture: FinishStopVideoRecording join threw unknown exception");
+        }
+    }
+    if (waitForFinalizers) {
+        WaitForPendingVideoFinalizations();
+    } else {
+        ReapCompletedVideoFinalizers();
+    }
+}
+
+void Dx7CaptureController::StopVideoRecording(D3D11Backend* backend) noexcept {
+    std::thread toJoin = BeginStopVideoRecording(backend);
+    FinishStopVideoRecording(toJoin, /*waitForFinalizers=*/true);
 }
 
 bool Dx7CaptureController::ConsumeDualPassCaptureDemand(
@@ -1414,7 +1602,8 @@ bool Dx7CaptureController::CaptureDualPassWorldEnd(
     ID3D11Texture2D* vanillaTex,
     ID3D11Texture2D* bwTex,
     bool wantScreenshot,
-    bool wantVideoFrame
+    bool wantVideoFrame,
+    std::thread* outStoppedWriter
 ) noexcept {
     try {
         if (!cfg.enabled || !backend || !vanillaTex || !bwTex) {
@@ -1483,14 +1672,16 @@ bool Dx7CaptureController::CaptureDualPassWorldEnd(
             bool sessionActive = false;
             uint32_t sessionW = 0u;
             uint32_t sessionH = 0u;
+            std::shared_ptr<PairedFrameQueue> sessionQueue;
             {
                 std::lock_guard<std::mutex> lock(videoMutex_);
                 sessionActive = videoSessionActive_;
                 sessionW = videoCaptureW_;
                 sessionH = videoCaptureH_;
+                sessionQueue = activeVideoQueue_;
             }
 
-            if (sessionActive && sessionW >= 2u && sessionH >= 2u) {
+            if (sessionActive && sessionQueue && sessionW >= 2u && sessionH >= 2u) {
                 D3D11_TEXTURE2D_DESC srcDesc{};
                 vanillaTex->GetDesc(&srcDesc);
                 const uint32_t clampedMaxH = static_cast<uint32_t>(std::clamp(cfg.videoHeight, 480, 2160));
@@ -1506,13 +1697,17 @@ bool Dx7CaptureController::CaptureDualPassWorldEnd(
                         static_cast<unsigned>(targetW),
                         static_cast<unsigned>(targetH)
                     );
-                    StopVideoRecording(backend);
+                    if (outStoppedWriter != nullptr) {
+                        *outStoppedWriter = BeginStopVideoRecording(backend);
+                    } else {
+                        StopVideoRecording(backend);
+                    }
                     return overallOk;
                 }
 
                 const size_t expectedBytes = static_cast<size_t>(sessionW) * static_cast<size_t>(sessionH) * 4u;
-                std::vector<uint8_t> bufA = videoQueue_.AcquireBuffer(expectedBytes);
-                std::vector<uint8_t> bufB = videoQueue_.AcquireBuffer(expectedBytes);
+                std::vector<uint8_t> bufA = sessionQueue->AcquireBuffer(expectedBytes);
+                std::vector<uint8_t> bufB = sessionQueue->AcquireBuffer(expectedBytes);
                 bool hasReadback = false;
 
                 if (!backend->SubmitCaptureVideoRingPair(
@@ -1523,8 +1718,8 @@ bool Dx7CaptureController::CaptureDualPassWorldEnd(
                         bufA,
                         bufB,
                         hasReadback)) {
-                    videoQueue_.RecycleBuffer(std::move(bufA));
-                    videoQueue_.RecycleBuffer(std::move(bufB));
+                    sessionQueue->RecycleBuffer(std::move(bufA));
+                    sessionQueue->RecycleBuffer(std::move(bufB));
                     BW_LOG_ERROR("Capture video: GPU downsample / staging ring submission failed");
                     overallOk = false;
                 } else if (hasReadback) {
@@ -1533,7 +1728,7 @@ bool Dx7CaptureController::CaptureDualPassWorldEnd(
                     pair.bwRgba = std::move(bufB);
                     pair.width = sessionW;
                     pair.height = sessionH;
-                    if (videoQueue_.Push(std::move(pair))) {
+                    if (sessionQueue->Push(std::move(pair))) {
                         std::lock_guard<std::mutex> statLock(queueMutex_);
                         ++stats_.videoPairsQueued;
                     } else {
@@ -1542,8 +1737,8 @@ bool Dx7CaptureController::CaptureDualPassWorldEnd(
                     }
                 } else {
                     // Pipeline priming frame (first 2 frames): recycle unused scratch buffers.
-                    videoQueue_.RecycleBuffer(std::move(bufA));
-                    videoQueue_.RecycleBuffer(std::move(bufB));
+                    sessionQueue->RecycleBuffer(std::move(bufA));
+                    sessionQueue->RecycleBuffer(std::move(bufB));
                 }
             }
         }
@@ -1586,6 +1781,7 @@ void Dx7CaptureController::WaitForPendingWrites() {
 void Dx7CaptureController::Shutdown() {
     helpOverlayHeld_.store(false, std::memory_order_release);
     StopVideoRecording(nullptr);
+    WaitForPendingVideoFinalizations();
 
     std::thread toJoin;
     {
@@ -1739,11 +1935,136 @@ void Dx7CaptureController::WorkerThreadMain() {
     }
 }
 
+bool Dx7CaptureController::LaunchManagedFinalizer(
+    std::unique_ptr<IVideoEncoderProcess>& procA,
+    std::unique_ptr<IVideoEncoderProcess>& procB,
+    const VideoSessionParams& params,
+    VideoEncoderMode activeMode,
+    uint64_t writtenPairs,
+    uint64_t droppedPairs
+) noexcept {
+    struct FinalizerJob {
+        std::unique_ptr<IVideoEncoderProcess> procA;
+        std::unique_ptr<IVideoEncoderProcess> procB;
+        std::wstring vanillaPath;
+        std::wstring bwPath;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t fps = 60u;
+        VideoEncoderMode activeMode = VideoEncoderMode::Nvenc;
+        uint64_t writtenPairs = 0u;
+        uint64_t droppedPairs = 0u;
+        std::shared_ptr<std::atomic<bool>> doneFlag;
+    };
+
+    std::shared_ptr<FinalizerJob> job;
+    try {
+        job = std::make_shared<FinalizerJob>();
+        job->vanillaPath = params.vanillaPath;
+        job->bwPath = params.bwPath;
+        job->width = params.width;
+        job->height = params.height;
+        job->fps = params.fps;
+        job->activeMode = activeMode;
+        job->writtenPairs = writtenPairs;
+        job->droppedPairs = droppedPairs;
+        job->doneFlag = std::make_shared<std::atomic<bool>>(false);
+        job->procA = std::move(procA);
+        job->procB = std::move(procB);
+
+        std::thread finalizerThread(
+            [this, job]() mutable {
+                ScopedAtomicDoneFlag doneGuard{job->doneFlag};
+                DWORD exitA = 1u;
+                DWORD exitB = 1u;
+                const bool clean = (job->procA && job->procB) && FinalizeDualEncoderProcesses(
+                    *job->procA,
+                    *job->procB,
+                    kFfmpegFinalizeTimeoutMs,
+                    exitA,
+                    exitB
+                );
+
+                if (clean) {
+                    BW_LOG_INFO(
+                        "Capture video: finalized dual MP4 (%s, %ux%u @ %u fps, written=%llu pairs, dropped=%llu pairs, exitA=%lu, exitB=%lu): '%s' and '%s'",
+                        EncoderModeName(job->activeMode),
+                        static_cast<unsigned>(job->width),
+                        static_cast<unsigned>(job->height),
+                        static_cast<unsigned>(job->fps),
+                        static_cast<unsigned long long>(job->writtenPairs),
+                        static_cast<unsigned long long>(job->droppedPairs),
+                        static_cast<unsigned long>(exitA),
+                        static_cast<unsigned long>(exitB),
+                        WideToUtf8LogString(job->vanillaPath).c_str(),
+                        WideToUtf8LogString(job->bwPath).c_str()
+                    );
+                    if (job->writtenPairs > 0u) {
+                        std::lock_guard<std::mutex> lock(videoMutex_);
+                        lastVideoVanillaPath_ = job->vanillaPath;
+                        lastVideoBwPath_ = job->bwPath;
+                    }
+                } else {
+                    BW_LOG_WARN(
+                        "Capture video: dual MP4 finalization did not exit cleanly (%s, %ux%u @ %u fps, written=%llu pairs, dropped=%llu pairs, exitA=%lu, exitB=%lu): '%s' and '%s'",
+                        EncoderModeName(job->activeMode),
+                        static_cast<unsigned>(job->width),
+                        static_cast<unsigned>(job->height),
+                        static_cast<unsigned>(job->fps),
+                        static_cast<unsigned long long>(job->writtenPairs),
+                        static_cast<unsigned long long>(job->droppedPairs),
+                        static_cast<unsigned long>(exitA),
+                        static_cast<unsigned long>(exitB),
+                        WideToUtf8LogString(job->vanillaPath).c_str(),
+                        WideToUtf8LogString(job->bwPath).c_str()
+                    );
+                }
+            }
+        );
+
+        TrackBackgroundThread(std::move(finalizerThread), job->doneFlag);
+        return true;
+    } catch (const std::exception& e) {
+        if (job) {
+            if (!procA) procA = std::move(job->procA);
+            if (!procB) procB = std::move(job->procB);
+        }
+        BW_LOG_WARN("Capture video: failed spawning async finalizer (%s); finalizing inline", e.what());
+        return false;
+    } catch (...) {
+        if (job) {
+            if (!procA) procA = std::move(job->procA);
+            if (!procB) procB = std::move(job->procB);
+        }
+        BW_LOG_WARN("Capture video: failed spawning async finalizer; finalizing inline");
+        return false;
+    }
+}
+
 void Dx7CaptureController::VideoWriterThreadMain(VideoSessionParams params) {
+    ScopedAtomicDoneFlag doneGuard{params.writerDone};
+
     uint64_t writtenPairs = 0u;
     uint64_t fallbackCount = 0u;
     bool finalizedCleanly = false;
+    bool finalizerDispatched = false;
     VideoEncoderMode activeMode = VideoEncoderMode::Nvenc;
+
+    std::shared_ptr<PairedFrameQueue> queue = params.queue;
+    if (!queue) {
+        return;
+    }
+
+    auto deactivateIfCurrentSession = [&]() noexcept {
+        std::lock_guard<std::mutex> lock(videoMutex_);
+        if (activeVideoQueue_ == queue) {
+            videoRecording_.store(false, std::memory_order_release);
+            videoSessionActive_ = false;
+            videoCaptureW_ = 0u;
+            videoCaptureH_ = 0u;
+            activeVideoQueue_.reset();
+        }
+    };
 
     try {
         const size_t expectedBytes =
@@ -1753,14 +2074,14 @@ void Dx7CaptureController::VideoWriterThreadMain(VideoSessionParams params) {
         // + stop drain without spawning external ffmpeg.exe child processes.
         if (params.testSink) {
             VideoFramePair pair{};
-            while (videoQueue_.PopWait(pair)) {
+            while (queue->PopWait(pair)) {
                 const bool sinkOk = params.testSink(pair);
-                videoQueue_.RecycleBuffer(std::move(pair.vanillaRgba));
-                videoQueue_.RecycleBuffer(std::move(pair.bwRgba));
+                queue->RecycleBuffer(std::move(pair.vanillaRgba));
+                queue->RecycleBuffer(std::move(pair.bwRgba));
                 if (!sinkOk) {
-                    videoRecording_.store(false, std::memory_order_release);
-                    videoQueue_.Close();
-                    videoQueue_.ClearRemaining();
+                    deactivateIfCurrentSession();
+                    queue->Close();
+                    queue->ClearRemaining();
                     break;
                 }
                 ++writtenPairs;
@@ -1771,7 +2092,7 @@ void Dx7CaptureController::VideoWriterThreadMain(VideoSessionParams params) {
             // so a 0-frame cancel or immediate scene exit leaves no empty MP4 files behind.
             VideoFramePair firstPair{};
             bool haveFirstPair = false;
-            while (videoQueue_.PopWait(firstPair)) {
+            while (queue->PopWait(firstPair)) {
                 if (firstPair.width == params.width &&
                     firstPair.height == params.height &&
                     firstPair.vanillaRgba.size() == expectedBytes &&
@@ -1779,8 +2100,8 @@ void Dx7CaptureController::VideoWriterThreadMain(VideoSessionParams params) {
                     haveFirstPair = true;
                     break;
                 }
-                videoQueue_.RecycleBuffer(std::move(firstPair.vanillaRgba));
-                videoQueue_.RecycleBuffer(std::move(firstPair.bwRgba));
+                queue->RecycleBuffer(std::move(firstPair.vanillaRgba));
+                queue->RecycleBuffer(std::move(firstPair.bwRgba));
             }
 
             if (!haveFirstPair) {
@@ -1796,23 +2117,33 @@ void Dx7CaptureController::VideoWriterThreadMain(VideoSessionParams params) {
                             WideToUtf8LogString(params.outputDir).c_str(),
                             ec.value()
                         );
-                        videoQueue_.RecycleBuffer(std::move(firstPair.vanillaRgba));
-                        videoQueue_.RecycleBuffer(std::move(firstPair.bwRgba));
-                        videoRecording_.store(false, std::memory_order_release);
-                        videoQueue_.Close();
-                        videoQueue_.ClearRemaining();
-                        {
-                            std::lock_guard<std::mutex> lock(videoMutex_);
-                            videoSessionActive_ = false;
-                        }
+                        queue->RecycleBuffer(std::move(firstPair.vanillaRgba));
+                        queue->RecycleBuffer(std::move(firstPair.bwRgba));
+                        deactivateIfCurrentSession();
+                        queue->Close();
+                        queue->ClearRemaining();
                         return;
                     }
                 }
 
-                FfmpegChildProcess procA;
-                FfmpegChildProcess procB;
+                auto makeProcess = [&]() -> std::unique_ptr<IVideoEncoderProcess> {
+                    if (params.processFactory) {
+                        return params.processFactory();
+                    }
+                    return std::make_unique<FfmpegChildProcess>();
+                };
+
+                std::unique_ptr<IVideoEncoderProcess> procA;
+                std::unique_ptr<IVideoEncoderProcess> procB;
 
                 auto launchPair = [&](VideoEncoderMode mode) -> bool {
+                    procA = makeProcess();
+                    procB = makeProcess();
+                    if (!procA || !procB) {
+                        procA.reset();
+                        procB.reset();
+                        return false;
+                    }
                     const std::wstring cmdA = BuildFfmpegCommandLine(
                         params.ffmpegExe,
                         params.width,
@@ -1829,64 +2160,100 @@ void Dx7CaptureController::VideoWriterThreadMain(VideoSessionParams params) {
                         mode,
                         params.bwPath
                     );
-                    if (!procA.Launch(cmdA)) {
-                        procA.AbortAndClose();
+                    if (!procA->Launch(cmdA, mode, /*isBwStream=*/false)) {
+                        procA->AbortAndClose();
                         return false;
                     }
-                    if (!procB.Launch(cmdB)) {
-                        procA.AbortAndClose();
-                        procB.AbortAndClose();
+                    if (!procB->Launch(cmdB, mode, /*isBwStream=*/true)) {
+                        procA->AbortAndClose();
+                        procB->AbortAndClose();
                         return false;
                     }
                     return true;
                 };
 
-                auto bothAlive = [&](DWORD waitMs) -> bool {
-                    return !procA.HasExited(waitMs) && !procB.HasExited(0u);
+                auto recycleRetained = [&](std::vector<VideoFramePair>& retained) noexcept {
+                    for (VideoFramePair& rp : retained) {
+                        queue->RecycleBuffer(std::move(rp.vanillaRgba));
+                        queue->RecycleBuffer(std::move(rp.bwRgba));
+                    }
+                    retained.clear();
                 };
 
-                // Primary encoder: h264_nvenc. If NVENC fails to start or exits on the first frame,
-                // restart BOTH streams with libx264 and rewrite frame 0 to preserve 100% pair sync.
-                activeMode = VideoEncoderMode::Nvenc;
-                bool firstPairOk = launchPair(activeMode) && bothAlive(25u);
-                if (firstPairOk) {
-                    const bool okA = procA.WriteAll(firstPair.vanillaRgba.data(), expectedBytes);
-                    const bool okB = okA && procB.WriteAll(firstPair.bwRgba.data(), expectedBytes);
-                    if (!okA || !okB || !bothAlive(50u)) {
-                        firstPairOk = false;
+                auto writePairToBoth = [&](const VideoFramePair& p) noexcept -> bool {
+                    if (!procA || !procB) {
+                        return false;
                     }
-                }
+                    const bool okA = procA->WriteAll(p.vanillaRgba.data(), expectedBytes);
+                    const bool okB = okA && procB->WriteAll(p.bwRgba.data(), expectedBytes);
+                    return okA && okB;
+                };
 
-                if (!firstPairOk) {
-                    procA.AbortAndClose();
-                    procB.AbortAndClose();
+                const DWORD launchCheckMs = nvencLaunchCheckMs_.load(std::memory_order_acquire);
+                const DWORD firstFrameCheckMs = nvencFirstFrameCheckMs_.load(std::memory_order_acquire);
+                const DWORD probeWindowMs = nvencProbeWindowMs_.load(std::memory_order_acquire);
+
+                // Retain initial frame pairs up to 48 MiB (always >= 1 pair, capped at 8 pairs)
+                // during the NVENC startup probe window so late procA or procB rejection cleanly
+                // restarts BOTH streams on libx264 with zero lost or drifted frames.
+                constexpr size_t kMaxRetainedPairs = 8u;
+                constexpr size_t kMaxRetainedBytes = 48u * 1024u * 1024u;
+                const size_t pairBytes = expectedBytes * 2u;
+
+                std::vector<VideoFramePair> retainedPairs;
+                retainedPairs.push_back(std::move(firstPair));
+
+                auto fallbackToLibx264AndReplay = [&]() -> bool {
+                    if (procA) procA->AbortAndClose();
+                    if (procB) procB->AbortAndClose();
                     ++fallbackCount;
-                    BW_LOG_WARN("Capture video: h264_nvenc unavailable or exited on first frame; restarting both streams with libx264");
+                    BW_LOG_WARN(
+                        "Capture video: h264_nvenc unavailable or exited during startup; restarting both streams with libx264 (replaying %zu frame pair(s))",
+                        retainedPairs.size()
+                    );
                     activeMode = VideoEncoderMode::Libx264;
-                    if (launchPair(activeMode)) {
-                        const bool okA = procA.WriteAll(firstPair.vanillaRgba.data(), expectedBytes);
-                        const bool okB = okA && procB.WriteAll(firstPair.bwRgba.data(), expectedBytes);
-                        firstPairOk = okA && okB;
+                    if (!launchPair(activeMode) ||
+                        !AreBothEncoderProcessesAlive(*procA, *procB, launchCheckMs)) {
+                        return false;
+                    }
+                    for (const VideoFramePair& rp : retainedPairs) {
+                        if (!writePairToBoth(rp) || !AreBothEncoderProcessesAlive(*procA, *procB, 0u)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+
+                activeMode = VideoEncoderMode::Nvenc;
+                bool nvencProbePending = true;
+                auto nvencStartClock = std::chrono::steady_clock::now();
+
+                bool startupOk = launchPair(activeMode) &&
+                    AreBothEncoderProcessesAlive(*procA, *procB, launchCheckMs);
+                if (startupOk) {
+                    const bool wrote0 = writePairToBoth(retainedPairs[0]);
+                    if (!wrote0 || !AreBothEncoderProcessesAlive(*procA, *procB, firstFrameCheckMs)) {
+                        startupOk = false;
                     }
                 }
 
-                videoQueue_.RecycleBuffer(std::move(firstPair.vanillaRgba));
-                videoQueue_.RecycleBuffer(std::move(firstPair.bwRgba));
+                if (!startupOk) {
+                    nvencProbePending = false;
+                    startupOk = fallbackToLibx264AndReplay();
+                    recycleRetained(retainedPairs);
+                }
 
-                if (!firstPairOk) {
-                    procA.AbortAndClose();
-                    procB.AbortAndClose();
+                if (!startupOk) {
+                    recycleRetained(retainedPairs);
+                    if (procA) procA->AbortAndClose();
+                    if (procB) procB->AbortAndClose();
                     BW_LOG_ERROR(
                         "Capture video: failed to launch/write ffmpeg.exe ('%s') for both h264_nvenc and libx264",
                         WideToUtf8LogString(params.ffmpegExe).c_str()
                     );
-                    videoRecording_.store(false, std::memory_order_release);
-                    videoQueue_.Close();
-                    videoQueue_.ClearRemaining();
-                    {
-                        std::lock_guard<std::mutex> lock(videoMutex_);
-                        videoSessionActive_ = false;
-                    }
+                    deactivateIfCurrentSession();
+                    queue->Close();
+                    queue->ClearRemaining();
                     {
                         std::lock_guard<std::mutex> statLock(queueMutex_);
                         stats_.videoEncoderFallbacks += fallbackCount;
@@ -1898,33 +2265,115 @@ void Dx7CaptureController::VideoWriterThreadMain(VideoSessionParams params) {
 
                 bool aborted = false;
                 VideoFramePair pair{};
-                while (videoQueue_.PopWait(pair)) {
+                while (queue->PopWait(pair)) {
                     if (pair.width != params.width ||
                         pair.height != params.height ||
                         pair.vanillaRgba.size() != expectedBytes ||
                         pair.bwRgba.size() != expectedBytes) {
-                        videoQueue_.RecycleBuffer(std::move(pair.vanillaRgba));
-                        videoQueue_.RecycleBuffer(std::move(pair.bwRgba));
+                        queue->RecycleBuffer(std::move(pair.vanillaRgba));
+                        queue->RecycleBuffer(std::move(pair.bwRgba));
                         continue;
                     }
 
-                    const bool okA = procA.WriteAll(pair.vanillaRgba.data(), expectedBytes);
-                    const bool okB = okA && procB.WriteAll(pair.bwRgba.data(), expectedBytes);
+                    if (nvencProbePending) {
+                        const auto elapsedMs = static_cast<DWORD>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - nvencStartClock
+                            ).count()
+                        );
+                        const bool canRetainMore =
+                            (retainedPairs.size() < kMaxRetainedPairs) &&
+                            ((retainedPairs.size() + 1u) * pairBytes <= kMaxRetainedBytes);
 
-                    videoQueue_.RecycleBuffer(std::move(pair.vanillaRgba));
-                    videoQueue_.RecycleBuffer(std::move(pair.bwRgba));
+                        if (!AreBothEncoderProcessesAlive(*procA, *procB, 0u)) {
+                            retainedPairs.push_back(std::move(pair));
+                            nvencProbePending = false;
+                            const bool recovered = fallbackToLibx264AndReplay();
+                            recycleRetained(retainedPairs);
+                            if (!recovered) {
+                                BW_LOG_ERROR(
+                                    "Capture video: libx264 fallback failed after NVENC exit (written=%llu); aborting both streams",
+                                    static_cast<unsigned long long>(writtenPairs)
+                                );
+                                if (procA) procA->AbortAndClose();
+                                if (procB) procB->AbortAndClose();
+                                deactivateIfCurrentSession();
+                                queue->Close();
+                                queue->ClearRemaining();
+                                aborted = true;
+                                break;
+                            }
+                            ++writtenPairs;
+                            continue;
+                        }
 
-                    if (!okA || !okB) {
+                        if (!canRetainMore || elapsedMs >= probeWindowMs) {
+                            // Confirm BOTH processes are still alive before releasing retained frames.
+                            if (!AreBothEncoderProcessesAlive(*procA, *procB, launchCheckMs)) {
+                                retainedPairs.push_back(std::move(pair));
+                                nvencProbePending = false;
+                                const bool recovered = fallbackToLibx264AndReplay();
+                                recycleRetained(retainedPairs);
+                                if (!recovered) {
+                                    BW_LOG_ERROR(
+                                        "Capture video: libx264 fallback failed at NVENC confirmation (written=%llu); aborting both streams",
+                                        static_cast<unsigned long long>(writtenPairs)
+                                    );
+                                    if (procA) procA->AbortAndClose();
+                                    if (procB) procB->AbortAndClose();
+                                    deactivateIfCurrentSession();
+                                    queue->Close();
+                                    queue->ClearRemaining();
+                                    aborted = true;
+                                    break;
+                                }
+                                ++writtenPairs;
+                                continue;
+                            }
+                            nvencProbePending = false;
+                            recycleRetained(retainedPairs);
+                        } else {
+                            const bool wroteOk = writePairToBoth(pair) &&
+                                AreBothEncoderProcessesAlive(*procA, *procB, 0u);
+                            retainedPairs.push_back(std::move(pair));
+                            if (!wroteOk) {
+                                nvencProbePending = false;
+                                const bool recovered = fallbackToLibx264AndReplay();
+                                recycleRetained(retainedPairs);
+                                if (!recovered) {
+                                    BW_LOG_ERROR(
+                                        "Capture video: libx264 fallback failed after NVENC pipe error (written=%llu); aborting both streams",
+                                        static_cast<unsigned long long>(writtenPairs)
+                                    );
+                                    if (procA) procA->AbortAndClose();
+                                    if (procB) procB->AbortAndClose();
+                                    deactivateIfCurrentSession();
+                                    queue->Close();
+                                    queue->ClearRemaining();
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                            ++writtenPairs;
+                            continue;
+                        }
+                    }
+
+                    const bool okWrite = writePairToBoth(pair);
+                    queue->RecycleBuffer(std::move(pair.vanillaRgba));
+                    queue->RecycleBuffer(std::move(pair.bwRgba));
+
+                    if (!okWrite) {
                         BW_LOG_ERROR(
                             "Capture video: ffmpeg pipe write failed (%s, written=%llu); aborting both streams",
                             EncoderModeName(activeMode),
                             static_cast<unsigned long long>(writtenPairs)
                         );
-                        procA.AbortAndClose();
-                        procB.AbortAndClose();
-                        videoRecording_.store(false, std::memory_order_release);
-                        videoQueue_.Close();
-                        videoQueue_.ClearRemaining();
+                        if (procA) procA->AbortAndClose();
+                        if (procB) procB->AbortAndClose();
+                        deactivateIfCurrentSession();
+                        queue->Close();
+                        queue->ClearRemaining();
                         aborted = true;
                         break;
                     }
@@ -1933,47 +2382,127 @@ void Dx7CaptureController::VideoWriterThreadMain(VideoSessionParams params) {
                 }
 
                 if (!aborted) {
-                    DWORD exitA = 0u;
-                    DWORD exitB = 0u;
-                    FinalizeDualFfmpegProcesses(procA, procB, 15000u, exitA, exitB);
-                    finalizedCleanly = (exitA == 0u && exitB == 0u);
-
-                    const PairedFrameQueueStats qStats = videoQueue_.GetStats();
-                    BW_LOG_INFO(
-                        "Capture video: finalized dual MP4 (%s, %ux%u @ %u fps, written=%llu pairs, dropped=%llu pairs, exitA=%lu, exitB=%lu): '%s' and '%s'",
-                        EncoderModeName(activeMode),
-                        static_cast<unsigned>(params.width),
-                        static_cast<unsigned>(params.height),
-                        static_cast<unsigned>(params.fps),
-                        static_cast<unsigned long long>(writtenPairs),
-                        static_cast<unsigned long long>(qStats.droppedPairs),
-                        static_cast<unsigned long>(exitA),
-                        static_cast<unsigned long>(exitB),
-                        WideToUtf8LogString(params.vanillaPath).c_str(),
-                        WideToUtf8LogString(params.bwPath).c_str()
-                    );
+                    const PairedFrameQueueStats qStats = queue->GetStats();
+                    if (nvencProbePending) {
+                        // Short clip stopped during NVENC startup window: finalize inline so if
+                        // either NVENC process exits non-zero, we replay retained frames on libx264.
+                        DWORD exitA = 1u;
+                        DWORD exitB = 1u;
+                        bool clean = FinalizeDualEncoderProcesses(
+                            *procA,
+                            *procB,
+                            kFfmpegFinalizeTimeoutMs,
+                            exitA,
+                            exitB
+                        );
+                        if (!clean && !retainedPairs.empty()) {
+                            const bool recovered = fallbackToLibx264AndReplay();
+                            recycleRetained(retainedPairs);
+                            if (recovered) {
+                                clean = FinalizeDualEncoderProcesses(
+                                    *procA,
+                                    *procB,
+                                    kFfmpegFinalizeTimeoutMs,
+                                    exitA,
+                                    exitB
+                                );
+                            } else {
+                                if (procA) procA->AbortAndClose();
+                                if (procB) procB->AbortAndClose();
+                                exitA = 1u;
+                                exitB = 1u;
+                                clean = false;
+                            }
+                        } else {
+                            recycleRetained(retainedPairs);
+                        }
+                        finalizedCleanly = clean;
+                        if (clean) {
+                            BW_LOG_INFO(
+                                "Capture video: finalized dual MP4 (%s, %ux%u @ %u fps, written=%llu pairs, dropped=%llu pairs, exitA=%lu, exitB=%lu): '%s' and '%s'",
+                                EncoderModeName(activeMode),
+                                static_cast<unsigned>(params.width),
+                                static_cast<unsigned>(params.height),
+                                static_cast<unsigned>(params.fps),
+                                static_cast<unsigned long long>(writtenPairs),
+                                static_cast<unsigned long long>(qStats.droppedPairs),
+                                static_cast<unsigned long>(exitA),
+                                static_cast<unsigned long>(exitB),
+                                WideToUtf8LogString(params.vanillaPath).c_str(),
+                                WideToUtf8LogString(params.bwPath).c_str()
+                            );
+                        } else {
+                            BW_LOG_WARN(
+                                "Capture video: dual MP4 finalization did not exit cleanly (%s, %ux%u @ %u fps, written=%llu pairs, dropped=%llu pairs, exitA=%lu, exitB=%lu): '%s' and '%s'",
+                                EncoderModeName(activeMode),
+                                static_cast<unsigned>(params.width),
+                                static_cast<unsigned>(params.height),
+                                static_cast<unsigned>(params.fps),
+                                static_cast<unsigned long long>(writtenPairs),
+                                static_cast<unsigned long long>(qStats.droppedPairs),
+                                static_cast<unsigned long>(exitA),
+                                static_cast<unsigned long>(exitB),
+                                WideToUtf8LogString(params.vanillaPath).c_str(),
+                                WideToUtf8LogString(params.bwPath).c_str()
+                            );
+                        }
+                    } else {
+                        recycleRetained(retainedPairs);
+                        // Long clip with confirmed encoder: close stdin immediately and hand off
+                        // slow -movflags +faststart moov relocation to a managed background finalizer
+                        // so stopping recording never stalls the game render thread.
+                        procA->CloseStdin();
+                        procB->CloseStdin();
+                        finalizerDispatched = LaunchManagedFinalizer(
+                            procA,
+                            procB,
+                            params,
+                            activeMode,
+                            writtenPairs,
+                            qStats.droppedPairs
+                        );
+                        if (!finalizerDispatched && procA && procB) {
+                            DWORD exitA = 1u;
+                            DWORD exitB = 1u;
+                            finalizedCleanly = FinalizeDualEncoderProcesses(
+                                *procA,
+                                *procB,
+                                kFfmpegFinalizeTimeoutMs,
+                                exitA,
+                                exitB
+                            );
+                        }
+                    }
+                } else {
+                    recycleRetained(retainedPairs);
                 }
             }
         }
     } catch (const std::exception& e) {
         BW_LOG_ERROR("Capture video worker: exception: %s", e.what());
-        videoRecording_.store(false, std::memory_order_release);
-        videoQueue_.Close();
-        videoQueue_.ClearRemaining();
+        deactivateIfCurrentSession();
+        queue->Close();
+        queue->ClearRemaining();
     } catch (...) {
         BW_LOG_ERROR("Capture video worker: unknown exception");
-        videoRecording_.store(false, std::memory_order_release);
-        videoQueue_.Close();
-        videoQueue_.ClearRemaining();
+        deactivateIfCurrentSession();
+        queue->Close();
+        queue->ClearRemaining();
     }
 
     {
         std::lock_guard<std::mutex> lock(videoMutex_);
-        if (finalizedCleanly && writtenPairs > 0u) {
+        if (!finalizerDispatched && finalizedCleanly && writtenPairs > 0u) {
             lastVideoVanillaPath_ = params.vanillaPath;
             lastVideoBwPath_ = params.bwPath;
         }
-        videoSessionActive_ = false;
+        if (activeVideoQueue_ == queue) {
+            videoRecording_.store(false, std::memory_order_release);
+            videoSessionActive_ = false;
+            videoCaptureW_ = 0u;
+            videoCaptureH_ = 0u;
+            activeVideoQueue_.reset();
+        }
     }
     {
         std::lock_guard<std::mutex> statLock(queueMutex_);

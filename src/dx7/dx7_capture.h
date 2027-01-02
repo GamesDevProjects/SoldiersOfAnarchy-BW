@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -129,6 +130,24 @@ std::wstring BuildFfmpegCommandLine(
     const std::wstring& outputPath
 );
 
+// Returns true if BOTH Win32 waitable handles remain non-signaled for the full waitMs window.
+// Returns false immediately if either handle is null or signals exit before waitMs elapses.
+bool WaitBothHandlesAlive(HANDLE handleA, HANDLE handleB, DWORD waitMs) noexcept;
+
+// Abstract video encoder child stream (implemented by FfmpegChildProcess in production
+// and injectable in unit tests to verify NVENC -> libx264 fallback and dual finalization).
+class IVideoEncoderProcess {
+public:
+    virtual ~IVideoEncoderProcess() = default;
+    virtual bool Launch(const std::wstring& cmdLine, VideoEncoderMode mode, bool isBwStream) noexcept = 0;
+    virtual bool WriteAll(const uint8_t* data, size_t byteCount) noexcept = 0;
+    virtual bool HasExited(DWORD waitMs = 0u) const noexcept = 0;
+    virtual HANDLE WaitHandle() const noexcept = 0;
+    virtual void CloseStdin() noexcept = 0;
+    virtual void AbortAndClose() noexcept = 0;
+    virtual bool FinishAfterWait(DWORD& outExitCode, bool& outTimedOut) noexcept = 0;
+};
+
 // Bounded thread-safe locked-pair frame queue with recycled RGBA buffer pool.
 // Under backpressure (queue full), BOTH frames of the incoming pair are dropped together
 // and returned to the pool, guaranteeing identical frame counts and zero drift between A and B.
@@ -207,7 +226,10 @@ bool ReadPngToRgba8Wic(
 // F11 synchronized dual-pass FFmpeg video recording) and background encoder workers.
 class Dx7CaptureController final {
 public:
+    static constexpr DWORD kFfmpegFinalizeTimeoutMs = 90000u;
+
     using VideoFrameSinkFn = std::function<bool(const VideoFramePair& pair)>;
+    using VideoEncoderProcessFactoryFn = std::function<std::unique_ptr<IVideoEncoderProcess>()>;
 
     Dx7CaptureController() = default;
     ~Dx7CaptureController();
@@ -235,6 +257,13 @@ public:
     void ClearPendingVideoToggle() noexcept;
     void SetVideoRecordingForTest(bool active) noexcept;
     void SetVideoFrameSinkForTest(VideoFrameSinkFn sink);
+    void SetVideoEncoderProcessFactoryForTest(VideoEncoderProcessFactoryFn factory);
+    void SetForceAcquireBufferBadAllocOnStopForTest(bool force) noexcept;
+    void SetNvencProbeTimingsForTest(
+        DWORD launchCheckMs,
+        DWORD firstFrameCheckMs,
+        DWORD probeWindowMs
+    ) noexcept;
 
     // Starts/stops synchronized dual video recording (Mission-only, gated by caller).
     bool StartVideoRecording(
@@ -243,7 +272,25 @@ public:
         uint32_t srcW,
         uint32_t srcH
     ) noexcept;
+
+    // Phase 1 of non-blocking stop: drains the 3-slot GPU staging ring, releases the async ring,
+    // closes the session queue, and extracts the joinable writer thread WITHOUT calling join().
+    // Safe to call while holding Dx7Direct3DDevice::deviceMutex_.
+    std::thread BeginStopVideoRecording(D3D11Backend* backend) noexcept;
+
+    // Phase 2 of stop: joins the extracted writer thread outside deviceMutex_ and optionally
+    // waits for all active background FFmpeg +faststart finalizer threads.
+    void FinishStopVideoRecording(std::thread& writerThread, bool waitForFinalizers = false) noexcept;
+
+    // Synchronous stop (Phase 1 + Phase 2 with waitForFinalizers=true).
+    // Never call while holding Dx7Direct3DDevice::deviceMutex_.
     void StopVideoRecording(D3D11Backend* backend) noexcept;
+
+    // Reaps already-finished background FFmpeg finalizers without blocking.
+    void ReapCompletedVideoFinalizers() noexcept;
+
+    // Blocks until all active background FFmpeg finalizer threads exit cleanly.
+    void WaitForPendingVideoFinalizations() noexcept;
 
     // Consumes pending screenshot / active video frame demand at WorldEnd.
     // Returns true when dual-pass replay should execute this frame.
@@ -258,13 +305,16 @@ public:
     // (strictly after FXAA, before Loot Overlay and 2D HUD/cursor): dispatches WIC PNG
     // encoding when wantScreenshot is true, and submits GPU-downsampled pairs through the
     // 3-slot async staging ring to the dual FFmpeg writer when wantVideoFrame is true.
+    // When outStoppedWriter is non-null and mid-recording resolution change stops the session,
+    // returns the joinable writer thread instead of joining under caller locks.
     bool CaptureDualPassWorldEnd(
         D3D11Backend* backend,
         const Dx7CaptureConfig& cfg,
         ID3D11Texture2D* vanillaTex,
         ID3D11Texture2D* bwTex,
         bool wantScreenshot,
-        bool wantVideoFrame
+        bool wantVideoFrame,
+        std::thread* outStoppedWriter = nullptr
     ) noexcept;
 
     void GetLastSavedScreenshotPaths(std::wstring& outVanillaPath, std::wstring& outBwPath) const;
@@ -297,12 +347,29 @@ private:
         uint32_t width = 0u;
         uint32_t height = 0u;
         uint32_t fps = 60u;
+        std::shared_ptr<PairedFrameQueue> queue;
+        std::shared_ptr<std::atomic<bool>> writerDone;
         VideoFrameSinkFn testSink;
+        VideoEncoderProcessFactoryFn processFactory;
+    };
+
+    struct PendingFinalizer {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
     };
 
     void EnsureWorkerStartedLocked();
     void WorkerThreadMain();
     void VideoWriterThreadMain(VideoSessionParams params);
+    void TrackBackgroundThread(std::thread&& thread, std::shared_ptr<std::atomic<bool>> done) noexcept;
+    bool LaunchManagedFinalizer(
+        std::unique_ptr<IVideoEncoderProcess>& procA,
+        std::unique_ptr<IVideoEncoderProcess>& procB,
+        const VideoSessionParams& params,
+        VideoEncoderMode activeMode,
+        uint64_t writtenPairs,
+        uint64_t droppedPairs
+    ) noexcept;
     void OnVideoToggleHotkeyPressed() noexcept;
 
     static constexpr size_t kMaxQueuedScreenshotPairs = 3u;
@@ -317,6 +384,10 @@ private:
     std::atomic<bool> pendingVideoToggle_{false};
     std::atomic<bool> videoRecording_{false};
     std::atomic<uint32_t> shotSequence_{0u};
+    std::atomic<bool> forceAcquireBufferBadAllocOnStop_{false};
+    std::atomic<DWORD> nvencLaunchCheckMs_{35u};
+    std::atomic<DWORD> nvencFirstFrameCheckMs_{150u};
+    std::atomic<DWORD> nvencProbeWindowMs_{600u};
 
     mutable std::mutex queueMutex_;
     std::condition_variable queueCv_;
@@ -329,13 +400,18 @@ private:
 
     mutable std::mutex videoMutex_;
     std::thread videoWriterThread_;
+    std::shared_ptr<std::atomic<bool>> videoWriterDone_;
+    std::shared_ptr<PairedFrameQueue> activeVideoQueue_;
     bool videoSessionActive_ = false;
     uint32_t videoCaptureW_ = 0u;
     uint32_t videoCaptureH_ = 0u;
     std::wstring lastVideoVanillaPath_;
     std::wstring lastVideoBwPath_;
     VideoFrameSinkFn videoTestSink_;
-    PairedFrameQueue videoQueue_{PairedFrameQueue::kDefaultCapacity};
+    VideoEncoderProcessFactoryFn videoProcessFactory_;
+
+    mutable std::mutex finalizerMutex_;
+    std::vector<PendingFinalizer> finalizers_;
 
     std::wstring lastVanillaPath_;
     std::wstring lastBwPath_;

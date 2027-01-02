@@ -6,12 +6,16 @@
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <mutex>
+#ifdef BW_ENABLE_CAPTURE_AB
+#include <thread>
+#endif
 #include <vector>
 
 namespace bw::dx7 {
@@ -71,6 +75,7 @@ public:
     bool WasWorldGeometryEndMarkedInScene() const noexcept { return worldGeometryEndSeenInScene_; }
     bool WasWorldEndMarkedInScene() const noexcept { return worldEndSeenInScene_; }
     bool WasWorldEndFlushedInScene() const noexcept { return worldEndFlushedInScene_; }
+    bool HasWorldMutatingFlushThisScene() const noexcept { return hasWorldMutatingFlushThisScene_; }
     bool HasCapturedSceneCamera() const noexcept { return sceneCameraPriority_ > 0u; }
 
     // IUnknown
@@ -176,6 +181,16 @@ private:
         GraphicsConfig graphicsCfg{};
     };
 
+    struct ReplayMutationFlags {
+        bool drewTerrain = false;
+        bool drewDynamicLit = false;
+        bool drewAdaptiveFog = false;
+        bool drewInstancedMeshes = false;
+        bool drewSkinnedChars = false;
+        bool ranSsao = false;
+        bool ranGrass = false;
+    };
+
     Dx7Direct3DDevice(
         Dx7DirectDraw* ddraw,
         REFCLSID rclsid,
@@ -220,9 +235,15 @@ private:
         Dx7Surface* depthSurface,
         bool vanillaOverride,
         bool mutateSceneState,
-        const ReplayContext* bwReplayCtx
+        const ReplayContext* bwReplayCtx,
+        ReplayMutationFlags* outMutations = nullptr
     );
-    HRESULT FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene, bool vanillaOverride = false);
+    HRESULT FlushRecordedFrame(
+        D3D11Backend* backend,
+        bool isEndOfScene,
+        bool vanillaOverride = false,
+        bool isPreWorldRttFlush = false
+    );
 
     HRESULT SubmitNormalizedDrawToBackend(
         D3D11Backend* backend,
@@ -288,6 +309,11 @@ private:
     bool worldPassLatched_ = false;
     bool worldEndFlushedInScene_ = false;
     bool hasFlushedThisScene_ = false;
+    bool hasWorldMutatingFlushThisScene_ = false;
+#ifdef BW_ENABLE_CAPTURE_AB
+    std::array<std::thread, 4> pendingVideoJoins_{};
+    size_t pendingVideoJoinCount_ = 0u;
+#endif
     bool ssaoExecutedThisScene_ = false;
     bool grassExecutedThisScene_ = false;
     bool vfxPreparedThisScene_ = false;

@@ -34062,6 +34062,734 @@ void TestAuditP3DVfxResolveFastPath() {
     std::filesystem::remove_all(tempDir, ec);
 }
 
+#ifdef BW_ENABLE_CAPTURE_AB
+void TestAuditP3CCaptureHardeningWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    // 1. Symmetric WaitBothHandlesAlive checks BOTH handles without asymmetric polling race,
+    //    and FFmpeg finalization timeout is in the safe 60-120s range (never 15s).
+    {
+        EXPECT(Dx7CaptureController::kFfmpegFinalizeTimeoutMs >= 60000u);
+        EXPECT(Dx7CaptureController::kFfmpegFinalizeTimeoutMs <= 120000u);
+
+        HANDLE evA = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE evB = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        EXPECT(evA != nullptr && evB != nullptr);
+        if (evA && evB) {
+            EXPECT(WaitBothHandlesAlive(evA, evB, 15u));
+
+            // Signal only handle B while handle A stays alive: must return false immediately.
+            SetEvent(evB);
+            const auto t0 = std::chrono::steady_clock::now();
+            EXPECT(!WaitBothHandlesAlive(evA, evB, 500u));
+            const auto dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0
+            ).count();
+            EXPECT(dtMs < 150);
+
+            // Reset B, signal B asynchronously 25ms later: must wake promptly instead of missing B.
+            ResetEvent(evB);
+            std::thread signaler([evB]() {
+                Sleep(25u);
+                SetEvent(evB);
+            });
+            const auto t1 = std::chrono::steady_clock::now();
+            EXPECT(!WaitBothHandlesAlive(evA, evB, 500u));
+            const auto dtAsyncMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t1
+            ).count();
+            signaler.join();
+            EXPECT(dtAsyncMs < 350);
+
+            // Signal only handle A: returns false immediately.
+            ResetEvent(evB);
+            SetEvent(evA);
+            EXPECT(!WaitBothHandlesAlive(evA, evB, 500u));
+            EXPECT(!WaitBothHandlesAlive(nullptr, evB, 10u));
+            EXPECT(!WaitBothHandlesAlive(evA, nullptr, 10u));
+        }
+        if (evA) CloseHandle(evA);
+        if (evB) CloseHandle(evB);
+    }
+
+    const int64_t baselineDev = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    const std::filesystem::path tempDir = MakeUniqueTempDir(L"audit_p3c_capture_hardening");
+
+    ResetBridgeState();
+
+    bw::dx7::IDirectDraw7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    if (!ddImpl) {
+        if (dd) dd->Release();
+        std::error_code ec;
+        std::filesystem::remove_all(tempDir, ec);
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+
+    bw::dx7::IDirect3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    constexpr uint32_t kW = 128u;
+    constexpr uint32_t kH = 128u;
+
+    bw::dx7::DDSURFACEDESC2 rtDesc{};
+    rtDesc.dwSize = sizeof(rtDesc);
+    rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+    rtDesc.dwWidth = kW;
+    rtDesc.dwHeight = kH;
+    rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+    bw::dx7::IDirectDrawSurface7* mainRtIface = nullptr;
+    EXPECT(dd->CreateSurface(&rtDesc, &mainRtIface, nullptr) == kDD_OK);
+    auto* mainRt = Dx7Surface::FromInterface(mainRtIface);
+
+    bw::dx7::DDSURFACEDESC2 zDesc{};
+    zDesc.dwSize = sizeof(zDesc);
+    zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+    zDesc.dwWidth = kW;
+    zDesc.dwHeight = kH;
+    zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+    bw::dx7::IDirectDrawSurface7* mainZIface = nullptr;
+    EXPECT(dd->CreateSurface(&zDesc, &mainZIface, nullptr) == kDD_OK);
+    EXPECT(mainRtIface && mainZIface && mainRtIface->AddAttachedSurface(mainZIface) == kDD_OK);
+
+    bw::dx7::DDSURFACEDESC2 rttDesc{};
+    rttDesc.dwSize = sizeof(rttDesc);
+    rttDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+    rttDesc.ddsCaps.dwCaps = kDDSCAPS_3DDEVICE | kDDSCAPS_TEXTURE | kDDSCAPS_VIDEOMEMORY;
+    rttDesc.dwWidth = 64u;
+    rttDesc.dwHeight = 64u;
+    rttDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+    bw::dx7::IDirectDrawSurface7* offscreenRtt = nullptr;
+    EXPECT(dd->CreateSurface(&rttDesc, &offscreenRtt, nullptr) == kDD_OK);
+
+    bw::dx7::IDirect3DDevice7* devIface = nullptr;
+    EXPECT(d3d && mainRtIface && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRtIface, &devIface) == kD3D_OK);
+    auto* devImpl = Dx7Direct3DDevice::FromInterface(devIface);
+
+    if (backend && devIface && devImpl && mainRt && offscreenRtt) {
+        Dx7CaptureController& capCtrl = backend->GetCaptureController();
+        Dx7CaptureConfig capCfg{};
+        capCfg.enabled = true;
+        capCfg.outputDir = tempDir.wstring();
+        capCfg.videoHeight = 480;
+        capCfg.videoFps = 60;
+        backend->SetCaptureConfigOverride(true, capCfg);
+
+        GraphicsConfig gc{};
+        gc.maxFps = 0;
+        gc.ssao = false;
+        gc.fxaa = false;
+        gc.dynamicLights = true;
+        gc.dynamicLightIntensity = 1.6f;
+        gc.adaptiveFog = false;
+        gc.hdContent = false;
+        backend->SetGraphicsConfigOverride(true, gc);
+
+        ShadowsConfig scOff{};
+        scOff.enabled = false;
+        backend->SetShadowsConfigOverride(true, scOff);
+
+        struct GuiVert {
+            float sx, sy, sz, rhw;
+            DWORD diffuse;
+        };
+        constexpr DWORD kGuiFvf = kD3DFVF_XYZRHW | kD3DFVF_DIFFUSE;
+        const GuiVert fullQuad[6] = {
+            {0.0f, 0.0f, 0.5f, 1.0f, 0xFF335577u},
+            {static_cast<float>(kW), 0.0f, 0.5f, 1.0f, 0xFF335577u},
+            {static_cast<float>(kW), static_cast<float>(kH), 0.5f, 1.0f, 0xFF335577u},
+            {0.0f, 0.0f, 0.5f, 1.0f, 0xFF335577u},
+            {static_cast<float>(kW), static_cast<float>(kH), 0.5f, 1.0f, 0xFF335577u},
+            {0.0f, static_cast<float>(kH), 0.5f, 1.0f, 0xFF335577u},
+        };
+
+        auto renderSimpleMissionFrame = [&](DWORD clearColor) {
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, clearColor, 1.0f, 0u) == kD3D_OK);
+            EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(fullQuad), 6u, 0u) == kD3D_OK);
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+        };
+
+        // 2. StopVideoRecording exception safety: AcquireBuffer throwing std::bad_alloc during
+        //    ring drain must NEVER call std::terminate(), must release the async ring, and must
+        //    join the writer thread cleanly.
+        {
+            std::atomic<uint32_t> badAllocSinkCalls{0u};
+            capCtrl.SetVideoFrameSinkForTest([&](const VideoFramePair&) {
+                badAllocSinkCalls.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            });
+
+            EXPECT(capCtrl.StartVideoRecording(backend, capCfg, kW, kH));
+            EXPECT(capCtrl.IsVideoRecording(capCfg));
+            renderSimpleMissionFrame(0xFF102030u);
+            renderSimpleMissionFrame(0xFF203040u);
+            EXPECT(backend->GetCaptureRingWidth() == kW);
+
+            capCtrl.SetForceAcquireBufferBadAllocOnStopForTest(true);
+            capCtrl.StopVideoRecording(backend);
+            EXPECT(!capCtrl.IsVideoRecording(capCfg));
+            EXPECT(backend->GetCaptureRingWidth() == 0u);
+            EXPECT(backend->GetCaptureRingHeight() == 0u);
+
+            // Subsequent session starts & stops cleanly after bad_alloc recovery.
+            EXPECT(capCtrl.StartVideoRecording(backend, capCfg, kW, kH));
+            capCtrl.StopVideoRecording(backend);
+            EXPECT(!capCtrl.IsVideoRecording(capCfg));
+            capCtrl.SetVideoFrameSinkForTest(nullptr);
+        }
+
+        // 3. Non-blocking deviceMutex_ during video stop on BOTH EndScene and OnBridgeBoundaryEvent:
+        //    while the video writer thread is blocked in the sink (simulating slow FFmpeg stop),
+        //    another thread must acquire deviceMutex_ and complete BeginScene/EndScene immediately
+        //    with zero 5s WaitForDeviceTurnLocked timeout.
+        {
+            auto runStopPathMutexCheck = [&](bool stopViaWorldEndToggle) {
+                std::mutex gateMutex;
+                std::condition_variable gateCv;
+                bool sinkEntered = false;
+                bool releaseSink = false;
+                std::atomic<uint32_t> delivered{0u};
+
+                capCtrl.SetVideoFrameSinkForTest([&](const VideoFramePair&) {
+                    {
+                        std::unique_lock<std::mutex> lk(gateMutex);
+                        sinkEntered = true;
+                        gateCv.notify_all();
+                        gateCv.wait(lk, [&]() { return releaseSink; });
+                    }
+                    delivered.fetch_add(1u, std::memory_order_relaxed);
+                    return true;
+                });
+
+                EXPECT(capCtrl.StartVideoRecording(backend, capCfg, kW, kH));
+                renderSimpleMissionFrame(0xFF112233u);
+
+                std::thread stopThread([&]() {
+                    if (stopViaWorldEndToggle) {
+                        capCtrl.RequestVideoToggle();
+                        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                        EXPECT(devIface->BeginScene() == kD3D_OK);
+                        EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF223344u, 1.0f, 0u) == kD3D_OK);
+                        EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kGuiFvf, const_cast<GuiVert*>(fullQuad), 6u, 0u) == kD3D_OK);
+                        MarkBridgeWorldEnd();
+                        EXPECT(devIface->EndScene() == kD3D_OK);
+                    } else {
+                        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Start));
+                        EXPECT(devIface->BeginScene() == kD3D_OK);
+                        EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+                        EXPECT(devIface->EndScene() == kD3D_OK);
+                    }
+                });
+
+                // Wait until writer thread is actively inside the blocking sink.
+                {
+                    std::unique_lock<std::mutex> lk(gateMutex);
+                    const bool reached = gateCv.wait_for(
+                        lk,
+                        std::chrono::milliseconds(3000),
+                        [&]() { return sinkEntered; }
+                    );
+                    EXPECT(reached);
+                }
+
+                // While stopThread is waiting to join the video writer, another thread MUST NOT
+                // block on deviceMutex_ or WaitForDeviceTurnLocked!
+                const auto probeStart = std::chrono::steady_clock::now();
+                DWORD rsVal = 0u;
+                EXPECT(devIface->GetRenderState(kD3DRENDERSTATE_ZENABLE, &rsVal) == kD3D_OK);
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Start));
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->EndScene() == kD3D_OK);
+                const auto probeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - probeStart
+                ).count();
+                EXPECT(probeElapsedMs < 500);
+
+                {
+                    std::lock_guard<std::mutex> lk(gateMutex);
+                    releaseSink = true;
+                }
+                gateCv.notify_all();
+                stopThread.join();
+
+                EXPECT(!capCtrl.IsVideoRecording(capCfg));
+                EXPECT(delivered.load(std::memory_order_acquire) == 1u);
+                capCtrl.SetVideoFrameSinkForTest(nullptr);
+            };
+
+            runStopPathMutexCheck(/*stopViaWorldEndToggle=*/false);
+            runStopPathMutexCheck(/*stopViaWorldEndToggle=*/true);
+        }
+
+        // 4. h264_nvenc -> libx264 fallback across BOTH procA and procB (catching late procB
+        //    rejection while procA stays alive), plus strict exit-0 finalization validation.
+        {
+            struct MockEncoderScenario {
+                std::mutex mu;
+                uint32_t nvencLaunches = 0u;
+                uint32_t x264Launches = 0u;
+                int nvencFailBOnFrame = -1;     // -1: don't fail on write; >=0: fail procB after Nth frame
+                bool nvencFailBOnFinalize = false;
+                DWORD x264ExitCodeA = 0u;
+                DWORD x264ExitCodeB = 0u;
+                std::vector<uint8_t> x264StreamABytes;
+                std::vector<uint8_t> x264StreamBBytes;
+            };
+
+            class MockEncoderProcess final : public IVideoEncoderProcess {
+            public:
+                explicit MockEncoderProcess(std::shared_ptr<MockEncoderScenario> sc)
+                    : scenario_(std::move(sc)) {}
+
+                ~MockEncoderProcess() override { AbortAndClose(); }
+
+                bool Launch(const std::wstring&, VideoEncoderMode mode, bool isBwStream) noexcept override {
+                    AbortAndClose();
+                    mode_ = mode;
+                    isBw_ = isBwStream;
+                    stdinClosed_ = false;
+                    exited_ = false;
+                    framesWritten_ = 0;
+                    exitCode_ = 0u;
+                    exitEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                    if (!exitEvent_) {
+                        return false;
+                    }
+                    std::lock_guard<std::mutex> lk(scenario_->mu);
+                    if (mode == VideoEncoderMode::Nvenc) {
+                        ++scenario_->nvencLaunches;
+                    } else {
+                        ++scenario_->x264Launches;
+                    }
+                    return true;
+                }
+
+                bool WriteAll(const uint8_t* data, size_t byteCount) noexcept override {
+                    if (!exitEvent_ || stdinClosed_ || exited_) {
+                        return false;
+                    }
+                    if (mode_ == VideoEncoderMode::Nvenc && isBw_ &&
+                        scenario_->nvencFailBOnFrame >= 0 &&
+                        framesWritten_ == scenario_->nvencFailBOnFrame) {
+                        exitCode_ = 1u;
+                        exited_ = true;
+                        SetEvent(exitEvent_);
+                        // Simulate OS pipe buffer absorbing the frame while procB dies right after!
+                        ++framesWritten_;
+                        return true;
+                    }
+                    if (mode_ == VideoEncoderMode::Libx264 && data && byteCount > 0u) {
+                        std::lock_guard<std::mutex> lk(scenario_->mu);
+                        // Record first pixel's blue byte per frame to verify exact chronological parity.
+                        const uint8_t marker = (byteCount >= 3u) ? data[2] : data[0];
+                        if (isBw_) {
+                            scenario_->x264StreamBBytes.push_back(marker);
+                        } else {
+                            scenario_->x264StreamABytes.push_back(marker);
+                        }
+                    }
+                    ++framesWritten_;
+                    return true;
+                }
+
+                bool HasExited(DWORD waitMs) const noexcept override {
+                    if (!exitEvent_) {
+                        return true;
+                    }
+                    return WaitForSingleObject(exitEvent_, waitMs) == WAIT_OBJECT_0;
+                }
+
+                HANDLE WaitHandle() const noexcept override { return exitEvent_; }
+
+                void CloseStdin() noexcept override {
+                    if (stdinClosed_) {
+                        return;
+                    }
+                    stdinClosed_ = true;
+                    if (exitEvent_ && !exited_) {
+                        if (mode_ == VideoEncoderMode::Nvenc) {
+                            exitCode_ = (isBw_ && scenario_->nvencFailBOnFinalize) ? 1u : 0u;
+                        } else {
+                            exitCode_ = isBw_ ? scenario_->x264ExitCodeB : scenario_->x264ExitCodeA;
+                        }
+                        exited_ = true;
+                        SetEvent(exitEvent_);
+                    }
+                }
+
+                void AbortAndClose() noexcept override {
+                    stdinClosed_ = true;
+                    exited_ = true;
+                    if (exitEvent_) {
+                        SetEvent(exitEvent_);
+                        CloseHandle(exitEvent_);
+                        exitEvent_ = nullptr;
+                    }
+                }
+
+                bool FinishAfterWait(DWORD& outExitCode, bool& outTimedOut) noexcept override {
+                    outTimedOut = false;
+                    if (!exitEvent_) {
+                        outExitCode = 1u;
+                        return false;
+                    }
+                    outExitCode = exitCode_;
+                    CloseHandle(exitEvent_);
+                    exitEvent_ = nullptr;
+                    return true;
+                }
+
+            private:
+                std::shared_ptr<MockEncoderScenario> scenario_;
+                VideoEncoderMode mode_ = VideoEncoderMode::Nvenc;
+                bool isBw_ = false;
+                bool stdinClosed_ = false;
+                bool exited_ = false;
+                int framesWritten_ = 0;
+                DWORD exitCode_ = 0u;
+                HANDLE exitEvent_ = nullptr;
+            };
+
+            capCtrl.SetNvencProbeTimingsForTest(/*launchCheckMs=*/5u, /*firstFrameCheckMs=*/15u, /*probeWindowMs=*/300u);
+
+            // 4a. Late procB NVENC rejection on frame 2 while procA stays alive:
+            //     BOTH streams must restart on libx264 and receive ALL 4 frames (0..3) in sync!
+            {
+                auto sc = std::make_shared<MockEncoderScenario>();
+                sc->nvencFailBOnFrame = 2;
+                capCtrl.SetVideoEncoderProcessFactoryForTest([sc]() {
+                    return std::make_unique<MockEncoderProcess>(sc);
+                });
+
+                const uint64_t fbBefore = capCtrl.GetStats().videoEncoderFallbacks;
+                EXPECT(capCtrl.StartVideoRecording(backend, capCfg, kW, kH));
+                const uint8_t blueMarkers[4] = {30u, 80u, 130u, 180u};
+                for (uint8_t b : blueMarkers) {
+                    const DWORD col = 0xFF102000u | static_cast<DWORD>(b);
+                    SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                    EXPECT(devIface->BeginScene() == kD3D_OK);
+                    EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, col, 1.0f, 0u) == kD3D_OK);
+                    MarkBridgeWorldEnd();
+                    EXPECT(devIface->EndScene() == kD3D_OK);
+                }
+                capCtrl.StopVideoRecording(backend);
+
+                EXPECT(capCtrl.GetStats().videoEncoderFallbacks == fbBefore + 1u);
+                EXPECT(sc->nvencLaunches == 2u);
+                EXPECT(sc->x264Launches == 2u);
+                EXPECT(sc->x264StreamABytes.size() == 4u);
+                EXPECT(sc->x264StreamBBytes.size() == 4u);
+                if (sc->x264StreamABytes.size() == 4u && sc->x264StreamBBytes.size() == 4u) {
+                    for (size_t i = 0u; i < 4u; ++i) {
+                        EXPECT(std::abs(static_cast<int>(sc->x264StreamABytes[i]) - static_cast<int>(blueMarkers[i])) <= 2);
+                        EXPECT(sc->x264StreamABytes[i] == sc->x264StreamBBytes[i]);
+                    }
+                }
+                std::wstring savedA, savedB;
+                capCtrl.GetLastSavedVideoPaths(savedA, savedB);
+                EXPECT(!savedA.empty() && !savedB.empty());
+            }
+
+            // 4b. Short 1-frame clip where NVENC procB fails only on Finalize (exit=1):
+            //     retained frame 0 replays cleanly on libx264.
+            {
+                auto sc = std::make_shared<MockEncoderScenario>();
+                sc->nvencFailBOnFinalize = true;
+                capCtrl.SetVideoEncoderProcessFactoryForTest([sc]() {
+                    return std::make_unique<MockEncoderProcess>(sc);
+                });
+
+                const uint64_t fbBefore = capCtrl.GetStats().videoEncoderFallbacks;
+                EXPECT(capCtrl.StartVideoRecording(backend, capCfg, kW, kH));
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF1020A5u, 1.0f, 0u) == kD3D_OK);
+                MarkBridgeWorldEnd();
+                EXPECT(devIface->EndScene() == kD3D_OK);
+                capCtrl.StopVideoRecording(backend);
+
+                EXPECT(capCtrl.GetStats().videoEncoderFallbacks == fbBefore + 1u);
+                EXPECT(sc->x264StreamABytes.size() == 1u);
+                EXPECT(sc->x264StreamBBytes.size() == 1u);
+            }
+
+            // 4c. Non-zero exit code on ONE stream during finalization must NOT mark clean save.
+            {
+                std::wstring prevA, prevB;
+                capCtrl.GetLastSavedVideoPaths(prevA, prevB);
+
+                auto sc = std::make_shared<MockEncoderScenario>();
+                sc->nvencFailBOnFrame = 0;
+                sc->x264ExitCodeA = 0u;
+                sc->x264ExitCodeB = 1u;
+                capCtrl.SetVideoEncoderProcessFactoryForTest([sc]() {
+                    return std::make_unique<MockEncoderProcess>(sc);
+                });
+
+                EXPECT(capCtrl.StartVideoRecording(backend, capCfg, kW, kH));
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF102055u, 1.0f, 0u) == kD3D_OK);
+                MarkBridgeWorldEnd();
+                EXPECT(devIface->EndScene() == kD3D_OK);
+                capCtrl.StopVideoRecording(backend);
+
+                std::wstring afterA, afterB;
+                capCtrl.GetLastSavedVideoPaths(afterA, afterB);
+                EXPECT(afterA == prevA && afterB == prevB);
+            }
+
+            capCtrl.SetVideoEncoderProcessFactoryForTest(nullptr);
+            capCtrl.SetNvencProbeTimingsForTest(35u, 150u, 600u);
+        }
+
+        // 5. Pre-world StockShadowRttGen SetRenderTarget flushes do NOT disable F10/F11 dual-pass
+        //    capture at WorldEnd when Shadows=0, SkipStockShadowRtt=0, or on Frame 1 before csmReady.
+        {
+            struct WorldVert {
+                float x, y, z;
+                float nx, ny, nz;
+                DWORD diffuse;
+            };
+            constexpr DWORD kWorldFvf = kD3DFVF_XYZ | kD3DFVF_NORMAL | kD3DFVF_DIFFUSE;
+
+            bw::dx7::D3DMATRIX idMat = MakeIdentityD3DMatrix();
+            bw::dx7::D3DMATRIX view = MakeIdentityD3DMatrix();
+            view.m[0][0] = 1.0f; view.m[1][2] = 1.0f; view.m[2][1] = 1.0f;
+            view.m[3][1] = -10.0f; view.m[3][2] = 5.0f; view.m[3][3] = 1.0f;
+            view.m[1][1] = 0.0f; view.m[2][2] = 0.0f;
+
+            bw::dx7::D3DMATRIX proj{};
+            const float zNear = 1.0f;
+            const float zFar = 100.0f;
+            proj.m[0][0] = 1.0f;
+            proj.m[1][1] = 1.0f;
+            proj.m[2][2] = zFar / (zFar - zNear);
+            proj.m[2][3] = 1.0f;
+            proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+
+            const bw::dx7::D3DVIEWPORT7 mainVp{0u, 0u, kW, kH, 0.0f, 1.0f};
+            const bw::dx7::D3DVIEWPORT7 rttVp{0u, 0u, 64u, 64u, 0.0f, 1.0f};
+
+            // Upper-half blue skybox (ZWRITEENABLE=0, matching retail SkyBox2::RenderPass1).
+            const WorldVert skyQuad[6] = {
+                {-20.0f, 20.0f, 10.0f, 0.0f, -1.0f, 0.0f, 0xFF184890u},
+                { 20.0f, 20.0f, 10.0f, 0.0f, -1.0f, 0.0f, 0xFF184890u},
+                { 20.0f, 20.0f, 30.0f, 0.0f, -1.0f, 0.0f, 0xFF184890u},
+                {-20.0f, 20.0f, 10.0f, 0.0f, -1.0f, 0.0f, 0xFF184890u},
+                { 20.0f, 20.0f, 30.0f, 0.0f, -1.0f, 0.0f, 0xFF184890u},
+                {-20.0f, 20.0f, 30.0f, 0.0f, -1.0f, 0.0f, 0xFF184890u},
+            };
+
+            // Dark wall in lower-right illuminated by warm DynamicLight in Pass B only.
+            const WorldVert darkWall[6] = {
+                { 0.0f, 2.0f,  4.0f, 0.0f, -1.0f, 0.0f, 0xFF282828u},
+                { 0.0f, 2.0f,  8.5f, 0.0f, -1.0f, 0.0f, 0xFF282828u},
+                { 6.0f, 2.0f,  8.5f, 0.0f, -1.0f, 0.0f, 0xFF282828u},
+                { 0.0f, 2.0f,  4.0f, 0.0f, -1.0f, 0.0f, 0xFF282828u},
+                { 6.0f, 2.0f,  8.5f, 0.0f, -1.0f, 0.0f, 0xFF282828u},
+                { 6.0f, 2.0f,  4.0f, 0.0f, -1.0f, 0.0f, 0xFF282828u},
+            };
+
+            bw::dx7::D3DLIGHT7 sunLight{};
+            sunLight.dltType = kD3DLIGHT_DIRECTIONAL;
+            sunLight.dcvDiffuse = {1.0f, 0.95f, 0.85f, 1.0f};
+            sunLight.dvDirection = {-0.3f, 0.5f, -0.8f};
+
+            auto runStockShadowRttScene = [&](bool shadowsOn, bool skipStockRtt, bool worldMutatingPreFlush) {
+                ShadowsConfig sc{};
+                sc.enabled = shadowsOn;
+                sc.skipStockShadowRtt = skipStockRtt;
+                sc.resolution = 512u;
+                backend->SetShadowsConfigOverride(true, sc);
+
+                SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+                EXPECT(devIface->BeginScene() == kD3D_OK);
+                EXPECT(devIface->SetViewport(const_cast<bw::dx7::D3DVIEWPORT7*>(&mainVp)) == kD3D_OK);
+                EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat) == kD3D_OK);
+                EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view) == kD3D_OK);
+                EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj) == kD3D_OK);
+                EXPECT(devIface->SetLight(0u, &sunLight) == kD3D_OK);
+                EXPECT(devIface->LightEnable(0u, TRUE) == kD3D_OK);
+                EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, FALSE) == kD3D_OK);
+                EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+                EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_FOGENABLE, FALSE) == kD3D_OK);
+                EXPECT(devIface->SetTexture(0u, nullptr) == kD3D_OK);
+                EXPECT(devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_DISABLE) == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF102030u, 1.0f, 0u) == kD3D_OK);
+
+                // 1) Pre-world SkyBox2::RenderPass1 draw (ZWRITEENABLE=0)
+                EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+                EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, FALSE) == kD3D_OK);
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kWorldFvf, const_cast<WorldVert*>(skyQuad), 6u, 0u) == kD3D_OK);
+
+                if (worldMutatingPreFlush) {
+                    // Draw a genuine world caster with dynamic light BEFORE RTT switch -> world-mutating!
+                    BwDx7DynamicLight preLight{};
+                    preLight.type = kDynamicLightTypePoint;
+                    preLight.sourceId = 9501u;
+                    preLight.pos[0] = 3.0f;
+                    preLight.pos[1] = 0.5f;
+                    preLight.pos[2] = 6.25f;
+                    preLight.radius = 8.0f;
+                    preLight.color[0] = 1.0f;
+                    preLight.color[1] = 0.5f;
+                    preLight.color[2] = 0.1f;
+                    preLight.intensity = 1.6f;
+                    SubmitBridgeLight(&preLight);
+                    EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE) == kD3D_OK);
+                    EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kWorldFvf, const_cast<WorldVert*>(darkWall), 6u, 0u) == kD3D_OK);
+                }
+
+                // 2) StockShadowRttGen SetRenderTarget(offscreenRtt) -> flushes recorded skybox
+                const uint64_t midBefore = devImpl->GetMidSceneFlushCount();
+                EXPECT(devIface->SetRenderTarget(offscreenRtt, 0u) == kD3D_OK);
+                EXPECT(devImpl->GetMidSceneFlushCount() == midBefore + 1u);
+                EXPECT(devImpl->HasWorldMutatingFlushThisScene() == worldMutatingPreFlush);
+
+                EXPECT(devIface->SetViewport(const_cast<bw::dx7::D3DVIEWPORT7*>(&rttVp)) == kD3D_OK);
+                EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0u) == kD3D_OK);
+
+                // 3) Return to mainRt -> world geometry + dynamic light -> WorldGeometryEnd -> WorldEnd
+                EXPECT(devIface->SetRenderTarget(mainRtIface, 0u) == kD3D_OK);
+                EXPECT(devIface->SetViewport(const_cast<bw::dx7::D3DVIEWPORT7*>(&mainVp)) == kD3D_OK);
+                EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, TRUE) == kD3D_OK);
+                EXPECT(devIface->DrawPrimitive(kD3DPT_TRIANGLELIST, kWorldFvf, const_cast<WorldVert*>(darkWall), 6u, 0u) == kD3D_OK);
+
+                BwDx7DynamicLight warmLight{};
+                warmLight.type = kDynamicLightTypePoint;
+                warmLight.sourceId = 9502u;
+                warmLight.pos[0] = 3.0f;
+                warmLight.pos[1] = 0.5f;
+                warmLight.pos[2] = 6.25f;
+                warmLight.radius = 8.0f;
+                warmLight.color[0] = 1.0f;
+                warmLight.color[1] = 0.50f;
+                warmLight.color[2] = 0.10f;
+                warmLight.intensity = 1.6f;
+                SubmitBridgeLight(&warmLight);
+
+                MarkBridgeWorldGeometryEnd();
+                MarkBridgeWorldEnd();
+                EXPECT(devIface->EndScene() == kD3D_OK);
+            };
+
+            // 5a. Shadows=0: pre-world StockShadowRttGen flush MUST allow F10 screenshot AND F11 video!
+            {
+                const uint64_t dualBefore = capCtrl.GetStats().dualPassCaptures;
+                const uint64_t shotsBefore = capCtrl.GetStats().screenshotsWritten;
+                capCtrl.RequestScreenshot();
+                runStockShadowRttScene(/*shadowsOn=*/false, /*skipStockRtt=*/false, /*worldMutatingPreFlush=*/false);
+                capCtrl.WaitForPendingWrites();
+                EXPECT(capCtrl.GetStats().dualPassCaptures == dualBefore + 1u);
+                EXPECT(capCtrl.GetStats().screenshotsWritten == shotsBefore + 1u);
+
+                // Verify Pass A (scratch) retained skybox blue in top-center AND kept wall dark,
+                // while Pass B (mainRt) warmly lit the wall!
+                std::vector<uint8_t> imgA, imgB;
+                uint32_t wA = 0u, hA = 0u, wB = 0u, hB = 0u;
+                EXPECT(backend->ReadbackTexture2D(backend->GetCaptureScratchColorTexture(), 0u, imgA, wA, hA));
+                EXPECT(backend->ReadbackTexture2D(mainRt->GetGpuTexture(), 0u, imgB, wB, hB));
+                if (imgA.size() == kW * kH * 4u && imgB.size() == kW * kH * 4u) {
+                    const size_t wallOff = (static_cast<size_t>((kH * 78u) / 100u) * kW + ((kW * 72u) / 100u)) * 4u;
+                    EXPECT(imgA[wallOff + 0u] < 55u);
+                    EXPECT(imgB[wallOff + 0u] > 75u && imgB[wallOff + 0u] > imgB[wallOff + 2u] + 25u);
+                }
+
+                // F11 video recording also captures cleanly across pre-world StockShadowRttGen!
+                std::atomic<uint32_t> videoPairs{0u};
+                capCtrl.SetVideoFrameSinkForTest([&](const VideoFramePair&) {
+                    videoPairs.fetch_add(1u, std::memory_order_relaxed);
+                    return true;
+                });
+                EXPECT(capCtrl.StartVideoRecording(backend, capCfg, kW, kH));
+                runStockShadowRttScene(/*shadowsOn=*/false, /*skipStockRtt=*/false, /*worldMutatingPreFlush=*/false);
+                capCtrl.StopVideoRecording(backend);
+                EXPECT(videoPairs.load(std::memory_order_acquire) == 1u);
+                capCtrl.SetVideoFrameSinkForTest(nullptr);
+            }
+
+            // 5b. Shadows=1, SkipStockShadowRtt=1, Frame 1 (before csmReady latches):
+            //     pre-world StockShadowRttGen flush still allows dual-pass capture AND latches csmReady!
+            {
+                SetBridgeShadowConfigOverrideForTest(true, true);
+                SetBridgeCsmReady(false);
+                EXPECT(!ShouldSkipStockShadowRtt());
+                const uint64_t dualBefore = capCtrl.GetStats().dualPassCaptures;
+                const uint64_t csmBefore = backend->GetStats().csmPassesRendered;
+                capCtrl.RequestScreenshot();
+                runStockShadowRttScene(/*shadowsOn=*/true, /*skipStockRtt=*/true, /*worldMutatingPreFlush=*/false);
+                capCtrl.WaitForPendingWrites();
+                EXPECT(capCtrl.GetStats().dualPassCaptures == dualBefore + 1u);
+                EXPECT(backend->GetStats().csmPassesRendered > csmBefore);
+                EXPECT(IsBridgeCsmReady());
+                EXPECT(ShouldSkipStockShadowRtt());
+                ClearBridgeShadowConfigOverrideForTest();
+            }
+
+            // 5c. Shadows=1, SkipStockShadowRtt=0: dual-pass capture works on every frame too!
+            {
+                const uint64_t dualBefore = capCtrl.GetStats().dualPassCaptures;
+                capCtrl.RequestScreenshot();
+                runStockShadowRttScene(/*shadowsOn=*/true, /*skipStockRtt=*/false, /*worldMutatingPreFlush=*/false);
+                capCtrl.WaitForPendingWrites();
+                EXPECT(capCtrl.GetStats().dualPassCaptures == dualBefore + 1u);
+            }
+
+            // 5d. Genuine world-mutating pre-RTT flush still blocks dual-pass capture to avoid
+            //     contaminating Pass A with already-baked BW pixels.
+            {
+                const uint64_t dualBefore = capCtrl.GetStats().dualPassCaptures;
+                capCtrl.RequestScreenshot();
+                runStockShadowRttScene(/*shadowsOn=*/false, /*skipStockRtt=*/false, /*worldMutatingPreFlush=*/true);
+                capCtrl.WaitForPendingWrites();
+                EXPECT(capCtrl.GetStats().dualPassCaptures == dualBefore);
+            }
+        }
+
+        capCtrl.Shutdown();
+        backend->SetCaptureConfigOverride(false, Dx7CaptureConfig{});
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+    }
+
+    if (devIface) devIface->Release();
+    if (offscreenRtt) offscreenRtt->Release();
+    if (mainZIface) mainZIface->Release();
+    if (mainRtIface) mainRtIface->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+    ResetBridgeState();
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDev);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+#endif // BW_ENABLE_CAPTURE_AB
+
 } // namespace
 
 int main() {
@@ -34157,6 +34885,9 @@ int main() {
     TestAuditC3VfxPoolsAndDedup();
     TestAuditC4BlastMaskAndSurfaceRestore();
     TestAuditP3DVfxResolveFastPath();
+#ifdef BW_ENABLE_CAPTURE_AB
+    TestAuditP3CCaptureHardeningWarp();
+#endif
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

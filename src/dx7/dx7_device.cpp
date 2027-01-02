@@ -665,11 +665,25 @@ Dx7Direct3DDevice::Dx7Direct3DDevice(
 Dx7Direct3DDevice::~Dx7Direct3DDevice() {
     ClearBridgeBoundaryCallback(this);
 #ifdef BW_ENABLE_CAPTURE_AB
-    if (ddraw_) {
-        D3D11Backend* backend = ddraw_->GetD3D11Backend();
-        if (backend) {
-            backend->GetCaptureController().StopVideoRecording(backend);
+    D3D11Backend* backendForShutdown = ddraw_ ? ddraw_->GetD3D11Backend() : nullptr;
+    for (size_t i = 0u; i < pendingVideoJoinCount_; ++i) {
+        if (pendingVideoJoins_[i].joinable()) {
+            if (backendForShutdown) {
+                backendForShutdown->GetCaptureController().FinishStopVideoRecording(
+                    pendingVideoJoins_[i],
+                    /*waitForFinalizers=*/false
+                );
+            } else {
+                try {
+                    pendingVideoJoins_[i].join();
+                } catch (...) {
+                }
+            }
         }
+    }
+    pendingVideoJoinCount_ = 0u;
+    if (backendForShutdown) {
+        backendForShutdown->GetCaptureController().StopVideoRecording(backendForShutdown);
     }
 #endif
     ClearRecordedFrame();
@@ -678,6 +692,7 @@ Dx7Direct3DDevice::~Dx7Direct3DDevice() {
     worldPassLatched_ = false;
     worldEndFlushedInScene_ = false;
     hasFlushedThisScene_ = false;
+    hasWorldMutatingFlushThisScene_ = false;
     csmRenderedThisScene_ = false;
     SetBridgeCsmReady(false);
     SetBridgeDualPassRecording(false);
@@ -816,6 +831,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
     worldPassLatched_ = false;
     worldEndFlushedInScene_ = false;
     hasFlushedThisScene_ = false;
+    hasWorldMutatingFlushThisScene_ = false;
     capturedCameraPriority_ = 0u;
     inScene_ = true;
     sceneOwnerThreadId_ = curTid;
@@ -881,6 +897,67 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
+#ifdef BW_ENABLE_CAPTURE_AB
+    // Declared BEFORE devLock so extracted video writer threads are ALWAYS joined strictly
+    // after deviceMutex_ is unlocked and inScene_ is cleared (preventing cross-thread
+    // WaitForDeviceTurnLocked timeouts and std::terminate on unwind).
+    struct ScopedPendingVideoJoins {
+        D3D11Backend* backend = nullptr;
+        std::array<std::thread, 4> threads{};
+        size_t count = 0u;
+
+        void Add(std::thread&& t) noexcept {
+            if (!t.joinable()) {
+                return;
+            }
+            if (count < threads.size()) {
+                threads[count++] = std::move(t);
+            } else {
+                try {
+                    t.join();
+                } catch (...) {
+                }
+            }
+        }
+
+        void DrainFromDeviceLocked(
+            std::array<std::thread, 4>& devThreads,
+            size_t& devCount,
+            D3D11Backend* b
+        ) noexcept {
+            if (b != nullptr) {
+                backend = b;
+            }
+            for (size_t i = 0u; i < devCount; ++i) {
+                Add(std::move(devThreads[i]));
+            }
+            devCount = 0u;
+        }
+
+        ~ScopedPendingVideoJoins() noexcept {
+            for (size_t i = 0u; i < count; ++i) {
+                if (threads[i].joinable()) {
+                    if (backend != nullptr) {
+                        backend->GetCaptureController().FinishStopVideoRecording(
+                            threads[i],
+                            /*waitForFinalizers=*/false
+                        );
+                    } else {
+                        try {
+                            threads[i].join();
+                        } catch (...) {
+                        }
+                    }
+                }
+            }
+            count = 0u;
+            if (backend != nullptr) {
+                backend->GetCaptureController().ReapCompletedVideoFinalizers();
+            }
+        }
+    } pendingVideoJoins;
+#endif
+
     const DWORD curTid = GetCurrentThreadId();
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
@@ -910,6 +987,8 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
         // CAP-01 f1: clear unconsumed F10 screenshot requests when no Mission WorldEnd ran
         // so menu/non-world keypresses never trigger a delayed screenshot on Mission load.
         // Also enforce CAP-02 Mission-only F11 gating and auto-stop when leaving Mission.
+        // Never join video writer threads while holding deviceMutex_; extract them into
+        // pendingVideoJoins so they are joined strictly after devLock.unlock().
         if (!worldEndSeenInScene_ || !wasMissionScene) {
             capCtrl.ClearPendingScreenshot();
             if (capCtrl.ConsumePendingVideoToggle()) {
@@ -917,16 +996,25 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
             }
             if (capCtrl.IsVideoRecording(capCfg)) {
                 BW_LOG_INFO("Capture: left active Mission; stopping dual video recording");
-                capCtrl.StopVideoRecording(backend->IsDeviceLost() ? nullptr : backend);
+                pendingVideoJoins.backend = backend;
+                pendingVideoJoins.Add(
+                    capCtrl.BeginStopVideoRecording(backend->IsDeviceLost() ? nullptr : backend)
+                );
             }
         } else if (capCtrl.IsVideoRecording(capCfg) && capCtrl.ConsumePendingVideoToggle()) {
-            capCtrl.StopVideoRecording(backend->IsDeviceLost() ? nullptr : backend);
+            pendingVideoJoins.backend = backend;
+            pendingVideoJoins.Add(
+                capCtrl.BeginStopVideoRecording(backend->IsDeviceLost() ? nullptr : backend)
+            );
         }
     };
 #endif
 
     if (!recordedCommands_.empty()) {
         if (!backend) {
+#ifdef BW_ENABLE_CAPTURE_AB
+            pendingVideoJoins.DrainFromDeviceLocked(pendingVideoJoins_, pendingVideoJoinCount_, nullptr);
+#endif
             ClearRecordedFrame();
             ResetScenePostProcessState();
             SetBridgeCsmReady(false);
@@ -937,6 +1025,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
             worldPassLatched_ = false;
             worldEndFlushedInScene_ = false;
             hasFlushedThisScene_ = false;
+            hasWorldMutatingFlushThisScene_ = false;
             devLock.unlock();
             deviceTurnCv_.notify_all();
             return kDDERR_GENERIC;
@@ -944,6 +1033,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
         if (backend->IsDeviceLost()) {
 #ifdef BW_ENABLE_CAPTURE_AB
             finalizeMainSceneCaptureGuards();
+            pendingVideoJoins.DrainFromDeviceLocked(pendingVideoJoins_, pendingVideoJoinCount_, backend);
 #endif
             ClearRecordedFrame();
             ResetScenePostProcessState();
@@ -955,6 +1045,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
             worldPassLatched_ = false;
             worldEndFlushedInScene_ = false;
             hasFlushedThisScene_ = false;
+            hasWorldMutatingFlushThisScene_ = false;
             devLock.unlock();
             deviceTurnCv_.notify_all();
             return kDDERR_SURFACELOST;
@@ -1062,6 +1153,9 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
         }
     }
 
+#ifdef BW_ENABLE_CAPTURE_AB
+    pendingVideoJoins.DrainFromDeviceLocked(pendingVideoJoins_, pendingVideoJoinCount_, backend);
+#endif
     inScene_ = false;
     sceneOwnerThreadId_ = 0u;
     ResetScenePostProcessState();
@@ -1070,6 +1164,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
     worldPassLatched_ = false;
     worldEndFlushedInScene_ = false;
     hasFlushedThisScene_ = false;
+    hasWorldMutatingFlushThisScene_ = false;
     devLock.unlock();
     deviceTurnCv_.notify_all();
     return result;
@@ -1147,10 +1242,25 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
     // flush the recorded batch immediately onto mainBackbuffer_ before binding the new RTT.
     if (newRt != renderTarget_ && inScene_ && !recordedCommands_.empty()) {
         ++midSceneFlushes_;
+        const bool isPreWorldRttFlush =
+            (renderTarget_ == mainBackbuffer_) &&
+            (newRt != mainBackbuffer_) &&
+            !worldGeometryEndSeenInScene_ &&
+            !worldEndSeenInScene_;
 #ifdef BW_ENABLE_CAPTURE_AB
-        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false, IsLiveVanillaPreviewActive(backend));
+        const HRESULT flushHr = FlushRecordedFrame(
+            backend,
+            /*isEndOfScene=*/false,
+            IsLiveVanillaPreviewActive(backend),
+            isPreWorldRttFlush
+        );
 #else
-        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+        const HRESULT flushHr = FlushRecordedFrame(
+            backend,
+            /*isEndOfScene=*/false,
+            /*vanillaOverride=*/false,
+            isPreWorldRttFlush
+        );
 #endif
         if (FAILED(flushHr)) {
             return flushHr;
@@ -1739,12 +1849,34 @@ uint32_t Dx7Direct3DDevice::AppendToRecordedArena(
 }
 
 void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* userData) noexcept {
+#ifdef BW_ENABLE_CAPTURE_AB
+    // Declared BEFORE deviceMutex_ lock so any overflow join runs strictly outside deviceMutex_.
+    struct ScopedBoundaryOverflowJoin {
+        D3D11Backend* backend = nullptr;
+        std::thread thread;
+        ~ScopedBoundaryOverflowJoin() noexcept {
+            if (thread.joinable()) {
+                if (backend != nullptr) {
+                    backend->GetCaptureController().FinishStopVideoRecording(
+                        thread,
+                        /*waitForFinalizers=*/false
+                    );
+                } else {
+                    try {
+                        thread.join();
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+    } overflowVideoJoin;
+#endif
     try {
         auto* self = static_cast<Dx7Direct3DDevice*>(userData);
         if (!self) {
             return;
         }
-        std::lock_guard<std::mutex> lock(self->deviceMutex_);
+        std::unique_lock<std::mutex> lock(self->deviceMutex_);
     if (!self->inScene_) {
         return;
     }
@@ -1781,19 +1913,33 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                     (curMode == dx7_bridge::SceneMode::Bunker) ||
                     (self->worldPassLatched_ && curMode == dx7_bridge::SceneMode::Unknown);
 
+                auto queueStoppedWriter = [&](std::thread&& t) noexcept {
+                    if (!t.joinable()) {
+                        return;
+                    }
+                    if (self->pendingVideoJoinCount_ < self->pendingVideoJoins_.size()) {
+                        self->pendingVideoJoins_[self->pendingVideoJoinCount_++] = std::move(t);
+                    } else {
+                        overflowVideoJoin.backend = backend;
+                        overflowVideoJoin.thread = std::move(t);
+                    }
+                };
+
                 // Gate F11 dual video recording strictly to active Mission scenes:
                 // stop cleanly when leaving Mission, and toggle cleanly at Mission WorldEnd.
+                // Never join writer threads while holding deviceMutex_ (or while inScene_ is true);
+                // defer join to EndScene() strictly after inScene_=false and deviceMutex_ unlock.
                 if (!isMissionFlush) {
                     if (capCtrl.IsVideoRecording(capCfg)) {
                         BW_LOG_INFO("Capture: non-Mission WorldEnd; stopping dual video recording");
-                        capCtrl.StopVideoRecording(backend);
+                        queueStoppedWriter(capCtrl.BeginStopVideoRecording(backend));
                     }
                     if (capCtrl.ConsumePendingVideoToggle()) {
                         BW_LOG_INFO("Capture: F11 video recording ignored outside active Mission");
                     }
                 } else if (capCfg.enabled && capCtrl.ConsumePendingVideoToggle()) {
                     if (capCtrl.IsVideoRecording(capCfg)) {
-                        capCtrl.StopVideoRecording(backend);
+                        queueStoppedWriter(capCtrl.BeginStopVideoRecording(backend));
                     } else {
                         (void)capCtrl.StartVideoRecording(
                             backend,
@@ -1809,7 +1955,7 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
 
                 const bool canDualPassCapture =
                     capCfg.enabled &&
-                    !self->hasFlushedThisScene_ &&
+                    !self->hasWorldMutatingFlushThisScene_ &&
                     !self->recordedCommands_.empty() &&
                     (wantShotDemand || wantVideoDemand);
 
@@ -1895,14 +2041,19 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                         self->ExecuteWorldEndVfx(backend);
                         self->ExecuteWorldEndFxaa(backend);
                         if (passAOk) {
+                            std::thread resChangedWriter;
                             (void)capCtrl.CaptureDualPassWorldEnd(
                                 backend,
                                 capCfg,
                                 backend->GetCaptureScratchColorTexture(),
                                 self->renderTarget_->GetGpuTexture(),
                                 wantScreenshot,
-                                wantVideoFrame
+                                wantVideoFrame,
+                                &resChangedWriter
                             );
+                            if (resChangedWriter.joinable()) {
+                                queueStoppedWriter(std::move(resChangedWriter));
+                            }
                         }
                         self->ExecuteWorldEndLootOverlay(backend);
                     }
@@ -2579,7 +2730,8 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     Dx7Surface* depthSurface,
     bool vanillaOverride,
     bool mutateSceneState,
-    const ReplayContext* bwReplayCtx
+    const ReplayContext* bwReplayCtx,
+    ReplayMutationFlags* outMutations
 ) {
     if (!backend || !targetRtv) {
         return kDDERR_GENERIC;
@@ -2896,6 +3048,9 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
                         sceneGeometryViewport_,
                         bwReplayCtx->graphicsCfg.ssaoStrength)) {
                     ssaoExecutedThisScene_ = true;
+                    if (outMutations) {
+                        outMutations->ranSsao = true;
+                    }
                 }
             }
 
@@ -2928,6 +3083,9 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
                     *bwReplayCtx,
                     cmdIdx
                 );
+                if (grassExecutedThisScene_ && outMutations) {
+                    outMutations->ranGrass = true;
+                }
             }
             continue;
         }
@@ -3053,6 +3211,17 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
                     draw.isTransformed2D,
                     bwReplayCtx->graphicsCfg.adaptiveFog
                 );
+                if (outMutations) {
+                    if (dynamicLightEligible) {
+                        outMutations->drewDynamicLit = true;
+                    }
+                    if (fogDensityOverride >= 0.0f) {
+                        outMutations->drewAdaptiveFog = true;
+                    }
+                }
+            }
+            if (outMutations && draw.isTerrainDraw) {
+                outMutations->drewTerrain = true;
             }
 
             const bool allowPbrForDraw =
@@ -3120,7 +3289,12 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
     return replayHr;
 }
 
-HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndOfScene, bool vanillaOverride) try {
+HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
+    D3D11Backend* backend,
+    bool isEndOfScene,
+    bool vanillaOverride,
+    bool isPreWorldRttFlush
+) try {
     if (!backend || !renderTarget_) {
         ClearRecordedFrame();
         SetBridgeCsmReady(false);
@@ -3582,6 +3756,9 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     bwReplayCtx.terrainCfg = terrainCfg;
     bwReplayCtx.graphicsCfg = graphicsCfg;
 
+    const D3D11SurfaceSyncStats beforeReplayStats = backend->GetStats();
+    ReplayMutationFlags replayMutations{};
+
     const HRESULT replayHr = ReplayRecordedRange(
         backend,
         rtv,
@@ -3592,8 +3769,43 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
         zGuard.ptr,
         vanillaOverride,
         /*mutateSceneState=*/true,
-        vanillaOverride ? nullptr : &bwReplayCtx
+        vanillaOverride ? nullptr : &bwReplayCtx,
+        &replayMutations
     );
+
+    const D3D11SurfaceSyncStats afterReplayStats = backend->GetStats();
+    const bool pbrDrawsRan = afterReplayStats.pbrDrawsRendered > beforeReplayStats.pbrDrawsRendered;
+    if (afterReplayStats.instancedMeshMainBatches > beforeReplayStats.instancedMeshMainBatches) {
+        replayMutations.drewInstancedMeshes = true;
+    }
+    if (afterReplayStats.skinnedCharMainDraws > beforeReplayStats.skinnedCharMainDraws) {
+        replayMutations.drewSkinnedChars = true;
+    }
+
+    // Track world-mutating flushes separately from pre-world StockShadowRttGen SetRenderTarget
+    // flushes (Clear + SkyBox2::RenderPass1 before terrain/world geometry) so a pre-world
+    // shadow RTT switch never disables F10/F11 dual-pass capture at WorldEnd when Shadows=0,
+    // SkipStockShadowRtt=0, or on Frame 1 before csmReady latches.
+    const bool flushMutatedWorld =
+        !isPreWorldRttFlush ||
+        isEndOfScene ||
+        worldGeometryEndSeenInScene_ ||
+        worldEndSeenInScene_ ||
+        csmActiveForReplay ||
+        vfxPreparedThisScene_ ||
+        hasQueuedInstancedMeshes ||
+        hasQueuedSkinnedChars ||
+        pbrDrawsRan ||
+        replayMutations.drewTerrain ||
+        replayMutations.drewDynamicLit ||
+        replayMutations.drewAdaptiveFog ||
+        replayMutations.drewInstancedMeshes ||
+        replayMutations.drewSkinnedChars ||
+        replayMutations.ranSsao ||
+        replayMutations.ranGrass;
+    if (flushMutatedWorld) {
+        hasWorldMutatingFlushThisScene_ = true;
+    }
 
     // Defense-in-depth: clear DynamicLightsCB, BlastMaskCB, instanced-mesh frame batches,
     // and queued Stage 8 skinned characters after world flush so Pass A (vanillaOverride),
