@@ -88,6 +88,82 @@ bool IsFiniteVec3(const float v[3]) noexcept {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
+void SnapshotQueuedVfxKeys(
+    uint64_t (&eventStack)[dx7_bridge::kMaxSubmittedVfxEvents],
+    std::vector<uint64_t>& eventOverflow,
+    const uint64_t*& outEventPtr,
+    size_t& outEventCount,
+    uint64_t (&emitterStack)[dx7_bridge::kMaxSubmittedVfxEmitters],
+    std::vector<uint64_t>& emitterOverflow,
+    const uint64_t*& outEmitterPtr,
+    size_t& outEmitterCount
+) {
+    std::lock_guard<std::mutex> dataLock(g_stage4DataMutex);
+
+    outEventCount = g_submittedVfxEvents.size();
+    if (outEventCount == 0u) {
+        outEventPtr = nullptr;
+    } else if (outEventCount <= dx7_bridge::kMaxSubmittedVfxEvents) {
+        for (size_t i = 0u; i < outEventCount; ++i) {
+            eventStack[i] = g_submittedVfxEvents[i].eventKey;
+        }
+        outEventPtr = eventStack;
+    } else {
+        eventOverflow.clear();
+        eventOverflow.reserve(outEventCount);
+        for (size_t i = 0u; i < outEventCount; ++i) {
+            eventOverflow.push_back(g_submittedVfxEvents[i].eventKey);
+        }
+        outEventPtr = eventOverflow.data();
+    }
+
+    outEmitterCount = g_submittedVfxEmitters.size();
+    if (outEmitterCount == 0u) {
+        outEmitterPtr = nullptr;
+    } else if (outEmitterCount <= dx7_bridge::kMaxSubmittedVfxEmitters) {
+        for (size_t i = 0u; i < outEmitterCount; ++i) {
+            emitterStack[i] = g_submittedVfxEmitters[i].emitterKey;
+        }
+        outEmitterPtr = emitterStack;
+    } else {
+        emitterOverflow.clear();
+        emitterOverflow.reserve(outEmitterCount);
+        for (size_t i = 0u; i < outEmitterCount; ++i) {
+            emitterOverflow.push_back(g_submittedVfxEmitters[i].emitterKey);
+        }
+        outEmitterPtr = emitterOverflow.data();
+    }
+}
+
+bool EnqueueOrCoalesceVfxEventLocked(const BwDx7VfxEvent& clean) {
+    if (clean.eventKey != 0u) {
+        for (const BwDx7VfxEvent& existing : g_submittedVfxEvents) {
+            if (existing.eventKey == clean.eventKey) {
+                return true;
+            }
+        }
+    }
+    if (g_submittedVfxEvents.size() >= dx7_bridge::kMaxSubmittedVfxEvents) {
+        return false;
+    }
+    g_submittedVfxEvents.push_back(clean);
+    return true;
+}
+
+bool EnqueueOrCoalesceVfxEmitterLocked(const BwDx7VfxEmitter& clean) {
+    for (BwDx7VfxEmitter& existing : g_submittedVfxEmitters) {
+        if (existing.emitterKey == clean.emitterKey) {
+            existing = clean;
+            return true;
+        }
+    }
+    if (g_submittedVfxEmitters.size() >= dx7_bridge::kMaxSubmittedVfxEmitters) {
+        return false;
+    }
+    g_submittedVfxEmitters.push_back(clean);
+    return true;
+}
+
 void NotifyBoundaryCallback(BridgeBoundaryEvent evt) noexcept {
     BridgeBoundaryCallback cb = nullptr;
     void* userData = nullptr;
@@ -650,37 +726,65 @@ bool SubmitBridgeVfxEvent(const BwDx7VfxEvent* evt) noexcept {
         clean.forward[2] = 1.0f;
     }
 
-    // When a D3D11Backend callback is registered, verify active VFX state and fail-closed
-    // per-class catalog/preset availability (strict lock order: g_vfxCbMutex -> contextMutex_).
+    // When a D3D11Backend callback is registered, verify active VFX state, catalog/preset
+    // availability, and instance pool capacity (strict lock order: g_vfxCbMutex -> contextMutex_
+    // and g_vfxCbMutex -> g_stage4DataMutex, never nesting contextMutex_ with g_stage4DataMutex).
     // When no backend callback is registered, preserve standalone bridge-test queueing fallback.
     if (g_vfxResolveCbRegistered.load(std::memory_order_acquire)) {
         if (!IsBridgeVfxActive()) {
             return false;
         }
-        bool handled = false;
-        {
+        try {
             std::lock_guard<std::mutex> cbLock(g_vfxCbMutex);
             if (!g_vfxResolveCb) {
                 return false;
             }
-            try {
-                handled = g_vfxResolveCb(g_vfxCbCtx, clean.classIdHash, clean.scale);
-            } catch (...) {
+            uint64_t pendingEventStack[dx7_bridge::kMaxSubmittedVfxEvents]{};
+            std::vector<uint64_t> pendingEventOverflow;
+            const uint64_t* pendingEventPtr = nullptr;
+            size_t pendingEventCount = 0u;
+            uint64_t pendingEmitterStack[dx7_bridge::kMaxSubmittedVfxEmitters]{};
+            std::vector<uint64_t> pendingEmitterOverflow;
+            const uint64_t* pendingEmitterPtr = nullptr;
+            size_t pendingEmitterCount = 0u;
+            SnapshotQueuedVfxKeys(
+                pendingEventStack,
+                pendingEventOverflow,
+                pendingEventPtr,
+                pendingEventCount,
+                pendingEmitterStack,
+                pendingEmitterOverflow,
+                pendingEmitterPtr,
+                pendingEmitterCount
+            );
+            const VfxResolveDecision decision = g_vfxResolveCb(
+                g_vfxCbCtx,
+                clean.classIdHash,
+                clean.scale,
+                clean.eventKey,
+                /*isSustained=*/false,
+                pendingEventPtr,
+                pendingEventCount,
+                pendingEmitterPtr,
+                pendingEmitterCount
+            );
+            if (decision == VfxResolveDecision::Reject) {
                 return false;
             }
-        }
-        if (!handled) {
+            if (decision == VfxResolveDecision::SuppressOnly) {
+                return true;
+            }
+            std::lock_guard<std::mutex> dataLock(g_stage4DataMutex);
+            return EnqueueOrCoalesceVfxEventLocked(clean);
+        } catch (...) {
+            // Never throw across C ABI boundary.
             return false;
         }
     }
 
     try {
         std::lock_guard<std::mutex> lock(g_stage4DataMutex);
-        if (g_submittedVfxEvents.size() >= dx7_bridge::kMaxSubmittedVfxEvents) {
-            return false;
-        }
-        g_submittedVfxEvents.push_back(clean);
-        return true;
+        return EnqueueOrCoalesceVfxEventLocked(clean);
     } catch (...) {
         // Never throw across C ABI boundary.
         return false;
@@ -748,30 +852,57 @@ bool SubmitBridgeVfxEmitter(const BwDx7VfxEmitter* emitter) noexcept {
         if (!IsBridgeVfxActive()) {
             return false;
         }
-        bool handled = false;
-        {
+        try {
             std::lock_guard<std::mutex> cbLock(g_vfxCbMutex);
             if (!g_vfxResolveCb) {
                 return false;
             }
-            try {
-                handled = g_vfxResolveCb(g_vfxCbCtx, clean.classIdHash, clean.scale);
-            } catch (...) {
+            uint64_t pendingEventStack[dx7_bridge::kMaxSubmittedVfxEvents]{};
+            std::vector<uint64_t> pendingEventOverflow;
+            const uint64_t* pendingEventPtr = nullptr;
+            size_t pendingEventCount = 0u;
+            uint64_t pendingEmitterStack[dx7_bridge::kMaxSubmittedVfxEmitters]{};
+            std::vector<uint64_t> pendingEmitterOverflow;
+            const uint64_t* pendingEmitterPtr = nullptr;
+            size_t pendingEmitterCount = 0u;
+            SnapshotQueuedVfxKeys(
+                pendingEventStack,
+                pendingEventOverflow,
+                pendingEventPtr,
+                pendingEventCount,
+                pendingEmitterStack,
+                pendingEmitterOverflow,
+                pendingEmitterPtr,
+                pendingEmitterCount
+            );
+            const VfxResolveDecision decision = g_vfxResolveCb(
+                g_vfxCbCtx,
+                clean.classIdHash,
+                clean.scale,
+                clean.emitterKey,
+                /*isSustained=*/true,
+                pendingEventPtr,
+                pendingEventCount,
+                pendingEmitterPtr,
+                pendingEmitterCount
+            );
+            if (decision == VfxResolveDecision::Reject) {
                 return false;
             }
-        }
-        if (!handled) {
+            if (decision == VfxResolveDecision::SuppressOnly) {
+                return true;
+            }
+            std::lock_guard<std::mutex> dataLock(g_stage4DataMutex);
+            return EnqueueOrCoalesceVfxEmitterLocked(clean);
+        } catch (...) {
+            // Never throw across C ABI boundary.
             return false;
         }
     }
 
     try {
         std::lock_guard<std::mutex> lock(g_stage4DataMutex);
-        if (g_submittedVfxEmitters.size() >= dx7_bridge::kMaxSubmittedVfxEmitters) {
-            return false;
-        }
-        g_submittedVfxEmitters.push_back(clean);
-        return true;
+        return EnqueueOrCoalesceVfxEmitterLocked(clean);
     } catch (...) {
         // Never throw across C ABI boundary.
         return false;

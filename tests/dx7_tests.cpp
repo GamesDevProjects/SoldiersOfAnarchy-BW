@@ -32587,6 +32587,557 @@ void TestAuditBatch3RendererVfxQuickfixes() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestAuditC3VfxPoolsAndDedup() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineDevs = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurfs = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineVbs = Dx7VertexBuffer::GetLiveVertexBufferCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    const auto tempDir = MakeUniqueTempDir(L"audit_c3_vfx_pools");
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\catalog.json", R"({
+      "schemaVersion": 1,
+      "mappings": [
+        { "retailClass": "Ex01", "preset": "c3_explosion", "scaleMul": 1.0 },
+        { "retailClass": "ExpSmoke01", "preset": "__suppress__" },
+        { "retailClass": "ExplosionJunk", "preset": "__suppress__" },
+        { "retailClass": "Fire01", "preset": "c3_fire", "scaleMul": 1.0 },
+        { "retailClass": "RocketSmoke", "preset": "c3_fire", "scaleMul": 1.0 }
+      ]
+    })");
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\c3_explosion.vfx.json", R"({
+      "schemaVersion": 1,
+      "id": "c3_explosion",
+      "category": "explosion",
+      "duration": 2.0,
+      "layers": [{
+        "type": "billboard",
+        "timing": { "delay": 0.0, "duration": 1.0, "burstCount": 1 },
+        "spawn": { "life": 1.5, "size": 1.5 }
+      }]
+    })");
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\c3_fire.vfx.json", R"({
+      "schemaVersion": 1,
+      "id": "c3_fire",
+      "category": "fire",
+      "looping": true,
+      "duration": 2.0,
+      "layers": [{
+        "type": "billboard",
+        "timing": { "delay": 0.0, "duration": 2.0, "spawnRate": 2.0 },
+        "spawn": { "life": 1.0, "size": 1.0 }
+      }]
+    })");
+
+    const uint32_t hEx01 = HashVfxClassIdAscii("Ex01", 4u);
+    const uint32_t hExpSmoke01 = HashVfxClassIdAscii("ExpSmoke01", 10u);
+    const uint32_t hExpJunk = HashVfxClassIdAscii("ExplosionJunk", 13u);
+    const uint32_t hUnmapped = HashVfxClassIdAscii("UnmappedClass", 13u);
+    const uint32_t hFire01 = HashVfxClassIdAscii("Fire01", 6u);
+
+    // 1. Direct Dx7VfxPass: suppressed (ExpSmoke01, ExplosionJunk) and unmapped events must NOT
+    //    record into seenEventKeys_ or evict live Ex01 dedup keys.
+    {
+        Dx7VfxPass vfx;
+        EXPECT(vfx.EnsureAssetsLoadedAt(tempDir.wstring(), 1000u));
+
+        BwDx7VfxEvent liveEx01{};
+        liveEx01.structSize = sizeof(liveEx01);
+        liveEx01.eventKey = 0xE001ull;
+        liveEx01.classIdHash = hEx01;
+        liveEx01.scale = 1.0f;
+        vfx.IngestFrameInputs({liveEx01}, {}, true);
+        EXPECT(vfx.GetActiveInstanceCount() == 1u);
+        EXPECT(vfx.HasSeenEventKey(0xE001ull));
+
+        // Flood with 600 ExpSmoke01 + 600 ExplosionJunk + 600 unmapped events (> kVfxMaxSeenEventKeys = 512).
+        std::vector<BwDx7VfxEvent> flood;
+        flood.reserve(1800u);
+        for (uint32_t i = 0u; i < 600u; ++i) {
+            BwDx7VfxEvent eSmoke{};
+            eSmoke.structSize = sizeof(eSmoke);
+            eSmoke.eventKey = 0x100000ull + i;
+            eSmoke.classIdHash = hExpSmoke01;
+            eSmoke.scale = 1.0f;
+            flood.push_back(eSmoke);
+
+            BwDx7VfxEvent eJunk{};
+            eJunk.structSize = sizeof(eJunk);
+            eJunk.eventKey = 0x200000ull + i;
+            eJunk.classIdHash = hExpJunk;
+            eJunk.scale = 1.0f;
+            flood.push_back(eJunk);
+
+            BwDx7VfxEvent eUnmap{};
+            eUnmap.structSize = sizeof(eUnmap);
+            eUnmap.eventKey = 0x300000ull + i;
+            eUnmap.classIdHash = hUnmapped;
+            eUnmap.scale = 1.0f;
+            flood.push_back(eUnmap);
+        }
+        vfx.IngestFrameInputs(flood, {}, true);
+
+        // Live Ex01 key must still be present; none of the suppressed/unmapped keys may be recorded.
+        EXPECT(vfx.HasSeenEventKey(0xE001ull));
+        EXPECT(!vfx.HasSeenEventKey(0x100000ull));
+        EXPECT(!vfx.HasSeenEventKey(0x200000ull));
+        EXPECT(!vfx.HasSeenEventKey(0x300000ull));
+        EXPECT(vfx.GetActiveInstanceCount() == 1u);
+
+        // Re-submitting the live Ex01 on the next frame must NOT spawn a duplicate explosion.
+        vfx.IngestFrameInputs({liveEx01}, {}, true);
+        EXPECT(vfx.GetActiveInstanceCount() == 1u);
+    }
+
+    // 2. Direct Dx7VfxPass: sustained emitters cap at kVfxMaxSustainedInstances, preserving
+    //    kVfxReservedOneShotInstances headroom for one-shot explosions.
+    {
+        EXPECT(Dx7VfxPass::GetSustainedPoolCapacity() < Dx7VfxPass::GetInstancePoolCapacity());
+        EXPECT(Dx7VfxPass::GetReservedOneShotHeadroom() ==
+               (Dx7VfxPass::GetInstancePoolCapacity() - Dx7VfxPass::GetSustainedPoolCapacity()));
+
+        Dx7VfxPass vfx;
+        EXPECT(vfx.EnsureAssetsLoadedAt(tempDir.wstring(), 1000u));
+
+        std::vector<BwDx7VfxEmitter> sustainedFlood;
+        sustainedFlood.reserve(kVfxMaxSustainedInstances + 20u);
+        for (uint32_t i = 0u; i < kVfxMaxSustainedInstances + 20u; ++i) {
+            BwDx7VfxEmitter em{};
+            em.structSize = sizeof(em);
+            em.emitterKey = 0x50000ull + i;
+            em.classIdHash = hFire01;
+            em.scale = 1.0f;
+            sustainedFlood.push_back(em);
+        }
+        vfx.IngestFrameInputs({}, sustainedFlood, true);
+        EXPECT(vfx.GetActiveSustainedCount() == kVfxMaxSustainedInstances);
+        EXPECT(vfx.GetActiveInstanceCount() == kVfxMaxSustainedInstances);
+
+        // Reserved one-shot headroom must admit all kVfxReservedOneShotInstances explosions.
+        std::vector<BwDx7VfxEvent> blasts;
+        blasts.reserve(kVfxReservedOneShotInstances);
+        for (uint32_t i = 0u; i < kVfxReservedOneShotInstances; ++i) {
+            BwDx7VfxEvent ev{};
+            ev.structSize = sizeof(ev);
+            ev.eventKey = 0x90000ull + i;
+            ev.classIdHash = hEx01;
+            ev.scale = 1.0f;
+            blasts.push_back(ev);
+        }
+        vfx.IngestFrameInputs(blasts, {}, false);
+        EXPECT(vfx.GetActiveSustainedCount() == kVfxMaxSustainedInstances);
+        EXPECT(vfx.GetActiveInstanceCount() == kVfxMaxActiveInstances);
+
+        // Step so existing one-shots age, then one more one-shot evicts oldest one-shot without
+        // disturbing any sustained emitter.
+        vfx.StepSimulation(0.05f, 0.3f);
+        BwDx7VfxEvent extraBlast{};
+        extraBlast.structSize = sizeof(extraBlast);
+        extraBlast.eventKey = 0x99999ull;
+        extraBlast.classIdHash = hEx01;
+        extraBlast.scale = 1.0f;
+        vfx.IngestFrameInputs({extraBlast}, {}, false);
+        EXPECT(vfx.GetActiveSustainedCount() == kVfxMaxSustainedInstances);
+        EXPECT(vfx.GetActiveInstanceCount() == kVfxMaxActiveInstances);
+        EXPECT(vfx.HasSeenEventKey(0x99999ull));
+    }
+
+    // 3. Full D3D11Backend::OnBridgeResolveVfxClass + dx7_bridge integration on WARP:
+    //    - accounts for active sustained + same-frame pending new emitters
+    //    - fails open (returns false) when sustained pool is saturated
+    //    - keeps returning true for already-active sustained, already-seen one-shots,
+    //      new one-shots within headroom, and Action::Suppress classes.
+    {
+        ResetBridgeState();
+        D3D11Backend backend;
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        EXPECT(backend.Initialize(opts));
+
+        GraphicsConfig gCfg = GetDx7Config().graphics;
+        gCfg.hdContent = true;
+        gCfg.vfxOverhaul = true;
+        gCfg.vfxWeather = false;
+        backend.SetAssetBaseDirOverride(true, tempDir.wstring());
+        backend.SetGraphicsConfigOverride(true, gCfg);
+        SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+        EXPECT(IsBridgeVfxActive());
+
+        // Pre-fill (kVfxMaxSustainedInstances - 2) active sustained emitters via bridge + PrepareVfxFrame.
+        const uint32_t prefillCount = kVfxMaxSustainedInstances - 2u;
+        BeginBridgeFrame();
+        for (uint32_t i = 0u; i < prefillCount; ++i) {
+            BwDx7VfxEmitter em{};
+            em.structSize = sizeof(em);
+            em.emitterKey = 0x70000ull + i;
+            em.classIdHash = hFire01;
+            em.scale = 1.0f;
+            EXPECT(SubmitBridgeVfxEmitter(&em));
+        }
+        std::vector<BwDx7DynamicLight> dynLights;
+        backend.PrepareVfxFrame(
+            1.0f,
+            CopyBridgeSubmittedVfxEvents(),
+            CopyBridgeSubmittedVfxEmitters(),
+            dynLights
+        );
+        EXPECT(backend.GetVfxPass().GetActiveSustainedCount() == prefillCount);
+
+        // Next frame: only 2 new sustained slots remain before hitting kVfxMaxSustainedInstances.
+        BeginBridgeFrame();
+        BwDx7VfxEmitter emNew1{};
+        emNew1.structSize = sizeof(emNew1);
+        emNew1.emitterKey = 0x70000ull + prefillCount;
+        emNew1.classIdHash = hFire01;
+        emNew1.scale = 1.0f;
+        EXPECT(SubmitBridgeVfxEmitter(&emNew1));
+
+        BwDx7VfxEmitter emNew2 = emNew1;
+        emNew2.emitterKey = 0x70000ull + prefillCount + 1u;
+        EXPECT(SubmitBridgeVfxEmitter(&emNew2));
+
+        // Re-submitting same-frame pending emNew1 must succeed without consuming an extra slot.
+        EXPECT(SubmitBridgeVfxEmitter(&emNew1));
+
+        // 3rd brand-new sustained emitter in this frame exceeds kVfxMaxSustainedInstances ->
+        // must fail open (return false) so retail FX is NOT suppressed!
+        const size_t queuedBeforeOverflow = CopyBridgeSubmittedVfxEmitters().size();
+        BwDx7VfxEmitter emOverflow = emNew1;
+        emOverflow.emitterKey = 0x70000ull + prefillCount + 2u;
+        EXPECT(!SubmitBridgeVfxEmitter(&emOverflow));
+        EXPECT(CopyBridgeSubmittedVfxEmitters().size() == queuedBeforeOverflow);
+
+        // Already-active sustained emitter must still return true (keep retail suppressed & refresh).
+        BwDx7VfxEmitter emExisting = emNew1;
+        emExisting.emitterKey = 0x70000ull;
+        EXPECT(SubmitBridgeVfxEmitter(&emExisting));
+
+        // New one-shot explosion must still return true via reserved one-shot headroom!
+        BwDx7VfxEvent exEv{};
+        exEv.structSize = sizeof(exEv);
+        exEv.eventKey = 0x80001ull;
+        exEv.classIdHash = hEx01;
+        exEv.scale = 1.0f;
+        EXPECT(SubmitBridgeVfxEvent(&exEv));
+
+        // Action::Suppress classes must still return true even when sustained pool is saturated.
+        BwDx7VfxEvent supSmoke{};
+        supSmoke.structSize = sizeof(supSmoke);
+        supSmoke.eventKey = 0x80002ull;
+        supSmoke.classIdHash = hExpSmoke01;
+        supSmoke.scale = 1.0f;
+        EXPECT(SubmitBridgeVfxEvent(&supSmoke));
+
+        BwDx7VfxEvent supJunk{};
+        supJunk.structSize = sizeof(supJunk);
+        supJunk.eventKey = 0x80003ull;
+        supJunk.classIdHash = hExpJunk;
+        supJunk.scale = 1.0f;
+        EXPECT(SubmitBridgeVfxEvent(&supJunk));
+
+        // Unmapped class still fails open (returns false).
+        BwDx7VfxEvent unmappedEv{};
+        unmappedEv.structSize = sizeof(unmappedEv);
+        unmappedEv.eventKey = 0x80004ull;
+        unmappedEv.classIdHash = hUnmapped;
+        unmappedEv.scale = 1.0f;
+        EXPECT(!SubmitBridgeVfxEvent(&unmappedEv));
+
+        // Keep all pre-filled emitters alive for this frame by refreshing them in IngestFrameInputs.
+        auto frameEmitters = CopyBridgeSubmittedVfxEmitters();
+        for (uint32_t i = 1u; i < prefillCount; ++i) {
+            BwDx7VfxEmitter em{};
+            em.structSize = sizeof(em);
+            em.emitterKey = 0x70000ull + i;
+            em.classIdHash = hFire01;
+            em.scale = 1.0f;
+            frameEmitters.push_back(em);
+        }
+        backend.PrepareVfxFrame(
+            1.02f,
+            CopyBridgeSubmittedVfxEvents(),
+            frameEmitters,
+            dynLights
+        );
+        EXPECT(backend.GetVfxPass().GetActiveSustainedCount() == kVfxMaxSustainedInstances);
+        EXPECT(backend.GetVfxPass().GetActiveInstanceCount() == kVfxMaxSustainedInstances + 1u);
+        EXPECT(backend.GetVfxPass().HasSeenEventKey(0x80001ull));
+
+        // Following frame: already-seen one-shot stays suppressed, suppressed flood does not bloat
+        // bridge queue or evict live Ex01 key, and new sustained emitter still fails open.
+        BeginBridgeFrame();
+        EXPECT(SubmitBridgeVfxEvent(&exEv));
+        for (uint32_t i = 0u; i < 600u; ++i) {
+            supSmoke.eventKey = 0x810000ull + i;
+            supJunk.eventKey = 0x820000ull + i;
+            EXPECT(SubmitBridgeVfxEvent(&supSmoke));
+            EXPECT(SubmitBridgeVfxEvent(&supJunk));
+        }
+        EXPECT(CopyBridgeSubmittedVfxEvents().empty());
+        EXPECT(backend.GetVfxPass().HasSeenEventKey(0x80001ull));
+
+        BwDx7VfxEmitter emOverflow2 = emNew1;
+        emOverflow2.emitterKey = 0x70000ull + prefillCount + 99u;
+        EXPECT(!SubmitBridgeVfxEmitter(&emOverflow2));
+
+        // 3b. Duplicate emitter-update coalescing: > kMaxSubmittedVfxEmitters (256) updates of
+        //     the same active emitterKey in one frame must coalesce in place without hitting the
+        //     256-entry queue cap or failing open to retail FX.
+        BeginBridgeFrame();
+        BwDx7VfxEmitter dupEm{};
+        dupEm.structSize = sizeof(dupEm);
+        dupEm.emitterKey = 0x70000ull; // already active
+        dupEm.classIdHash = hFire01;
+        dupEm.scale = 1.0f;
+        for (uint32_t i = 0u; i < kMaxSubmittedVfxEmitters + 44u; ++i) {
+            dupEm.origin[0] = static_cast<float>(i);
+            EXPECT(SubmitBridgeVfxEmitter(&dupEm));
+        }
+        {
+            const auto coalesced = CopyBridgeSubmittedVfxEmitters();
+            EXPECT(coalesced.size() == 1u);
+            if (coalesced.size() == 1u) {
+                EXPECT(coalesced[0].emitterKey == 0x70000ull);
+                EXPECT(std::fabs(coalesced[0].origin[0] - static_cast<float>(kMaxSubmittedVfxEmitters + 43u)) < 1e-4f);
+            }
+        }
+        // Updating all 192 active emitters twice each (384 calls > 256) must succeed and coalesce to 192 entries.
+        BeginBridgeFrame();
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t i = 0u; i < kVfxMaxSustainedInstances; ++i) {
+                BwDx7VfxEmitter em{};
+                em.structSize = sizeof(em);
+                em.emitterKey = 0x70000ull + i;
+                em.classIdHash = hFire01;
+                em.origin[1] = static_cast<float>(pass);
+                em.scale = 1.0f;
+                EXPECT(SubmitBridgeVfxEmitter(&em));
+            }
+        }
+        EXPECT(CopyBridgeSubmittedVfxEmitters().size() == kVfxMaxSustainedInstances);
+
+        // 3c. Mid-frame simulation reset (e.g. EnsureAssetsLoaded hot-reload) between same-frame
+        //     emitter submissions: an emitter queued before reset (originally AcceptExisting) must
+        //     count toward capacity after reset so the frame never accepts > kVfxMaxSustainedInstances
+        //     unique emitters or drops an accepted emitter during IngestFrameInputs.
+        BeginBridgeFrame();
+        BwDx7VfxEmitter preResetEm{};
+        preResetEm.structSize = sizeof(preResetEm);
+        preResetEm.emitterKey = 0x70000ull; // currently active in Dx7VfxPass
+        preResetEm.classIdHash = hFire01;
+        preResetEm.scale = 1.0f;
+        EXPECT(SubmitBridgeVfxEmitter(&preResetEm));
+
+        // Reset simulation mid-frame while preResetEm remains queued in g_submittedVfxEmitters.
+        backend.ResetVfxSimulation();
+        EXPECT(backend.GetVfxPass().GetActiveSustainedCount() == 0u);
+
+        // Only (kVfxMaxSustainedInstances - 1) additional new keys may be accepted; preResetEm
+        // already occupies 1 slot in the frame queue.
+        for (uint32_t i = 0u; i < kVfxMaxSustainedInstances - 1u; ++i) {
+            BwDx7VfxEmitter postResetEm{};
+            postResetEm.structSize = sizeof(postResetEm);
+            postResetEm.emitterKey = 0x900000ull + i;
+            postResetEm.classIdHash = hFire01;
+            postResetEm.scale = 1.0f;
+            EXPECT(SubmitBridgeVfxEmitter(&postResetEm));
+        }
+
+        // The 192nd new key (193rd unique emitter in this frame) must fail open (return false)!
+        BwDx7VfxEmitter postResetOverflow{};
+        postResetOverflow.structSize = sizeof(postResetOverflow);
+        postResetOverflow.emitterKey = 0x900000ull + kVfxMaxSustainedInstances;
+        postResetOverflow.classIdHash = hFire01;
+        postResetOverflow.scale = 1.0f;
+        EXPECT(!SubmitBridgeVfxEmitter(&postResetOverflow));
+
+        // Re-submitting preResetEm still coalesces cleanly without consuming another slot.
+        preResetEm.origin[2] = 5.5f;
+        EXPECT(SubmitBridgeVfxEmitter(&preResetEm));
+        EXPECT(CopyBridgeSubmittedVfxEmitters().size() == kVfxMaxSustainedInstances);
+
+        backend.PrepareVfxFrame(
+            1.04f,
+            CopyBridgeSubmittedVfxEvents(),
+            CopyBridgeSubmittedVfxEmitters(),
+            dynLights
+        );
+        EXPECT(backend.GetVfxPass().GetActiveSustainedCount() == kVfxMaxSustainedInstances);
+        EXPECT(backend.GetVfxPass().HasActiveSustainedEmitter(0x70000ull));
+        EXPECT(backend.GetVfxPass().HasActiveSustainedEmitter(0x900000ull + kVfxMaxSustainedInstances - 2u));
+
+        // 3d. >64 same-frame new one-shots under 192 active sustained emitters + unstepped (age == 0)
+        //     one-shot protection across simDeltaSec == 0 frames (Active Pause / first frame).
+        BeginBridgeFrame();
+        for (uint32_t i = 0u; i < kVfxReservedOneShotInstances; ++i) {
+            BwDx7VfxEvent ev{};
+            ev.structSize = sizeof(ev);
+            ev.eventKey = 0xA00000ull + i;
+            ev.classIdHash = hEx01;
+            ev.scale = 1.0f;
+            EXPECT(SubmitBridgeVfxEvent(&ev));
+        }
+        // Duplicate of an already-accepted same-frame one-shot key stays suppressed without consuming a 65th slot.
+        {
+            BwDx7VfxEvent dupEv{};
+            dupEv.structSize = sizeof(dupEv);
+            dupEv.eventKey = 0xA00000ull;
+            dupEv.classIdHash = hEx01;
+            dupEv.scale = 1.0f;
+            EXPECT(SubmitBridgeVfxEvent(&dupEv));
+            EXPECT(CopyBridgeSubmittedVfxEvents().size() == kVfxReservedOneShotInstances);
+        }
+        // 65th brand-new one-shot in the same frame must fail open (return false) to retail FX.
+        {
+            BwDx7VfxEvent overflowEv{};
+            overflowEv.structSize = sizeof(overflowEv);
+            overflowEv.eventKey = 0xA00000ull + kVfxReservedOneShotInstances;
+            overflowEv.classIdHash = hEx01;
+            overflowEv.scale = 1.0f;
+            EXPECT(!SubmitBridgeVfxEvent(&overflowEv));
+            EXPECT(CopyBridgeSubmittedVfxEvents().size() == kVfxReservedOneShotInstances);
+        }
+        // Ingest on a simDeltaSec == 0.0f frame (same simTimeSec = 1.04f): all 64 one-shots remain
+        // active at age == 0.0f (unstepped, initial t=0 burst has not spawned yet).
+        backend.PrepareVfxFrame(
+            1.04f,
+            CopyBridgeSubmittedVfxEvents(),
+            {},
+            dynLights
+        );
+        EXPECT(backend.GetVfxPass().GetActiveSustainedCount() == kVfxMaxSustainedInstances);
+        EXPECT(backend.GetVfxPass().GetActiveInstanceCount() == kVfxMaxActiveInstances);
+        EXPECT(backend.GetVfxPass().GetActiveParticleCount() == 0u);
+
+        // Next frame while still unstepped: a brand-new one-shot must still fail open (protecting
+        // age == 0.0f one-shots), while already-seen one-shots and Action::Suppress stay suppressed.
+        BeginBridgeFrame();
+        {
+            BwDx7VfxEvent blockedEv{};
+            blockedEv.structSize = sizeof(blockedEv);
+            blockedEv.eventKey = 0xA09999ull;
+            blockedEv.classIdHash = hEx01;
+            blockedEv.scale = 1.0f;
+            EXPECT(!SubmitBridgeVfxEvent(&blockedEv));
+
+            BwDx7VfxEvent seenEv{};
+            seenEv.structSize = sizeof(seenEv);
+            seenEv.eventKey = 0xA00000ull;
+            seenEv.classIdHash = hEx01;
+            seenEv.scale = 1.0f;
+            EXPECT(SubmitBridgeVfxEvent(&seenEv));
+
+            BwDx7VfxEvent supEv{};
+            supEv.structSize = sizeof(supEv);
+            supEv.eventKey = 0xA08888ull;
+            supEv.classIdHash = hExpSmoke01;
+            supEv.scale = 1.0f;
+            EXPECT(SubmitBridgeVfxEvent(&supEv));
+        }
+
+        // Advance simulation (simDeltaSec = 0.02f > 0) while refreshing the 192 sustained emitters:
+        // all 64 one-shots spawn their t=0 bursts and advance to age > 0, becoming evictable.
+        {
+            std::vector<BwDx7VfxEmitter> keepAlive;
+            keepAlive.reserve(kVfxMaxSustainedInstances);
+            BwDx7VfxEmitter em0{};
+            em0.structSize = sizeof(em0);
+            em0.emitterKey = 0x70000ull;
+            em0.classIdHash = hFire01;
+            em0.scale = 1.0f;
+            keepAlive.push_back(em0);
+            for (uint32_t i = 0u; i < kVfxMaxSustainedInstances - 1u; ++i) {
+                BwDx7VfxEmitter em{};
+                em.structSize = sizeof(em);
+                em.emitterKey = 0x900000ull + i;
+                em.classIdHash = hFire01;
+                em.scale = 1.0f;
+                keepAlive.push_back(em);
+            }
+            backend.PrepareVfxFrame(1.06f, {}, keepAlive, dynLights);
+        }
+        EXPECT(backend.GetVfxPass().GetActiveParticleCount() >= kVfxReservedOneShotInstances);
+        BeginBridgeFrame();
+        {
+            BwDx7VfxEvent steppedRoomEv{};
+            steppedRoomEv.structSize = sizeof(steppedRoomEv);
+            steppedRoomEv.eventKey = 0xA09999ull;
+            steppedRoomEv.classIdHash = hEx01;
+            steppedRoomEv.scale = 1.0f;
+            EXPECT(SubmitBridgeVfxEvent(&steppedRoomEv));
+        }
+
+        // 3e. Interleaved same-frame one-shots + new sustained emitters exceeding 256 total:
+        //     80 new one-shots + 176 new sustained emitters = 256 succeed; 177th sustained fails
+        //     open (< 192 sustained cap) so Step 2 of IngestFrameInputs never evicts same-frame
+        //     age == 0 one-shots before StepSimulation spawns their burst particles.
+        backend.ResetVfxSimulation();
+        BeginBridgeFrame();
+        constexpr uint32_t kInterleavedOneShots = 80u;
+        constexpr uint32_t kInterleavedMaxSustained = kVfxMaxActiveInstances - kInterleavedOneShots; // 176u
+        for (uint32_t i = 0u; i < kInterleavedOneShots; ++i) {
+            BwDx7VfxEvent ev{};
+            ev.structSize = sizeof(ev);
+            ev.eventKey = 0xB00000ull + i;
+            ev.classIdHash = hEx01;
+            ev.scale = 1.0f;
+            EXPECT(SubmitBridgeVfxEvent(&ev));
+        }
+        for (uint32_t i = 0u; i < kInterleavedMaxSustained; ++i) {
+            BwDx7VfxEmitter em{};
+            em.structSize = sizeof(em);
+            em.emitterKey = 0xC00000ull + i;
+            em.classIdHash = hFire01;
+            em.scale = 1.0f;
+            EXPECT(SubmitBridgeVfxEmitter(&em));
+        }
+        {
+            BwDx7VfxEmitter overSust{};
+            overSust.structSize = sizeof(overSust);
+            overSust.emitterKey = 0xC00000ull + kInterleavedMaxSustained;
+            overSust.classIdHash = hFire01;
+            overSust.scale = 1.0f;
+            EXPECT(!SubmitBridgeVfxEmitter(&overSust));
+        }
+        const auto interleavedEvents = CopyBridgeSubmittedVfxEvents();
+        const auto interleavedEmitters = CopyBridgeSubmittedVfxEmitters();
+        EXPECT(interleavedEvents.size() == kInterleavedOneShots);
+        EXPECT(interleavedEmitters.size() == kInterleavedMaxSustained);
+        backend.PrepareVfxFrame(2.00f, interleavedEvents, interleavedEmitters, dynLights);
+        EXPECT(backend.GetVfxPass().GetActiveSustainedCount() == kInterleavedMaxSustained);
+        EXPECT(backend.GetVfxPass().GetActiveInstanceCount() == kVfxMaxActiveInstances);
+        // Step one dt > 0 frame and verify all 80 same-frame one-shots survived to emit their bursts.
+        backend.PrepareVfxFrame(2.02f, {}, interleavedEmitters, dynLights);
+        EXPECT(backend.GetVfxPass().GetActiveParticleCount() >= kInterleavedOneShots);
+
+        backend.Shutdown();
+        EXPECT(backend.GetLastShutdownDeviceRefCount() == 0u);
+    }
+
+    // 4. Standalone no-callback fallback in dx7_bridge remains intact after backend teardown.
+    {
+        ResetBridgeState();
+        BwDx7VfxEmitter standaloneEm{};
+        standaloneEm.structSize = sizeof(standaloneEm);
+        standaloneEm.emitterKey = 0xFACE0001ull;
+        standaloneEm.classIdHash = hFire01;
+        standaloneEm.scale = 1.0f;
+        EXPECT(SubmitBridgeVfxEmitter(&standaloneEm));
+        EXPECT(CopyBridgeSubmittedVfxEmitters().size() == 1u);
+        ResetBridgeState();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDevs);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurfs);
+    EXPECT(Dx7VertexBuffer::GetLiveVertexBufferCount() == baselineVbs);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -32679,6 +33230,7 @@ int main() {
     TestStage9Wave2BSecondaryCatalogAndSim();
     TestAchievementsToastOverlayAndWarp();
     TestAuditBatch3RendererVfxQuickfixes();
+    TestAuditC3VfxPoolsAndDedup();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

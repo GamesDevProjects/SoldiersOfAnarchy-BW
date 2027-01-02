@@ -55,7 +55,6 @@ constexpr size_t kTracerP1Offset               = 0xCCu;
 constexpr size_t kTracerWidthOffset            = 0xD8u;
 
 constexpr size_t kMaxPendingWeaponFlashes      = 64u;
-constexpr uint64_t kWeaponFlashVfxTtlMs        = 110u;
 constexpr size_t kMaxHandledEx01Keys           = 512u;
 
 constexpr uint32_t kClassHashEx01              = dx7_bridge::HashVfxClassIdAscii("ex01", 4u);
@@ -116,6 +115,7 @@ struct PendingWeaponFlashVfx {
     const void* weaponPtr = nullptr;
     uint32_t shotSequence = 0u;
     float pos[3]{};
+    uint64_t queuedMs = 0u;
 };
 
 struct RawQuadFxSnapshot {
@@ -1361,15 +1361,13 @@ bool TrySubmitParticleWrapperVfx(void* self, uintptr_t moduleBase) noexcept {
     return bridge.SubmitVfxEvent(evt);
 }
 
-void QueueWeaponFlashVfxOnActivation(const void* weaponPtr, const float worldPos[3]) noexcept {
-    if (!weaponPtr || !worldPos || !IsFinite3(worldPos) || !g_installed.load(std::memory_order_acquire)) {
-        return;
-    }
-    // Strict Fog-of-War guard: WeaponFlashToggle (0x5E4B70) runs during Mission::Tick for all
-    // weapons on the map, including hidden enemies in FoW. Fail closed unless owner is visible.
-    const uintptr_t playerLibSlot = g_playerLibrarySlotAddr.load(std::memory_order_acquire);
-    if (!SafeIsWeaponOwnerVisibleFromSlotSeh(weaponPtr, playerLibSlot)) {
-        return;
+bool EnqueueValidatedWeaponFlashVfxAt(
+    const void* weaponPtr,
+    const float worldPos[3],
+    uint64_t nowMs
+) noexcept {
+    if (!weaponPtr || !worldPos || !IsFinite3(worldPos)) {
+        return false;
     }
     const uint32_t seq = g_weaponFlashShotSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
     std::lock_guard<std::mutex> lock(g_weaponFlashMutex);
@@ -1380,10 +1378,41 @@ void QueueWeaponFlashVfxOnActivation(const void* weaponPtr, const float worldPos
     item.weaponPtr = weaponPtr;
     item.shotSequence = seq;
     std::memcpy(item.pos, worldPos, sizeof(item.pos));
+    item.queuedMs = nowMs;
     g_pendingWeaponFlashes.push_back(item);
+    return true;
 }
 
-void FlushPendingWeaponFlashVfxEvents(RenderPassBridgeClient& bridge) noexcept {
+bool QueueWeaponFlashVfxWithPlayerLibraryAt(
+    const void* weaponPtr,
+    const void* playerLibrary,
+    const float worldPos[3],
+    uint64_t nowMs
+) noexcept {
+    if (!weaponPtr || !worldPos || !IsFinite3(worldPos)) {
+        return false;
+    }
+    if (!IsWeaponOwnerVisibleToPlayer(weaponPtr, playerLibrary)) {
+        return false;
+    }
+    return EnqueueValidatedWeaponFlashVfxAt(weaponPtr, worldPos, nowMs);
+}
+
+void QueueWeaponFlashVfxOnActivation(const void* weaponPtr, const float worldPos[3]) noexcept {
+    if (!weaponPtr || !worldPos || !IsFinite3(worldPos) || !g_installed.load(std::memory_order_acquire)) {
+        return;
+    }
+    // Strict Fog-of-War guard: WeaponFlashToggle (0x5E4B70) runs during Mission::Tick for all
+    // weapons on the map, including hidden enemies in FoW. Evaluate visibility synchronously
+    // while weaponPtr is live and fail closed unless owner is visible.
+    const uintptr_t playerLibSlot = g_playerLibrarySlotAddr.load(std::memory_order_acquire);
+    if (!SafeIsWeaponOwnerVisibleFromSlotSeh(weaponPtr, playerLibSlot)) {
+        return;
+    }
+    (void)EnqueueValidatedWeaponFlashVfxAt(weaponPtr, worldPos, GetTickCount64());
+}
+
+void FlushPendingWeaponFlashVfxEventsAt(RenderPassBridgeClient& bridge, uint64_t nowMs) noexcept {
     std::vector<PendingWeaponFlashVfx> local;
     {
         std::lock_guard<std::mutex> lock(g_weaponFlashMutex);
@@ -1397,11 +1426,15 @@ void FlushPendingWeaponFlashVfxEvents(RenderPassBridgeClient& bridge) noexcept {
         return;
     }
 
-    const uintptr_t playerLibSlot = g_playerLibrarySlotAddr.load(std::memory_order_acquire);
-    const uint64_t nowMs = GetTickCount64();
+    const uint64_t handledExpireMs =
+        (nowMs <= (UINT64_MAX - kVfxWeaponFlashTtlMs))
+            ? (nowMs + kVfxWeaponFlashTtlMs)
+            : UINT64_MAX;
+
     for (const PendingWeaponFlashVfx& item : local) {
-        // Re-verify FoW visibility at render time before emitting any visible muzzle flash.
-        if (!SafeIsWeaponOwnerVisibleFromSlotSeh(item.weaponPtr, playerLibSlot)) {
+        // Drop stale flashes queued before a stall/minimize without ever dereferencing
+        // item.weaponPtr (FoW visibility was already evaluated synchronously at Tick time).
+        if (nowMs < item.queuedMs || (nowMs - item.queuedMs) >= kVfxWeaponFlashTtlMs) {
             continue;
         }
         BwDx7VfxEvent evt{};
@@ -1412,11 +1445,24 @@ void FlushPendingWeaponFlashVfxEvents(RenderPassBridgeClient& bridge) noexcept {
             std::lock_guard<std::mutex> lock(g_weaponFlashMutex);
             if (g_vfxHandledWeaponFlashes.size() >= kMaxPendingWeaponFlashes &&
                 g_vfxHandledWeaponFlashes.find(item.weaponPtr) == g_vfxHandledWeaponFlashes.end()) {
-                g_vfxHandledWeaponFlashes.erase(g_vfxHandledWeaponFlashes.begin());
+                for (auto it = g_vfxHandledWeaponFlashes.begin(); it != g_vfxHandledWeaponFlashes.end();) {
+                    if (nowMs >= it->second) {
+                        it = g_vfxHandledWeaponFlashes.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (g_vfxHandledWeaponFlashes.size() >= kMaxPendingWeaponFlashes) {
+                    g_vfxHandledWeaponFlashes.erase(g_vfxHandledWeaponFlashes.begin());
+                }
             }
-            g_vfxHandledWeaponFlashes[item.weaponPtr] = nowMs + kWeaponFlashVfxTtlMs;
+            g_vfxHandledWeaponFlashes[item.weaponPtr] = handledExpireMs;
         }
     }
+}
+
+void FlushPendingWeaponFlashVfxEvents(RenderPassBridgeClient& bridge) noexcept {
+    FlushPendingWeaponFlashVfxEventsAt(bridge, GetTickCount64());
 }
 
 bool WasWeaponFlashHandledByVfx(const void* weaponPtr, uint64_t nowMs) noexcept {

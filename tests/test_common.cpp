@@ -18113,6 +18113,174 @@ void TestBatchHooksFowSehLauncher() {
     }
 }
 
+void TestAuditC3VfxPendingFlash() {
+    using namespace bw::dx7_bridge;
+
+    struct FlashMock {
+        uint32_t vfxActive = 1u;
+        uint32_t submitRet = 1u;
+        std::vector<BwDx7VfxEvent> events;
+    };
+    static FlashMock s_flash;
+    s_flash = FlashMock{};
+
+    struct FlashFns {
+        static HMODULE Query() noexcept {
+            return reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x69C3u));
+        }
+        static uint32_t WINAPI IsActive() { return s_flash.vfxActive; }
+        static uint32_t WINAPI SubmitEvt(const BwDx7VfxEvent* evt) {
+            if (evt) {
+                s_flash.events.push_back(*evt);
+            }
+            return s_flash.submitRet;
+        }
+        static bw::Dx7BridgeDispatch Resolve(HMODULE) noexcept {
+            bw::Dx7BridgeDispatch d{};
+            d.isVfxActive = &IsActive;
+            d.submitVfxEvent = &SubmitEvt;
+            return d;
+        }
+    };
+
+    bw::ClearVfxBridgeRuntimeCaches();
+    bw::RenderPassBridgeClient client(&FlashFns::Query, &FlashFns::Resolve);
+    bw::ScopedSceneMode missionScope(client, SceneMode::Mission);
+
+    // 1. Opaque unmapped weaponPtr must flush cleanly within TTL without dereferencing weaponPtr.
+    {
+        s_flash.events.clear();
+        const void* opaqueUnmapped = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x00001234u));
+        const float pos[3] = {11.0f, 22.0f, 3.5f};
+        EXPECT(bw::EnqueueValidatedWeaponFlashVfxAt(opaqueUnmapped, pos, 10000u));
+        bw::FlushPendingWeaponFlashVfxEventsAt(client, 10050u);
+        EXPECT(s_flash.events.size() == 1u);
+        if (s_flash.events.size() == 1u) {
+            EXPECT(s_flash.events[0].classIdHash == HashVfxClassIdAscii("weaponflash", 11u));
+            EXPECT(std::fabs(s_flash.events[0].origin[0] - 11.0f) < 1e-4f);
+            EXPECT(std::fabs(s_flash.events[0].origin[1] - 22.0f) < 1e-4f);
+            EXPECT(std::fabs(s_flash.events[0].origin[2] - 3.5f) < 1e-4f);
+        }
+    }
+
+    // 2. Synchronous FoW check at queue time + VirtualFree before flush:
+    //    weapon memory is freed/unmapped before flush, yet flush must still submit without deref.
+    {
+        s_flash.events.clear();
+        alignas(16) uint8_t localPlayer[0x60]{};
+        const uint32_t isLocalOne = 1u;
+        std::memcpy(localPlayer + bw::kPlayerIsLocalFlagOffset, &isLocalOne, sizeof(isLocalOne));
+        const void* playerPtrs[1] = {localPlayer};
+        alignas(16) uint8_t playerLib[0x40]{};
+        const void* cachedLocal = localPlayer;
+        const uintptr_t pBegin = reinterpret_cast<uintptr_t>(&playerPtrs[0]);
+        const uintptr_t pEnd = reinterpret_cast<uintptr_t>(&playerPtrs[1]);
+        std::memcpy(playerLib + bw::kPlayerLibraryCachedLocalOffset, &cachedLocal, sizeof(cachedLocal));
+        std::memcpy(playerLib + bw::kPlayerLibraryVecBeginOffset, &pBegin, sizeof(pBegin));
+        std::memcpy(playerLib + bw::kPlayerLibraryVecEndOffset, &pEnd, sizeof(pEnd));
+
+        bw::RetailVisibilityNode sentinel{};
+        bw::RetailVisibilityNode entry{};
+        sentinel.next = &entry;
+        sentinel.prev = &entry;
+        sentinel.value = nullptr;
+        entry.next = &sentinel;
+        entry.prev = &sentinel;
+        entry.value = localPlayer;
+        bw::RetailVisibilityList visLocal{};
+        visLocal.head = &sentinel;
+        visLocal.size = 1u;
+
+        alignas(16) uint8_t renderItem[0xA0]{};
+        const float alphaFull = 1.0f;
+        std::memcpy(renderItem + bw::kVfxRenderItemFadeAlphaOffset, &alphaFull, sizeof(alphaFull));
+
+        alignas(16) uint8_t charOwner[0x400]{};
+        const uint32_t charType = bw::kVfxBasicObjClassTypeChar;
+        const void* itemPtr = renderItem;
+        std::memcpy(charOwner + bw::kVfxBasicObjClassTypeOffset, &charType, sizeof(charType));
+        std::memcpy(charOwner + bw::kVfxBasicObjRenderItemOffset, &itemPtr, sizeof(itemPtr));
+        charOwner[bw::kVfxBasicObjActiveFlagOffset] = 1u;
+        charOwner[bw::kVfxBasicObjVisibleFlagOffset] = 0u; // hidden in FoW first
+        std::memcpy(charOwner + bw::kVfxBasicObjVisibilityListOffset, &visLocal, sizeof(visLocal));
+
+        void* weaponPage = VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        EXPECT(weaponPage != nullptr);
+        if (weaponPage) {
+            const void* ownerPtr = charOwner;
+            std::memcpy(static_cast<uint8_t*>(weaponPage) + bw::kVfxWeaponOwnerOffset, &ownerPtr, sizeof(ownerPtr));
+            const float pos[3] = {42.0f, -18.0f, 2.25f};
+
+            // Hidden shooter must be rejected synchronously at queue time.
+            EXPECT(!bw::QueueWeaponFlashVfxWithPlayerLibraryAt(weaponPage, playerLib, pos, 20000u));
+
+            // Make shooter visible, queue synchronously, then unmap weaponPage before flushing.
+            charOwner[bw::kVfxBasicObjVisibleFlagOffset] = 1u;
+            EXPECT(bw::QueueWeaponFlashVfxWithPlayerLibraryAt(weaponPage, playerLib, pos, 20000u));
+            EXPECT(VirtualFree(weaponPage, 0u, MEM_RELEASE) != 0);
+
+            // Flush at exact live upper edge (TTL - 1 ms) must succeed without touching freed memory.
+            bw::FlushPendingWeaponFlashVfxEventsAt(client, 20000u + bw::kVfxWeaponFlashTtlMs - 1u);
+            EXPECT(s_flash.events.size() == 1u);
+            if (s_flash.events.size() == 1u) {
+                EXPECT(std::fabs(s_flash.events[0].origin[0] - 42.0f) < 1e-4f);
+                EXPECT(std::fabs(s_flash.events[0].origin[1] - (-18.0f)) < 1e-4f);
+                EXPECT(std::fabs(s_flash.events[0].origin[2] - 2.25f) < 1e-4f);
+            }
+        }
+    }
+
+    // 3. TTL expiry: exact boundary (110 ms), long stall/minimize resume, backwards clock, and mixed batch.
+    {
+        const void* wA = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x00002001u));
+        const void* wB = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x00002002u));
+        const float posA[3] = {1.0f, 2.0f, 3.0f};
+        const float posB[3] = {7.0f, 8.0f, 9.0f};
+
+        // Exact TTL boundary (>= 110 ms) expires.
+        s_flash.events.clear();
+        EXPECT(bw::EnqueueValidatedWeaponFlashVfxAt(wA, posA, 30000u));
+        bw::FlushPendingWeaponFlashVfxEventsAt(client, 30000u + bw::kVfxWeaponFlashTtlMs);
+        EXPECT(s_flash.events.empty());
+
+        // Long stall / minimized resume (5000 ms later) must not burst stale flashes.
+        s_flash.events.clear();
+        EXPECT(bw::EnqueueValidatedWeaponFlashVfxAt(wA, posA, 40000u));
+        bw::FlushPendingWeaponFlashVfxEventsAt(client, 45000u);
+        EXPECT(s_flash.events.empty());
+
+        // Backwards timestamp fails closed without underflow.
+        s_flash.events.clear();
+        EXPECT(bw::EnqueueValidatedWeaponFlashVfxAt(wA, posA, 50000u));
+        bw::FlushPendingWeaponFlashVfxEventsAt(client, 49999u);
+        EXPECT(s_flash.events.empty());
+
+        // Mixed batch: stale flash A (age 120 ms) dropped, fresh flash B (age 40 ms) submitted.
+        s_flash.events.clear();
+        EXPECT(bw::EnqueueValidatedWeaponFlashVfxAt(wA, posA, 60000u));
+        EXPECT(bw::EnqueueValidatedWeaponFlashVfxAt(wB, posB, 60080u));
+        bw::FlushPendingWeaponFlashVfxEventsAt(client, 60120u);
+        EXPECT(s_flash.events.size() == 1u);
+        if (s_flash.events.size() == 1u) {
+            EXPECT(std::fabs(s_flash.events[0].origin[0] - 7.0f) < 1e-4f);
+            EXPECT(std::fabs(s_flash.events[0].origin[1] - 8.0f) < 1e-4f);
+            EXPECT(std::fabs(s_flash.events[0].origin[2] - 9.0f) < 1e-4f);
+        }
+
+        // Inactive VFX drains queue without submitting and never replays on later activation.
+        s_flash.events.clear();
+        s_flash.vfxActive = 0u;
+        EXPECT(bw::EnqueueValidatedWeaponFlashVfxAt(wA, posA, 70000u));
+        bw::FlushPendingWeaponFlashVfxEventsAt(client, 70010u);
+        EXPECT(s_flash.events.empty());
+        s_flash.vfxActive = 1u;
+        bw::FlushPendingWeaponFlashVfxEventsAt(client, 70020u);
+        EXPECT(s_flash.events.empty());
+    }
+
+    bw::ClearVfxBridgeRuntimeCaches();
+}
+
 } // namespace
 
 int main() {
@@ -18157,6 +18325,7 @@ int main() {
     TestAchievementsSystemLogic();
     TestBatchRuntimeSafety();
     TestBatchHooksFowSehLauncher();
+    TestAuditC3VfxPendingFlash();
     TestOfflinePeAoBVerification();
 
     if (g_failures > 0) {

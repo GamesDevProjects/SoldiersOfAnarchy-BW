@@ -3,6 +3,7 @@
 #include "common/bw_dx7_bridge_abi.h"
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_assets.h"
+#include "dx7/dx7_bridge.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -25,6 +26,13 @@ inline constexpr uint32_t kVfxMaxRibbonPoints = 64u;
 inline constexpr uint32_t kVfxMaxDistortionRings = 64u;
 inline constexpr uint32_t kVfxMaxActiveLights = 64u;
 inline constexpr uint32_t kVfxMaxActiveInstances = 256u;
+inline constexpr uint32_t kVfxReservedOneShotInstances = 64u;
+inline constexpr uint32_t kVfxMaxSustainedInstances =
+    kVfxMaxActiveInstances - kVfxReservedOneShotInstances;
+static_assert(
+    kVfxReservedOneShotInstances > 0u && kVfxReservedOneShotInstances < kVfxMaxActiveInstances,
+    "One-shot headroom must leave positive capacity for both one-shots and sustained emitters"
+);
 inline constexpr uint32_t kVfxMaxSeenEventKeys = 512u;
 inline constexpr uint64_t kVfxHotReloadIntervalMs = 500u;
 inline constexpr uint32_t kVfxEmitterExpireMissedFrames = 2u;
@@ -376,6 +384,24 @@ public:
     // and safe __suppress__ sentinel gating.
     VfxCatalogLookupResult ResolveCatalogMapping(uint32_t classIdHash, float scale) const noexcept;
 
+    // Resolves a bridge submission against the catalog, seen one-shot dedup ring, active
+    // sustained emitters, unstepped (age == 0) active one-shots, all same-frame queued events
+    // and emitters, and reserved one-shot headroom so retail FX are never suppressed when an
+    // instance slot cannot be allocated without prematurely evicting unstepped one-shots.
+    VfxResolveDecision ResolveBridgeSubmission(
+        uint32_t classIdHash,
+        float scale,
+        uint64_t key,
+        bool isSustained,
+        const uint64_t* pendingEventKeys = nullptr,
+        size_t pendingEventCount = 0u,
+        const uint64_t* pendingEmitterKeys = nullptr,
+        size_t pendingEmitterCount = 0u
+    ) const noexcept;
+
+    bool HasSeenEventKey(uint64_t eventKey) const noexcept;
+    bool HasActiveSustainedEmitter(uint64_t emitterKey) const noexcept;
+
     // Frame preparation: reloads assets (throttled), ingests events/emitters, advances
     // simulation by pause-aware simDeltaSec (0 during Active Pause), and populates active
     // VFX dynamic lights for DynamicLightsCB injection.
@@ -428,6 +454,7 @@ public:
     size_t GetActiveDistortionCount() const noexcept { return activeDistortionCount_; }
     size_t GetActiveLightCount() const noexcept { return activeLightCount_; }
     size_t GetActiveInstanceCount() const noexcept { return activeInstanceCount_; }
+    size_t GetActiveSustainedCount() const noexcept { return activeSustainedCount_; }
     bool HasActiveVisuals() const noexcept;
     uint32_t GetReadOnlyDsvCreateCountForTest() const noexcept { return readOnlyDsvCreateCount_; }
     bool HasAllocatedRenderTargetsForTest() const noexcept {
@@ -453,6 +480,9 @@ public:
     static constexpr size_t GetRibbonPointCapacity() noexcept { return kVfxMaxRibbonPoints; }
     static constexpr size_t GetDistortionPoolCapacity() noexcept { return kVfxMaxDistortionRings; }
     static constexpr size_t GetLightPoolCapacity() noexcept { return kVfxMaxActiveLights; }
+    static constexpr size_t GetInstancePoolCapacity() noexcept { return kVfxMaxActiveInstances; }
+    static constexpr size_t GetSustainedPoolCapacity() noexcept { return kVfxMaxSustainedInstances; }
+    static constexpr size_t GetReservedOneShotHeadroom() noexcept { return kVfxReservedOneShotInstances; }
 
 private:
     struct VfxParticle {
@@ -563,9 +593,8 @@ private:
     bool HasValidExplosionReplacement() const noexcept;
     uint32_t FindPresetIndex(std::string_view id) const noexcept;
 
-    bool HasSeenEventKey(uint64_t eventKey) const noexcept;
     void RecordSeenEventKey(uint64_t eventKey) noexcept;
-    uint32_t AllocateInstanceSlot() noexcept;
+    uint32_t AllocateInstanceSlot(bool isSustained) noexcept;
     uint32_t AllocateRibbonSlot() noexcept;
     void SpawnLayerParticle(
         VfxInstance& inst,
@@ -671,6 +700,7 @@ private:
     size_t activeRibbonCount_ = 0u;
     size_t activeLightCount_ = 0u;
     size_t activeInstanceCount_ = 0u;
+    size_t activeSustainedCount_ = 0u;
 
     bool hasLastSimTime_ = false;
     float lastSimTimeSec_ = 0.0f;

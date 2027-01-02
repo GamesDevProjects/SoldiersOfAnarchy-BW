@@ -799,7 +799,17 @@ private:
         uint32_t socketId,
         float outMatrix16[16]
     );
-    static bool OnBridgeResolveVfxClass(void* ctx, uint32_t classIdHash, float scale);
+    static VfxResolveDecision OnBridgeResolveVfxClass(
+        void* ctx,
+        uint32_t classIdHash,
+        float scale,
+        uint64_t key,
+        bool isSustained,
+        const uint64_t* pendingEventKeys,
+        size_t pendingEventCount,
+        const uint64_t* pendingEmitterKeys,
+        size_t pendingEmitterCount
+    );
     static bool OnBridgeResolveVfxWeather(void* ctx, uint32_t weatherType);
 
     D3D11BackendOptions options_{};

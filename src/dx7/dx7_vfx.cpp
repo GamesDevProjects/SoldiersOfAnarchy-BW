@@ -2547,6 +2547,7 @@ void Dx7VfxPass::ResetSimulation() noexcept {
     activeRibbonCount_ = 0u;
     activeLightCount_ = 0u;
     activeInstanceCount_ = 0u;
+    activeSustainedCount_ = 0u;
     hasLastSimTime_ = false;
     lastSimTimeSec_ = 0.0f;
     simElapsedSec_ = 0.0f;
@@ -2630,6 +2631,9 @@ bool Dx7VfxPass::TryInspectActiveRibbonOwnerForTest(
 }
 
 bool Dx7VfxPass::HasSeenEventKey(uint64_t eventKey) const noexcept {
+    if (eventKey == 0u) {
+        return false;
+    }
     for (uint32_t i = 0u; i < seenEventKeyCount_; ++i) {
         if (seenEventKeys_[i] == eventKey) {
             return true;
@@ -2638,7 +2642,133 @@ bool Dx7VfxPass::HasSeenEventKey(uint64_t eventKey) const noexcept {
     return false;
 }
 
+bool Dx7VfxPass::HasActiveSustainedEmitter(uint64_t emitterKey) const noexcept {
+    if (emitterKey == 0u) {
+        return false;
+    }
+    for (const VfxInstance& inst : instances_) {
+        if (inst.active && inst.isSustained && inst.key == emitterKey) {
+            return true;
+        }
+    }
+    return false;
+}
+
+VfxResolveDecision Dx7VfxPass::ResolveBridgeSubmission(
+    uint32_t classIdHash,
+    float scale,
+    uint64_t key,
+    bool isSustained,
+    const uint64_t* pendingEventKeys,
+    size_t pendingEventCount,
+    const uint64_t* pendingEmitterKeys,
+    size_t pendingEmitterCount
+) const noexcept {
+    const VfxCatalogLookupResult lookup = ResolveCatalogMapping(classIdHash, scale);
+    if (lookup.action == VfxCatalogLookupResult::Action::None) {
+        return VfxResolveDecision::Reject;
+    }
+    if (lookup.action == VfxCatalogLookupResult::Action::Suppress) {
+        return VfxResolveDecision::SuppressOnly;
+    }
+    if (!lookup.preset || FindPresetIndex(lookup.preset->id) >= presets_.size()) {
+        return VfxResolveDecision::Reject;
+    }
+
+    size_t effectivePendingNewEvents = 0u;
+    bool keyIsAlreadyPendingEvent = false;
+    if (pendingEventKeys != nullptr && pendingEventCount > 0u) {
+        for (size_t i = 0u; i < pendingEventCount; ++i) {
+            const uint64_t pk = pendingEventKeys[i];
+            if (pk == 0u) {
+                ++effectivePendingNewEvents;
+                continue;
+            }
+            if (!isSustained && pk == key) {
+                keyIsAlreadyPendingEvent = true;
+            }
+            if (HasSeenEventKey(pk)) {
+                continue;
+            }
+            bool dup = false;
+            for (size_t j = 0u; j < i; ++j) {
+                if (pendingEventKeys[j] == pk) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                ++effectivePendingNewEvents;
+            }
+        }
+    }
+
+    size_t effectivePendingNewEmitters = 0u;
+    bool keyIsAlreadyPendingEmitter = false;
+    if (pendingEmitterKeys != nullptr && pendingEmitterCount > 0u) {
+        for (size_t i = 0u; i < pendingEmitterCount; ++i) {
+            const uint64_t pk = pendingEmitterKeys[i];
+            if (pk == 0u) {
+                continue;
+            }
+            if (isSustained && pk == key) {
+                keyIsAlreadyPendingEmitter = true;
+            }
+            if (HasActiveSustainedEmitter(pk)) {
+                continue;
+            }
+            bool dup = false;
+            for (size_t j = 0u; j < i; ++j) {
+                if (pendingEmitterKeys[j] == pk) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                ++effectivePendingNewEmitters;
+            }
+        }
+    }
+
+    size_t unsteppedActiveOneShots = 0u;
+    for (const VfxInstance& inst : instances_) {
+        if (inst.active && !inst.isSustained && !(inst.age > 0.0f)) {
+            ++unsteppedActiveOneShots;
+        }
+    }
+    const size_t nonEvictableUsed =
+        activeSustainedCount_ +
+        unsteppedActiveOneShots +
+        effectivePendingNewEmitters +
+        effectivePendingNewEvents;
+
+    if (!isSustained) {
+        if (key != 0u && (HasSeenEventKey(key) || keyIsAlreadyPendingEvent)) {
+            return VfxResolveDecision::SuppressOnly;
+        }
+        if (nonEvictableUsed >= kVfxMaxActiveInstances) {
+            return VfxResolveDecision::Reject;
+        }
+        return VfxResolveDecision::AllocateNew;
+    }
+
+    if (key == 0u) {
+        return VfxResolveDecision::Reject;
+    }
+    if (HasActiveSustainedEmitter(key) || keyIsAlreadyPendingEmitter) {
+        return VfxResolveDecision::AcceptExisting;
+    }
+    if (activeSustainedCount_ + effectivePendingNewEmitters >= kVfxMaxSustainedInstances ||
+        nonEvictableUsed >= kVfxMaxActiveInstances) {
+        return VfxResolveDecision::Reject;
+    }
+    return VfxResolveDecision::AllocateNew;
+}
+
 void Dx7VfxPass::RecordSeenEventKey(uint64_t eventKey) noexcept {
+    if (eventKey == 0u) {
+        return;
+    }
     seenEventKeys_[seenEventKeyCursor_] = eventKey;
     seenEventKeyCursor_ = (seenEventKeyCursor_ + 1u) % kVfxMaxSeenEventKeys;
     if (seenEventKeyCount_ < kVfxMaxSeenEventKeys) {
@@ -2646,15 +2776,19 @@ void Dx7VfxPass::RecordSeenEventKey(uint64_t eventKey) noexcept {
     }
 }
 
-uint32_t Dx7VfxPass::AllocateInstanceSlot() noexcept {
+uint32_t Dx7VfxPass::AllocateInstanceSlot(bool isSustained) noexcept {
+    if (isSustained && activeSustainedCount_ >= kVfxMaxSustainedInstances) {
+        return 0xFFFFFFFFu;
+    }
     for (uint32_t i = 0u; i < kVfxMaxActiveInstances; ++i) {
         if (!instances_[i].active) {
             return i;
         }
     }
-    // Evict oldest one-shot instance if pool is saturated.
+    // Evict oldest already-stepped (age > 0) one-shot instance if pool is saturated.
+    // Unstepped (age == 0) one-shots have not emitted their t=0 burst yet and stay protected.
     uint32_t oldestIdx = 0xFFFFFFFFu;
-    float oldestAge = -1.0f;
+    float oldestAge = 0.0f;
     for (uint32_t i = 0u; i < kVfxMaxActiveInstances; ++i) {
         if (!instances_[i].isSustained && instances_[i].age > oldestAge) {
             oldestAge = instances_[i].age;
@@ -2704,9 +2838,8 @@ void Dx7VfxPass::IngestFrameInputs(
         }
         const VfxCatalogLookupResult lookup = ResolveCatalogMapping(evt.classIdHash, evt.scale);
         if (lookup.action != VfxCatalogLookupResult::Action::SpawnPreset || !lookup.preset) {
-            if (evt.eventKey != 0u) {
-                RecordSeenEventKey(evt.eventKey);
-            }
+            // Do not record Action::Suppress (ExpSmoke01, ExplosionJunk) or Action::None
+            // events into seenEventKeys_, so they cannot evict live Ex01 dedup keys.
             continue;
         }
 
@@ -2714,7 +2847,7 @@ void Dx7VfxPass::IngestFrameInputs(
         if (presetIndex >= presets_.size()) {
             continue;
         }
-        const uint32_t slot = AllocateInstanceSlot();
+        const uint32_t slot = AllocateInstanceSlot(/*isSustained=*/false);
         if (slot == 0xFFFFFFFFu) {
             continue;
         }
@@ -2822,7 +2955,7 @@ void Dx7VfxPass::IngestFrameInputs(
         if (presetIndex >= presets_.size()) {
             continue;
         }
-        const uint32_t slot = AllocateInstanceSlot();
+        const uint32_t slot = AllocateInstanceSlot(/*isSustained=*/true);
         if (slot == 0xFFFFFFFFu) {
             continue;
         }
@@ -2884,6 +3017,7 @@ void Dx7VfxPass::IngestFrameInputs(
             }
         }
         ++activeInstanceCount_;
+        ++activeSustainedCount_;
     }
 
     // 3. Expire sustained emitters after missing 2 Mission frames (FoW + destruction safe).
@@ -2903,6 +3037,7 @@ void Dx7VfxPass::IngestFrameInputs(
                 }
                 inst.active = false;
                 if (activeInstanceCount_ > 0u) --activeInstanceCount_;
+                if (activeSustainedCount_ > 0u) --activeSustainedCount_;
             }
         }
     }

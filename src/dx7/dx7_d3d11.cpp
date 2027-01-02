@@ -5092,32 +5092,49 @@ void D3D11Backend::RefreshSkinnedCharFastFlagsLocked() noexcept {
     skinnedCharReadyFast_.store(ready, std::memory_order_release);
 }
 
-bool D3D11Backend::OnBridgeResolveVfxClass(void* ctx, uint32_t classIdHash, float scale) {
+VfxResolveDecision D3D11Backend::OnBridgeResolveVfxClass(
+    void* ctx,
+    uint32_t classIdHash,
+    float scale,
+    uint64_t key,
+    bool isSustained,
+    const uint64_t* pendingEventKeys,
+    size_t pendingEventCount,
+    const uint64_t* pendingEmitterKeys,
+    size_t pendingEmitterCount
+) {
     auto* self = static_cast<D3D11Backend*>(ctx);
     if (!self) {
-        return false;
+        return VfxResolveDecision::Reject;
     }
     std::lock_guard<std::recursive_mutex> ctxLock(self->contextMutex_);
     if (!self->IsInitialized() || self->IsDeviceLost() || !self->vfxPass_.IsReady()) {
-        return false;
+        return VfxResolveDecision::Reject;
     }
     const GraphicsConfig effGraphics = self->GetEffectiveGraphicsConfig();
     if (!effGraphics.hdContent || !effGraphics.vfxOverhaul) {
-        return false;
+        return VfxResolveDecision::Reject;
     }
 #ifdef BW_ENABLE_CAPTURE_AB
     const Dx7CaptureConfig effCap = self->GetEffectiveCaptureConfig();
     if (self->captureController_.IsLiveVanillaPreview(effCap)) {
-        return false;
+        return VfxResolveDecision::Reject;
     }
 #endif
     (void)self->vfxPass_.EnsureAssetsLoaded(self->GetEffectiveAssetBaseDir());
     if (!self->vfxPass_.HasLoadedAssets()) {
-        return false;
+        return VfxResolveDecision::Reject;
     }
-    const VfxCatalogLookupResult lookup = self->vfxPass_.ResolveCatalogMapping(classIdHash, scale);
-    return lookup.action == VfxCatalogLookupResult::Action::SpawnPreset ||
-           lookup.action == VfxCatalogLookupResult::Action::Suppress;
+    return self->vfxPass_.ResolveBridgeSubmission(
+        classIdHash,
+        scale,
+        key,
+        isSustained,
+        pendingEventKeys,
+        pendingEventCount,
+        pendingEmitterKeys,
+        pendingEmitterCount
+    );
 }
 
 bool D3D11Backend::OnBridgeResolveVfxWeather(void* ctx, uint32_t weatherType) {

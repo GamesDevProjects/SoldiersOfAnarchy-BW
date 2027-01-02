@@ -142,12 +142,30 @@ bool TrySubmitEx01Vfx(void* self) noexcept;
 bool TrySubmitFireShape01Vfx(void* self) noexcept;
 bool TrySubmitParticleWrapperVfx(void* self, uintptr_t moduleBase) noexcept;
 
+inline constexpr uint64_t kVfxWeaponFlashTtlMs           = 110u;
+
 // Queues a one-shot WeaponFlash VFX event on activation during Mission::Tick only when the
-// shooter is visible out of Fog of War; re-verified and flushed on the next Mission render frame.
+// shooter is visible out of Fog of War; flushed on the next Mission render frame within its
+// ~110 ms TTL without dereferencing weaponPtr.
 void QueueWeaponFlashVfxOnActivation(const void* weaponPtr, const float worldPos[3]) noexcept;
+
+// Clock-parameterized helpers for synchronous FoW queueing and TTL-bounded flushing
+// (weaponPtr is stored strictly as an opaque identity key after queue-time validation).
+bool QueueWeaponFlashVfxWithPlayerLibraryAt(
+    const void* weaponPtr,
+    const void* playerLibrary,
+    const float worldPos[3],
+    uint64_t nowMs
+) noexcept;
+bool EnqueueValidatedWeaponFlashVfxAt(
+    const void* weaponPtr,
+    const float worldPos[3],
+    uint64_t nowMs
+) noexcept;
 
 // Drains queued WeaponFlash VFX events into the bridge during Mission render.
 void FlushPendingWeaponFlashVfxEvents(RenderPassBridgeClient& bridge) noexcept;
+void FlushPendingWeaponFlashVfxEventsAt(RenderPassBridgeClient& bridge, uint64_t nowMs) noexcept;
 
 // Returns true if weaponPtr recently had a WeaponFlash VFX event accepted by Tier-3 VFX
 // (used by patch_dynamic_lights.cpp to avoid emitting a duplicate Stage 4 dynamic light).

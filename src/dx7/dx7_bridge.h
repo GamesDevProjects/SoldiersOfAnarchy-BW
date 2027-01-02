@@ -49,7 +49,25 @@ using SkinnedCharEvalSocketCallback = bool(*)(
     float outMatrix16[16]
 );
 
-using VfxResolveClassCallback = bool(*)(void* ctx, uint32_t classIdHash, float scale);
+// Per-submission resolution result returned by D3D11Backend::OnBridgeResolveVfxClass.
+enum class VfxResolveDecision : uint8_t {
+    Reject = 0u,         // Unmapped, inactive, missing preset, or saturated pool -> fail open to retail FX
+    SuppressOnly = 1u,   // Action::Suppress or already-seen one-shot -> suppress retail FX without queueing
+    AcceptExisting = 2u, // Already-active or already-queued sustained emitter -> coalesce update without reserving a new slot
+    AllocateNew = 3u,    // New event or new sustained emitter with available slot -> queue for frame ingestion
+};
+
+using VfxResolveClassCallback = VfxResolveDecision(*)(
+    void* ctx,
+    uint32_t classIdHash,
+    float scale,
+    uint64_t key,
+    bool isSustained,
+    const uint64_t* pendingEventKeys,
+    size_t pendingEventCount,
+    const uint64_t* pendingEmitterKeys,
+    size_t pendingEmitterCount
+);
 using VfxResolveWeatherCallback = bool(*)(void* ctx, uint32_t weatherType);
 
 // Lock-free atomic scene mode and pass tag state shared between ddraw.dll C ABI exports
