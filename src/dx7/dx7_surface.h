@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -19,6 +20,99 @@ struct ID3D11ShaderResourceView;
 struct ID3D11Texture2D;
 
 namespace bw::dx7 {
+
+// Lightweight RAII COM reference holder (zero external headers required).
+// Owns one AddRef'd COM reference and releases it deterministically on Reset() or destruction.
+template <typename T>
+class ComRef {
+public:
+    ComRef() noexcept = default;
+    ComRef(std::nullptr_t) noexcept {}
+
+    // Takes ownership of an already-AddRef'd pointer (does NOT call AddRef).
+    static ComRef Attach(T* p) noexcept {
+        ComRef ref;
+        ref.ptr_ = p;
+        return ref;
+    }
+
+    // Adds a reference to a borrowed pointer (calls AddRef if non-null).
+    static ComRef CopyFrom(T* p) noexcept {
+        if (p) {
+            p->AddRef();
+        }
+        return Attach(p);
+    }
+
+    ~ComRef() noexcept {
+        Reset();
+    }
+
+    ComRef(const ComRef& other) noexcept : ptr_(other.ptr_) {
+        if (ptr_) {
+            ptr_->AddRef();
+        }
+    }
+
+    ComRef& operator=(const ComRef& other) noexcept {
+        if (this != &other) {
+            T* old = ptr_;
+            ptr_ = other.ptr_;
+            if (ptr_) {
+                ptr_->AddRef();
+            }
+            if (old) {
+                old->Release();
+            }
+        }
+        return *this;
+    }
+
+    ComRef(ComRef&& other) noexcept : ptr_(other.ptr_) {
+        other.ptr_ = nullptr;
+    }
+
+    ComRef& operator=(ComRef&& other) noexcept {
+        if (this != &other) {
+            T* old = ptr_;
+            ptr_ = other.ptr_;
+            other.ptr_ = nullptr;
+            if (old) {
+                old->Release();
+            }
+        }
+        return *this;
+    }
+
+    ComRef& operator=(std::nullptr_t) noexcept {
+        Reset();
+        return *this;
+    }
+
+    void Reset() noexcept {
+        T* old = ptr_;
+        ptr_ = nullptr;
+        if (old) {
+            old->Release();
+        }
+    }
+
+    T* Detach() noexcept {
+        T* p = ptr_;
+        ptr_ = nullptr;
+        return p;
+    }
+
+    T* Get() const noexcept { return ptr_; }
+    T* operator->() const noexcept { return ptr_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    bool operator==(std::nullptr_t) const noexcept { return ptr_ == nullptr; }
+    bool operator!=(std::nullptr_t) const noexcept { return ptr_ != nullptr; }
+
+private:
+    T* ptr_ = nullptr;
+};
 
 // Additional DirectDraw 7 flags for surface enumeration and private data.
 // (All kDDERR_* HRESULTs are consolidated in dx7_abi.h.)
@@ -232,6 +326,11 @@ public:
     ID3D11ShaderResourceView* GetGpuSrv() const;
     ID3D11RenderTargetView* GetGpuRtv() const;
     ID3D11DepthStencilView* GetGpuDsv() const;
+    ComRef<ID3D11Texture2D> AcquireGpuTexture() const noexcept;
+    ComRef<ID3D11Texture2D> AcquireGpuDepthTexture() const noexcept;
+    ComRef<ID3D11ShaderResourceView> AcquireGpuSrv() const noexcept;
+    ComRef<ID3D11RenderTargetView> AcquireGpuRtv() const noexcept;
+    ComRef<ID3D11DepthStencilView> AcquireGpuDsv() const noexcept;
     bool HasGpuResources() const;
     void MarkGpuAuthoritative() noexcept;
     bool IsGpuAuthoritative() const noexcept;

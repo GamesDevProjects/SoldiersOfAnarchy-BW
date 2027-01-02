@@ -100,7 +100,12 @@ HRESULT GetLiveRenderState(const FfpState& state, DWORD stateType, DWORD* outVal
 HRESULT SetLiveTextureStageState(FfpState& state, DWORD stage, DWORD stateType, DWORD value) noexcept;
 HRESULT GetLiveTextureStageState(const FfpState& state, DWORD stage, DWORD stateType, DWORD* outValue) noexcept;
 
-HRESULT SetLiveTexture(FfpState& state, DWORD stage, IDirectDrawSurface7* texture) noexcept;
+HRESULT SetLiveTexture(
+    FfpState& state,
+    DWORD stage,
+    IDirectDrawSurface7* texture,
+    IDirectDrawSurface7** outReplaced = nullptr
+) noexcept;
 HRESULT GetLiveTexture(const FfpState& state, DWORD stage, IDirectDrawSurface7** outTexture) noexcept;
 
 HRESULT SetLiveTransform(FfpState& state, DWORD transformType, const D3DMATRIX& matrix) noexcept;
@@ -191,16 +196,32 @@ public:
     size_t GetBlockCount() const noexcept { return blocks_.size(); }
 
     HRESULT CreateStateBlock(DWORD blockType, const FfpState& liveState, DWORD* outHandle);
-    HRESULT BeginStateBlock();
+    HRESULT BeginStateBlock(StateBlockRecord* outDiscarded = nullptr);
     HRESULT EndStateBlock(DWORD* outHandle);
-    HRESULT ApplyStateBlock(DWORD handle, FfpState& liveState);
-    HRESULT CaptureStateBlock(DWORD handle, const FfpState& liveState);
-    HRESULT DeleteStateBlock(DWORD handle);
+    HRESULT ApplyStateBlock(
+        DWORD handle,
+        FfpState& liveState,
+        IDirectDrawSurface7** outReplacedTextures = nullptr,
+        size_t replacedCapacity = 0u,
+        size_t* outReplacedCount = nullptr
+    );
+    HRESULT CaptureStateBlock(
+        DWORD handle,
+        const FfpState& liveState,
+        IDirectDrawSurface7** outReplacedTextures = nullptr,
+        size_t replacedCapacity = 0u,
+        size_t* outReplacedCount = nullptr
+    );
+    HRESULT DeleteStateBlock(DWORD handle, StateBlockRecord* outDeleted = nullptr);
 
     // Sparse delta recorders (must be called only while IsRecording() is true).
     HRESULT RecordRenderState(DWORD stateType, DWORD value);
     HRESULT RecordTextureStageState(DWORD stage, DWORD stateType, DWORD value);
-    HRESULT RecordTexture(DWORD stage, IDirectDrawSurface7* texture);
+    HRESULT RecordTexture(
+        DWORD stage,
+        IDirectDrawSurface7* texture,
+        IDirectDrawSurface7** outReplaced = nullptr
+    );
     HRESULT RecordTransform(DWORD transformType, const D3DMATRIX& matrix);
     HRESULT RecordMaterial(const D3DMATERIAL7& material);
     HRESULT RecordLight(DWORD lightIndex, const D3DLIGHT7& light);
@@ -220,7 +241,13 @@ private:
 // otherwise mutate live FfpState directly.
 HRESULT DispatchSetRenderState(FfpState& live, StateBlockManager& sb, DWORD stateType, DWORD value);
 HRESULT DispatchSetTextureStageState(FfpState& live, StateBlockManager& sb, DWORD stage, DWORD stateType, DWORD value);
-HRESULT DispatchSetTexture(FfpState& live, StateBlockManager& sb, DWORD stage, IDirectDrawSurface7* texture);
+HRESULT DispatchSetTexture(
+    FfpState& live,
+    StateBlockManager& sb,
+    DWORD stage,
+    IDirectDrawSurface7* texture,
+    IDirectDrawSurface7** outReplaced = nullptr
+);
 HRESULT DispatchSetTransform(FfpState& live, StateBlockManager& sb, DWORD transformType, const D3DMATRIX& matrix);
 HRESULT DispatchSetMaterial(FfpState& live, StateBlockManager& sb, const D3DMATERIAL7& material);
 HRESULT DispatchSetLight(FfpState& live, StateBlockManager& sb, DWORD lightIndex, const D3DLIGHT7& light);

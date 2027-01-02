@@ -20,6 +20,8 @@ struct BridgeFrameMarkers {
 };
 
 using BridgeBoundaryCallback = void(*)(BridgeBoundaryEvent evt, void* userData) noexcept;
+using BridgeBoundaryRetainCallback = bool(*)(void* userData) noexcept;
+using BridgeBoundaryReleaseCallback = void(*)(void* userData) noexcept;
 
 // Stage 5.6 pending blast/fire burn mask operations drained atomically in causal order
 // (clear -> bounds -> stamps).
@@ -205,7 +207,16 @@ void CopyBridgeSubmittedPauseOverlay(
 );
 
 // Registers/unregisters the active renderer callback notified on WorldGeometryEnd / WorldEnd.
-void SetBridgeBoundaryCallback(BridgeBoundaryCallback cb, void* userData) noexcept;
+// Optional retainCb/releaseCb hooks pin userData lifetime across each accepted invocation.
+// ClearBridgeBoundaryCallback (and SetBridgeBoundaryCallback when replacing an active callback)
+// drains other threads' in-flight callback invocations before returning (exempting only the
+// calling thread's own re-entrant depth so same-thread re-entry never deadlocks).
+void SetBridgeBoundaryCallback(
+    BridgeBoundaryCallback cb,
+    void* userData,
+    BridgeBoundaryRetainCallback retainCb = nullptr,
+    BridgeBoundaryReleaseCallback releaseCb = nullptr
+) noexcept;
 void ClearBridgeBoundaryCallback(void* expectedUserData) noexcept;
 
 // Resets scene mode, pass tag, csmReady, Stage 4 frame queues/markers, and any test config override.

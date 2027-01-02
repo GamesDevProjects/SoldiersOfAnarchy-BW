@@ -549,6 +549,31 @@ ID3D11DepthStencilView* Dx7Surface::GetGpuDsv() const {
     return gpuCache_.dsv;
 }
 
+ComRef<ID3D11Texture2D> Dx7Surface::AcquireGpuTexture() const noexcept {
+    std::lock_guard<std::mutex> lock(gpuMutex_);
+    return ComRef<ID3D11Texture2D>::CopyFrom(gpuCache_.texture);
+}
+
+ComRef<ID3D11Texture2D> Dx7Surface::AcquireGpuDepthTexture() const noexcept {
+    std::lock_guard<std::mutex> lock(gpuMutex_);
+    return ComRef<ID3D11Texture2D>::CopyFrom(gpuCache_.depthTexture);
+}
+
+ComRef<ID3D11ShaderResourceView> Dx7Surface::AcquireGpuSrv() const noexcept {
+    std::lock_guard<std::mutex> lock(gpuMutex_);
+    return ComRef<ID3D11ShaderResourceView>::CopyFrom(gpuCache_.srv);
+}
+
+ComRef<ID3D11RenderTargetView> Dx7Surface::AcquireGpuRtv() const noexcept {
+    std::lock_guard<std::mutex> lock(gpuMutex_);
+    return ComRef<ID3D11RenderTargetView>::CopyFrom(gpuCache_.rtv);
+}
+
+ComRef<ID3D11DepthStencilView> Dx7Surface::AcquireGpuDsv() const noexcept {
+    std::lock_guard<std::mutex> lock(gpuMutex_);
+    return ComRef<ID3D11DepthStencilView>::CopyFrom(gpuCache_.dsv);
+}
+
 bool Dx7Surface::HasGpuResources() const {
     std::lock_guard<std::mutex> lock(gpuMutex_);
     return gpuCache_.texture != nullptr ||

@@ -39,6 +39,8 @@ public:
 
     // D3D11 backend lifecycle and render-thread presentation hooks.
     void ConfigureD3D11Backend(const D3D11BackendOptions& options);
+    std::shared_ptr<D3D11Backend> AcquireD3D11Backend();
+    std::shared_ptr<D3D11Backend> TryAcquireD3D11Backend() const;
     D3D11Backend* EnsureD3D11Backend();
     D3D11Backend* GetD3D11Backend() const;
     bool HasPendingBlastMaskSnapshotForTest() const;
@@ -161,7 +163,7 @@ private:
     HRESULT GetDisplayModeLegacyImpl(DDSURFACEDESC* lpDDSurfaceDesc);
     HRESULT GetGDISurfaceLegacyImpl(IDirectDrawSurface** lplpGDIDDSSurface);
     void QueryActiveDisplayModeLocked(DWORD& width, DWORD& height, DWORD& bpp, DWORD& refresh) const;
-    D3D11Backend* EnsureD3D11BackendLocked(bool* outOutOfMemory = nullptr) noexcept;
+    std::shared_ptr<D3D11Backend> EnsureD3D11BackendLocked(bool* outOutOfMemory = nullptr) noexcept;
 
     std::atomic<LONG> refCount_{1};
     // Lock ordering: backendMutex_ -> stateMutex_ (never lock backendMutex_ while holding stateMutex_).
@@ -183,7 +185,7 @@ private:
 
     D3D11BackendOptions d3d11Options_{};
     bool d3d11OptionsConfigured_ = false;
-    std::unique_ptr<D3D11Backend> d3d11Backend_;
+    std::shared_ptr<D3D11Backend> d3d11Backend_;
     BlastMaskCpuSnapshot pendingBlastMaskSnapshot_{};
     bool backendRecoveryPending_ = false;
 

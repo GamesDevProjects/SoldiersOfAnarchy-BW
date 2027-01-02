@@ -2511,7 +2511,7 @@ void TestMultithreadedLoadThreadStress() {
     std::thread reader([dd7, sharedSurf, &stopReaders, &mtErrors, &enumPasses, &sharedReads]() {
         Dx7Surface* sharedImpl = Dx7Surface::FromInterface(sharedSurf);
         std::vector<uint8_t> rgba;
-        while (!stopReaders.load(std::memory_order_acquire)) {
+        do {
             struct ReaderCtx {
                 std::vector<uint8_t>* rgbaBuf;
                 std::atomic<int>* errors;
@@ -2551,7 +2551,7 @@ void TestMultithreadedLoadThreadStress() {
             } else {
                 mtErrors.fetch_add(1);
             }
-        }
+        } while (!stopReaders.load(std::memory_order_acquire));
     });
 
     for (auto& th : loaders) {
@@ -35893,6 +35893,2148 @@ void TestAuditP3BStage7And8BayerFadeWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestAuditP3AThreadingAndLifetimeWarp() {
+    using namespace bw::dx7;
+    ResetBridgeState();
+
+    const int64_t baselineDev = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    using BwDD7 = bw::dx7::IDirectDraw7;
+    using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+    using BwD3D7 = bw::dx7::IDirect3D7;
+    using BwDev7 = bw::dx7::IDirect3DDevice7;
+    using BwDesc2 = bw::dx7::DDSURFACEDESC2;
+    using BwVp7 = bw::dx7::D3DVIEWPORT7;
+
+    // -----------------------------------------------------------------------
+    // 1. Boundary callback drain + re-entry non-deadlock (dx7_bridge)
+    // -----------------------------------------------------------------------
+    {
+        struct DrainCtx {
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool entered = false;
+            bool allowExit = false;
+            std::atomic<bool> exited{false};
+            std::atomic<int> calls{0};
+        } drainCtx;
+
+        auto blockingCb = [](BridgeBoundaryEvent, void* userData) noexcept {
+            auto* c = static_cast<DrainCtx*>(userData);
+            c->calls.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(c->mtx);
+                c->entered = true;
+            }
+            c->cv.notify_all();
+            {
+                std::unique_lock<std::mutex> lk(c->mtx);
+                c->cv.wait(lk, [c]() { return c->allowExit; });
+            }
+            c->exited.store(true, std::memory_order_release);
+        };
+
+        // 1a. ClearBridgeBoundaryCallback blocks until in-flight NotifyBoundaryCallback exits.
+        SetBridgeBoundaryCallback(blockingCb, &drainCtx);
+        std::thread callerThread([]() { MarkBridgeWorldEnd(); });
+        {
+            std::unique_lock<std::mutex> lk(drainCtx.mtx);
+            EXPECT(drainCtx.cv.wait_for(lk, std::chrono::seconds(2), [&]() { return drainCtx.entered; }));
+        }
+
+        std::atomic<bool> clearReturned{false};
+        std::atomic<bool> exitedBeforeClearReturned{false};
+        std::thread clearerThread([&]() {
+            ClearBridgeBoundaryCallback(&drainCtx);
+            exitedBeforeClearReturned.store(drainCtx.exited.load(std::memory_order_acquire), std::memory_order_release);
+            clearReturned.store(true, std::memory_order_release);
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        EXPECT(!clearReturned.load(std::memory_order_acquire));
+
+        {
+            std::lock_guard<std::mutex> lk(drainCtx.mtx);
+            drainCtx.allowExit = true;
+        }
+        drainCtx.cv.notify_all();
+        callerThread.join();
+        clearerThread.join();
+
+        EXPECT(clearReturned.load(std::memory_order_acquire));
+        EXPECT(exitedBeforeClearReturned.load(std::memory_order_acquire));
+        EXPECT(drainCtx.calls.load(std::memory_order_acquire) == 1);
+
+        // 1b. SetBridgeBoundaryCallback replacing a non-null callback also drains in-flight caller.
+        drainCtx.entered = false;
+        drainCtx.allowExit = false;
+        drainCtx.exited.store(false, std::memory_order_release);
+        std::atomic<int> replacementCalls{0};
+        auto replacementCb = [](BridgeBoundaryEvent, void* userData) noexcept {
+            static_cast<std::atomic<int>*>(userData)->fetch_add(1, std::memory_order_relaxed);
+        };
+
+        SetBridgeBoundaryCallback(blockingCb, &drainCtx);
+        std::thread callerThread2([]() { MarkBridgeWorldEnd(); });
+        {
+            std::unique_lock<std::mutex> lk(drainCtx.mtx);
+            EXPECT(drainCtx.cv.wait_for(lk, std::chrono::seconds(2), [&]() { return drainCtx.entered; }));
+        }
+
+        std::atomic<bool> setReturned{false};
+        std::atomic<bool> exitedBeforeSetReturned{false};
+        std::thread setterThread([&]() {
+            SetBridgeBoundaryCallback(replacementCb, &replacementCalls);
+            exitedBeforeSetReturned.store(drainCtx.exited.load(std::memory_order_acquire), std::memory_order_release);
+            setReturned.store(true, std::memory_order_release);
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        EXPECT(!setReturned.load(std::memory_order_acquire));
+
+        {
+            std::lock_guard<std::mutex> lk(drainCtx.mtx);
+            drainCtx.allowExit = true;
+        }
+        drainCtx.cv.notify_all();
+        callerThread2.join();
+        setterThread.join();
+
+        EXPECT(setReturned.load(std::memory_order_acquire));
+        EXPECT(exitedBeforeSetReturned.load(std::memory_order_acquire));
+        MarkBridgeWorldEnd();
+        EXPECT(replacementCalls.load(std::memory_order_acquire) == 1);
+
+        // 1c. Same-thread re-entrant ClearBridgeBoundaryCallback / SetBridgeBoundaryCallback never deadlocks.
+        struct ReentryCtx {
+            int clearCalls = 0;
+            int replaceCalls = 0;
+            int nextCalls = 0;
+        } reentryCtx;
+
+        auto selfClearCb = [](BridgeBoundaryEvent, void* userData) noexcept {
+            auto* c = static_cast<ReentryCtx*>(userData);
+            ++c->clearCalls;
+            ClearBridgeBoundaryCallback(userData);
+        };
+        SetBridgeBoundaryCallback(selfClearCb, &reentryCtx);
+        MarkBridgeWorldEnd();
+        MarkBridgeWorldEnd();
+        EXPECT(reentryCtx.clearCalls == 1);
+
+        static auto* s_nextCb = +[](BridgeBoundaryEvent, void* u) noexcept {
+            ++static_cast<ReentryCtx*>(u)->nextCalls;
+        };
+        auto selfReplaceCb = [](BridgeBoundaryEvent, void* userData) noexcept {
+            auto* c = static_cast<ReentryCtx*>(userData);
+            ++c->replaceCalls;
+            SetBridgeBoundaryCallback(s_nextCb, userData);
+        };
+        SetBridgeBoundaryCallback(selfReplaceCb, &reentryCtx);
+        MarkBridgeWorldEnd();
+        MarkBridgeWorldEnd();
+        EXPECT(reentryCtx.replaceCalls == 1);
+        EXPECT(reentryCtx.nextCalls == 1);
+        ClearBridgeBoundaryCallback(nullptr);
+
+        // 1d. Re-entrant ClearBridgeBoundaryCallback on Thread 1 drains a concurrent Thread 2
+        //     callback on the SAME userData without deadlocking on Thread 1's own depth.
+        struct ConcurrentReentryCtx {
+            std::mutex mtx;
+            std::condition_variable cv;
+            std::atomic<int> entryIndex{0};
+            bool t2Entered = false;
+            bool t1StartingClear = false;
+            bool t2AllowExit = false;
+            std::atomic<bool> t2Exited{false};
+            std::atomic<bool> t1ClearReturned{false};
+            std::atomic<bool> t2ExitedBeforeT1Clear{false};
+        } dualReentryCtx;
+
+        auto dualReentryCb = [](BridgeBoundaryEvent, void* userData) noexcept {
+            auto* c = static_cast<ConcurrentReentryCtx*>(userData);
+            const int idx = c->entryIndex.fetch_add(1, std::memory_order_acq_rel);
+            if (idx == 0) {
+                // Thread 2 enters first and blocks until main thread releases it.
+                {
+                    std::lock_guard<std::mutex> lk(c->mtx);
+                    c->t2Entered = true;
+                }
+                c->cv.notify_all();
+                {
+                    std::unique_lock<std::mutex> lk(c->mtx);
+                    c->cv.wait_for(lk, std::chrono::seconds(5), [c]() { return c->t2AllowExit; });
+                }
+                c->t2Exited.store(true, std::memory_order_release);
+            } else {
+                // Thread 1 enters second while Thread 2 is still in flight and calls
+                // ClearBridgeBoundaryCallback re-entrantly on the same userData.
+                {
+                    std::lock_guard<std::mutex> lk(c->mtx);
+                    c->t1StartingClear = true;
+                }
+                c->cv.notify_all();
+                ClearBridgeBoundaryCallback(userData);
+                c->t2ExitedBeforeT1Clear.store(
+                    c->t2Exited.load(std::memory_order_acquire),
+                    std::memory_order_release
+                );
+                c->t1ClearReturned.store(true, std::memory_order_release);
+            }
+        };
+
+        SetBridgeBoundaryCallback(dualReentryCb, &dualReentryCtx);
+        std::thread t2Dual([]() { MarkBridgeWorldEnd(); });
+        {
+            std::unique_lock<std::mutex> lk(dualReentryCtx.mtx);
+            EXPECT(dualReentryCtx.cv.wait_for(lk, std::chrono::seconds(2), [&]() { return dualReentryCtx.t2Entered; }));
+        }
+
+        std::thread t1Dual([]() { MarkBridgeWorldEnd(); });
+        {
+            std::unique_lock<std::mutex> lk(dualReentryCtx.mtx);
+            EXPECT(dualReentryCtx.cv.wait_for(lk, std::chrono::seconds(2), [&]() { return dualReentryCtx.t1StartingClear; }));
+        }
+
+        // Thread 1's re-entrant ClearBridgeBoundaryCallback MUST wait for Thread 2 to exit.
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        EXPECT(!dualReentryCtx.t1ClearReturned.load(std::memory_order_acquire));
+
+        {
+            std::lock_guard<std::mutex> lk(dualReentryCtx.mtx);
+            dualReentryCtx.t2AllowExit = true;
+        }
+        dualReentryCtx.cv.notify_all();
+        t2Dual.join();
+        t1Dual.join();
+
+        EXPECT(dualReentryCtx.t2Exited.load(std::memory_order_acquire));
+        EXPECT(dualReentryCtx.t1ClearReturned.load(std::memory_order_acquire));
+        EXPECT(dualReentryCtx.t2ExitedBeforeT1Clear.load(std::memory_order_acquire));
+        ClearBridgeBoundaryCallback(nullptr);
+
+        // 1e. Simultaneous mutual re-entrant ClearBridgeBoundaryCallback(userData) with a
+        //     2-thread barrier inside NotifyBoundaryCallback, retainCb/releaseCb refcounted
+        //     userData, and a 3rd external Clear thread draining both callbacks cleanly.
+        {
+            struct MutualClearStats {
+                std::mutex mtx;
+                std::condition_variable cv;
+                int arrived = 0;
+                bool allowBothClear = false;
+                std::atomic<int> retainCalls{0};
+                std::atomic<int> releaseCalls{0};
+                std::atomic<int> magicOkCount{0};
+                std::atomic<int> exitedCount{0};
+                std::atomic<bool> destroyed{false};
+                std::atomic<bool> destroyedAfterBothExited{false};
+                std::atomic<bool> extClearReturned{false};
+                std::atomic<int> exitedWhenExtClearReturned{0};
+            } stats;
+
+            struct MutualClearCtx {
+                uint32_t magic = 0xC1EA7ED1u;
+                std::atomic<LONG> refCount{1};
+                MutualClearStats* stats = nullptr;
+
+                bool TryAddRef() noexcept {
+                    LONG cur = refCount.load(std::memory_order_relaxed);
+                    while (cur > 0) {
+                        if (refCount.compare_exchange_weak(
+                                cur, cur + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
+                void Release() noexcept {
+                    if (refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        if (stats) {
+                            stats->destroyedAfterBothExited.store(
+                                stats->exitedCount.load(std::memory_order_acquire) == 2,
+                                std::memory_order_release
+                            );
+                            stats->destroyed.store(true, std::memory_order_release);
+                        }
+                        magic = 0xDEADDEADu;
+                        delete this;
+                    }
+                }
+            };
+
+            auto* ctx = new MutualClearCtx();
+            ctx->stats = &stats;
+
+            auto retainFn = [](void* u) noexcept -> bool {
+                auto* c = static_cast<MutualClearCtx*>(u);
+                if (c && c->TryAddRef()) {
+                    c->stats->retainCalls.fetch_add(1, std::memory_order_acq_rel);
+                    return true;
+                }
+                return false;
+            };
+            auto releaseFn = [](void* u) noexcept {
+                auto* c = static_cast<MutualClearCtx*>(u);
+                if (c) {
+                    c->stats->releaseCalls.fetch_add(1, std::memory_order_acq_rel);
+                    c->Release();
+                }
+            };
+            auto mutualClearCb = [](BridgeBoundaryEvent, void* u) noexcept {
+                auto* c = static_cast<MutualClearCtx*>(u);
+                MutualClearStats* s = c->stats;
+                {
+                    std::lock_guard<std::mutex> lk(s->mtx);
+                    ++s->arrived;
+                }
+                s->cv.notify_all();
+                {
+                    std::unique_lock<std::mutex> lk(s->mtx);
+                    s->cv.wait_for(lk, std::chrono::seconds(5), [s]() {
+                        return s->arrived >= 2 && s->allowBothClear;
+                    });
+                }
+                ClearBridgeBoundaryCallback(u);
+                if (c->magic == 0xC1EA7ED1u) {
+                    s->magicOkCount.fetch_add(1, std::memory_order_acq_rel);
+                }
+                s->exitedCount.fetch_add(1, std::memory_order_acq_rel);
+            };
+
+            SetBridgeBoundaryCallback(mutualClearCb, ctx, retainFn, releaseFn);
+            std::thread mt1([]() { MarkBridgeWorldEnd(); });
+            std::thread mt2([]() { MarkBridgeWorldEnd(); });
+
+            {
+                std::unique_lock<std::mutex> lk(stats.mtx);
+                EXPECT(stats.cv.wait_for(lk, std::chrono::seconds(5), [&]() { return stats.arrived == 2; }));
+            }
+
+            // Launch 3rd external Clear thread while BOTH callbacks are paused at the barrier.
+            std::thread extClear([ctx, &stats]() {
+                ClearBridgeBoundaryCallback(ctx);
+                stats.exitedWhenExtClearReturned.store(
+                    stats.exitedCount.load(std::memory_order_acquire),
+                    std::memory_order_release
+                );
+                stats.extClearReturned.store(true, std::memory_order_release);
+            });
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            EXPECT(!stats.extClearReturned.load(std::memory_order_acquire));
+
+            // Drop the external reference BEFORE releasing the 2-thread barrier so ctx stays
+            // alive solely via retainCb/releaseCb until both callbacks exit.
+            ctx->Release();
+            EXPECT(!stats.destroyed.load(std::memory_order_acquire));
+
+            {
+                std::lock_guard<std::mutex> lk(stats.mtx);
+                stats.allowBothClear = true;
+            }
+            stats.cv.notify_all();
+
+            mt1.join();
+            mt2.join();
+            extClear.join();
+
+            EXPECT(stats.retainCalls.load(std::memory_order_acquire) == 2);
+            EXPECT(stats.releaseCalls.load(std::memory_order_acquire) == 2);
+            EXPECT(stats.magicOkCount.load(std::memory_order_acquire) == 2);
+            EXPECT(stats.exitedCount.load(std::memory_order_acquire) == 2);
+            EXPECT(stats.destroyed.load(std::memory_order_acquire));
+            EXPECT(stats.destroyedAfterBothExited.load(std::memory_order_acquire));
+            EXPECT(stats.extClearReturned.load(std::memory_order_acquire));
+            EXPECT(stats.exitedWhenExtClearReturned.load(std::memory_order_acquire) == 2);
+            ClearBridgeBoundaryCallback(nullptr);
+        }
+
+        // 1f. Simultaneous mutual re-entrant SetBridgeBoundaryCallback(...) with a 2-thread
+        //     barrier inside NotifyBoundaryCallback resolves without deadlock and leaves a
+        //     valid replacement callback installed.
+        {
+            struct MutualSetCtx {
+                std::mutex mtx;
+                std::condition_variable cv;
+                std::atomic<int> entryIdx{0};
+                int arrived = 0;
+                std::atomic<int> rep1Calls{0};
+                std::atomic<int> rep2Calls{0};
+            } setCtx;
+
+            static auto* s_repCb1 = +[](BridgeBoundaryEvent, void* u) noexcept {
+                static_cast<MutualSetCtx*>(u)->rep1Calls.fetch_add(1, std::memory_order_acq_rel);
+            };
+            static auto* s_repCb2 = +[](BridgeBoundaryEvent, void* u) noexcept {
+                static_cast<MutualSetCtx*>(u)->rep2Calls.fetch_add(1, std::memory_order_acq_rel);
+            };
+
+            auto mutualSetCb = [](BridgeBoundaryEvent, void* u) noexcept {
+                auto* c = static_cast<MutualSetCtx*>(u);
+                const int idx = c->entryIdx.fetch_add(1, std::memory_order_acq_rel);
+                {
+                    std::lock_guard<std::mutex> lk(c->mtx);
+                    ++c->arrived;
+                }
+                c->cv.notify_all();
+                {
+                    std::unique_lock<std::mutex> lk(c->mtx);
+                    c->cv.wait_for(lk, std::chrono::seconds(5), [c]() { return c->arrived >= 2; });
+                }
+                SetBridgeBoundaryCallback((idx == 0) ? s_repCb1 : s_repCb2, c);
+            };
+
+            SetBridgeBoundaryCallback(mutualSetCb, &setCtx);
+            std::thread ms1([]() { MarkBridgeWorldEnd(); });
+            std::thread ms2([]() { MarkBridgeWorldEnd(); });
+            ms1.join();
+            ms2.join();
+
+            EXPECT(setCtx.arrived == 2);
+            MarkBridgeWorldEnd();
+            const int totalRepCalls =
+                setCtx.rep1Calls.load(std::memory_order_acquire) +
+                setCtx.rep2Calls.load(std::memory_order_acquire);
+            EXPECT(totalRepCalls == 1);
+            ClearBridgeBoundaryCallback(nullptr);
+        }
+
+        // 1g. Overflow-slot drain regression (>64 simultaneous callbacks):
+        //     Fill all 64 primary slots, then enter 2 overflow callbacks (ov1, ov2), then
+        //     release & join all 64 primary threads so exactly 2 overflow callbacks remain.
+        //     Verify (i) re-entrant SetBridgeBoundaryCallback on ov1 sleeps cleanly until ov2
+        //     exits (no spin-loop under g_boundaryCbMutex, no premature return) and installs
+        //     the replacement, and (ii) re-entrant ClearBridgeBoundaryCallback on ov1 waits
+        //     for ov2 (no premature return) and resolves cleanly when ov2 also calls Clear.
+        {
+            constexpr int kPrimarySlotCount = 64;
+
+            // 1g-i. Overflow SetBridgeBoundaryCallback drain (2 overflow calls after 64 primary exit).
+            {
+                struct OvSetCtx {
+                    std::mutex mtx;
+                    std::condition_variable cv;
+                    std::atomic<int> entryIdx{0};
+                    int primaryEntered = 0;
+                    int ovEntered = 0;
+                    bool allowPrimaryExit = false;
+                    bool allowOv1Set = false;
+                    bool allowOv2Exit = false;
+                    bool ov1StartingSet = false;
+                    std::atomic<bool> ov2Exited{false};
+                    std::atomic<bool> ov1SetReturned{false};
+                    std::atomic<bool> ov2ExitedBeforeOv1Set{false};
+                    std::atomic<int> repCalls{0};
+                } ovSetCtx;
+
+                static auto* s_ovRepCb = +[](BridgeBoundaryEvent, void* u) noexcept {
+                    static_cast<OvSetCtx*>(u)->repCalls.fetch_add(1, std::memory_order_acq_rel);
+                };
+
+                auto ovSetCb = [](BridgeBoundaryEvent, void* u) noexcept {
+                    auto* c = static_cast<OvSetCtx*>(u);
+                    const int idx = c->entryIdx.fetch_add(1, std::memory_order_acq_rel);
+                    if (idx < kPrimarySlotCount) {
+                        {
+                            std::lock_guard<std::mutex> lk(c->mtx);
+                            ++c->primaryEntered;
+                        }
+                        c->cv.notify_all();
+                        std::unique_lock<std::mutex> lk(c->mtx);
+                        c->cv.wait_for(lk, std::chrono::seconds(10), [c]() { return c->allowPrimaryExit; });
+                    } else if (idx == kPrimarySlotCount) {
+                        // Overflow thread 1: waits until primary slots are released, then calls Set.
+                        {
+                            std::lock_guard<std::mutex> lk(c->mtx);
+                            ++c->ovEntered;
+                        }
+                        c->cv.notify_all();
+                        {
+                            std::unique_lock<std::mutex> lk(c->mtx);
+                            c->cv.wait_for(lk, std::chrono::seconds(10), [c]() { return c->allowOv1Set; });
+                            c->ov1StartingSet = true;
+                        }
+                        c->cv.notify_all();
+                        SetBridgeBoundaryCallback(s_ovRepCb, c);
+                        c->ov2ExitedBeforeOv1Set.store(
+                            c->ov2Exited.load(std::memory_order_acquire),
+                            std::memory_order_release
+                        );
+                        c->ov1SetReturned.store(true, std::memory_order_release);
+                    } else {
+                        // Overflow thread 2: remains in flight until main thread releases it.
+                        {
+                            std::lock_guard<std::mutex> lk(c->mtx);
+                            ++c->ovEntered;
+                        }
+                        c->cv.notify_all();
+                        {
+                            std::unique_lock<std::mutex> lk(c->mtx);
+                            c->cv.wait_for(lk, std::chrono::seconds(10), [c]() { return c->allowOv2Exit; });
+                        }
+                        c->ov2Exited.store(true, std::memory_order_release);
+                    }
+                };
+
+                SetBridgeBoundaryCallback(ovSetCb, &ovSetCtx);
+                std::vector<std::thread> primaryThreads;
+                primaryThreads.reserve(kPrimarySlotCount);
+                for (int i = 0; i < kPrimarySlotCount; ++i) {
+                    primaryThreads.emplace_back([]() { MarkBridgeWorldEnd(); });
+                }
+                {
+                    std::unique_lock<std::mutex> lk(ovSetCtx.mtx);
+                    EXPECT(ovSetCtx.cv.wait_for(lk, std::chrono::seconds(10), [&]() {
+                        return ovSetCtx.primaryEntered == kPrimarySlotCount;
+                    }));
+                }
+
+                // All 64 primary slots are occupied; ov1 and ov2 deterministically enter overflow.
+                std::thread ov1([]() { MarkBridgeWorldEnd(); });
+                std::thread ov2([]() { MarkBridgeWorldEnd(); });
+                {
+                    std::unique_lock<std::mutex> lk(ovSetCtx.mtx);
+                    EXPECT(ovSetCtx.cv.wait_for(lk, std::chrono::seconds(10), [&]() {
+                        return ovSetCtx.ovEntered == 2;
+                    }));
+                    ovSetCtx.allowPrimaryExit = true;
+                }
+                ovSetCtx.cv.notify_all();
+                for (std::thread& t : primaryThreads) {
+                    t.join();
+                }
+
+                // Exactly 2 overflow callbacks remain; let ov1 call Set while ov2 stays in flight.
+                {
+                    std::lock_guard<std::mutex> lk(ovSetCtx.mtx);
+                    ovSetCtx.allowOv1Set = true;
+                }
+                ovSetCtx.cv.notify_all();
+                {
+                    std::unique_lock<std::mutex> lk(ovSetCtx.mtx);
+                    EXPECT(ovSetCtx.cv.wait_for(lk, std::chrono::seconds(10), [&]() {
+                        return ovSetCtx.ov1StartingSet;
+                    }));
+                }
+
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                EXPECT(!ovSetCtx.ov1SetReturned.load(std::memory_order_acquire));
+
+                // Release ov2; ov2 must be able to acquire g_boundaryCbMutex to exit (proving ov1
+                // did not spin-loop under g_boundaryCbMutex) and wake ov1's Set cleanly.
+                {
+                    std::lock_guard<std::mutex> lk(ovSetCtx.mtx);
+                    ovSetCtx.allowOv2Exit = true;
+                }
+                ovSetCtx.cv.notify_all();
+                ov2.join();
+                ov1.join();
+
+                EXPECT(ovSetCtx.ov2Exited.load(std::memory_order_acquire));
+                EXPECT(ovSetCtx.ov1SetReturned.load(std::memory_order_acquire));
+                EXPECT(ovSetCtx.ov2ExitedBeforeOv1Set.load(std::memory_order_acquire));
+                MarkBridgeWorldEnd();
+                EXPECT(ovSetCtx.repCalls.load(std::memory_order_acquire) == 1);
+                ClearBridgeBoundaryCallback(nullptr);
+            }
+
+            // 1g-ii. Overflow ClearBridgeBoundaryCallback drain + mutual overflow re-entry.
+            {
+                struct OvClearCtx {
+                    std::mutex mtx;
+                    std::condition_variable cv;
+                    std::atomic<int> entryIdx{0};
+                    int primaryEntered = 0;
+                    int ovEntered = 0;
+                    bool allowPrimaryExit = false;
+                    bool allowOv1Clear = false;
+                    bool allowOv2Clear = false;
+                    bool ov1StartingClear = false;
+                    std::atomic<bool> ov1ClearReturned{false};
+                    std::atomic<bool> ov2ClearReturned{false};
+                } ovClearCtx;
+
+                auto ovClearCb = [](BridgeBoundaryEvent, void* u) noexcept {
+                    auto* c = static_cast<OvClearCtx*>(u);
+                    const int idx = c->entryIdx.fetch_add(1, std::memory_order_acq_rel);
+                    if (idx < kPrimarySlotCount) {
+                        {
+                            std::lock_guard<std::mutex> lk(c->mtx);
+                            ++c->primaryEntered;
+                        }
+                        c->cv.notify_all();
+                        std::unique_lock<std::mutex> lk(c->mtx);
+                        c->cv.wait_for(lk, std::chrono::seconds(10), [c]() { return c->allowPrimaryExit; });
+                    } else if (idx == kPrimarySlotCount) {
+                        {
+                            std::lock_guard<std::mutex> lk(c->mtx);
+                            ++c->ovEntered;
+                        }
+                        c->cv.notify_all();
+                        {
+                            std::unique_lock<std::mutex> lk(c->mtx);
+                            c->cv.wait_for(lk, std::chrono::seconds(10), [c]() { return c->allowOv1Clear; });
+                            c->ov1StartingClear = true;
+                        }
+                        c->cv.notify_all();
+                        ClearBridgeBoundaryCallback(u);
+                        c->ov1ClearReturned.store(true, std::memory_order_release);
+                    } else {
+                        {
+                            std::lock_guard<std::mutex> lk(c->mtx);
+                            ++c->ovEntered;
+                        }
+                        c->cv.notify_all();
+                        {
+                            std::unique_lock<std::mutex> lk(c->mtx);
+                            c->cv.wait_for(lk, std::chrono::seconds(10), [c]() { return c->allowOv2Clear; });
+                        }
+                        ClearBridgeBoundaryCallback(u);
+                        c->ov2ClearReturned.store(true, std::memory_order_release);
+                    }
+                };
+
+                SetBridgeBoundaryCallback(ovClearCb, &ovClearCtx);
+                std::vector<std::thread> primaryThreads;
+                primaryThreads.reserve(kPrimarySlotCount);
+                for (int i = 0; i < kPrimarySlotCount; ++i) {
+                    primaryThreads.emplace_back([]() { MarkBridgeWorldEnd(); });
+                }
+                {
+                    std::unique_lock<std::mutex> lk(ovClearCtx.mtx);
+                    EXPECT(ovClearCtx.cv.wait_for(lk, std::chrono::seconds(10), [&]() {
+                        return ovClearCtx.primaryEntered == kPrimarySlotCount;
+                    }));
+                }
+
+                std::thread ov1([]() { MarkBridgeWorldEnd(); });
+                std::thread ov2([]() { MarkBridgeWorldEnd(); });
+                {
+                    std::unique_lock<std::mutex> lk(ovClearCtx.mtx);
+                    EXPECT(ovClearCtx.cv.wait_for(lk, std::chrono::seconds(10), [&]() {
+                        return ovClearCtx.ovEntered == 2;
+                    }));
+                    ovClearCtx.allowPrimaryExit = true;
+                }
+                ovClearCtx.cv.notify_all();
+                for (std::thread& t : primaryThreads) {
+                    t.join();
+                }
+
+                // ov1 calls Clear while ov2 is still in flight; ov1 MUST wait (no premature return).
+                {
+                    std::lock_guard<std::mutex> lk(ovClearCtx.mtx);
+                    ovClearCtx.allowOv1Clear = true;
+                }
+                ovClearCtx.cv.notify_all();
+                {
+                    std::unique_lock<std::mutex> lk(ovClearCtx.mtx);
+                    EXPECT(ovClearCtx.cv.wait_for(lk, std::chrono::seconds(10), [&]() {
+                        return ovClearCtx.ov1StartingClear;
+                    }));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                EXPECT(!ovClearCtx.ov1ClearReturned.load(std::memory_order_acquire));
+
+                // Now ov2 also calls Clear (mutual overflow re-entry): cycle breaks without deadlock.
+                {
+                    std::lock_guard<std::mutex> lk(ovClearCtx.mtx);
+                    ovClearCtx.allowOv2Clear = true;
+                }
+                ovClearCtx.cv.notify_all();
+                ov2.join();
+                ov1.join();
+
+                EXPECT(ovClearCtx.ov1ClearReturned.load(std::memory_order_acquire));
+                EXPECT(ovClearCtx.ov2ClearReturned.load(std::memory_order_acquire));
+                ClearBridgeBoundaryCallback(nullptr);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Helper factory for WARP DDraw + 64x64 mainRt + Z + Device
+    // -----------------------------------------------------------------------
+    auto createColorSurf = [](BwDD7* dd, uint32_t w, uint32_t h, DWORD extraCaps) -> BwSurf7* {
+        BwDesc2 desc{};
+        desc.dwSize = sizeof(desc);
+        desc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        desc.dwWidth = w;
+        desc.dwHeight = h;
+        desc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | extraCaps;
+        desc.ddpfPixelFormat = MakePixelFormat(PixelFormat::X8R8G8B8);
+        BwSurf7* surf = nullptr;
+        EXPECT(dd->CreateSurface(&desc, &surf, nullptr) == kDD_OK);
+        return surf;
+    };
+    auto createDepthSurf = [](BwDD7* dd, uint32_t w, uint32_t h) -> BwSurf7* {
+        BwDesc2 desc{};
+        desc.dwSize = sizeof(desc);
+        desc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        desc.dwWidth = w;
+        desc.dwHeight = h;
+        desc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        desc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z32);
+        BwSurf7* surf = nullptr;
+        EXPECT(dd->CreateSurface(&desc, &surf, nullptr) == kDD_OK);
+        return surf;
+    };
+
+    // -----------------------------------------------------------------------
+    // 2. SetRenderTarget failure cleanup (no 5 s rttOwnerThreadId_ soft-lock)
+    // -----------------------------------------------------------------------
+    {
+        BwDD7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<LPVOID*>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        ddImpl->ConfigureD3D11Backend(opts);
+
+        BwSurf7* mainRt = createColorSurf(dd, 64u, 64u, 0u);
+        BwSurf7* goodZ = createDepthSurf(dd, 64u, 64u);
+        BwSurf7* badZ = createDepthSurf(dd, 16u, 16u);
+        BwSurf7* offscreenRtt = createColorSurf(dd, 32u, 32u, kDDSCAPS_TEXTURE);
+        EXPECT(mainRt->AddAttachedSurface(goodZ) == kDD_OK);
+
+        BwD3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+        BwDev7* dev = nullptr;
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &dev) == kD3D_OK);
+        auto* devImpl = Dx7Direct3DDevice::FromInterface(dev);
+        EXPECT(devImpl != nullptr);
+
+        // 2a. IsDeviceLost() early return on SetRenderTarget(mainRt) releases rttOwnerThreadId_
+        //     and wakes any thread blocked in WaitForDeviceTurnLocked immediately (<< 5 s).
+        {
+            std::mutex rttMtx;
+            std::condition_variable rttCv;
+            int rttAcquireState = 0; // 0 = pending, 1 = acquired, -1 = failed
+            bool triggerRestore = false;
+            std::atomic<HRESULT> acquireHr{kD3D_OK};
+            std::atomic<HRESULT> restoreHr{kD3D_OK};
+
+            std::thread rttThread([&]() {
+                const HRESULT hr = dev->SetRenderTarget(offscreenRtt, 0u);
+                acquireHr.store(hr, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(rttMtx);
+                    rttAcquireState = (hr == kD3D_OK) ? 1 : -1;
+                }
+                rttCv.notify_all();
+                if (hr == kD3D_OK) {
+                    {
+                        std::unique_lock<std::mutex> lk(rttMtx);
+                        rttCv.wait_for(lk, std::chrono::seconds(2), [&]() { return triggerRestore; });
+                    }
+                    restoreHr.store(dev->SetRenderTarget(mainRt, 0u), std::memory_order_release);
+                }
+            });
+
+            bool rttReady = false;
+            int observedAcquireState = 0;
+            {
+                std::unique_lock<std::mutex> lk(rttMtx);
+                rttReady = rttCv.wait_for(lk, std::chrono::seconds(2), [&]() { return rttAcquireState != 0; });
+                observedAcquireState = rttAcquireState;
+            }
+            EXPECT(rttReady);
+            EXPECT(acquireHr.load(std::memory_order_acquire) == kD3D_OK);
+
+            if (rttReady && observedAcquireState == 1) {
+                EXPECT(devImpl->GetRttOwnerThreadIdForTest() != 0u);
+
+                std::atomic<bool> waiterDone{false};
+                std::atomic<int64_t> waiterMs{0};
+                std::thread waiterThread([&]() {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    BwVp7 vp{};
+                    (void)dev->GetViewport(&vp);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    waiterMs.store(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
+                        std::memory_order_release
+                    );
+                    waiterDone.store(true, std::memory_order_release);
+                });
+
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                EXPECT(!waiterDone.load(std::memory_order_acquire));
+
+                std::shared_ptr<D3D11Backend> b = ddImpl->TryAcquireD3D11Backend();
+                EXPECT(b != nullptr);
+                if (b) {
+                    b->SimulateDeviceLostForTest();
+                }
+                b.reset();
+
+                {
+                    std::lock_guard<std::mutex> lk(rttMtx);
+                    triggerRestore = true;
+                }
+                rttCv.notify_all();
+                rttThread.join();
+                waiterThread.join();
+
+                EXPECT(restoreHr.load(std::memory_order_acquire) == kDDERR_SURFACELOST);
+                EXPECT(devImpl->GetRttOwnerThreadIdForTest() == 0u);
+                EXPECT(waiterDone.load(std::memory_order_acquire));
+                EXPECT(waiterMs.load(std::memory_order_acquire) < 1500);
+
+                EXPECT(dd->RestoreAllSurfaces() == kDD_OK);
+                EXPECT(dev->SetRenderTarget(mainRt, 0u) == kD3D_OK);
+            } else {
+                rttThread.join();
+            }
+        }
+
+        // 2b. ValidateAttachedZBuffer failure on SetRenderTarget(mainRt) releases rttOwnerThreadId_.
+        {
+            std::atomic<HRESULT> hrFail{kD3D_OK};
+            std::thread t([&]() {
+                EXPECT(dev->SetRenderTarget(offscreenRtt, 0u) == kD3D_OK);
+                EXPECT(mainRt->DeleteAttachedSurface(0u, goodZ) == kDD_OK);
+                EXPECT(mainRt->AddAttachedSurface(badZ) == kDD_OK);
+                hrFail.store(dev->SetRenderTarget(mainRt, 0u), std::memory_order_release);
+            });
+            t.join();
+
+            EXPECT(hrFail.load(std::memory_order_acquire) == kDDERR_INVALIDPARAMS);
+            EXPECT(devImpl->GetRttOwnerThreadIdForTest() == 0u);
+
+            const auto t0 = std::chrono::steady_clock::now();
+            BwVp7 vp{};
+            EXPECT(dev->GetViewport(&vp) == kD3D_OK);
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0
+            ).count();
+            EXPECT(elapsedMs < 1000);
+
+            EXPECT(mainRt->DeleteAttachedSurface(0u, badZ) == kDD_OK);
+            EXPECT(mainRt->AddAttachedSurface(goodZ) == kDD_OK);
+            EXPECT(dev->SetRenderTarget(mainRt, 0u) == kD3D_OK);
+        }
+
+        // 2c. !backend early return on SetRenderTarget(mainRt) releases rttOwnerThreadId_.
+        {
+            std::atomic<HRESULT> hrNoBackend{kD3D_OK};
+            std::thread t([&]() {
+                EXPECT(dev->SetRenderTarget(offscreenRtt, 0u) == kD3D_OK);
+                if (auto b = ddImpl->TryAcquireD3D11Backend()) {
+                    b->SimulateDeviceLostForTest();
+                }
+                D3D11BackendOptions failOpts = opts;
+                failOpts.forceInitFailureForTest = true;
+                ddImpl->ConfigureD3D11Backend(failOpts);
+                EXPECT(dd->RestoreAllSurfaces() == kDDERR_GENERIC);
+                hrNoBackend.store(dev->SetRenderTarget(mainRt, 0u), std::memory_order_release);
+            });
+            t.join();
+
+            EXPECT(hrNoBackend.load(std::memory_order_acquire) == kDDERR_GENERIC);
+            EXPECT(devImpl->GetRttOwnerThreadIdForTest() == 0u);
+
+            const auto t0 = std::chrono::steady_clock::now();
+            BwVp7 vp{};
+            EXPECT(dev->GetViewport(&vp) == kD3D_OK);
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0
+            ).count();
+            EXPECT(elapsedMs < 1000);
+
+            ddImpl->ConfigureD3D11Backend(opts);
+            EXPECT(dd->RestoreAllSurfaces() == kDD_OK);
+            EXPECT(dev->SetRenderTarget(mainRt, 0u) == kD3D_OK);
+        }
+
+        // 2d. Mid-scene SetRenderTarget(offscreenRtt) -> IsDeviceLost -> failed SetRenderTarget(mainRt)
+        //     + EndScene() clears both rttOwnerThreadId_ and sceneOwnerThreadId_ without stalling.
+        {
+            std::atomic<HRESULT> hrRestore{kD3D_OK};
+            std::thread t([&]() {
+                EXPECT(dev->BeginScene() == kD3D_OK);
+                EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET, 0xFF112233u, 1.0f, 0u) == kD3D_OK);
+                EXPECT(dev->SetRenderTarget(offscreenRtt, 0u) == kD3D_OK);
+                if (auto b = ddImpl->TryAcquireD3D11Backend()) {
+                    b->SimulateDeviceLostForTest();
+                }
+                hrRestore.store(dev->SetRenderTarget(mainRt, 0u), std::memory_order_release);
+                (void)dev->EndScene();
+            });
+            t.join();
+
+            EXPECT(hrRestore.load(std::memory_order_acquire) == kDDERR_SURFACELOST);
+            EXPECT(devImpl->GetRttOwnerThreadIdForTest() == 0u);
+            EXPECT(!devImpl->IsInScene());
+
+            const auto t0 = std::chrono::steady_clock::now();
+            BwVp7 vp{};
+            EXPECT(dev->GetViewport(&vp) == kD3D_OK);
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0
+            ).count();
+            EXPECT(elapsedMs < 1000);
+
+            EXPECT(dd->RestoreAllSurfaces() == kDD_OK);
+            EXPECT(dev->SetRenderTarget(mainRt, 0u) == kD3D_OK);
+        }
+
+        // 2e. Cross-thread stale rttOwnerThreadId_ cleanup after WaitForDeviceTurnLocked timeout:
+        //     Thread A acquires offscreenRtt and exits without restoring, device becomes lost,
+        //     and Thread B calls SetRenderTarget(mainRt). Even though the restore fails with
+        //     SURFACELOST after timing out on the abandoned owner, rttOwnerThreadId_ must be
+        //     cleared so subsequent device calls complete immediately without stalling again.
+        {
+            devImpl->SetDeviceTurnTimeoutMsForTest(50u);
+            std::thread abandonedOwner([&]() {
+                EXPECT(dev->SetRenderTarget(offscreenRtt, 0u) == kD3D_OK);
+            });
+            abandonedOwner.join();
+            EXPECT(devImpl->GetRttOwnerThreadIdForTest() != 0u);
+
+            if (auto b = ddImpl->TryAcquireD3D11Backend()) {
+                b->SimulateDeviceLostForTest();
+            }
+
+            const HRESULT hrStaleRestore = dev->SetRenderTarget(mainRt, 0u);
+            EXPECT(hrStaleRestore == kDDERR_SURFACELOST);
+            EXPECT(devImpl->GetRttOwnerThreadIdForTest() == 0u);
+
+            devImpl->SetDeviceTurnTimeoutMsForTest(5000u);
+
+            const auto tMain0 = std::chrono::steady_clock::now();
+            BwVp7 vpMain{};
+            EXPECT(dev->GetViewport(&vpMain) == kD3D_OK);
+            const auto mainMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - tMain0
+            ).count();
+            EXPECT(mainMs < 500);
+
+            std::atomic<int64_t> otherThreadMs{0};
+            std::thread otherThread([&]() {
+                const auto t0 = std::chrono::steady_clock::now();
+                BwVp7 vpOther{};
+                EXPECT(dev->GetViewport(&vpOther) == kD3D_OK);
+                otherThreadMs.store(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0
+                    ).count(),
+                    std::memory_order_release
+                );
+            });
+            otherThread.join();
+            EXPECT(otherThreadMs.load(std::memory_order_acquire) < 500);
+
+            EXPECT(dd->RestoreAllSurfaces() == kDD_OK);
+            EXPECT(dev->SetRenderTarget(mainRt, 0u) == kD3D_OK);
+        }
+
+        dev->Release();
+        d3d->Release();
+        offscreenRtt->Release();
+        badZ->Release();
+        goodZ->Release();
+        mainRt->Release();
+        dd->Release();
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Shared D3D11Backend survival across RestoreAllSurfaces + idempotent Shutdown
+    // -----------------------------------------------------------------------
+    {
+        BwDD7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<LPVOID*>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        ddImpl->ConfigureD3D11Backend(opts);
+
+        BwSurf7* mainRt = createColorSurf(dd, 64u, 64u, 0u);
+        BwSurf7* zSurf = createDepthSurf(dd, 64u, 64u);
+        EXPECT(mainRt->AddAttachedSurface(zSurf) == kDD_OK);
+
+        BwD3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+        BwDev7* dev = nullptr;
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &dev) == kD3D_OK);
+
+        // 3a. Pinned shared_ptr<D3D11Backend> survives RestoreAllSurfaces without UAF, and its
+        //     eventual destruction does NOT clobber the replacement backend's global bridge flags.
+        std::shared_ptr<D3D11Backend> pinnedOld = ddImpl->AcquireD3D11Backend();
+        EXPECT(pinnedOld != nullptr);
+        EXPECT(pinnedOld == ddImpl->TryAcquireD3D11Backend());
+
+        pinnedOld->SimulateDeviceLostForTest();
+        EXPECT(dd->RestoreAllSurfaces() == kDD_OK);
+
+        std::shared_ptr<D3D11Backend> freshNew = ddImpl->TryAcquireD3D11Backend();
+        EXPECT(freshNew != nullptr);
+        EXPECT(freshNew->IsInitialized());
+        EXPECT(freshNew.get() != pinnedOld.get());
+
+        // Safe non-UAF calls on the shut-down old backend still pinned by a concurrent caller:
+        EXPECT(!pinnedOld->IsInitialized());
+        EXPECT(!pinnedOld->AreFfpShadersReady());
+        EXPECT(!pinnedOld->HasInstancedMeshOverrides());
+        pinnedOld->BeginInstancedMeshFrameBatches(4u);
+        EXPECT(!pinnedOld->HasQueuedInstancedMeshes());
+        EXPECT(!pinnedOld->IsInstancedMeshDrawSkipped(0u));
+        pinnedOld->ClearInstancedMeshFrameBatches();
+        EXPECT(!pinnedOld->HasActiveVfxVisuals());
+        EXPECT(pinnedOld->GetActiveVfxWeatherType() == bw::dx7_bridge::kWeatherTypeNone);
+        {
+            float mapW = 1.0f, mapH = 1.0f;
+            bool hasBurn = true;
+            EXPECT(!pinnedOld->QueryBlastMaskState(mapW, mapH, hasBurn));
+            EXPECT(!hasBurn);
+        }
+        EXPECT(!pinnedOld->AcquireSurfaceRtv(Dx7Surface::FromInterface(mainRt)));
+        pinnedOld->UnbindPipelineViews();
+
+        // Dropping the last ref to pinnedOld must not clear freshNew's bridge readiness flags.
+        SetBridgeCsmReady(true);
+        SetBridgeVfxReady(true);
+        pinnedOld.reset();
+        EXPECT(IsBridgeCsmReady());
+        EXPECT(IsBridgeVfxReady());
+        SetBridgeCsmReady(false);
+        SetBridgeVfxReady(false);
+        freshNew.reset();
+
+        // 3b. Concurrent device Clear/Draw vs RestoreAllSurfaces stress (zero UAF / deadlock)
+        //     verifying EVERY replaced D3D11Backend drains active operations & ComRefs before
+        //     Shutdown() so GetLastShutdownDeviceRefCount() == 0u on every replaced instance.
+        struct TlVert {
+            float x, y, z, rhw;
+            DWORD color;
+        };
+        TlVert tri[3] = {
+            {4.0f, 4.0f, 0.5f, 1.0f, 0xFFFF0000u},
+            {60.0f, 4.0f, 0.5f, 1.0f, 0xFF00FF00u},
+            {32.0f, 60.0f, 0.5f, 1.0f, 0xFF0000FFu},
+        };
+
+        std::vector<std::shared_ptr<D3D11Backend>> replacedBackends;
+        std::atomic<bool> stopStress{false};
+        std::thread recoverThread([&]() {
+            for (int i = 0; i < 4; ++i) {
+                if (auto b = ddImpl->TryAcquireD3D11Backend()) {
+                    replacedBackends.push_back(b);
+                    b->SimulateDeviceLostForTest();
+                }
+                (void)dd->RestoreAllSurfaces();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            stopStress.store(true, std::memory_order_release);
+        });
+
+        while (!stopStress.load(std::memory_order_acquire)) {
+            if (dev->BeginScene() == kD3D_OK) {
+                (void)dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF202020u, 1.0f, 0u);
+                (void)dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x044u, tri, 3u, 0u);
+                (void)dev->EndScene();
+            }
+        }
+        recoverThread.join();
+
+        EXPECT(replacedBackends.size() == 4u);
+        for (const auto& oldB : replacedBackends) {
+            EXPECT(!oldB->IsInitialized());
+            EXPECT(oldB->GetLastShutdownDeviceRefCount() == 0u);
+        }
+        replacedBackends.clear();
+
+        // 3c. Explicit ScopedOperation drain + stale-backend DrainAndSyncBlastMask non-stealing:
+        //     - RestoreAllSurfaces waits until an active ScopedOperation holding a local ComRef<RTV>
+        //       releases its ComRef and exits before calling Shutdown() -> 0 device refcount.
+        //     - A device-lost or shut-down old backend NEVER drains/steals global pending blast ops.
+        {
+            std::shared_ptr<D3D11Backend> oldB = ddImpl->AcquireD3D11Backend();
+            EXPECT(oldB != nullptr);
+
+            std::mutex opMtx;
+            std::condition_variable opCv;
+            bool opEntered = false;
+            bool allowOpExit = false;
+            std::atomic<bool> rtvReleasedBeforeOpExit{false};
+
+            std::thread opThread([&]() {
+                D3D11Backend::ScopedOperation op = D3D11Backend::TryEnterOperation(oldB);
+                EXPECT(static_cast<bool>(op));
+                ComRef<ID3D11RenderTargetView> heldRtv = op->AcquireSurfaceRtv(Dx7Surface::FromInterface(mainRt));
+                EXPECT(heldRtv != nullptr);
+                {
+                    std::lock_guard<std::mutex> lk(opMtx);
+                    opEntered = true;
+                }
+                opCv.notify_all();
+                {
+                    std::unique_lock<std::mutex> lk(opMtx);
+                    opCv.wait_for(lk, std::chrono::seconds(2), [&]() { return allowOpExit; });
+                }
+                heldRtv.Reset();
+                rtvReleasedBeforeOpExit.store(true, std::memory_order_release);
+                op.Reset();
+            });
+
+            {
+                std::unique_lock<std::mutex> lk(opMtx);
+                EXPECT(opCv.wait_for(lk, std::chrono::seconds(2), [&]() { return opEntered; }));
+            }
+
+            // Queue pending blast ops BEFORE simulating device lost; device-lost oldB must NOT steal them.
+            ResetBridgeState();
+            SetBridgeMapBounds(512.0f, 512.0f);
+            BwDx7BlastStamp stamp1{};
+            stamp1.pos[0] = 128.0f;
+            stamp1.pos[1] = 128.0f;
+            stamp1.radius = 12.0f;
+            stamp1.strength = 0.85f;
+            SubmitBridgeBlastStamps(&stamp1, 1u);
+
+            oldB->SimulateDeviceLostForTest();
+            EXPECT(!oldB->DrainAndSyncBlastMask());
+
+            std::atomic<bool> restoreDone{false};
+            std::atomic<bool> rtvReleasedBeforeRestoreDone{false};
+            std::thread restoreThread([&]() {
+                EXPECT(dd->RestoreAllSurfaces() == kDD_OK);
+                rtvReleasedBeforeRestoreDone.store(
+                    rtvReleasedBeforeOpExit.load(std::memory_order_acquire),
+                    std::memory_order_release
+                );
+                restoreDone.store(true, std::memory_order_release);
+            });
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            EXPECT(!restoreDone.load(std::memory_order_acquire));
+
+            {
+                std::lock_guard<std::mutex> lk(opMtx);
+                allowOpExit = true;
+            }
+            opCv.notify_all();
+            opThread.join();
+            restoreThread.join();
+
+            EXPECT(restoreDone.load(std::memory_order_acquire));
+            EXPECT(rtvReleasedBeforeRestoreDone.load(std::memory_order_acquire));
+            EXPECT(oldB->GetLastShutdownDeviceRefCount() == 0u);
+
+            // Queue NEW blast ops after recovery; shut-down oldB must NOT steal them from freshNew.
+            SetBridgeMapBounds(1024.0f, 1024.0f);
+            BwDx7BlastStamp stamp2{};
+            stamp2.pos[0] = 300.0f;
+            stamp2.pos[1] = 300.0f;
+            stamp2.radius = 16.0f;
+            stamp2.strength = 0.90f;
+            SubmitBridgeBlastStamps(&stamp2, 1u);
+
+            EXPECT(!oldB->DrainAndSyncBlastMask());
+            oldB.reset();
+
+            std::shared_ptr<D3D11Backend> freshB = ddImpl->TryAcquireD3D11Backend();
+            EXPECT(freshB != nullptr);
+            if (freshB) {
+                EXPECT(freshB->DrainAndSyncBlastMask());
+                float mapW = 0.0f, mapH = 0.0f;
+                bool hasBurn = false;
+                EXPECT(freshB->QueryBlastMaskState(mapW, mapH, hasBurn));
+                EXPECT(mapW == 1024.0f && mapH == 1024.0f && hasBurn);
+            }
+            freshB.reset();
+            ResetBridgeState();
+        }
+
+        // 3d. Deferred COM/surface release outside ScopedOperation & deviceMutex_:
+        //     Private-data IUnknown::Release() callbacks calling dd->TestCooperativeLevel()
+        //     and dev->GetViewport() during concurrent device-lost RestoreAllSurfaces() must
+        //     never deadlock and must always observe GetLastShutdownDeviceRefCount() == 0u,
+        //     for BOTH SetRenderTarget old-RT release and ClearRecordedFrame recorded-texture
+        //     release.
+        {
+            struct ReentrantReleaseGate {
+                BwDD7* dd = nullptr;
+                BwDev7* dev = nullptr;
+                std::mutex mtx;
+                std::condition_variable cv;
+                bool entered = false;
+                bool proceed = false;
+                std::atomic<bool> timedOut{false};
+                std::atomic<int> invoked{0};
+                std::atomic<HRESULT> coopHr{kDDERR_GENERIC};
+                std::atomic<HRESULT> vpHr{kDDERR_GENERIC};
+            };
+
+            class ReentrantPrivateDataUnk final : public IUnknown {
+            public:
+                explicit ReentrantPrivateDataUnk(ReentrantReleaseGate* gate) noexcept : gate_(gate) {}
+                HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+                    if (!ppv) return E_POINTER;
+                    if (GuidEquals(riid, kIID_IUnknown)) {
+                        *ppv = static_cast<IUnknown*>(this);
+                        AddRef();
+                        return S_OK;
+                    }
+                    *ppv = nullptr;
+                    return E_NOINTERFACE;
+                }
+                ULONG STDMETHODCALLTYPE AddRef() override {
+                    return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+                }
+                ULONG STDMETHODCALLTYPE Release() override {
+                    const LONG next = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+                    if (next == 0) {
+                        if (gate_ != nullptr) {
+                            {
+                                std::lock_guard<std::mutex> lk(gate_->mtx);
+                                gate_->entered = true;
+                            }
+                            gate_->cv.notify_all();
+                            bool signaled = false;
+                            {
+                                std::unique_lock<std::mutex> lk(gate_->mtx);
+                                signaled = gate_->cv.wait_for(
+                                    lk,
+                                    std::chrono::seconds(15),
+                                    [&]() { return gate_->proceed; }
+                                );
+                            }
+                            if (!signaled) {
+                                gate_->timedOut.store(true, std::memory_order_release);
+                            }
+                            if (gate_->dev != nullptr) {
+                                BwVp7 cbVp{};
+                                gate_->vpHr.store(gate_->dev->GetViewport(&cbVp), std::memory_order_release);
+                            }
+                            const HRESULT hr = gate_->dd ? gate_->dd->TestCooperativeLevel() : kDDERR_GENERIC;
+                            gate_->coopHr.store(hr, std::memory_order_release);
+                            gate_->invoked.fetch_add(1, std::memory_order_release);
+                        }
+                        delete this;
+                        return 0u;
+                    }
+                    return static_cast<ULONG>(next);
+                }
+            private:
+                std::atomic<LONG> refCount_{1};
+                ReentrantReleaseGate* gate_ = nullptr;
+            };
+
+            constexpr GUID kPrivateDataTag = {
+                0x8B23F104u, 0x4C1Au, 0x4E52u, {0x91u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u}
+            };
+
+            // Part A: SetRenderTarget old-RT release triggers private-data Release() outside
+            //         both ScopedOperation and deviceMutex_.
+            {
+                ReentrantReleaseGate gateA{};
+                gateA.dd = dd;
+                gateA.dev = dev;
+                BwSurf7* tempRtt = createColorSurf(dd, 32u, 32u, kDDSCAPS_TEXTURE);
+                auto* unkA = new ReentrantPrivateDataUnk(&gateA);
+                EXPECT(tempRtt->SetPrivateData(
+                    kPrivateDataTag, static_cast<IUnknown*>(unkA), sizeof(IUnknown*), kDDSPD_IUNKNOWNPOINTER
+                ) == kDD_OK);
+                unkA->Release();
+
+                std::atomic<HRESULT> setMainHr{kDDERR_GENERIC};
+                std::thread rtThread([&]() {
+                    EXPECT(dev->SetRenderTarget(tempRtt, 0u) == kD3D_OK);
+                    tempRtt->Release(); // Device renderTarget_ now holds the sole remaining ref.
+                    setMainHr.store(dev->SetRenderTarget(mainRt, 0u), std::memory_order_release);
+                });
+
+                {
+                    std::unique_lock<std::mutex> lk(gateA.mtx);
+                    EXPECT(gateA.cv.wait_for(lk, std::chrono::seconds(5), [&]() { return gateA.entered; }));
+                }
+
+                // Prove deviceMutex_ is ALREADY unlocked while rtThread is paused in Release().
+                {
+                    BwVp7 pausedVp{};
+                    EXPECT(dev->GetViewport(&pausedVp) == kD3D_OK);
+                }
+
+                // While rtThread is paused inside tempRtt's private-data Release(), run device-lost
+                // RestoreAllSurfaces(). It can complete while gateA.invoked == 0 ONLY because
+                // SetRenderTarget exited ScopedOperation and unlocked deviceMutex_ strictly before
+                // releasing oldRt (otherwise RestoreAllSurfaces would block until gateA timed out).
+                std::shared_ptr<D3D11Backend> oldB = ddImpl->TryAcquireD3D11Backend();
+                EXPECT(oldB != nullptr);
+                if (oldB) {
+                    oldB->SimulateDeviceLostForTest();
+                }
+                EXPECT(dd->RestoreAllSurfaces() == kDD_OK);
+                EXPECT(!gateA.timedOut.load(std::memory_order_acquire));
+                EXPECT(gateA.invoked.load(std::memory_order_acquire) == 0);
+                if (oldB) {
+                    EXPECT(oldB->GetLastShutdownDeviceRefCount() == 0u);
+                    oldB.reset();
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(gateA.mtx);
+                    gateA.proceed = true;
+                }
+                gateA.cv.notify_all();
+                rtThread.join();
+
+                EXPECT(!gateA.timedOut.load(std::memory_order_acquire));
+                EXPECT(setMainHr.load(std::memory_order_acquire) == kD3D_OK);
+                EXPECT(gateA.invoked.load(std::memory_order_acquire) == 1);
+                EXPECT(gateA.vpHr.load(std::memory_order_acquire) == kD3D_OK);
+                EXPECT(gateA.coopHr.load(std::memory_order_acquire) == kDD_OK);
+            }
+
+            // Part B: ClearRecordedFrame recorded-texture release in EndScene triggers private-data
+            //         Release() outside ScopedOperation and deviceMutex_.
+            {
+                auto* devImpl3 = Dx7Direct3DDevice::FromInterface(dev);
+                EXPECT(devImpl3 != nullptr);
+
+                if (auto freshB = ddImpl->AcquireD3D11Backend()) {
+                    ShadowsConfig sc{};
+                    sc.enabled = true;
+                    freshB->SetShadowsConfigOverride(true, sc);
+                }
+                SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
+
+                ReentrantReleaseGate gateB{};
+                gateB.dd = dd;
+                gateB.dev = dev;
+                BwSurf7* tempTex = createColorSurf(dd, 32u, 32u, kDDSCAPS_TEXTURE);
+                auto* unkB = new ReentrantPrivateDataUnk(&gateB);
+                EXPECT(tempTex->SetPrivateData(
+                    kPrivateDataTag, static_cast<IUnknown*>(unkB), sizeof(IUnknown*), kDDSPD_IUNKNOWNPOINTER
+                ) == kDD_OK);
+                unkB->Release();
+
+                struct TlTexVert3d {
+                    float x, y, z, rhw;
+                    DWORD color;
+                    float u, v;
+                };
+                TlTexVert3d texTri[3] = {
+                    {4.0f, 4.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                    {60.0f, 4.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                    {32.0f, 60.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.5f, 1.0f},
+                };
+
+                const uint64_t recDrawsBefore = devImpl3 ? devImpl3->GetRecordedDrawCount() : 0u;
+                std::atomic<HRESULT> endSceneHr{kDDERR_GENERIC};
+                std::thread drawThread([&]() {
+                    EXPECT(dev->BeginScene() == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, tempTex) == kD3D_OK);
+                    EXPECT(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x144u, texTri, 3u, 0u) == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                    tempTex->Release(); // recordedDraws_[0].snapTextures[0] now holds the sole ref.
+                    if (devImpl3) {
+                        EXPECT(devImpl3->GetRecordedDrawCount() > recDrawsBefore);
+                    }
+                    endSceneHr.store(dev->EndScene(), std::memory_order_release);
+                });
+
+                {
+                    std::unique_lock<std::mutex> lk(gateB.mtx);
+                    EXPECT(gateB.cv.wait_for(lk, std::chrono::seconds(5), [&]() { return gateB.entered; }));
+                }
+
+                // Prove deviceMutex_ is ALREADY unlocked while drawThread is paused in Release().
+                {
+                    BwVp7 pausedVp{};
+                    EXPECT(dev->GetViewport(&pausedVp) == kD3D_OK);
+                }
+
+                std::shared_ptr<D3D11Backend> oldB2 = ddImpl->TryAcquireD3D11Backend();
+                EXPECT(oldB2 != nullptr);
+                if (oldB2) {
+                    oldB2->SimulateDeviceLostForTest();
+                }
+                EXPECT(dd->RestoreAllSurfaces() == kDD_OK);
+                EXPECT(!gateB.timedOut.load(std::memory_order_acquire));
+                EXPECT(gateB.invoked.load(std::memory_order_acquire) == 0);
+                if (oldB2) {
+                    EXPECT(oldB2->GetLastShutdownDeviceRefCount() == 0u);
+                    oldB2.reset();
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(gateB.mtx);
+                    gateB.proceed = true;
+                }
+                gateB.cv.notify_all();
+                drawThread.join();
+
+                EXPECT(!gateB.timedOut.load(std::memory_order_acquire));
+                EXPECT(endSceneHr.load(std::memory_order_acquire) == kD3D_OK);
+                EXPECT(gateB.invoked.load(std::memory_order_acquire) == 1);
+                EXPECT(gateB.vpHr.load(std::memory_order_acquire) == kD3D_OK);
+                EXPECT(gateB.coopHr.load(std::memory_order_acquire) == kDD_OK);
+
+                SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Unknown));
+                ResetBridgeState();
+            }
+
+            // 3e. Zero-allocation ownership transfer of >8 (16+) recorded draw textures via
+            //     DeferredComReleaseList::TakeRecordedDraws (no heap allocation and no immediate
+            //     Release() under deviceMutex_ or ScopedOperation).
+            {
+                // 3e-i. Direct unit proof of O(1) data-pointer swap transfer for 20 recorded draws.
+                struct CountingSurfStub final {
+                    struct Vtbl {
+                        HRESULT (STDMETHODCALLTYPE *qi)(void*, REFIID, void**);
+                        ULONG (STDMETHODCALLTYPE *addRef)(void*);
+                        ULONG (STDMETHODCALLTYPE *release)(void*);
+                    };
+                    const Vtbl* vtbl = nullptr;
+                    std::atomic<int>* releaseCounter = nullptr;
+                };
+                static const CountingSurfStub::Vtbl kCountingVtbl = {
+                    [](void*, REFIID, void** ppv) -> HRESULT {
+                        if (ppv) *ppv = nullptr;
+                        return E_NOINTERFACE;
+                    },
+                    [](void*) -> ULONG { return 2u; },
+                    [](void* self) -> ULONG {
+                        auto* s = static_cast<CountingSurfStub*>(self);
+                        if (s && s->releaseCounter) {
+                            s->releaseCounter->fetch_add(1, std::memory_order_acq_rel);
+                        }
+                        return 0u;
+                    },
+                };
+
+                std::atomic<int> stubReleases{0};
+                std::array<CountingSurfStub, 20> stubs{};
+                std::vector<RecordedDrawData> srcDraws(20u);
+                for (size_t i = 0u; i < 20u; ++i) {
+                    stubs[i].vtbl = &kCountingVtbl;
+                    stubs[i].releaseCounter = &stubReleases;
+                    srcDraws[i].snapTextures[0] = reinterpret_cast<BwSurf7*>(&stubs[i]);
+                }
+                const RecordedDrawData* originalDataPtr = srcDraws.data();
+
+                {
+                    DeferredComReleaseList deferred;
+                    deferred.TakeRecordedDraws(srcDraws);
+                    EXPECT(srcDraws.empty());
+                    EXPECT(deferred.recordedDrawBatchCount == 1u);
+                    EXPECT(deferred.recordedDrawBatches[0].size() == 20u);
+                    EXPECT(deferred.recordedDrawBatches[0].data() == originalDataPtr);
+                    EXPECT(stubReleases.load(std::memory_order_acquire) == 0);
+                }
+                EXPECT(stubReleases.load(std::memory_order_acquire) == 20);
+
+                // 3e-ii. End-to-end EndScene with 16 distinct recorded draw textures (>8 old inline limit):
+                //        verifies the 16th texture's Release() still runs strictly outside deviceMutex_
+                //        and ScopedOperation with zero fallback release under lock.
+                auto* devImpl3e = Dx7Direct3DDevice::FromInterface(dev);
+                EXPECT(devImpl3e != nullptr);
+                if (auto freshB = ddImpl->AcquireD3D11Backend()) {
+                    ShadowsConfig sc{};
+                    sc.enabled = true;
+                    freshB->SetShadowsConfigOverride(true, sc);
+                }
+                SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
+
+                ReentrantReleaseGate gate16{};
+                gate16.dd = dd;
+                gate16.dev = dev;
+
+                constexpr size_t kManyTexCount = 16u;
+                std::array<BwSurf7*, kManyTexCount> manyTex{};
+                for (size_t i = 0u; i < kManyTexCount; ++i) {
+                    manyTex[i] = createColorSurf(dd, 16u, 16u, kDDSCAPS_TEXTURE);
+                }
+                auto* unk16 = new ReentrantPrivateDataUnk(&gate16);
+                EXPECT(manyTex[kManyTexCount - 1u]->SetPrivateData(
+                    kPrivateDataTag, static_cast<IUnknown*>(unk16), sizeof(IUnknown*), kDDSPD_IUNKNOWNPOINTER
+                ) == kDD_OK);
+                unk16->Release();
+
+                struct TlTexVert3e {
+                    float x, y, z, rhw;
+                    DWORD color;
+                    float u, v;
+                };
+                TlTexVert3e texTri16[3] = {
+                    {4.0f, 4.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                    {60.0f, 4.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                    {32.0f, 60.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.5f, 1.0f},
+                };
+
+                const uint64_t recBefore16 = devImpl3e ? devImpl3e->GetRecordedDrawCount() : 0u;
+                std::atomic<HRESULT> endHr16{kDDERR_GENERIC};
+                std::thread draw16Thread([&]() {
+                    EXPECT(dev->BeginScene() == kD3D_OK);
+                    for (size_t i = 0u; i < kManyTexCount; ++i) {
+                        EXPECT(dev->SetTexture(0u, manyTex[i]) == kD3D_OK);
+                        EXPECT(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x144u, texTri16, 3u, 0u) == kD3D_OK);
+                        EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                        manyTex[i]->Release();
+                        manyTex[i] = nullptr;
+                    }
+                    if (devImpl3e) {
+                        EXPECT(devImpl3e->GetRecordedDrawCount() >= recBefore16 + kManyTexCount);
+                    }
+                    endHr16.store(dev->EndScene(), std::memory_order_release);
+                });
+
+                {
+                    std::unique_lock<std::mutex> lk(gate16.mtx);
+                    EXPECT(gate16.cv.wait_for(lk, std::chrono::seconds(5), [&]() { return gate16.entered; }));
+                }
+                {
+                    BwVp7 pausedVp{};
+                    EXPECT(dev->GetViewport(&pausedVp) == kD3D_OK);
+                }
+
+                std::shared_ptr<D3D11Backend> oldB16 = ddImpl->TryAcquireD3D11Backend();
+                EXPECT(oldB16 != nullptr);
+                if (oldB16) {
+                    oldB16->SimulateDeviceLostForTest();
+                }
+                EXPECT(dd->RestoreAllSurfaces() == kDD_OK);
+                EXPECT(!gate16.timedOut.load(std::memory_order_acquire));
+                EXPECT(gate16.invoked.load(std::memory_order_acquire) == 0);
+                if (oldB16) {
+                    EXPECT(oldB16->GetLastShutdownDeviceRefCount() == 0u);
+                    oldB16.reset();
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(gate16.mtx);
+                    gate16.proceed = true;
+                }
+                gate16.cv.notify_all();
+                draw16Thread.join();
+
+                EXPECT(!gate16.timedOut.load(std::memory_order_acquire));
+                EXPECT(endHr16.load(std::memory_order_acquire) == kD3D_OK);
+                EXPECT(gate16.invoked.load(std::memory_order_acquire) == 1);
+                EXPECT(gate16.vpHr.load(std::memory_order_acquire) == kD3D_OK);
+                EXPECT(gate16.coopHr.load(std::memory_order_acquire) == kDD_OK);
+
+                SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Unknown));
+                ResetBridgeState();
+            }
+
+            // 3f. SetTexture, ApplyStateBlock, CaptureStateBlock, and DeleteStateBlock defer
+            //     texture Release() outside deviceMutex_, so same-thread private-data Release()
+            //     re-entering dev->GetViewport(&vp) never deadlocks.
+            {
+                struct VpReentryState {
+                    BwDev7* dev = nullptr;
+                    std::atomic<int> invoked{0};
+                    std::atomic<HRESULT> vpHr{kDDERR_GENERIC};
+                };
+
+                class VpReentryUnk final : public IUnknown {
+                public:
+                    explicit VpReentryUnk(VpReentryState* st) noexcept : st_(st) {}
+                    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+                        if (!ppv) return E_POINTER;
+                        if (GuidEquals(riid, kIID_IUnknown)) {
+                            *ppv = static_cast<IUnknown*>(this);
+                            AddRef();
+                            return S_OK;
+                        }
+                        *ppv = nullptr;
+                        return E_NOINTERFACE;
+                    }
+                    ULONG STDMETHODCALLTYPE AddRef() override {
+                        return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+                    }
+                    ULONG STDMETHODCALLTYPE Release() override {
+                        const LONG next = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+                        if (next == 0) {
+                            if (st_ && st_->dev) {
+                                BwVp7 vp{};
+                                st_->vpHr.store(st_->dev->GetViewport(&vp), std::memory_order_release);
+                                st_->invoked.fetch_add(1, std::memory_order_release);
+                            }
+                            delete this;
+                            return 0u;
+                        }
+                        return static_cast<ULONG>(next);
+                    }
+                private:
+                    std::atomic<LONG> refCount_{1};
+                    VpReentryState* st_ = nullptr;
+                };
+
+                auto makeReentryTex = [&](VpReentryState& st) -> BwSurf7* {
+                    st.dev = dev;
+                    BwSurf7* s = createColorSurf(dd, 16u, 16u, kDDSCAPS_TEXTURE);
+                    auto* u = new VpReentryUnk(&st);
+                    EXPECT(s->SetPrivateData(
+                        kPrivateDataTag, static_cast<IUnknown*>(u), sizeof(IUnknown*), kDDSPD_IUNKNOWNPOINTER
+                    ) == kDD_OK);
+                    u->Release();
+                    return s;
+                };
+
+                // 3f-1. Live SetTexture(0, nullptr)
+                {
+                    VpReentryState st{};
+                    BwSurf7* tex = makeReentryTex(st);
+                    EXPECT(dev->SetTexture(0u, tex) == kD3D_OK);
+                    tex->Release();
+                    EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                    EXPECT(st.invoked.load(std::memory_order_acquire) == 1);
+                    EXPECT(st.vpHr.load(std::memory_order_acquire) == kD3D_OK);
+                }
+
+                // 3f-2. StateBlock-recording SetTexture(0, nullptr) (RecordTexture)
+                {
+                    VpReentryState st{};
+                    BwSurf7* tex = makeReentryTex(st);
+                    DWORD sbRec = 0u;
+                    EXPECT(dev->BeginStateBlock() == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, tex) == kD3D_OK);
+                    tex->Release();
+                    EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                    EXPECT(st.invoked.load(std::memory_order_acquire) == 1);
+                    EXPECT(st.vpHr.load(std::memory_order_acquire) == kD3D_OK);
+                    EXPECT(dev->EndStateBlock(&sbRec) == kD3D_OK);
+                    EXPECT(dev->DeleteStateBlock(sbRec) == kD3D_OK);
+                }
+
+                // 3f-3. ApplyStateBlock replacing live stage-0 texture
+                {
+                    DWORD sbEmpty = 0u;
+                    EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                    EXPECT(dev->CreateStateBlock(kD3DSBT_ALL, &sbEmpty) == kD3D_OK);
+
+                    VpReentryState st{};
+                    BwSurf7* tex = makeReentryTex(st);
+                    EXPECT(dev->SetTexture(0u, tex) == kD3D_OK);
+                    tex->Release();
+                    EXPECT(dev->ApplyStateBlock(sbEmpty) == kD3D_OK);
+                    EXPECT(st.invoked.load(std::memory_order_acquire) == 1);
+                    EXPECT(st.vpHr.load(std::memory_order_acquire) == kD3D_OK);
+                    EXPECT(dev->DeleteStateBlock(sbEmpty) == kD3D_OK);
+                }
+
+                // 3f-4. CaptureStateBlock replacing stored stage-0 texture
+                {
+                    VpReentryState st{};
+                    BwSurf7* tex = makeReentryTex(st);
+                    DWORD sbCap = 0u;
+                    EXPECT(dev->SetTexture(0u, tex) == kD3D_OK);
+                    EXPECT(dev->CreateStateBlock(kD3DSBT_ALL, &sbCap) == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                    tex->Release(); // sbCap now holds the sole remaining ref.
+                    EXPECT(dev->CaptureStateBlock(sbCap) == kD3D_OK);
+                    EXPECT(st.invoked.load(std::memory_order_acquire) == 1);
+                    EXPECT(st.vpHr.load(std::memory_order_acquire) == kD3D_OK);
+                    EXPECT(dev->DeleteStateBlock(sbCap) == kD3D_OK);
+                }
+
+                // 3f-5. DeleteStateBlock destroying a block holding the sole ref to a texture
+                {
+                    VpReentryState st{};
+                    BwSurf7* tex = makeReentryTex(st);
+                    DWORD sbDel = 0u;
+                    EXPECT(dev->SetTexture(0u, tex) == kD3D_OK);
+                    EXPECT(dev->CreateStateBlock(kD3DSBT_ALL, &sbDel) == kD3D_OK);
+                    EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                    tex->Release(); // sbDel now holds the sole remaining ref.
+                    EXPECT(dev->DeleteStateBlock(sbDel) == kD3D_OK);
+                    EXPECT(st.invoked.load(std::memory_order_acquire) == 1);
+                    EXPECT(st.vpHr.load(std::memory_order_acquire) == kD3D_OK);
+                }
+            }
+        }
+
+        EXPECT(dd->RestoreAllSurfaces() == kDD_OK);
+        EXPECT(dev->BeginScene() == kD3D_OK);
+        EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF102030u, 1.0f, 0u) == kD3D_OK);
+        EXPECT(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x044u, tri, 3u, 0u) == kD3D_OK);
+        EXPECT(dev->EndScene() == kD3D_OK);
+
+        dev->Release();
+
+        // 3g. Concurrent NotifyBoundaryCallback + re-entrant device destruction via WorldEnd
+        //     recorded-texture private-data Release(): deterministically pauses BOTH Thread 1
+        //     AND Thread 2 inside two simultaneous real Dx7Direct3DDevice::OnBridgeBoundaryEvent
+        //     invocations (post-RetainBoundaryDevice, pre-ReleaseBoundaryDevice) before Thread 1
+        //     drops the last external COM ref, proving ephDev stays alive even after Thread 1
+        //     exits and is destroyed cleanly only when Thread 2 runs ReleaseBoundaryDevice.
+        {
+            const int64_t devCountBefore = Dx7Direct3DDevice::GetLiveDeviceCount();
+            BwDev7* ephDev = nullptr;
+            EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &ephDev) == kD3D_OK);
+            EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == devCountBefore + 1);
+
+            if (auto b = ddImpl->AcquireD3D11Backend()) {
+                ShadowsConfig sc{};
+                sc.enabled = true;
+                b->SetShadowsConfigOverride(true, sc);
+            }
+            SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
+
+            struct DropDevGate {
+                BwDev7* devToDrop = nullptr;
+                BwDev7* devToQuery = nullptr;
+                std::mutex mtx;
+                std::condition_variable cv;
+                bool entered = false;
+                bool allowProceed = false;
+                std::atomic<bool> timedOut{false};
+                std::atomic<bool> completed{false};
+                std::atomic<int64_t> liveCountRightAfterAction{0};
+                std::atomic<HRESULT> queryVpHr{kD3D_OK};
+            };
+
+            class DropDevOnReleaseUnk final : public IUnknown {
+            public:
+                explicit DropDevOnReleaseUnk(DropDevGate* g) noexcept : g_(g) {}
+                HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+                    if (!ppv) return E_POINTER;
+                    if (GuidEquals(riid, kIID_IUnknown)) {
+                        *ppv = static_cast<IUnknown*>(this);
+                        AddRef();
+                        return S_OK;
+                    }
+                    *ppv = nullptr;
+                    return E_NOINTERFACE;
+                }
+                ULONG STDMETHODCALLTYPE AddRef() override {
+                    return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+                }
+                ULONG STDMETHODCALLTYPE Release() override {
+                    const LONG next = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+                    if (next == 0) {
+                        if (g_ != nullptr) {
+                            {
+                                std::lock_guard<std::mutex> lk(g_->mtx);
+                                g_->entered = true;
+                            }
+                            g_->cv.notify_all();
+                            bool signaled = false;
+                            {
+                                std::unique_lock<std::mutex> lk(g_->mtx);
+                                signaled = g_->cv.wait_for(
+                                    lk,
+                                    std::chrono::seconds(15),
+                                    [&]() { return g_->allowProceed; }
+                                );
+                            }
+                            if (!signaled) {
+                                g_->timedOut.store(true, std::memory_order_release);
+                            } else {
+                                if (g_->devToDrop) {
+                                    g_->devToDrop->Release();
+                                    g_->devToDrop = nullptr;
+                                }
+                                if (g_->devToQuery) {
+                                    BwVp7 vp{};
+                                    g_->queryVpHr.store(g_->devToQuery->GetViewport(&vp), std::memory_order_release);
+                                }
+                                g_->liveCountRightAfterAction.store(
+                                    Dx7Direct3DDevice::GetLiveDeviceCount(),
+                                    std::memory_order_release
+                                );
+                                g_->completed.store(true, std::memory_order_release);
+                            }
+                        }
+                        delete this;
+                        return 0u;
+                    }
+                    return static_cast<ULONG>(next);
+                }
+            private:
+                std::atomic<LONG> refCount_{1};
+                DropDevGate* g_ = nullptr;
+            };
+
+            constexpr GUID kDropDevTag = {
+                0x9A44C201u, 0x1122u, 0x4333u, {0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu, 0x10u, 0x20u}
+            };
+
+            struct TlTexVert3g {
+                float x, y, z, rhw;
+                DWORD color;
+                float u, v;
+            };
+            TlTexVert3g texTriG[3] = {
+                {4.0f, 4.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                {60.0f, 4.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                {32.0f, 60.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.5f, 1.0f},
+            };
+
+            auto* ephImpl = Dx7Direct3DDevice::FromInterface(ephDev);
+            EXPECT(ephImpl != nullptr);
+
+            // Scene 1: record dropTex1 and pause Thread 1 inside WorldEnd's DeferredComReleaseList.
+            DropDevGate t1Gate{};
+            t1Gate.devToDrop = ephDev;
+            BwSurf7* dropTex1 = createColorSurf(dd, 16u, 16u, kDDSCAPS_TEXTURE);
+            auto* dropUnk1 = new DropDevOnReleaseUnk(&t1Gate);
+            EXPECT(dropTex1->SetPrivateData(
+                kDropDevTag, static_cast<IUnknown*>(dropUnk1), sizeof(IUnknown*), kDDSPD_IUNKNOWNPOINTER
+            ) == kDD_OK);
+            dropUnk1->Release();
+
+            EXPECT(ephDev->BeginScene() == kD3D_OK);
+            EXPECT(ephDev->SetTexture(0u, dropTex1) == kD3D_OK);
+            EXPECT(ephDev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x144u, texTriG, 3u, 0u) == kD3D_OK);
+            EXPECT(ephDev->SetTexture(0u, nullptr) == kD3D_OK);
+            dropTex1->Release(); // recordedDraws_[0] holds the sole ref to dropTex1.
+            EXPECT(ephImpl && ephImpl->GetRecordedDrawCount() >= 1u);
+
+            std::thread t1WorldEnd([]() { MarkBridgeWorldEnd(); });
+            {
+                std::unique_lock<std::mutex> lk(t1Gate.mtx);
+                EXPECT(t1Gate.cv.wait_for(lk, std::chrono::seconds(5), [&]() { return t1Gate.entered; }));
+            }
+
+            // Scene 2 on the same device while Thread 1 is paused inside its first WorldEnd:
+            // record dropTex2 and pause Thread 2 inside a SECOND simultaneous NotifyBoundaryCallback
+            // (post-RetainBoundaryDevice, pre-ReleaseBoundaryDevice).
+            EXPECT(ephDev->EndScene() == kD3D_OK);
+            DropDevGate t2Gate{};
+            t2Gate.devToQuery = ephDev;
+            BwSurf7* dropTex2 = createColorSurf(dd, 16u, 16u, kDDSCAPS_TEXTURE);
+            auto* dropUnk2 = new DropDevOnReleaseUnk(&t2Gate);
+            EXPECT(dropTex2->SetPrivateData(
+                kDropDevTag, static_cast<IUnknown*>(dropUnk2), sizeof(IUnknown*), kDDSPD_IUNKNOWNPOINTER
+            ) == kDD_OK);
+            dropUnk2->Release();
+
+            EXPECT(ephDev->BeginScene() == kD3D_OK);
+            EXPECT(ephDev->SetTexture(0u, dropTex2) == kD3D_OK);
+            EXPECT(ephDev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x144u, texTriG, 3u, 0u) == kD3D_OK);
+            EXPECT(ephDev->SetTexture(0u, nullptr) == kD3D_OK);
+            dropTex2->Release(); // recordedDraws_[0] holds the sole ref to dropTex2.
+
+            std::thread t2WorldEnd([]() { MarkBridgeWorldEnd(); });
+            {
+                std::unique_lock<std::mutex> lk(t2Gate.mtx);
+                EXPECT(t2Gate.cv.wait_for(lk, std::chrono::seconds(5), [&]() { return t2Gate.entered; }));
+            }
+
+            // Finish Scene 2 on the scene-owning main thread so Thread 2's GetViewport(&vp)
+            // probe after Thread 1 drops the last external ref completes without waiting on
+            // sceneOwnerThreadId_.
+            EXPECT(ephDev->EndScene() == kD3D_OK);
+
+            // Both Thread 1 and Thread 2 are now deterministically active inside NotifyBoundaryCallback
+            // with RetainBoundaryDevice held. Let Thread 1 drop the LAST external COM ref and exit.
+            {
+                std::lock_guard<std::mutex> lk(t1Gate.mtx);
+                t1Gate.allowProceed = true;
+            }
+            t1Gate.cv.notify_all();
+            t1WorldEnd.join();
+
+            EXPECT(!t1Gate.timedOut.load(std::memory_order_acquire));
+            EXPECT(t1Gate.completed.load(std::memory_order_acquire));
+            EXPECT(t1Gate.liveCountRightAfterAction.load(std::memory_order_acquire) == devCountBefore + 1);
+            // Even after BOTH the last external COM ref AND Thread 1's boundary ref have been
+            // released, ephDev MUST still be alive solely because Thread 2 holds RetainBoundaryDevice!
+            EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == devCountBefore + 1);
+
+            // Now let Thread 2 use ephDev, exit OnBridgeBoundaryEvent, and run ReleaseBoundaryDevice,
+            // which triggers the final destruction cleanly with zero UAF.
+            {
+                std::lock_guard<std::mutex> lk(t2Gate.mtx);
+                t2Gate.allowProceed = true;
+            }
+            t2Gate.cv.notify_all();
+            t2WorldEnd.join();
+
+            if (t1Gate.devToDrop != nullptr) {
+                t1Gate.devToDrop->Release();
+                t1Gate.devToDrop = nullptr;
+            }
+
+            EXPECT(!t2Gate.timedOut.load(std::memory_order_acquire));
+            EXPECT(t2Gate.completed.load(std::memory_order_acquire));
+            EXPECT(t2Gate.queryVpHr.load(std::memory_order_acquire) == kD3D_OK);
+            EXPECT(t2Gate.liveCountRightAfterAction.load(std::memory_order_acquire) == devCountBefore + 1);
+            EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == devCountBefore);
+
+            SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Unknown));
+            ResetBridgeState();
+        }
+
+        d3d->Release();
+        zSurf->Release();
+        mainRt->Release();
+        std::shared_ptr<D3D11Backend> finalBackend = ddImpl->TryAcquireD3D11Backend();
+        if (finalBackend) {
+            finalBackend->Shutdown();
+            EXPECT(finalBackend->GetLastShutdownDeviceRefCount() == 0u);
+            finalBackend.reset();
+        }
+        dd->Release();
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. ComRef<T> + AddRef COM views surviving concurrent Dx7Surface::Restore()
+    // -----------------------------------------------------------------------
+    {
+        BwDD7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<LPVOID*>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        ddImpl->ConfigureD3D11Backend(opts);
+
+        BwSurf7* mainRt = createColorSurf(dd, 64u, 64u, 0u);
+        BwSurf7* zSurf = createDepthSurf(dd, 64u, 64u);
+        BwSurf7* texSurf = createColorSurf(dd, 32u, 32u, kDDSCAPS_TEXTURE);
+        EXPECT(mainRt->AddAttachedSurface(zSurf) == kDD_OK);
+
+        auto* mainRtImpl = Dx7Surface::FromInterface(mainRt);
+        auto* zImpl = Dx7Surface::FromInterface(zSurf);
+        auto* texImpl = Dx7Surface::FromInterface(texSurf);
+
+        BwD3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+        BwDev7* dev = nullptr;
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &dev) == kD3D_OK);
+
+        std::shared_ptr<D3D11Backend> backend = ddImpl->AcquireD3D11Backend();
+        EXPECT(backend != nullptr);
+
+        // 4a. Direct AddRef verification: views stay alive across Dx7Surface::Restore() and
+        //     release cleanly so D3D11Backend::Shutdown() observes 0 external device refs.
+        {
+            ComRef<ID3D11RenderTargetView> rtv = backend->AcquireSurfaceRtv(mainRtImpl);
+            ComRef<ID3D11ShaderResourceView> srv = backend->AcquireSurfaceTextureSrv(mainRtImpl, true);
+            ComRef<ID3D11Texture2D> colorTex = mainRtImpl->AcquireGpuTexture();
+            ComRef<ID3D11DepthStencilView> dsv = backend->AcquireSurfaceDsv(zImpl, true);
+            ComRef<ID3D11ShaderResourceView> depthSrv = backend->AcquireSurfaceDepthSrv(zImpl);
+            ComRef<ID3D11Texture2D> depthTex = zImpl->AcquireGpuDepthTexture();
+            ComRef<ID3D11ShaderResourceView> texSrv = backend->AcquireSurfaceTextureSrv(texImpl, false);
+
+            EXPECT(rtv != nullptr && srv != nullptr && colorTex != nullptr);
+            EXPECT(dsv != nullptr && depthSrv != nullptr && depthTex != nullptr && texSrv != nullptr);
+
+            // Copy & move semantics check on ComRef<T>.
+            ComRef<ID3D11RenderTargetView> rtvCopy = rtv;
+            EXPECT(rtvCopy.Get() == rtv.Get());
+            ComRef<ID3D11RenderTargetView> rtvMoved = std::move(rtvCopy);
+            EXPECT(rtvCopy == nullptr);
+            EXPECT(rtvMoved.Get() == rtv.Get());
+
+            // Concurrent-style surface GPU teardown while ComRefs are held:
+            EXPECT(mainRt->Restore() == kDD_OK);
+            EXPECT(zSurf->Restore() == kDD_OK);
+            EXPECT(texSurf->Restore() == kDD_OK);
+            EXPECT(!mainRtImpl->HasGpuResources());
+            EXPECT(!zImpl->HasGpuResources());
+            EXPECT(!texImpl->HasGpuResources());
+
+            // All held ComRefs remain valid and usable on D3D11 without UAF!
+            D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+            rtv->GetDesc(&rtvDesc);
+            EXPECT(rtvDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
+
+            D3D11_TEXTURE2D_DESC colorDesc{};
+            colorTex->GetDesc(&colorDesc);
+            EXPECT(colorDesc.Width == 64u && colorDesc.Height == 64u);
+
+            D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+            dsv->GetDesc(&dsvDesc);
+            EXPECT(dsvDesc.Format == DXGI_FORMAT_D32_FLOAT);
+
+            D3D11_SHADER_RESOURCE_VIEW_DESC depthSrvDesc{};
+            depthSrv->GetDesc(&depthSrvDesc);
+            EXPECT(depthSrvDesc.Format == DXGI_FORMAT_R32_FLOAT);
+
+            D3D11_TEXTURE2D_DESC depthTexDesc{};
+            depthTex->GetDesc(&depthTexDesc);
+            EXPECT(depthTexDesc.Width == 64u && depthTexDesc.Height == 64u);
+
+            const RECT fullRc{0, 0, 64, 64};
+            const float clearCol[4] = {0.25f, 0.50f, 0.75f, 1.0f};
+            EXPECT(backend->ClearSurfaceRects(
+                rtv.Get(), dsv.Get(), 64u, 64u, &fullRc, 1u, true, clearCol, true, 1.0f, false, 0u
+            ));
+        }
+
+        // 4b. Concurrent Dx7Surface::Restore() loop vs Clear / DrawPrimitive / SSAO / FXAA.
+        {
+            struct TlTexVert {
+                float x, y, z, rhw;
+                DWORD color;
+                float u, v;
+            };
+            TlTexVert quad[3] = {
+                {4.0f, 4.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                {60.0f, 4.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                {32.0f, 60.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.5f, 1.0f},
+            };
+            bw::dx7::D3DMATRIX proj = MakeIdentityD3DMatrix();
+            proj.m[0][0] = 1.0f;
+            proj.m[1][1] = 1.0f;
+            proj.m[2][2] = 100.0f / (100.0f - 0.5f);
+            proj.m[2][3] = 1.0f;
+            proj.m[3][2] = (-0.5f * 100.0f) / (100.0f - 0.5f);
+            proj.m[3][3] = 0.0f;
+            const BwVp7 vp{0u, 0u, 64u, 64u, 0.0f, 1.0f};
+
+            std::atomic<bool> stopRestore{false};
+            std::thread restorer([&]() {
+                while (!stopRestore.load(std::memory_order_acquire)) {
+                    (void)mainRt->Restore();
+                    (void)zSurf->Restore();
+                    (void)texSurf->Restore();
+                    std::this_thread::yield();
+                }
+            });
+
+            EXPECT(dev->SetTexture(0u, texSurf) == kD3D_OK);
+            for (int i = 0; i < 60; ++i) {
+                if (dev->BeginScene() == kD3D_OK) {
+                    (void)dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF334455u, 1.0f, 0u);
+                    (void)dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x144u, quad, 3u, 0u);
+                    (void)backend->ExecuteSsaoPass(mainRtImpl, zImpl, proj, vp, 0.8f);
+                    (void)backend->ExecuteFxaaPass(mainRtImpl, vp);
+                    (void)dev->EndScene();
+                }
+            }
+            EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+            stopRestore.store(true, std::memory_order_release);
+            restorer.join();
+        }
+
+        dev->Release();
+        d3d->Release();
+        texSurf->Release();
+        zSurf->Release();
+        mainRt->Release();
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+        backend.reset();
+        dd->Release();
+    }
+
+#ifdef BW_ENABLE_CAPTURE_AB
+    // -----------------------------------------------------------------------
+    // 5. Capture screenshot worker already running + concurrent WorldEnd vs RestoreAllSurfaces
+    //    (proves ScopedOperation drain prevents EnsureWorkerStartedLocked vs Shutdown deadlock).
+    // -----------------------------------------------------------------------
+    {
+        const auto capTempDir = MakeUniqueTempDir(L"p3a_cap_restore");
+        BwDD7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<LPVOID*>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        ddImpl->ConfigureD3D11Backend(opts);
+
+        BwSurf7* mainRt = createColorSurf(dd, 64u, 64u, 0u);
+        BwSurf7* zSurf = createDepthSurf(dd, 64u, 64u);
+        EXPECT(mainRt->AddAttachedSurface(zSurf) == kDD_OK);
+
+        BwD3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+        BwDev7* dev = nullptr;
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &dev) == kD3D_OK);
+
+        Dx7CaptureConfig capCfg{};
+        capCfg.enabled = true;
+        capCfg.outputDir = capTempDir.wstring();
+
+        struct CapTlVert {
+            float x, y, z, rhw;
+            DWORD color;
+        };
+        CapTlVert tri[3] = {
+            {4.0f, 4.0f, 0.5f, 1.0f, 0xFFFF8800u},
+            {60.0f, 4.0f, 0.5f, 1.0f, 0xFF00CCFFu},
+            {32.0f, 60.0f, 0.5f, 1.0f, 0xFF88FF44u},
+        };
+
+        // Prime the screenshot worker so workerRunning_ is ALREADY true before concurrent recovery.
+        if (auto b = ddImpl->AcquireD3D11Backend()) {
+            b->SetCaptureConfigOverride(true, capCfg);
+            b->GetCaptureController().RequestScreenshot();
+        }
+        SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
+        EXPECT(dev->BeginScene() == kD3D_OK);
+        EXPECT(dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF101820u, 1.0f, 0u) == kD3D_OK);
+        EXPECT(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x044u, tri, 3u, 0u) == kD3D_OK);
+        MarkBridgeWorldGeometryEnd();
+        MarkBridgeWorldEnd();
+        EXPECT(dev->EndScene() == kD3D_OK);
+        if (auto b = ddImpl->TryAcquireD3D11Backend()) {
+            b->GetCaptureController().WaitForPendingWrites();
+            EXPECT(b->GetCaptureController().GetStats().screenshotsWritten >= 1u);
+        }
+
+        // Concurrent WorldEnd screenshot capture vs device-lost RestoreAllSurfaces (zero deadlock).
+        std::vector<std::shared_ptr<D3D11Backend>> replacedCapBackends;
+        std::atomic<bool> stopCapStress{false};
+        std::thread capRecoverThread([&]() {
+            for (int i = 0; i < 4; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if (auto b = ddImpl->TryAcquireD3D11Backend()) {
+                    replacedCapBackends.push_back(b);
+                    b->SimulateDeviceLostForTest();
+                }
+                if (dd->RestoreAllSurfaces() == kDD_OK) {
+                    if (auto fresh = ddImpl->TryAcquireD3D11Backend()) {
+                        fresh->SetCaptureConfigOverride(true, capCfg);
+                    }
+                }
+            }
+            stopCapStress.store(true, std::memory_order_release);
+        });
+
+        while (!stopCapStress.load(std::memory_order_acquire)) {
+            if (auto b = ddImpl->TryAcquireD3D11Backend()) {
+                b->SetCaptureConfigOverride(true, capCfg);
+                b->GetCaptureController().RequestScreenshot();
+            }
+            SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
+            if (dev->BeginScene() == kD3D_OK) {
+                (void)dev->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, 0xFF101820u, 1.0f, 0u);
+                (void)dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x044u, tri, 3u, 0u);
+                MarkBridgeWorldGeometryEnd();
+                MarkBridgeWorldEnd();
+                (void)dev->EndScene();
+            }
+        }
+        capRecoverThread.join();
+
+        EXPECT(replacedCapBackends.size() == 4u);
+        for (const auto& oldB : replacedCapBackends) {
+            EXPECT(!oldB->IsInitialized());
+            EXPECT(oldB->GetLastShutdownDeviceRefCount() == 0u);
+        }
+        replacedCapBackends.clear();
+
+        SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Unknown));
+        dev->Release();
+        d3d->Release();
+        zSurf->Release();
+        mainRt->Release();
+        if (auto finalB = ddImpl->TryAcquireD3D11Backend()) {
+            finalB->Shutdown();
+            EXPECT(finalB->GetLastShutdownDeviceRefCount() == 0u);
+        }
+        dd->Release();
+        std::error_code ec;
+        std::filesystem::remove_all(capTempDir, ec);
+    }
+#endif
+
+    ResetBridgeState();
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDev);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -35992,6 +38134,7 @@ int main() {
     TestAuditP3CCaptureHardeningWarp();
 #endif
     TestAuditP3BStage7And8BayerFadeWarp();
+    TestAuditP3AThreadingAndLifetimeWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

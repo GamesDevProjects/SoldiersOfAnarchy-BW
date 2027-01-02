@@ -35,18 +35,6 @@ struct SurfaceReleaseGuard {
     explicit SurfaceReleaseGuard(Dx7Surface* p) noexcept : ptr(p) {}
 };
 
-struct VbReleaseGuard {
-    Dx7VertexBuffer* ptr = nullptr;
-    ~VbReleaseGuard() {
-        if (ptr) {
-            ptr->Release();
-        }
-    }
-    VbReleaseGuard(const VbReleaseGuard&) = delete;
-    VbReleaseGuard& operator=(const VbReleaseGuard&) = delete;
-    explicit VbReleaseGuard(Dx7VertexBuffer* p) noexcept : ptr(p) {}
-};
-
 struct ZBufferMismatchInfo {
     uint32_t zWidth = 0u;
     uint32_t zHeight = 0u;
@@ -57,7 +45,8 @@ struct ZBufferMismatchInfo {
 bool ValidateAttachedZBuffer(
     Dx7Surface* target,
     Dx7Surface*& outZBuffer,
-    ZBufferMismatchInfo* outMismatch = nullptr
+    ZBufferMismatchInfo* outMismatch = nullptr,
+    DeferredComReleaseList* deferredReleases = nullptr
 ) noexcept {
     outZBuffer = nullptr;
     if (outMismatch) {
@@ -85,7 +74,11 @@ bool ValidateAttachedZBuffer(
             outMismatch->zFormat = zFmt;
             outMismatch->zIsDepth = zIsDepth;
         }
-        zbuf->Release();
+        if (deferredReleases != nullptr) {
+            deferredReleases->Push(zbuf);
+        } else {
+            zbuf->Release();
+        }
         return false;
     }
     outZBuffer = zbuf;
@@ -610,19 +603,22 @@ HRESULT Dx7Direct3DDevice::Create(
     }
     SurfaceReleaseGuard zGuard(zbufRaw);
 
-    D3D11Backend* backend = ddraw->EnsureD3D11Backend();
-    if (!backend || backend->IsDeviceLost()) {
-        BW_LOG_ERROR("IDirect3D7::CreateDevice failed: D3D11 backend unavailable");
-        return kD3DERR_INITFAILED;
-    }
+    {
+        D3D11Backend::ScopedOperation backendOp =
+            D3D11Backend::TryEnterOperation(ddraw->AcquireD3D11Backend());
+        if (!backendOp || backendOp->IsDeviceLost()) {
+            BW_LOG_ERROR("IDirect3D7::CreateDevice failed: D3D11 backend unavailable");
+            return kD3DERR_INITFAILED;
+        }
 
-    if (!backend->EnsureSurfaceRtv(renderTarget)) {
-        BW_LOG_ERROR("IDirect3D7::CreateDevice failed: could not allocate render target RTV");
-        return kD3DERR_INITFAILED;
-    }
-    if (zGuard.ptr != nullptr && !backend->EnsureSurfaceDsv(zGuard.ptr, /*shaderReadable=*/true)) {
-        BW_LOG_ERROR("IDirect3D7::CreateDevice failed: could not allocate Z-buffer DSV");
-        return kD3DERR_INITFAILED;
+        if (!backendOp->AcquireSurfaceRtv(renderTarget)) {
+            BW_LOG_ERROR("IDirect3D7::CreateDevice failed: could not allocate render target RTV");
+            return kD3DERR_INITFAILED;
+        }
+        if (zGuard.ptr != nullptr && !backendOp->AcquireSurfaceDsv(zGuard.ptr, /*shaderReadable=*/true)) {
+            BW_LOG_ERROR("IDirect3D7::CreateDevice failed: could not allocate Z-buffer DSV");
+            return kD3DERR_INITFAILED;
+        }
     }
 
     auto* dev = new Dx7Direct3DDevice(ddraw, rclsid, renderTarget, zGuard.ptr != nullptr);
@@ -658,34 +654,66 @@ Dx7Direct3DDevice::Dx7Direct3DDevice(
     ddraw_->AddRef();
     renderTarget_->AddRef();
     mainBackbuffer_->AddRef();
-    SetBridgeBoundaryCallback(&Dx7Direct3DDevice::OnBridgeBoundaryEvent, this);
+    SetBridgeBoundaryCallback(
+        &Dx7Direct3DDevice::OnBridgeBoundaryEvent,
+        this,
+        &Dx7Direct3DDevice::RetainBoundaryDevice,
+        &Dx7Direct3DDevice::ReleaseBoundaryDevice
+    );
     g_liveDeviceCount.fetch_add(1, std::memory_order_relaxed);
 }
 
 Dx7Direct3DDevice::~Dx7Direct3DDevice() {
     ClearBridgeBoundaryCallback(this);
 #ifdef BW_ENABLE_CAPTURE_AB
-    D3D11Backend* backendForShutdown = ddraw_ ? ddraw_->GetD3D11Backend() : nullptr;
+    std::shared_ptr<D3D11Backend> backendForShutdown = ddraw_ ? ddraw_->TryAcquireD3D11Backend() : nullptr;
     for (size_t i = 0u; i < pendingVideoJoinCount_; ++i) {
-        if (pendingVideoJoins_[i].joinable()) {
-            if (backendForShutdown) {
-                backendForShutdown->GetCaptureController().FinishStopVideoRecording(
-                    pendingVideoJoins_[i],
+        std::shared_ptr<D3D11Backend> slotBackend = std::move(pendingVideoJoins_[i].backend);
+        std::thread& slotThread = pendingVideoJoins_[i].thread;
+        D3D11Backend* ownerBackend = slotBackend ? slotBackend.get() : backendForShutdown.get();
+        if (slotThread.joinable()) {
+            if (ownerBackend != nullptr) {
+                ownerBackend->GetCaptureController().FinishStopVideoRecording(
+                    slotThread,
                     /*waitForFinalizers=*/false
                 );
             } else {
                 try {
-                    pendingVideoJoins_[i].join();
+                    slotThread.join();
                 } catch (...) {
                 }
             }
         }
+        // Explicitly drop slotBackend strictly AFTER slotThread is joined.
+        slotBackend.reset();
     }
     pendingVideoJoinCount_ = 0u;
     if (backendForShutdown) {
-        backendForShutdown->GetCaptureController().StopVideoRecording(backendForShutdown);
+        std::thread stopWriter;
+        {
+            D3D11Backend::ScopedOperation stopOp = D3D11Backend::TryEnterOperation(backendForShutdown);
+            if (stopOp) {
+                stopWriter = stopOp->GetCaptureController().BeginStopVideoRecording(
+                    stopOp->IsDeviceLost() ? nullptr : stopOp.Get()
+                );
+            }
+        }
+        if (stopWriter.joinable()) {
+            backendForShutdown->GetCaptureController().FinishStopVideoRecording(
+                stopWriter,
+                /*waitForFinalizers=*/true
+            );
+        }
     }
 #endif
+    {
+        std::lock_guard<std::mutex> devLock(deviceMutex_);
+        inScene_ = false;
+        sceneOwnerThreadId_ = 0u;
+        rttOwnerThreadId_ = 0u;
+        stateBlockOwnerThreadId_ = 0u;
+    }
+    deviceTurnCv_.notify_all();
     ClearRecordedFrame();
     ResetScenePostProcessState();
     missionPassLatched_ = false;
@@ -734,6 +762,32 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::QueryInterface(REFIID riid, void** 
 
 ULONG STDMETHODCALLTYPE Dx7Direct3DDevice::AddRef() {
     return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+}
+
+bool Dx7Direct3DDevice::TryAddRef() noexcept {
+    LONG cur = refCount_.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        if (refCount_.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Dx7Direct3DDevice::RetainBoundaryDevice(void* userData) noexcept {
+    auto* self = static_cast<Dx7Direct3DDevice*>(userData);
+    return (self != nullptr) && self->TryAddRef();
+}
+
+void Dx7Direct3DDevice::ReleaseBoundaryDevice(void* userData) noexcept {
+    auto* self = static_cast<Dx7Direct3DDevice*>(userData);
+    if (self != nullptr) {
+        self->Release();
+    }
 }
 
 ULONG STDMETHODCALLTYPE Dx7Direct3DDevice::Release() {
@@ -802,7 +856,7 @@ void Dx7Direct3DDevice::WaitForDeviceTurnLocked(std::unique_lock<std::mutex>& lo
     }
     const bool ready = deviceTurnCv_.wait_for(
         lock,
-        std::chrono::milliseconds(5000),
+        std::chrono::milliseconds(deviceTurnTimeoutMs_),
         [this, curTid]() { return CanProceedOnDeviceLocked(curTid); }
     );
     if (!ready) {
@@ -818,13 +872,15 @@ void Dx7Direct3DDevice::WaitForDeviceTurnLocked(std::unique_lock<std::mutex>& lo
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
     const DWORD curTid = GetCurrentThreadId();
+    DeferredComReleaseList deferredReleases;
+    D3D11Backend::ScopedOperation backendOp;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
 
     if (inScene_) {
         return kD3DERR_INBEGIN;
     }
-    ClearRecordedFrame();
+    ClearRecordedFrame(&deferredReleases);
     ResetScenePostProcessState();
     csmRenderedThisScene_ = false;
     missionPassLatched_ = false;
@@ -843,7 +899,8 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
         worldEndSeenInScene_ = false;
         BeginBridgeFrame();
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
-        D3D11Backend* backend = ddraw_ ? ddraw_->GetD3D11Backend() : nullptr;
+        backendOp = D3D11Backend::TryEnterOperation(ddraw_ ? ddraw_->TryAcquireD3D11Backend() : nullptr);
+        D3D11Backend* backend = backendOp.Get();
 #ifdef BW_ENABLE_CAPTURE_AB
         if (backend != nullptr) {
             backend->GetCaptureController().PollHotkeys(backend->GetEffectiveCaptureConfig());
@@ -897,68 +954,86 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginScene() {
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
+    DeferredComReleaseList deferredReleases;
 #ifdef BW_ENABLE_CAPTURE_AB
     // Declared BEFORE devLock so extracted video writer threads are ALWAYS joined strictly
     // after deviceMutex_ is unlocked and inScene_ is cleared (preventing cross-thread
-    // WaitForDeviceTurnLocked timeouts and std::terminate on unwind).
+    // WaitForDeviceTurnLocked timeouts and std::terminate on unwind), and each slot pins
+    // its own owning std::shared_ptr<D3D11Backend> across concurrent RestoreAllSurfaces.
     struct ScopedPendingVideoJoins {
-        D3D11Backend* backend = nullptr;
-        std::array<std::thread, 4> threads{};
+        std::array<PendingVideoJoin, 8> entries{};
         size_t count = 0u;
+        std::shared_ptr<D3D11Backend> reapBackend;
 
-        void Add(std::thread&& t) noexcept {
+        void Add(std::shared_ptr<D3D11Backend> b, std::thread&& t) noexcept {
             if (!t.joinable()) {
                 return;
             }
-            if (count < threads.size()) {
-                threads[count++] = std::move(t);
+            if (count < entries.size()) {
+                entries[count++] = PendingVideoJoin{std::move(b), std::move(t)};
             } else {
-                try {
-                    t.join();
-                } catch (...) {
+                if (b != nullptr) {
+                    b->GetCaptureController().FinishStopVideoRecording(
+                        t,
+                        /*waitForFinalizers=*/false
+                    );
+                } else {
+                    try {
+                        t.join();
+                    } catch (...) {
+                    }
                 }
+                b.reset();
             }
         }
 
         void DrainFromDeviceLocked(
-            std::array<std::thread, 4>& devThreads,
+            std::array<PendingVideoJoin, 4>& devEntries,
             size_t& devCount,
-            D3D11Backend* b
+            const std::shared_ptr<D3D11Backend>& currentBackend
         ) noexcept {
-            if (b != nullptr) {
-                backend = b;
+            if (currentBackend != nullptr) {
+                reapBackend = currentBackend;
             }
             for (size_t i = 0u; i < devCount; ++i) {
-                Add(std::move(devThreads[i]));
+                Add(std::move(devEntries[i].backend), std::move(devEntries[i].thread));
+                devEntries[i].backend.reset();
             }
             devCount = 0u;
         }
 
         ~ScopedPendingVideoJoins() noexcept {
             for (size_t i = 0u; i < count; ++i) {
-                if (threads[i].joinable()) {
-                    if (backend != nullptr) {
-                        backend->GetCaptureController().FinishStopVideoRecording(
-                            threads[i],
+                if (entries[i].thread.joinable()) {
+                    if (entries[i].backend != nullptr) {
+                        entries[i].backend->GetCaptureController().FinishStopVideoRecording(
+                            entries[i].thread,
                             /*waitForFinalizers=*/false
                         );
                     } else {
                         try {
-                            threads[i].join();
+                            entries[i].thread.join();
                         } catch (...) {
                         }
                     }
                 }
+                if (entries[i].backend != nullptr) {
+                    entries[i].backend->GetCaptureController().ReapCompletedVideoFinalizers();
+                }
+                // Release each slot's owning backend strictly AFTER joining its thread.
+                entries[i].backend.reset();
             }
             count = 0u;
-            if (backend != nullptr) {
-                backend->GetCaptureController().ReapCompletedVideoFinalizers();
+            if (reapBackend != nullptr) {
+                reapBackend->GetCaptureController().ReapCompletedVideoFinalizers();
+                reapBackend.reset();
             }
         }
     } pendingVideoJoins;
 #endif
 
     const DWORD curTid = GetCurrentThreadId();
+    D3D11Backend::ScopedOperation backendOp;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
 
@@ -967,10 +1042,12 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
     }
 
     HRESULT result = kD3D_OK;
-    D3D11Backend* backend = nullptr;
 
     try {
-        backend = ddraw_ ? ddraw_->EnsureD3D11Backend() : nullptr;
+        std::shared_ptr<D3D11Backend> acquired = ddraw_ ? ddraw_->AcquireD3D11Backend() : nullptr;
+        const bool acquiredWasNonNull = (acquired != nullptr);
+        backendOp = D3D11Backend::TryEnterOperation(std::move(acquired));
+        D3D11Backend* backend = backendOp.Get();
 
 #ifdef BW_ENABLE_CAPTURE_AB
     auto finalizeMainSceneCaptureGuards = [&]() noexcept {
@@ -996,14 +1073,14 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
             }
             if (capCtrl.IsVideoRecording(capCfg)) {
                 BW_LOG_INFO("Capture: left active Mission; stopping dual video recording");
-                pendingVideoJoins.backend = backend;
                 pendingVideoJoins.Add(
+                    backendOp.Shared(),
                     capCtrl.BeginStopVideoRecording(backend->IsDeviceLost() ? nullptr : backend)
                 );
             }
         } else if (capCtrl.IsVideoRecording(capCfg) && capCtrl.ConsumePendingVideoToggle()) {
-            pendingVideoJoins.backend = backend;
             pendingVideoJoins.Add(
+                backendOp.Shared(),
                 capCtrl.BeginStopVideoRecording(backend->IsDeviceLost() ? nullptr : backend)
             );
         }
@@ -1015,11 +1092,14 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
 #ifdef BW_ENABLE_CAPTURE_AB
             pendingVideoJoins.DrainFromDeviceLocked(pendingVideoJoins_, pendingVideoJoinCount_, nullptr);
 #endif
-            ClearRecordedFrame();
+            ClearRecordedFrame(&deferredReleases);
             ResetScenePostProcessState();
             SetBridgeCsmReady(false);
             inScene_ = false;
             sceneOwnerThreadId_ = 0u;
+            if (renderTarget_ == mainBackbuffer_) {
+                rttOwnerThreadId_ = 0u;
+            }
             csmRenderedThisScene_ = false;
             missionPassLatched_ = false;
             worldPassLatched_ = false;
@@ -1027,19 +1107,23 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
             hasFlushedThisScene_ = false;
             hasWorldMutatingFlushThisScene_ = false;
             devLock.unlock();
+            backendOp.Reset();
             deviceTurnCv_.notify_all();
-            return kDDERR_GENERIC;
+            return acquiredWasNonNull ? kDDERR_SURFACELOST : kDDERR_GENERIC;
         }
         if (backend->IsDeviceLost()) {
 #ifdef BW_ENABLE_CAPTURE_AB
             finalizeMainSceneCaptureGuards();
-            pendingVideoJoins.DrainFromDeviceLocked(pendingVideoJoins_, pendingVideoJoinCount_, backend);
+            pendingVideoJoins.DrainFromDeviceLocked(pendingVideoJoins_, pendingVideoJoinCount_, backendOp.Shared());
 #endif
-            ClearRecordedFrame();
+            ClearRecordedFrame(&deferredReleases);
             ResetScenePostProcessState();
             SetBridgeCsmReady(false);
             inScene_ = false;
             sceneOwnerThreadId_ = 0u;
+            if (renderTarget_ == mainBackbuffer_) {
+                rttOwnerThreadId_ = 0u;
+            }
             csmRenderedThisScene_ = false;
             missionPassLatched_ = false;
             worldPassLatched_ = false;
@@ -1047,13 +1131,26 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
             hasFlushedThisScene_ = false;
             hasWorldMutatingFlushThisScene_ = false;
             devLock.unlock();
+            backendOp.Reset();
             deviceTurnCv_.notify_all();
             return kDDERR_SURFACELOST;
         }
 #ifdef BW_ENABLE_CAPTURE_AB
-        result = FlushRecordedFrame(backend, /*isEndOfScene=*/true, IsLiveVanillaPreviewActive(backend));
+        result = FlushRecordedFrame(
+            backend,
+            /*isEndOfScene=*/true,
+            IsLiveVanillaPreviewActive(backend),
+            /*isPreWorldRttFlush=*/false,
+            &deferredReleases
+        );
 #else
-        result = FlushRecordedFrame(backend, /*isEndOfScene=*/true);
+        result = FlushRecordedFrame(
+            backend,
+            /*isEndOfScene=*/true,
+            /*vanillaOverride=*/false,
+            /*isPreWorldRttFlush=*/false,
+            &deferredReleases
+        );
 #endif
     } else if (renderTarget_ == mainBackbuffer_) {
         if (!csmRenderedThisScene_) {
@@ -1072,13 +1169,13 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
                 gfxCfg.hdContent &&
                 GetBridgeSceneMode() != dx7_bridge::SceneMode::Start &&
                 backend->AreSkinnedCharShadersReady()) {
-                ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(renderTarget_);
+                ComRef<ID3D11RenderTargetView> rtv = backend->AcquireSurfaceRtv(renderTarget_);
                 Dx7Surface* zbufRaw = nullptr;
-                ID3D11DepthStencilView* dsv = nullptr;
-                if (ValidateAttachedZBuffer(renderTarget_, zbufRaw) && zbufRaw != nullptr) {
-                    dsv = backend->EnsureSurfaceDsv(zbufRaw, /*shaderReadable=*/true);
+                ComRef<ID3D11DepthStencilView> dsv;
+                if (ValidateAttachedZBuffer(renderTarget_, zbufRaw, nullptr, &deferredReleases) && zbufRaw != nullptr) {
+                    deferredReleases.Push(zbufRaw);
+                    dsv = backend->AcquireSurfaceDsv(zbufRaw, /*shaderReadable=*/true);
                 }
-                SurfaceReleaseGuard zGuard(zbufRaw);
                 if (rtv != nullptr) {
                     InstancedMeshMainFrameParams lightFog{};
                     PopulateInstancedMeshLightingAndFog(
@@ -1093,8 +1190,8 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
                     );
 
                     SkinnedCharMainFrameParams scParams{};
-                    scParams.targetRtv = rtv;
-                    scParams.targetDsv = dsv;
+                    scParams.targetRtv = rtv.Get();
+                    scParams.targetDsv = dsv.Get();
                     scParams.view = (sceneCameraPriority_ > 0u) ? sceneCameraView_ : liveState_.view;
                     scParams.proj = (sceneCameraPriority_ > 0u) ? sceneCameraProj_ : liveState_.projection;
                     scParams.viewport = (sceneCameraPriority_ > 0u) ? sceneCameraViewport_ : liveState_.viewport;
@@ -1134,12 +1231,12 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
 #endif
     } catch (const std::exception& ex) {
         BW_LOG_ERROR("Dx7Direct3DDevice::EndScene caught C++ exception: %s", ex.what());
-        ClearRecordedFrame();
+        ClearRecordedFrame(&deferredReleases);
         SetBridgeCsmReady(false);
         result = kDDERR_GENERIC;
     } catch (...) {
         BW_LOG_ERROR("Dx7Direct3DDevice::EndScene caught unknown C++ exception");
-        ClearRecordedFrame();
+        ClearRecordedFrame(&deferredReleases);
         SetBridgeCsmReady(false);
         result = kDDERR_GENERIC;
     }
@@ -1148,16 +1245,19 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
         SetBridgeDualPassRecording(false);
         SetBridgeCharVanillaTag(0u);
         SetBridgeVfxVanillaTag(0u);
-        if (backend != nullptr) {
-            backend->ClearQueuedSkinnedChars();
+        if (backendOp) {
+            backendOp->ClearQueuedSkinnedChars();
         }
     }
 
 #ifdef BW_ENABLE_CAPTURE_AB
-    pendingVideoJoins.DrainFromDeviceLocked(pendingVideoJoins_, pendingVideoJoinCount_, backend);
+    pendingVideoJoins.DrainFromDeviceLocked(pendingVideoJoins_, pendingVideoJoinCount_, backendOp.Shared());
 #endif
     inScene_ = false;
     sceneOwnerThreadId_ = 0u;
+    if (renderTarget_ == mainBackbuffer_) {
+        rttOwnerThreadId_ = 0u;
+    }
     ResetScenePostProcessState();
     csmRenderedThisScene_ = false;
     missionPassLatched_ = false;
@@ -1166,6 +1266,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndScene() try {
     hasFlushedThisScene_ = false;
     hasWorldMutatingFlushThisScene_ = false;
     devLock.unlock();
+    backendOp.Reset();
     deviceTurnCv_.notify_all();
     return result;
 } catch (const std::exception& ex) {
@@ -1210,12 +1311,49 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
     }
 
     const DWORD curTid = GetCurrentThreadId();
+    DeferredComReleaseList deferredReleases;
+    D3D11Backend::ScopedOperation backendOp;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
 
+    // Guarantee rttOwnerThreadId_ can never remain stuck on any early return (or exception)
+    // when restoring mainBackbuffer_, both for the owning thread (rttOwnerThreadId_ == curTid)
+    // and after a cross-thread WaitForDeviceTurnLocked timeout on an abandoned RTT owner.
+    struct RttRestoreCleanupGuard {
+        Dx7Direct3DDevice* self = nullptr;
+        std::unique_lock<std::mutex>* lock = nullptr;
+        DWORD expectedRttOwner = 0u;
+        bool active = false;
+
+        void Dismiss() noexcept { active = false; }
+
+        ~RttRestoreCleanupGuard() noexcept {
+            if (!active || !self || !lock || expectedRttOwner == 0u) {
+                return;
+            }
+            bool released = false;
+            if (!lock->owns_lock()) {
+                lock->lock();
+            }
+            if (self->rttOwnerThreadId_ == expectedRttOwner) {
+                self->rttOwnerThreadId_ = 0u;
+                released = true;
+            }
+            lock->unlock();
+            if (released) {
+                self->deviceTurnCv_.notify_all();
+            }
+        }
+    } rttRestoreCleanup{
+        this,
+        &devLock,
+        rttOwnerThreadId_,
+        (newRt == mainBackbuffer_) && (rttOwnerThreadId_ != 0u)
+    };
+
     Dx7Surface* zbufRaw = nullptr;
     ZBufferMismatchInfo zMismatch{};
-    if (!ValidateAttachedZBuffer(newRt, zbufRaw, &zMismatch)) {
+    if (!ValidateAttachedZBuffer(newRt, zbufRaw, &zMismatch, &deferredReleases)) {
         BW_LOG_WARN(
             "IDirect3DDevice7::SetRenderTarget rejected %ux%u target due to incompatible attached Z-buffer "
             "(z=%ux%u, fmt=%u, depth=%d)",
@@ -1228,15 +1366,17 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
         );
         return kDDERR_INVALIDPARAMS;
     }
-    SurfaceReleaseGuard zGuard(zbufRaw);
+    deferredReleases.Push(zbufRaw);
 
-    D3D11Backend* backend = ddraw_ ? ddraw_->EnsureD3D11Backend() : nullptr;
-    if (!backend) {
+    std::shared_ptr<D3D11Backend> acquired = ddraw_ ? ddraw_->AcquireD3D11Backend() : nullptr;
+    if (!acquired) {
         return kDDERR_GENERIC;
     }
-    if (backend->IsDeviceLost()) {
+    backendOp = D3D11Backend::TryEnterOperation(std::move(acquired));
+    if (!backendOp || backendOp->IsDeviceLost()) {
         return kDDERR_SURFACELOST;
     }
+    D3D11Backend* backend = backendOp.Get();
 
     // If switching away from the main backbuffer mid-scene while commands are queued,
     // flush the recorded batch immediately onto mainBackbuffer_ before binding the new RTT.
@@ -1252,14 +1392,16 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
             backend,
             /*isEndOfScene=*/false,
             IsLiveVanillaPreviewActive(backend),
-            isPreWorldRttFlush
+            isPreWorldRttFlush,
+            &deferredReleases
         );
 #else
         const HRESULT flushHr = FlushRecordedFrame(
             backend,
             /*isEndOfScene=*/false,
             /*vanillaOverride=*/false,
-            isPreWorldRttFlush
+            isPreWorldRttFlush,
+            &deferredReleases
         );
 #endif
         if (FAILED(flushHr)) {
@@ -1269,18 +1411,19 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
 
     // Ensure GPU views exist and unbind active PS SRVs / OM RTVs to prevent D3D11 hazards.
     // Supports both Strategy 0 RTT (matching attached Z-buffer) and Z-less RTT (no attached Z-buffer).
-    if (!backend->EnsureSurfaceRtv(newRt)) {
+    if (!backend->AcquireSurfaceRtv(newRt)) {
         return kDDERR_GENERIC;
     }
-    if (zGuard.ptr != nullptr && !backend->EnsureSurfaceDsv(zGuard.ptr, /*shaderReadable=*/(newRt == mainBackbuffer_))) {
+    if (zbufRaw != nullptr && !backend->AcquireSurfaceDsv(zbufRaw, /*shaderReadable=*/(newRt == mainBackbuffer_))) {
         return kDDERR_GENERIC;
     }
     backend->UnbindPipelineViews();
 
-    Dx7Surface* oldRtToRelease = nullptr;
+    rttRestoreCleanup.Dismiss();
+
     if (newRt != renderTarget_) {
         newRt->AddRef();
-        oldRtToRelease = renderTarget_;
+        deferredReleases.Push(renderTarget_);
         renderTarget_ = newRt;
     }
 
@@ -1301,9 +1444,7 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetRenderTarget(
     }
 
     devLock.unlock();
-    if (oldRtToRelease) {
-        oldRtToRelease->Release();
-    }
+    backendOp.Reset();
     if (restoredMainRt) {
         deviceTurnCv_.notify_all();
     }
@@ -1344,6 +1485,8 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Clear(
     }
 
     const DWORD curTid = GetCurrentThreadId();
+    DeferredComReleaseList deferredReleases;
+    D3D11Backend::ScopedOperation backendOp;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
 
@@ -1351,33 +1494,35 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Clear(
         return kDDERR_GENERIC;
     }
 
-    D3D11Backend* backend = ddraw_->EnsureD3D11Backend();
-    if (!backend) {
+    std::shared_ptr<D3D11Backend> acquired = ddraw_->AcquireD3D11Backend();
+    if (!acquired) {
         return kDDERR_GENERIC;
     }
-    if (backend->IsDeviceLost()) {
+    backendOp = D3D11Backend::TryEnterOperation(std::move(acquired));
+    if (!backendOp || backendOp->IsDeviceLost()) {
         return kDDERR_SURFACELOST;
     }
+    D3D11Backend* backend = backendOp.Get();
 
     const bool wantTarget = (dwFlags & kD3DCLEAR_TARGET) != 0u;
     const bool wantZ = (dwFlags & kD3DCLEAR_ZBUFFER) != 0u;
     const bool wantStencil = (dwFlags & kD3DCLEAR_STENCIL) != 0u;
 
     // Ensure RTV first so any dirty CPU pixels are uploaded before partial clear / draw.
-    ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(renderTarget_);
+    ComRef<ID3D11RenderTargetView> rtv = backend->AcquireSurfaceRtv(renderTarget_);
     if (!rtv) {
         return kDDERR_GENERIC;
     }
 
     Dx7Surface* zbufRaw = nullptr;
-    if (!ValidateAttachedZBuffer(renderTarget_, zbufRaw)) {
+    if (!ValidateAttachedZBuffer(renderTarget_, zbufRaw, nullptr, &deferredReleases)) {
         return kDDERR_INVALIDPARAMS;
     }
-    SurfaceReleaseGuard zGuard(zbufRaw);
+    deferredReleases.Push(zbufRaw);
 
-    ID3D11DepthStencilView* dsv = nullptr;
-    if (zGuard.ptr != nullptr) {
-        dsv = backend->EnsureSurfaceDsv(zGuard.ptr, /*shaderReadable=*/(renderTarget_ == mainBackbuffer_));
+    ComRef<ID3D11DepthStencilView> dsv;
+    if (zbufRaw != nullptr) {
+        dsv = backend->AcquireSurfaceDsv(zbufRaw, /*shaderReadable=*/(renderTarget_ == mainBackbuffer_));
         if (!dsv && (wantZ || wantStencil)) {
             return kDDERR_GENERIC;
         }
@@ -1465,9 +1610,21 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Clear(
 
     if (renderTarget_ == mainBackbuffer_ && !recordedCommands_.empty()) {
 #ifdef BW_ENABLE_CAPTURE_AB
-        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false, IsLiveVanillaPreviewActive(backend));
+        const HRESULT flushHr = FlushRecordedFrame(
+            backend,
+            /*isEndOfScene=*/false,
+            IsLiveVanillaPreviewActive(backend),
+            /*isPreWorldRttFlush=*/false,
+            &deferredReleases
+        );
 #else
-        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+        const HRESULT flushHr = FlushRecordedFrame(
+            backend,
+            /*isEndOfScene=*/false,
+            /*vanillaOverride=*/false,
+            /*isPreWorldRttFlush=*/false,
+            &deferredReleases
+        );
 #endif
         if (FAILED(flushHr)) {
             return flushHr;
@@ -1475,8 +1632,8 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::Clear(
     }
 
     const bool ok = backend->ClearSurfaceRects(
-        rtv,
-        dsv,
+        rtv.Get(),
+        dsv.Get(),
         rtW,
         rtH,
         clearRectScratch_.data(),
@@ -1625,9 +1782,13 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetTexture(DWORD dwStage, IDirectDr
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::SetTexture(DWORD dwStage, IDirectDrawSurface7* lpTexture) {
     const DWORD curTid = GetCurrentThreadId();
+    DeferredComReleaseList deferredReleases;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
-    return DispatchSetTexture(liveState_, stateBlocks_, dwStage, lpTexture);
+    IDirectDrawSurface7* replacedTex = nullptr;
+    const HRESULT hr = DispatchSetTexture(liveState_, stateBlocks_, dwStage, lpTexture, &replacedTex);
+    deferredReleases.Push(replacedTex);
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::GetTextureStageState(DWORD dwStage, DWORD dwState, LPDWORD lpdwValue) {
@@ -1653,9 +1814,10 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::ValidateDevice(LPDWORD lpdwPasses) 
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::BeginStateBlock() {
     const DWORD curTid = GetCurrentThreadId();
+    StateBlockRecord discardedBlock;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
-    const HRESULT hr = stateBlocks_.BeginStateBlock();
+    const HRESULT hr = stateBlocks_.BeginStateBlock(&discardedBlock);
     if (SUCCEEDED(hr)) {
         stateBlockOwnerThreadId_ = curTid;
     }
@@ -1681,9 +1843,21 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::EndStateBlock(LPDWORD lpdwBlockHand
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::ApplyStateBlock(DWORD dwBlockHandle) {
     const DWORD curTid = GetCurrentThreadId();
+    DeferredComReleaseList deferredReleases;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
-    const HRESULT hr = stateBlocks_.ApplyStateBlock(dwBlockHandle, liveState_);
+    IDirectDrawSurface7* replaced[kMaxTextureStages]{};
+    size_t replacedCount = 0u;
+    const HRESULT hr = stateBlocks_.ApplyStateBlock(
+        dwBlockHandle,
+        liveState_,
+        replaced,
+        kMaxTextureStages,
+        &replacedCount
+    );
+    for (size_t i = 0u; i < replacedCount; ++i) {
+        deferredReleases.Push(replaced[i]);
+    }
     if (SUCCEEDED(hr)) {
         RefreshCapturedSunFromLiveState(/*clearIfDisabled=*/false);
     }
@@ -1692,16 +1866,30 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::ApplyStateBlock(DWORD dwBlockHandle
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::CaptureStateBlock(DWORD dwBlockHandle) {
     const DWORD curTid = GetCurrentThreadId();
+    DeferredComReleaseList deferredReleases;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
-    return stateBlocks_.CaptureStateBlock(dwBlockHandle, liveState_);
+    IDirectDrawSurface7* replaced[kMaxTextureStages]{};
+    size_t replacedCount = 0u;
+    const HRESULT hr = stateBlocks_.CaptureStateBlock(
+        dwBlockHandle,
+        liveState_,
+        replaced,
+        kMaxTextureStages,
+        &replacedCount
+    );
+    for (size_t i = 0u; i < replacedCount; ++i) {
+        deferredReleases.Push(replaced[i]);
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DeleteStateBlock(DWORD dwBlockHandle) {
     const DWORD curTid = GetCurrentThreadId();
+    StateBlockRecord deletedBlock;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
-    return stateBlocks_.DeleteStateBlock(dwBlockHandle);
+    return stateBlocks_.DeleteStateBlock(dwBlockHandle, &deletedBlock);
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::CreateStateBlock(DWORD d3dsbtype, LPDWORD lpdwBlockHandle) {
@@ -1720,11 +1908,12 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::PreLoad(IDirectDrawSurface7* lpddsT
         return kDDERR_INVALIDPARAMS;
     }
     const DWORD curTid = GetCurrentThreadId();
+    D3D11Backend::ScopedOperation backendOp;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
-    D3D11Backend* backend = ddraw_ ? ddraw_->EnsureD3D11Backend() : nullptr;
-    if (backend && !backend->IsDeviceLost() && !IsDepthFormat(surf->GetPixelFormatEnum())) {
-        backend->SyncSurfaceTexture(surf, false);
+    backendOp = D3D11Backend::TryEnterOperation(ddraw_ ? ddraw_->AcquireD3D11Backend() : nullptr);
+    if (backendOp && !backendOp->IsDeviceLost() && !IsDepthFormat(surf->GetPixelFormatEnum())) {
+        (void)backendOp->AcquireSurfaceTextureSrv(surf, false);
     }
     return kD3D_OK;
 }
@@ -1849,10 +2038,12 @@ uint32_t Dx7Direct3DDevice::AppendToRecordedArena(
 }
 
 void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* userData) noexcept {
+    DeferredComReleaseList deferredReleases;
 #ifdef BW_ENABLE_CAPTURE_AB
-    // Declared BEFORE deviceMutex_ lock so any overflow join runs strictly outside deviceMutex_.
+    // Declared BEFORE deviceMutex_ lock so any overflow join runs strictly outside deviceMutex_
+    // while backend stays strongly pinned across concurrent RestoreAllSurfaces.
     struct ScopedBoundaryOverflowJoin {
-        D3D11Backend* backend = nullptr;
+        std::shared_ptr<D3D11Backend> backend;
         std::thread thread;
         ~ScopedBoundaryOverflowJoin() noexcept {
             if (thread.joinable()) {
@@ -1868,9 +2059,11 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                     }
                 }
             }
+            backend.reset();
         }
     } overflowVideoJoin;
 #endif
+    D3D11Backend::ScopedOperation backendOp;
     try {
         auto* self = static_cast<Dx7Direct3DDevice*>(userData);
         if (!self) {
@@ -1888,8 +2081,8 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
         }
         self->worldGeometryEndSeenInScene_ = true;
         self->worldGeometryEndCmdIndex_ = static_cast<uint32_t>(self->recordedCommands_.size());
-        D3D11Backend* backend = self->ddraw_ ? self->ddraw_->GetD3D11Backend() : nullptr;
-        if (!self->recordedCommands_.empty() || self->ShouldRecordCurrentPass(backend)) {
+        backendOp = D3D11Backend::TryEnterOperation(self->ddraw_ ? self->ddraw_->TryAcquireD3D11Backend() : nullptr);
+        if (!self->recordedCommands_.empty() || self->ShouldRecordCurrentPass(backendOp.Get())) {
             self->recordedCommands_.push_back(RecordedCommand{RecordedCmdKind::WorldGeometryEnd, 0u});
         }
     } else if (evt == BridgeBoundaryEvent::WorldEnd) {
@@ -1899,7 +2092,8 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
         self->worldEndSeenInScene_ = true;
         if (self->renderTarget_ == self->mainBackbuffer_) {
             self->worldEndCmdIndex_ = static_cast<uint32_t>(self->recordedCommands_.size());
-            D3D11Backend* backend = self->ddraw_ ? self->ddraw_->EnsureD3D11Backend() : nullptr;
+            backendOp = D3D11Backend::TryEnterOperation(self->ddraw_ ? self->ddraw_->AcquireD3D11Backend() : nullptr);
+            D3D11Backend* backend = backendOp.Get();
             if (backend && !backend->IsDeviceLost()) {
 #ifdef BW_ENABLE_CAPTURE_AB
                 const Dx7CaptureConfig capCfg = backend->GetEffectiveCaptureConfig();
@@ -1918,9 +2112,23 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                         return;
                     }
                     if (self->pendingVideoJoinCount_ < self->pendingVideoJoins_.size()) {
-                        self->pendingVideoJoins_[self->pendingVideoJoinCount_++] = std::move(t);
+                        self->pendingVideoJoins_[self->pendingVideoJoinCount_++] =
+                            PendingVideoJoin{backendOp.Shared(), std::move(t)};
                     } else {
-                        overflowVideoJoin.backend = backend;
+                        if (overflowVideoJoin.thread.joinable()) {
+                            if (overflowVideoJoin.backend != nullptr) {
+                                overflowVideoJoin.backend->GetCaptureController().FinishStopVideoRecording(
+                                    overflowVideoJoin.thread,
+                                    /*waitForFinalizers=*/false
+                                );
+                            } else {
+                                try {
+                                    overflowVideoJoin.thread.join();
+                                } catch (...) {
+                                }
+                            }
+                        }
+                        overflowVideoJoin.backend = backendOp.Shared();
                         overflowVideoJoin.thread = std::move(t);
                     }
                 };
@@ -1975,11 +2183,12 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
 
                     // Ensure main backbuffer RTV exists (syncing any initial CPU pixels) before
                     // cloning initial state into capture scratch targets.
-                    ID3D11RenderTargetView* mainRtv = backend->EnsureSurfaceRtv(self->renderTarget_);
+                    ComRef<ID3D11RenderTargetView> mainRtv = backend->AcquireSurfaceRtv(self->renderTarget_);
                     Dx7Surface* zbufRaw = nullptr;
                     const bool hasMainDepth =
-                        ValidateAttachedZBuffer(self->renderTarget_, zbufRaw) && (zbufRaw != nullptr);
-                    SurfaceReleaseGuard zGuard(zbufRaw);
+                        ValidateAttachedZBuffer(self->renderTarget_, zbufRaw, nullptr, &deferredReleases) &&
+                        (zbufRaw != nullptr);
+                    deferredReleases.Push(zbufRaw);
 
                     if (mainRtv != nullptr && backend->EnsureCaptureScratchTargets(rtW, rtH)) {
                         bool hasFullColorClear = false;
@@ -2015,19 +2224,24 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                                 hasFullDepthClear)) {
                             // Pass A (Vanilla): authentic retail mip/bilinear filtering (AF=1x),
                             // zero CSM/micro-detail/dynamic lights/SSAO/FXAA/PauseOverlay/LootOverlay, non-destructive.
-                            const HRESULT passAHr = self->ReplayRecordedRange(
-                                backend,
-                                backend->GetCaptureScratchRtv(),
-                                hasMainDepth ? backend->GetCaptureScratchDsv() : nullptr,
-                                rtW,
-                                rtH,
-                                /*colorTargetSurface=*/nullptr,
-                                /*depthSurface=*/nullptr,
-                                /*vanillaOverride=*/true,
-                                /*mutateSceneState=*/false,
-                                /*bwReplayCtx=*/nullptr
-                            );
-                            passAOk = SUCCEEDED(passAHr);
+                            ComRef<ID3D11RenderTargetView> scratchRtv = backend->AcquireCaptureScratchRtv();
+                            ComRef<ID3D11DepthStencilView> scratchDsv =
+                                hasMainDepth ? backend->AcquireCaptureScratchDsv() : nullptr;
+                            if (scratchRtv != nullptr) {
+                                const HRESULT passAHr = self->ReplayRecordedRange(
+                                    backend,
+                                    scratchRtv.Get(),
+                                    scratchDsv.Get(),
+                                    rtW,
+                                    rtH,
+                                    /*colorTargetSurface=*/nullptr,
+                                    /*depthSurface=*/nullptr,
+                                    /*vanillaOverride=*/true,
+                                    /*mutateSceneState=*/false,
+                                    /*bwReplayCtx=*/nullptr
+                                );
+                                passAOk = SUCCEEDED(passAHr);
+                            }
                         }
                     }
 
@@ -2035,18 +2249,22 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                     const HRESULT flushHr = self->FlushRecordedFrame(
                         backend,
                         /*isEndOfScene=*/false,
-                        /*vanillaOverride=*/false
+                        /*vanillaOverride=*/false,
+                        /*isPreWorldRttFlush=*/false,
+                        &deferredReleases
                     );
                     if (SUCCEEDED(flushHr)) {
-                        self->ExecuteWorldEndVfx(backend);
+                        self->ExecuteWorldEndVfx(backend, &deferredReleases);
                         self->ExecuteWorldEndFxaa(backend);
                         if (passAOk) {
+                            ComRef<ID3D11Texture2D> scratchColorTex = backend->AcquireCaptureScratchColorTexture();
+                            ComRef<ID3D11Texture2D> mainColorTex = self->renderTarget_->AcquireGpuTexture();
                             std::thread resChangedWriter;
                             (void)capCtrl.CaptureDualPassWorldEnd(
                                 backend,
                                 capCfg,
-                                backend->GetCaptureScratchColorTexture(),
-                                self->renderTarget_->GetGpuTexture(),
+                                scratchColorTex.Get(),
+                                mainColorTex.Get(),
                                 wantScreenshot,
                                 wantVideoFrame,
                                 &resChangedWriter
@@ -2064,7 +2282,9 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                         (void)self->FlushRecordedFrame(
                             backend,
                             /*isEndOfScene=*/false,
-                            /*vanillaOverride=*/true
+                            /*vanillaOverride=*/true,
+                            /*isPreWorldRttFlush=*/false,
+                            &deferredReleases
                         );
                     }
                 } else {
@@ -2073,11 +2293,13 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                         flushHr = self->FlushRecordedFrame(
                             backend,
                             /*isEndOfScene=*/false,
-                            /*vanillaOverride=*/false
+                            /*vanillaOverride=*/false,
+                            /*isPreWorldRttFlush=*/false,
+                            &deferredReleases
                         );
                     }
                     if (SUCCEEDED(flushHr)) {
-                        self->ExecuteWorldEndPostPasses(backend);
+                        self->ExecuteWorldEndPostPasses(backend, &deferredReleases);
                     }
                 }
 #else
@@ -2086,11 +2308,13 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
                     flushHr = self->FlushRecordedFrame(
                         backend,
                         /*isEndOfScene=*/false,
-                        /*vanillaOverride=*/false
+                        /*vanillaOverride=*/false,
+                        /*isPreWorldRttFlush=*/false,
+                        &deferredReleases
                     );
                 }
                 if (SUCCEEDED(flushHr)) {
-                    self->ExecuteWorldEndPostPasses(backend);
+                    self->ExecuteWorldEndPostPasses(backend, &deferredReleases);
                 }
 #endif
             }
@@ -2104,7 +2328,10 @@ void Dx7Direct3DDevice::OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* use
     }
 }
 
-void Dx7Direct3DDevice::ExecuteWorldEndVfx(D3D11Backend* backend) noexcept {
+void Dx7Direct3DDevice::ExecuteWorldEndVfx(
+    D3D11Backend* backend,
+    DeferredComReleaseList* deferredReleases
+) noexcept {
     if (!backend || backend->IsDeviceLost() || renderTarget_ != mainBackbuffer_) {
         return;
     }
@@ -2172,7 +2399,7 @@ void Dx7Direct3DDevice::ExecuteWorldEndVfx(D3D11Backend* backend) noexcept {
                     );
                 }
             } else if (graphicsCfg.vfxWeather &&
-                       backend->GetVfxPass().GetActiveWeatherState().weatherType == dx7_bridge::kWeatherTypeNone) {
+                       backend->GetActiveVfxWeatherType() == dx7_bridge::kWeatherTypeNone) {
                 // If an earlier flush prepared VFX before CDXAWeatherFX_Rain::Render ran
                 // (post-WorldGeometryEnd), latch the weather state submitted before WorldEnd.
                 BwDx7WeatherState lateWeather{};
@@ -2181,7 +2408,7 @@ void Dx7Direct3DDevice::ExecuteWorldEndVfx(D3D11Backend* backend) noexcept {
                 }
             }
 
-            if (backend->GetVfxPass().HasActiveVisuals()) {
+            if (backend->HasActiveVfxVisuals()) {
                 const D3DMATRIX& view = (sceneCameraPriority_ > 0u)
                     ? sceneCameraView_
                     : ((capturedCameraPriority_ > 0u) ? capturedCameraView_ : liveState_.view);
@@ -2204,13 +2431,19 @@ void Dx7Direct3DDevice::ExecuteWorldEndVfx(D3D11Backend* backend) noexcept {
                 }
 
                 Dx7Surface* zbufRaw = nullptr;
-                (void)ValidateAttachedZBuffer(renderTarget_, zbufRaw);
-                SurfaceReleaseGuard zGuard(zbufRaw);
+                SurfaceReleaseGuard localZGuard(nullptr);
+                if (ValidateAttachedZBuffer(renderTarget_, zbufRaw, nullptr, deferredReleases) && zbufRaw != nullptr) {
+                    if (deferredReleases != nullptr) {
+                        deferredReleases->Push(zbufRaw);
+                    } else {
+                        localZGuard.ptr = zbufRaw;
+                    }
+                }
 
                 const DynamicLightsConstants* dynCbPtr = lastWorldDynLightsCb_.get();
                 if (backend->ExecuteVfxPass(
                         renderTarget_,
-                        zGuard.ptr,
+                        zbufRaw,
                         view,
                         proj,
                         vp,
@@ -2376,8 +2609,11 @@ void Dx7Direct3DDevice::ExecuteWorldEndLootOverlay(D3D11Backend* backend) noexce
     }
 }
 
-void Dx7Direct3DDevice::ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcept {
-    ExecuteWorldEndVfx(backend);
+void Dx7Direct3DDevice::ExecuteWorldEndPostPasses(
+    D3D11Backend* backend,
+    DeferredComReleaseList* deferredReleases
+) noexcept {
+    ExecuteWorldEndVfx(backend, deferredReleases);
     ExecuteWorldEndFxaa(backend);
     ExecuteWorldEndLootOverlay(backend);
 }
@@ -2405,16 +2641,20 @@ void Dx7Direct3DDevice::ResetScenePostProcessState() noexcept {
     sceneCameraViewport_ = liveState_.viewport;
 }
 
-void Dx7Direct3DDevice::ClearRecordedFrame() noexcept {
-    for (RecordedDrawData& draw : recordedDraws_) {
-        for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
-            if (draw.snapTextures[s]) {
-                draw.snapTextures[s]->Release();
-                draw.snapTextures[s] = nullptr;
+void Dx7Direct3DDevice::ClearRecordedFrame(DeferredComReleaseList* deferredReleases) noexcept {
+    if (deferredReleases != nullptr) {
+        deferredReleases->TakeRecordedDraws(recordedDraws_);
+    } else {
+        for (RecordedDrawData& draw : recordedDraws_) {
+            for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
+                if (draw.snapTextures[s]) {
+                    draw.snapTextures[s]->Release();
+                    draw.snapTextures[s] = nullptr;
+                }
             }
         }
+        recordedDraws_.clear();
     }
-    recordedDraws_.clear();
     recordedClears_.clear();
     recordedCommands_.clear();
     recordedArena_.clear();
@@ -2443,8 +2683,8 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
     bool isTerrainDraw
 ) {
     // Resolve Stage 0 / Stage 1 SRVs strictly from snapshotted drawTextures (f6),
-    // while guarding against SRV/RTV feedback hazards.
-    ID3D11ShaderResourceView* srvs[kMaxTextureStages] = {nullptr, nullptr};
+    // holding AddRef'd ComRef handles across DrawFfpPrimitives against concurrent Restore().
+    ComRef<ID3D11ShaderResourceView> srvs[kMaxTextureStages];
     Dx7Surface* texSurf0 = nullptr;
     for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
         IDirectDrawSurface7* bound = drawTextures[s];
@@ -2458,7 +2698,7 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
         if (s == 0u) {
             texSurf0 = texSurf;
         }
-        srvs[s] = backend->SyncSurfaceTexture(texSurf, false);
+        srvs[s] = backend->AcquireSurfaceTextureSrv(texSurf, false);
     }
 
     ResolvedPbrMaterial pbrMat{};
@@ -2489,8 +2729,8 @@ HRESULT Dx7Direct3DDevice::SubmitNormalizedDrawToBackend(
         indexCount,
         rtv,
         dsv,
-        srvs[0],
-        srvs[1],
+        srvs[0].Get(),
+        srvs[1].Get(),
         anisotropyOverride,
         csmCb,
         fogDensityOverride,
@@ -2520,6 +2760,7 @@ void Dx7Direct3DDevice::ExecuteRecordedGrassPass(
 
     try {
         grassDrawsScratch_.clear();
+        std::vector<ComRef<ID3D11ShaderResourceView>> tileSrvRefs;
         const RecordedDrawData* firstTerrainDraw = nullptr;
         const RecordedDrawData* firstFogDraw = nullptr;
         const RecordedDrawData* firstSunDraw = nullptr;
@@ -2543,10 +2784,12 @@ void Dx7Direct3DDevice::ExecuteRecordedGrassPass(
             if (!texSurf || texSurf == renderTarget_ || IsDepthFormat(texSurf->GetPixelFormatEnum())) {
                 continue;
             }
-            ID3D11ShaderResourceView* tileSrv = backend->SyncSurfaceTexture(texSurf, false);
+            ComRef<ID3D11ShaderResourceView> tileSrv = backend->AcquireSurfaceTextureSrv(texSurf, false);
             if (!tileSrv) {
                 continue;
             }
+            ID3D11ShaderResourceView* tileSrvRaw = tileSrv.Get();
+            tileSrvRefs.push_back(std::move(tileSrv));
 
             const auto* verts = reinterpret_cast<const NormalizedFfpVertex*>(
                 recordedArena_.data() + draw.vertexOffset
@@ -2564,7 +2807,7 @@ void Dx7Direct3DDevice::ExecuteRecordedGrassPass(
             item.world = draw.state.world;
             item.texCoordIndex0 = draw.state.stages[0].texCoordIndex & 0x7u;
             item.hasNormal = DescribeFvf(draw.fvf).hasNormal;
-            item.tileSrv = tileSrv;
+            item.tileSrv = tileSrvRaw;
             grassDrawsScratch_.push_back(item);
 
             if (!firstTerrainDraw) {
@@ -2900,7 +3143,7 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
             colorTargetSurface == nullptr ||
             colorTargetSurface != mainBackbuffer_ ||
             !backend->AreInstancedMeshShadersReady() ||
-            !backend->GetInstancedMeshPass().HasQueuedInstances()) {
+            !backend->HasQueuedInstancedMeshes()) {
             return;
         }
         if (filter == InstancedMeshSubmeshFilter::OpaqueOnly) {
@@ -2911,7 +3154,7 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
             instancedOpaqueFlushed = true;
             instancedFoliageFlushed = true;
         }
-        if (!backend->GetInstancedMeshPass().HasQueuedSubmeshesForFilter(filter)) {
+        if (!backend->HasQueuedInstancedSubmeshesForFilter(filter)) {
             return;
         }
 
@@ -3119,7 +3362,7 @@ HRESULT Dx7Direct3DDevice::ReplayRecordedRange(
             if (!vanillaOverride &&
                 bwReplayCtx != nullptr &&
                 bwReplayCtx->graphicsCfg.hdContent &&
-                backend->GetInstancedMeshPass().IsDrawSkipped(cmd.payloadIndex)) {
+                backend->IsInstancedMeshDrawSkipped(cmd.payloadIndex)) {
                 continue;
             }
             const RecordedDrawData& draw = recordedDraws_[cmd.payloadIndex];
@@ -3293,32 +3536,38 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
     D3D11Backend* backend,
     bool isEndOfScene,
     bool vanillaOverride,
-    bool isPreWorldRttFlush
+    bool isPreWorldRttFlush,
+    DeferredComReleaseList* deferredReleases
 ) try {
     if (!backend || !renderTarget_) {
-        ClearRecordedFrame();
+        ClearRecordedFrame(deferredReleases);
         SetBridgeCsmReady(false);
         return kDDERR_GENERIC;
     }
     if (backend->IsDeviceLost()) {
-        ClearRecordedFrame();
+        ClearRecordedFrame(deferredReleases);
         SetBridgeCsmReady(false);
         return kDDERR_SURFACELOST;
     }
 
-    ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(renderTarget_);
+    ComRef<ID3D11RenderTargetView> rtv = backend->AcquireSurfaceRtv(renderTarget_);
     if (!rtv) {
-        ClearRecordedFrame();
+        ClearRecordedFrame(deferredReleases);
         SetBridgeCsmReady(false);
         return backend->IsDeviceLost() ? kDDERR_SURFACELOST : kDDERR_GENERIC;
     }
 
     Dx7Surface* zbufRaw = nullptr;
-    ID3D11DepthStencilView* dsv = nullptr;
-    if (ValidateAttachedZBuffer(renderTarget_, zbufRaw) && zbufRaw != nullptr) {
-        dsv = backend->EnsureSurfaceDsv(zbufRaw, /*shaderReadable=*/(renderTarget_ == mainBackbuffer_));
+    SurfaceReleaseGuard localZGuard(nullptr);
+    ComRef<ID3D11DepthStencilView> dsv;
+    if (ValidateAttachedZBuffer(renderTarget_, zbufRaw, nullptr, deferredReleases) && zbufRaw != nullptr) {
+        if (deferredReleases != nullptr) {
+            deferredReleases->Push(zbufRaw);
+        } else {
+            localZGuard.ptr = zbufRaw;
+        }
+        dsv = backend->AcquireSurfaceDsv(zbufRaw, /*shaderReadable=*/(renderTarget_ == mainBackbuffer_));
     }
-    SurfaceReleaseGuard zGuard(zbufRaw);
 
     const uint32_t rtW = renderTarget_->GetWidth();
     const uint32_t rtH = renderTarget_->GetHeight();
@@ -3388,8 +3637,8 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
     bool instancedPreScanned = false;
     if (allowInstancedMeshes &&
         !recordedDraws_.empty() &&
-        backend->GetInstancedMeshPass().HasOverrides(backend->GetEffectiveAssetBaseDir())) {
-        backend->GetInstancedMeshPass().BeginFrameBatches(recordedDraws_.size());
+        backend->HasInstancedMeshOverrides()) {
+        backend->BeginInstancedMeshFrameBatches(recordedDraws_.size());
         instancedPreScanned = true;
         for (size_t di = 0u; di < recordedDraws_.size(); ++di) {
             const RecordedDrawData& draw = recordedDraws_[di];
@@ -3427,11 +3676,11 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
             );
         }
     } else {
-        backend->GetInstancedMeshPass().ClearFrameBatches();
+        backend->ClearInstancedMeshFrameBatches();
     }
 
     const bool hasQueuedInstancedMeshes =
-        instancedPreScanned && backend->GetInstancedMeshPass().HasQueuedInstances();
+        instancedPreScanned && backend->HasQueuedInstancedMeshes();
     const float instCsmSimTimeSec = hasQueuedInstancedMeshes ? GetBridgeSimTime() : 0.0f;
     if (hasQueuedInstancedMeshes) {
         grassBendersScratch_ = CopyBridgeSubmittedGrassBenders();
@@ -3500,7 +3749,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
                 }
 
                 for (size_t di = 0u; di < recordedDraws_.size(); ++di) {
-                    if (instancedPreScanned && backend->GetInstancedMeshPass().IsDrawSkipped(di)) {
+                    if (instancedPreScanned && backend->IsInstancedMeshDrawSkipped(di)) {
                         continue;
                     }
                     if (di < rotorDiscSkipFlags_.size() && rotorDiscSkipFlags_[di] != 0u) {
@@ -3525,6 +3774,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
                         ? reinterpret_cast<const uint16_t*>(recordedArena_.data() + draw.indexOffset)
                         : nullptr;
 
+                    ComRef<ID3D11ShaderResourceView> casterTex0Ref;
                     ID3D11ShaderResourceView* casterTex0 = nullptr;
                     if (draw.state.renderStates[kD3DRENDERSTATE_ALPHATESTENABLE] != 0u &&
                         draw.snapTextures[0] != nullptr) {
@@ -3537,7 +3787,8 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
                                     texSurf, draw.modelTagHash, /*alphaTestActive=*/true, casterPbr)) {
                                 casterTex0 = casterPbr.albedoSrv;
                             } else {
-                                casterTex0 = backend->SyncSurfaceTexture(texSurf, false);
+                                casterTex0Ref = backend->AcquireSurfaceTextureSrv(texSurf, false);
+                                casterTex0 = casterTex0Ref.Get();
                             }
                         }
                     }
@@ -3711,12 +3962,12 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
         (renderTarget_ == mainBackbuffer_);
     BlastMaskConstants blastCb = MakeBlastMaskConstants(0.0f, 0.0f, 0.0f, 0u);
     if (allowBlast) {
-        const Dx7BlastMask& mask = backend->GetBlastMask();
         float mapW = 0.0f;
         float mapH = 0.0f;
-        const bool hasValidBounds = mask.GetMapBounds(mapW, mapH);
+        bool hasAnyBurn = false;
+        const bool hasValidBounds = backend->QueryBlastMaskState(mapW, mapH, hasAnyBurn);
         uint32_t blastFlags = 0u;
-        if (hasValidBounds && mask.HasAnyBurn()) {
+        if (hasValidBounds && hasAnyBurn) {
             blastFlags |= kBlastFlagActive;
         }
         if (terrainCfg.grassBlastCutout) {
@@ -3761,12 +4012,12 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
 
     const HRESULT replayHr = ReplayRecordedRange(
         backend,
-        rtv,
-        dsv,
+        rtv.Get(),
+        dsv.Get(),
         rtW,
         rtH,
         renderTarget_,
-        zGuard.ptr,
+        zbufRaw,
         vanillaOverride,
         /*mutateSceneState=*/true,
         vanillaOverride ? nullptr : &bwReplayCtx,
@@ -3810,7 +4061,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
     // Defense-in-depth: clear DynamicLightsCB, BlastMaskCB, instanced-mesh frame batches,
     // and queued Stage 8 skinned characters after world flush so Pass A (vanillaOverride),
     // post-WorldEnd GUI/HUD, and subsequent RTT/Bunker/Start draws can never observe stale data.
-    backend->GetInstancedMeshPass().ClearFrameBatches();
+    backend->ClearInstancedMeshFrameBatches();
     backend->ClearQueuedSkinnedChars();
     if (activeDynamicLightCount > 0u) {
         DynamicLightsConstants zeroDyn{};
@@ -3839,7 +4090,7 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
     worldEndCmdIndex_ = kInvalidRecordedCmdIndex;
 
     ++recordedFrames_;
-    ClearRecordedFrame();
+    ClearRecordedFrame(deferredReleases);
     capturedCameraPriority_ = 0u;
 
     if (isEndOfScene && renderTarget_ == mainBackbuffer_ && !csmRenderedThisScene_) {
@@ -3849,14 +4100,14 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
 } catch (const std::exception& ex) {
     BW_LOG_ERROR("Dx7Direct3DDevice::FlushRecordedFrame caught C++ exception: %s", ex.what());
     if (backend) {
-        backend->GetInstancedMeshPass().ClearFrameBatches();
+        backend->ClearInstancedMeshFrameBatches();
         backend->ClearQueuedSkinnedChars();
         DynamicLightsConstants zeroDyn{};
         (void)backend->UpdateDynamicLightsConstants(zeroDyn);
         backend->ClearBlastMaskConstantsIfActive();
         backend->ClearRotorShadowConstantsIfActive();
     }
-    ClearRecordedFrame();
+    ClearRecordedFrame(deferredReleases);
     capturedCameraPriority_ = 0u;
     worldGeometryEndCmdIndex_ = kInvalidRecordedCmdIndex;
     worldEndCmdIndex_ = kInvalidRecordedCmdIndex;
@@ -3865,14 +4116,14 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
 } catch (...) {
     BW_LOG_ERROR("Dx7Direct3DDevice::FlushRecordedFrame caught unknown C++ exception");
     if (backend) {
-        backend->GetInstancedMeshPass().ClearFrameBatches();
+        backend->ClearInstancedMeshFrameBatches();
         backend->ClearQueuedSkinnedChars();
         DynamicLightsConstants zeroDyn{};
         (void)backend->UpdateDynamicLightsConstants(zeroDyn);
         backend->ClearBlastMaskConstantsIfActive();
         backend->ClearRotorShadowConstantsIfActive();
     }
-    ClearRecordedFrame();
+    ClearRecordedFrame(deferredReleases);
     capturedCameraPriority_ = 0u;
     worldGeometryEndCmdIndex_ = kInvalidRecordedCmdIndex;
     worldEndCmdIndex_ = kInvalidRecordedCmdIndex;
@@ -3881,6 +4132,8 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(
 }
 
 HRESULT Dx7Direct3DDevice::SubmitRawDraw(
+    DeferredComReleaseList& deferredReleases,
+    D3D11Backend::ScopedOperation& backendOp,
     const FfpState& drawState,
     IDirectDrawSurface7* const drawTextures[kMaxTextureStages],
     DWORD dptPrimitiveType,
@@ -3919,13 +4172,15 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     if (!renderTarget_ || !ddraw_) {
         return kDDERR_GENERIC;
     }
-    D3D11Backend* backend = ddraw_->EnsureD3D11Backend();
-    if (!backend) {
+    std::shared_ptr<D3D11Backend> acquired = ddraw_->AcquireD3D11Backend();
+    if (!acquired) {
         return kDDERR_GENERIC;
     }
-    if (backend->IsDeviceLost()) {
+    backendOp = D3D11Backend::TryEnterOperation(std::move(acquired));
+    if (!backendOp || backendOp->IsDeviceLost()) {
         return kDDERR_SURFACELOST;
     }
+    D3D11Backend* backend = backendOp.Get();
 
     if (!NormalizeFfpVertices(fvf, rawVertices, vertexCount, drawState.viewport, normVertScratch_, 0.5f)) {
         return kD3DERR_INVALIDVERTEXTYPE;
@@ -4075,31 +4330,43 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     const bool liveVanillaImmediate =
         (renderTarget_ == mainBackbuffer_) && IsLiveVanillaPreviewActive(backend);
     if (renderTarget_ == mainBackbuffer_ && !recordedCommands_.empty()) {
-        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false, liveVanillaImmediate);
+        const HRESULT flushHr = FlushRecordedFrame(
+            backend,
+            /*isEndOfScene=*/false,
+            liveVanillaImmediate,
+            /*isPreWorldRttFlush=*/false,
+            &deferredReleases
+        );
         if (FAILED(flushHr)) {
             return flushHr;
         }
     }
 #else
     if (renderTarget_ == mainBackbuffer_ && !recordedCommands_.empty()) {
-        const HRESULT flushHr = FlushRecordedFrame(backend, /*isEndOfScene=*/false);
+        const HRESULT flushHr = FlushRecordedFrame(
+            backend,
+            /*isEndOfScene=*/false,
+            /*vanillaOverride=*/false,
+            /*isPreWorldRttFlush=*/false,
+            &deferredReleases
+        );
         if (FAILED(flushHr)) {
             return flushHr;
         }
     }
 #endif
 
-    ID3D11RenderTargetView* rtv = backend->EnsureSurfaceRtv(renderTarget_);
+    ComRef<ID3D11RenderTargetView> rtv = backend->AcquireSurfaceRtv(renderTarget_);
     if (!rtv) {
         return kDDERR_GENERIC;
     }
 
     Dx7Surface* zbufRaw = nullptr;
-    ID3D11DepthStencilView* dsv = nullptr;
-    if (ValidateAttachedZBuffer(renderTarget_, zbufRaw) && zbufRaw != nullptr) {
-        dsv = backend->EnsureSurfaceDsv(zbufRaw, /*shaderReadable=*/(renderTarget_ == mainBackbuffer_));
+    ComRef<ID3D11DepthStencilView> dsv;
+    if (ValidateAttachedZBuffer(renderTarget_, zbufRaw, nullptr, &deferredReleases) && zbufRaw != nullptr) {
+        deferredReleases.Push(zbufRaw);
+        dsv = backend->AcquireSurfaceDsv(zbufRaw, /*shaderReadable=*/(renderTarget_ == mainBackbuffer_));
     }
-    SurfaceReleaseGuard zGuard(zbufRaw);
 
     const CsmTerrainConstants* immediateCsmCb = nullptr;
     CsmTerrainConstants localCsmCb{};
@@ -4197,12 +4464,12 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
     if (allowBlastImmediate) {
         (void)backend->DrainAndSyncBlastMask();
         const TerrainConfig immTerrainCfg = backend->GetEffectiveTerrainConfig();
-        const Dx7BlastMask& mask = backend->GetBlastMask();
         float mapW = 0.0f;
         float mapH = 0.0f;
-        const bool hasValidBounds = mask.GetMapBounds(mapW, mapH);
+        bool hasAnyBurn = false;
+        const bool hasValidBounds = backend->QueryBlastMaskState(mapW, mapH, hasAnyBurn);
         uint32_t blastFlags = 0u;
-        if (hasValidBounds && mask.HasAnyBurn()) {
+        if (hasValidBounds && hasAnyBurn) {
             blastFlags |= kBlastFlagActive;
         }
         if (immTerrainCfg.grassBlastCutout) {
@@ -4236,8 +4503,8 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         const TerrainConfig immTerrainCfg = backend->GetEffectiveTerrainConfig();
         const GraphicsConfig immGfxCfg = backend->GetEffectiveGraphicsConfig();
         InstancedMeshMainFrameParams immParams{};
-        immParams.targetRtv = rtv;
-        immParams.targetDsv = dsv;
+        immParams.targetRtv = rtv.Get();
+        immParams.targetDsv = dsv.Get();
         immParams.viewport = drawState.viewport;
         immParams.view = drawState.view;
         immParams.proj = drawState.projection;
@@ -4309,8 +4576,8 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
 
     const HRESULT drawHr = SubmitNormalizedDrawToBackend(
         backend,
-        rtv,
-        dsv,
+        rtv.Get(),
+        dsv.Get(),
         drawState,
         drawTextures,
         fvf,
@@ -4371,6 +4638,8 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
 }
 
 HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(
+    DeferredComReleaseList& deferredReleases,
+    D3D11Backend::ScopedOperation& backendOp,
     DWORD dptPrimitiveType,
     IDirect3DVertexBuffer7* vertexBuffer,
     DWORD startVertex,
@@ -4399,7 +4668,7 @@ HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(
     // world-space source vertices with captured matrices while preserving live textures & states.
     ProcessVerticesLink pvLink{};
     if (vb->AcquireProcessVerticesLink(pvLink)) {
-        VbReleaseGuard srcGuard(pvLink.srcVb);
+        deferredReleases.Push(pvLink.srcVb);
 
         const bool destCovered =
             (startVertex >= pvLink.destStartIndex) &&
@@ -4458,6 +4727,8 @@ HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(
                             liveState_.textures[1],
                         };
                         return SubmitRawDraw(
+                            deferredReleases,
+                            backendOp,
                             drawState,
                             drawTextures,
                             dptPrimitiveType,
@@ -4492,6 +4763,8 @@ HRESULT Dx7Direct3DDevice::SubmitVertexBufferDraw(
         liveState_.textures[1],
     };
     return SubmitRawDraw(
+        deferredReleases,
+        backendOp,
         liveState_,
         drawTextures,
         dptPrimitiveType,
@@ -4515,6 +4788,8 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawPrimitive(
         return kDDERR_INVALIDPARAMS;
     }
     const DWORD curTid = GetCurrentThreadId();
+    DeferredComReleaseList deferredReleases;
+    D3D11Backend::ScopedOperation backendOp;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
     IDirectDrawSurface7* const drawTextures[kMaxTextureStages] = {
@@ -4522,6 +4797,8 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawPrimitive(
         liveState_.textures[1],
     };
     return SubmitRawDraw(
+        deferredReleases,
+        backendOp,
         liveState_,
         drawTextures,
         dptPrimitiveType,
@@ -4559,6 +4836,8 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawIndexedPrimitive(
         return kDDERR_INVALIDPARAMS;
     }
     const DWORD curTid = GetCurrentThreadId();
+    DeferredComReleaseList deferredReleases;
+    D3D11Backend::ScopedOperation backendOp;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
     IDirectDrawSurface7* const drawTextures[kMaxTextureStages] = {
@@ -4566,6 +4845,8 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawIndexedPrimitive(
         liveState_.textures[1],
     };
     return SubmitRawDraw(
+        deferredReleases,
+        backendOp,
         liveState_,
         drawTextures,
         d3dptPrimitiveType,
@@ -4586,9 +4867,13 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawPrimitiveVB(
     DWORD /*dwFlags*/
 ) {
     const DWORD curTid = GetCurrentThreadId();
+    DeferredComReleaseList deferredReleases;
+    D3D11Backend::ScopedOperation backendOp;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
     return SubmitVertexBufferDraw(
+        deferredReleases,
+        backendOp,
         d3dptPrimitiveType,
         lpd3dVertexBuffer,
         dwStartVertex,
@@ -4623,9 +4908,13 @@ HRESULT STDMETHODCALLTYPE Dx7Direct3DDevice::DrawIndexedPrimitiveVB(
         return kDDERR_INVALIDPARAMS;
     }
     const DWORD curTid = GetCurrentThreadId();
+    DeferredComReleaseList deferredReleases;
+    D3D11Backend::ScopedOperation backendOp;
     std::unique_lock<std::mutex> devLock(deviceMutex_);
     WaitForDeviceTurnLocked(devLock, curTid);
     return SubmitVertexBufferDraw(
+        deferredReleases,
+        backendOp,
         d3dptPrimitiveType,
         lpd3dVertexBuffer,
         dwStartVertex,

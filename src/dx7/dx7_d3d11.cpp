@@ -507,6 +507,42 @@ bool DynamicUploadRing::Upload(
 // Lifecycle
 // ---------------------------------------------------------------------------
 
+D3D11Backend::ScopedOperation D3D11Backend::TryEnterOperation(
+    std::shared_ptr<D3D11Backend> backend
+) noexcept {
+    if (!backend) {
+        return ScopedOperation{};
+    }
+    {
+        std::lock_guard<std::mutex> lock(backend->opDrainMutex_);
+        if (backend->closingForShutdown_) {
+            return ScopedOperation{};
+        }
+        ++backend->activeOpCount_;
+    }
+    return ScopedOperation(std::move(backend));
+}
+
+void D3D11Backend::ExitOperation() noexcept {
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(opDrainMutex_);
+        if (activeOpCount_ > 0u) {
+            --activeOpCount_;
+        }
+        notify = (activeOpCount_ == 0u && closingForShutdown_);
+    }
+    if (notify) {
+        opDrainCv_.notify_all();
+    }
+}
+
+void D3D11Backend::DrainActiveOperationsForShutdown() noexcept {
+    std::unique_lock<std::mutex> lock(opDrainMutex_);
+    closingForShutdown_ = true;
+    opDrainCv_.wait(lock, [this]() { return activeOpCount_ == 0u; });
+}
+
 D3D11Backend::~D3D11Backend() {
     Shutdown();
 }
@@ -535,6 +571,11 @@ bool D3D11Backend::Initialize(
         renderThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
         multithreadProtected_ = false;
         lastShutdownDeviceRefCount_ = 0;
+        {
+            std::lock_guard<std::mutex> opLock(opDrainMutex_);
+            closingForShutdown_ = false;
+        }
+        needsShutdown_.store(true, std::memory_order_release);
 
         if (!CreateDeviceAndContext(options)) {
             ctxLock.unlock();
@@ -616,6 +657,15 @@ bool D3D11Backend::Initialize(
 }
 
 void D3D11Backend::Shutdown() {
+    if (!needsShutdown_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    // Drain all active device operations (releasing local ComRef<T> handles, finishing
+    // CaptureDualPassWorldEnd enqueues, and blocking DrainAndSyncBlastMask) BEFORE tearing
+    // down capture workers, bridge callbacks, and the D3D11 device.
+    DrainActiveOperationsForShutdown();
+
     // Disarm lock-free Stage 8/9 fast-paths and unregister ALL bridge callbacks BEFORE acquiring
     // contextMutex_ so any in-flight bridge call (including LoadBridgeBlastMask/SaveBridgeBlastMask)
     // completes cleanly without lock-order inversion.
@@ -957,7 +1007,7 @@ bool D3D11Backend::PrepareCaptureScratchFromBackbuffer(
     UnbindPipelineViews();
 
     if (!hasFullColorClear) {
-        ID3D11Texture2D* mainTex = mainBackbuffer ? mainBackbuffer->GetGpuTexture() : nullptr;
+        ComRef<ID3D11Texture2D> mainTex = mainBackbuffer ? mainBackbuffer->AcquireGpuTexture() : nullptr;
         bool copied = false;
         if (mainTex != nullptr) {
             D3D11_TEXTURE2D_DESC srcDesc{};
@@ -965,7 +1015,7 @@ bool D3D11Backend::PrepareCaptureScratchFromBackbuffer(
             if (srcDesc.Width == captureScratchWidth_ &&
                 srcDesc.Height == captureScratchHeight_ &&
                 srcDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
-                context_->CopySubresourceRegion(captureScratchColorTex_, 0u, 0u, 0u, 0u, mainTex, 0u, nullptr);
+                context_->CopySubresourceRegion(captureScratchColorTex_, 0u, 0u, 0u, 0u, mainTex.Get(), 0u, nullptr);
                 copied = true;
             }
         }
@@ -3292,12 +3342,34 @@ bool D3D11Backend::OnBridgeBlastLoad(void* ctx, const wchar_t* path) {
 }
 
 bool D3D11Backend::DrainAndSyncBlastMask() {
-    (void)blastMask_.DrainBridgeOps();
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!IsInitialized() || IsDeviceLost()) {
         return false;
     }
+    {
+        std::lock_guard<std::mutex> opLock(opDrainMutex_);
+        if (closingForShutdown_) {
+            return false;
+        }
+    }
+    (void)blastMask_.DrainBridgeOps();
     return blastMask_.SyncToGpu(device_, context_);
+}
+
+bool D3D11Backend::QueryBlastMaskState(
+    float& outMapW,
+    float& outMapH,
+    bool& outHasAnyBurn
+) const noexcept {
+    outMapW = 0.0f;
+    outMapH = 0.0f;
+    outHasAnyBurn = false;
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost()) {
+        return false;
+    }
+    outHasAnyBurn = blastMask_.HasAnyBurn();
+    return blastMask_.GetMapBounds(outMapW, outMapH);
 }
 
 bool D3D11Backend::DetachAndTakeBlastMaskSnapshot(BlastMaskCpuSnapshot& outSnapshot) noexcept {
@@ -3305,6 +3377,8 @@ bool D3D11Backend::DetachAndTakeBlastMaskSnapshot(BlastMaskCpuSnapshot& outSnaps
             blastSnapshotBeforeDetachHookForTest_.load(std::memory_order_acquire)) {
         hook(blastSnapshotBeforeDetachHookUserDataForTest_.load(std::memory_order_acquire));
     }
+    // Ensure no active device operation can race with bridge drain or snapshot transfer.
+    DrainActiveOperationsForShutdown();
     // Synchronously wait for any active SaveBridgeBlastMask/LoadBridgeBlastMask callback
     // and unregister callbacks BEFORE draining pending bridge ops and moving the CPU grid.
     ClearBlastPersistenceCallbacks(this);
@@ -4278,13 +4352,22 @@ bool D3D11Backend::EnsureSwapChain(HWND hwnd, uint32_t width, uint32_t height, b
 // Render-thread lazy GPU texture / RTV / DSV synchronization
 // ---------------------------------------------------------------------------
 
-ID3D11ShaderResourceView* D3D11Backend::SyncSurfaceTexture(Dx7Surface* surface, bool wantRenderTarget) {
-    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+bool D3D11Backend::SyncSurfaceTextureLocked(
+    Dx7Surface* surface,
+    bool wantRenderTarget,
+    ComRef<ID3D11ShaderResourceView>* outSrv,
+    ComRef<ID3D11RenderTargetView>* outRtv,
+    ComRef<ID3D11Texture2D>* outTex
+) {
+    if (outSrv) outSrv->Reset();
+    if (outRtv) outRtv->Reset();
+    if (outTex) outTex->Reset();
+
     if (!IsInitialized() || IsDeviceLost() || !surface) {
-        return nullptr;
+        return false;
     }
     if (IsDepthFormat(surface->GetPixelFormatEnum())) {
-        return nullptr;
+        return false;
     }
 
     ++stats_.syncCalls;
@@ -4296,14 +4379,14 @@ ID3D11ShaderResourceView* D3D11Backend::SyncSurfaceTexture(Dx7Surface* surface, 
         levels.push_back(cur);
     }
     if (levels.empty()) {
-        return nullptr;
+        return false;
     }
 
     const uint32_t rootW = surface->GetWidth();
     const uint32_t rootH = surface->GetHeight();
     const uint32_t levelCount = static_cast<uint32_t>(levels.size());
     const DDSCAPS2 rootCaps = surface->GetCapsStruct();
-    const bool needRtv = wantRenderTarget ||
+    const bool needRtv = wantRenderTarget || (outRtv != nullptr) ||
         ((rootCaps.dwCaps & (kDDSCAPS_3DDEVICE | kDDSCAPS_BACKBUFFER | kDDSCAPS_PRIMARYSURFACE)) != 0u);
 
     const bool rootHasCk = surface->HasSrcBltColorKey();
@@ -4347,7 +4430,7 @@ ID3D11ShaderResourceView* D3D11Backend::SyncSurfaceTexture(Dx7Surface* surface, 
                 static_cast<unsigned>(levelCount),
                 static_cast<unsigned>(hr)
             );
-            return nullptr;
+            return false;
         }
         TrackGpuResourceCreated(1);
 
@@ -4362,7 +4445,7 @@ ID3D11ShaderResourceView* D3D11Backend::SyncSurfaceTexture(Dx7Surface* surface, 
             CheckDeviceRemoved(hr);
             gpu.ReleaseAll();
             BW_LOG_ERROR("CreateShaderResourceView failed (hr=0x%08X)", static_cast<unsigned>(hr));
-            return nullptr;
+            return false;
         }
         TrackGpuResourceCreated(1);
 
@@ -4377,7 +4460,7 @@ ID3D11ShaderResourceView* D3D11Backend::SyncSurfaceTexture(Dx7Surface* surface, 
                 CheckDeviceRemoved(hr);
                 gpu.ReleaseAll();
                 BW_LOG_ERROR("CreateRenderTargetView(surface) failed (hr=0x%08X)", static_cast<unsigned>(hr));
-                return nullptr;
+                return false;
             }
             TrackGpuResourceCreated(1);
         }
@@ -4436,41 +4519,88 @@ ID3D11ShaderResourceView* D3D11Backend::SyncSurfaceTexture(Dx7Surface* surface, 
 
     gpu.uploadedHasRootColorKey = rootHasCk;
     gpu.uploadedRootColorKey = rootCk;
-    return gpu.srv;
+
+    if (outSrv) {
+        *outSrv = ComRef<ID3D11ShaderResourceView>::CopyFrom(gpu.srv);
+    }
+    if (outRtv) {
+        *outRtv = ComRef<ID3D11RenderTargetView>::CopyFrom(gpu.rtv);
+    }
+    if (outTex) {
+        *outTex = ComRef<ID3D11Texture2D>::CopyFrom(gpu.texture);
+    }
+    return gpu.srv != nullptr;
+}
+
+ComRef<ID3D11ShaderResourceView> D3D11Backend::AcquireSurfaceTextureSrv(
+    Dx7Surface* surface,
+    bool wantRenderTarget
+) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    ComRef<ID3D11ShaderResourceView> srv;
+    (void)SyncSurfaceTextureLocked(surface, wantRenderTarget, &srv, nullptr, nullptr);
+    return srv;
+}
+
+ID3D11ShaderResourceView* D3D11Backend::SyncSurfaceTexture(Dx7Surface* surface, bool wantRenderTarget) {
+    return AcquireSurfaceTextureSrv(surface, wantRenderTarget).Get();
+}
+
+ComRef<ID3D11RenderTargetView> D3D11Backend::AcquireSurfaceRtv(Dx7Surface* surface) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    ComRef<ID3D11RenderTargetView> rtv;
+    (void)SyncSurfaceTextureLocked(surface, /*wantRenderTarget=*/true, nullptr, &rtv, nullptr);
+    return rtv;
 }
 
 ID3D11RenderTargetView* D3D11Backend::EnsureSurfaceRtv(Dx7Surface* surface) {
-    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
-    if (!SyncSurfaceTexture(surface, /*wantRenderTarget=*/true)) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
-    return surface->GpuCacheRef().rtv;
+    return AcquireSurfaceRtv(surface).Get();
 }
 
-ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool shaderReadable) {
-    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+bool D3D11Backend::EnsureSurfaceDepthLocked(
+    Dx7Surface* surface,
+    bool shaderReadable,
+    ComRef<ID3D11DepthStencilView>* outDsv,
+    ComRef<ID3D11ShaderResourceView>* outDepthSrv,
+    ComRef<ID3D11Texture2D>* outDepthTex
+) {
+    if (outDsv) outDsv->Reset();
+    if (outDepthSrv) outDepthSrv->Reset();
+    if (outDepthTex) outDepthTex->Reset();
+
     if (!IsInitialized() || IsDeviceLost() || !surface) {
-        return nullptr;
+        return false;
     }
     const PixelFormat fmt = surface->GetPixelFormatEnum();
     if (!IsDepthFormat(fmt)) {
-        return nullptr;
+        return false;
     }
 
     const DXGI_FORMAT fallbackDxgiFmt = PixelFormatToDxgi(fmt);
     if (fallbackDxgiFmt == DXGI_FORMAT_UNKNOWN) {
-        return nullptr;
+        return false;
     }
 
     const uint32_t w = surface->GetWidth();
     const uint32_t h = surface->GetHeight();
     if (w == 0u || h == 0u) {
-        return nullptr;
+        return false;
     }
 
     Dx7Surface::GpuCache& gpu = surface->GpuCacheRef();
     std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
+
+    auto populateOutputs = [&]() noexcept {
+        if (outDsv) {
+            *outDsv = ComRef<ID3D11DepthStencilView>::CopyFrom(gpu.dsv);
+        }
+        if (outDepthSrv) {
+            *outDepthSrv = ComRef<ID3D11ShaderResourceView>::CopyFrom(gpu.srv);
+        }
+        if (outDepthTex) {
+            *outDepthTex = ComRef<ID3D11Texture2D>::CopyFrom(gpu.depthTexture);
+        }
+    };
 
     const bool hasValidDsv =
         (gpu.deviceTag == device_) &&
@@ -4480,7 +4610,8 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool
         (gpu.height == h) &&
         (!shaderReadable || gpu.srv != nullptr || gpu.depthSrvUnavailable);
     if (hasValidDsv) {
-        return gpu.dsv;
+        populateOutputs();
+        return true;
     }
 
     UnbindPipelineViews();
@@ -4528,7 +4659,8 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool
                     gpu.height = h;
                     gpu.mipCount = 1u;
                     gpu.depthSrvUnavailable = false;
-                    return gpu.dsv;
+                    populateOutputs();
+                    return true;
                 }
             }
 
@@ -4574,7 +4706,7 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool
             static_cast<unsigned>(fallbackDxgiFmt),
             static_cast<unsigned>(hr)
         );
-        return nullptr;
+        return false;
     }
     TrackGpuResourceCreated(1);
 
@@ -4588,7 +4720,7 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool
         CheckDeviceRemoved(hr);
         gpu.ReleaseAll();
         BW_LOG_ERROR("CreateDepthStencilView failed (hr=0x%08X)", static_cast<unsigned>(hr));
-        return nullptr;
+        return false;
     }
     TrackGpuResourceCreated(1);
 
@@ -4597,37 +4729,30 @@ ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool
     gpu.height = h;
     gpu.mipCount = 1u;
     gpu.depthSrvUnavailable = depthSrvFailed;
-    return gpu.dsv;
+    populateOutputs();
+    return true;
+}
+
+ComRef<ID3D11DepthStencilView> D3D11Backend::AcquireSurfaceDsv(Dx7Surface* surface, bool shaderReadable) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    ComRef<ID3D11DepthStencilView> dsv;
+    (void)EnsureSurfaceDepthLocked(surface, shaderReadable, &dsv, nullptr, nullptr);
+    return dsv;
+}
+
+ID3D11DepthStencilView* D3D11Backend::EnsureSurfaceDsv(Dx7Surface* surface, bool shaderReadable) {
+    return AcquireSurfaceDsv(surface, shaderReadable).Get();
+}
+
+ComRef<ID3D11ShaderResourceView> D3D11Backend::AcquireSurfaceDepthSrv(Dx7Surface* surface) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    ComRef<ID3D11ShaderResourceView> depthSrv;
+    (void)EnsureSurfaceDepthLocked(surface, /*shaderReadable=*/true, nullptr, &depthSrv, nullptr);
+    return depthSrv;
 }
 
 ID3D11ShaderResourceView* D3D11Backend::EnsureSurfaceDepthSrv(Dx7Surface* surface) {
-    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
-    if (!IsInitialized() || IsDeviceLost() || !surface) {
-        return nullptr;
-    }
-    if (!IsDepthFormat(surface->GetPixelFormatEnum())) {
-        return nullptr;
-    }
-    const uint32_t w = surface->GetWidth();
-    const uint32_t h = surface->GetHeight();
-    if (w == 0u || h == 0u) {
-        return nullptr;
-    }
-    {
-        std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
-        const Dx7Surface::GpuCache& gpu = surface->GpuCacheRef();
-        if (gpu.deviceTag == device_ &&
-            gpu.width == w &&
-            gpu.height == h &&
-            gpu.depthSrvUnavailable) {
-            return nullptr;
-        }
-    }
-    if (!EnsureSurfaceDsv(surface, /*shaderReadable=*/true)) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> gpuLock(surface->GpuMutex());
-    return surface->GpuCacheRef().srv;
+    return AcquireSurfaceDepthSrv(surface).Get();
 }
 
 bool D3D11Backend::ExecuteSsaoPass(
@@ -4692,8 +4817,8 @@ bool D3D11Backend::ExecuteSsaoPass(
         (std::fabs(proj.m[2][3]) < 1.0e-5f) &&
         (std::fabs(proj.m[3][3] - 1.0f) < 1.0e-4f);
 
-    ID3D11RenderTargetView* targetRtv = EnsureSurfaceRtv(targetSurface);
-    ID3D11ShaderResourceView* depthSrv = EnsureSurfaceDepthSrv(depthSurface);
+    ComRef<ID3D11RenderTargetView> targetRtv = AcquireSurfaceRtv(targetSurface);
+    ComRef<ID3D11ShaderResourceView> depthSrv = AcquireSurfaceDepthSrv(depthSurface);
     if (!targetRtv || !depthSrv) {
         return false;
     }
@@ -4772,7 +4897,7 @@ bool D3D11Backend::ExecuteSsaoPass(
     context_->PSSetConstantBuffers(0u, 1u, &ssaoCb_);
     context_->PSSetSamplers(0u, 2u, samplers);
     {
-        ID3D11ShaderResourceView* srvs[2] = {depthSrv, nullptr};
+        ID3D11ShaderResourceView* srvs[2] = {depthSrv.Get(), nullptr};
         context_->PSSetShaderResources(0u, 2u, srvs);
     }
     context_->Draw(3u, 0u);
@@ -4797,7 +4922,7 @@ bool D3D11Backend::ExecuteSsaoPass(
     context_->PSSetConstantBuffers(0u, 1u, &ssaoCb_);
     context_->PSSetSamplers(0u, 2u, samplers);
     {
-        ID3D11ShaderResourceView* srvs[2] = {depthSrv, ssaoRawSrv_};
+        ID3D11ShaderResourceView* srvs[2] = {depthSrv.Get(), ssaoRawSrv_};
         context_->PSSetShaderResources(0u, 2u, srvs);
     }
     context_->Draw(3u, 0u);
@@ -4822,14 +4947,15 @@ bool D3D11Backend::ExecuteSsaoPass(
     context_->PSSetConstantBuffers(0u, 1u, &ssaoCb_);
     context_->PSSetSamplers(0u, 2u, samplers);
     {
-        ID3D11ShaderResourceView* srvs[2] = {depthSrv, ssaoBlurSrv_};
+        ID3D11ShaderResourceView* srvs[2] = {depthSrv.Get(), ssaoBlurSrv_};
         context_->PSSetShaderResources(0u, 2u, srvs);
     }
     context_->Draw(3u, 0u);
     UnbindPipelineViews();
 
     // Pass 4: Multiplicative composite directly onto 3D world color buffer (no extra color copy).
-    context_->OMSetRenderTargets(1u, &targetRtv, nullptr);
+    ID3D11RenderTargetView* targetRtvPtr = targetRtv.Get();
+    context_->OMSetRenderTargets(1u, &targetRtvPtr, nullptr);
     context_->RSSetViewports(1u, &fullVp);
     context_->RSSetState(presentRs_);
     context_->OMSetDepthStencilState(presentDss_, 0u);
@@ -4841,7 +4967,7 @@ bool D3D11Backend::ExecuteSsaoPass(
     context_->PSSetConstantBuffers(0u, 1u, &ssaoCb_);
     context_->PSSetSamplers(0u, 2u, samplers);
     {
-        ID3D11ShaderResourceView* srvs[2] = {depthSrv, ssaoRawSrv_};
+        ID3D11ShaderResourceView* srvs[2] = {depthSrv.Get(), ssaoRawSrv_};
         context_->PSSetShaderResources(0u, 2u, srvs);
     }
     context_->Draw(3u, 0u);
@@ -4924,6 +5050,53 @@ bool D3D11Backend::ExecuteGrassPass(const GrassFrameInput& input) {
         stats_.grassTuftsSubmitted += passStats.tuftsSubmitted;
     }
     return drew;
+}
+
+bool D3D11Backend::HasInstancedMeshOverrides() {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !instancedMeshPass_.IsReady()) {
+        return false;
+    }
+    return instancedMeshPass_.HasOverrides(GetEffectiveAssetBaseDir());
+}
+
+void D3D11Backend::BeginInstancedMeshFrameBatches(size_t drawCount) {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !instancedMeshPass_.IsReady()) {
+        return;
+    }
+    instancedMeshPass_.BeginFrameBatches(drawCount);
+}
+
+void D3D11Backend::ClearInstancedMeshFrameBatches() noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    instancedMeshPass_.ClearFrameBatches();
+}
+
+bool D3D11Backend::HasQueuedInstancedMeshes() const noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !instancedMeshPass_.IsReady()) {
+        return false;
+    }
+    return instancedMeshPass_.HasQueuedInstances();
+}
+
+bool D3D11Backend::HasQueuedInstancedSubmeshesForFilter(
+    InstancedMeshSubmeshFilter filter
+) const noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !instancedMeshPass_.IsReady()) {
+        return false;
+    }
+    return instancedMeshPass_.HasQueuedSubmeshesForFilter(filter);
+}
+
+bool D3D11Backend::IsInstancedMeshDrawSkipped(size_t drawIndex) const noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !instancedMeshPass_.IsReady()) {
+        return false;
+    }
+    return instancedMeshPass_.IsDrawSkipped(drawIndex);
 }
 
 bool D3D11Backend::TryInterceptInstancedMeshDraw(
@@ -5458,6 +5631,22 @@ bool D3D11Backend::ExecuteSkinnedCharMainPass(
     return drew;
 }
 
+bool D3D11Backend::HasActiveVfxVisuals() const noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !vfxPass_.IsReady()) {
+        return false;
+    }
+    return vfxPass_.HasActiveVisuals();
+}
+
+uint32_t D3D11Backend::GetActiveVfxWeatherType() const noexcept {
+    std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
+    if (!IsInitialized() || IsDeviceLost() || !vfxPass_.IsReady()) {
+        return dx7_bridge::kWeatherTypeNone;
+    }
+    return vfxPass_.GetActiveWeatherState().weatherType;
+}
+
 void D3D11Backend::PrepareVfxFrame(
     float simTimeSec,
     const std::vector<BwDx7VfxEvent>& events,
@@ -5520,20 +5709,18 @@ bool D3D11Backend::ExecuteVfxPass(
         return false;
     }
 
-    ID3D11RenderTargetView* targetRtv = EnsureSurfaceRtv(targetSurface);
-    ID3D11Texture2D* targetColorTex = targetSurface->GetGpuTexture();
-    if (!targetRtv || !targetColorTex) {
+    ComRef<ID3D11RenderTargetView> targetRtv;
+    ComRef<ID3D11Texture2D> targetColorTex;
+    if (!SyncSurfaceTextureLocked(targetSurface, /*wantRenderTarget=*/true, nullptr, &targetRtv, &targetColorTex) ||
+        !targetRtv || !targetColorTex) {
         return false;
     }
 
-    ID3D11DepthStencilView* targetDsv = nullptr;
-    ID3D11ShaderResourceView* depthSrv = nullptr;
-    ID3D11Texture2D* depthTex = nullptr;
+    ComRef<ID3D11DepthStencilView> targetDsv;
+    ComRef<ID3D11ShaderResourceView> depthSrv;
+    ComRef<ID3D11Texture2D> depthTex;
     if (depthSurface != nullptr) {
-        targetDsv = EnsureSurfaceDsv(depthSurface, /*shaderReadable=*/true);
-        depthSrv = EnsureSurfaceDepthSrv(depthSurface);
-        std::lock_guard<std::mutex> gpuLock(depthSurface->GpuMutex());
-        depthTex = depthSurface->GpuCacheRef().depthTexture;
+        (void)EnsureSurfaceDepthLocked(depthSurface, /*shaderReadable=*/true, &targetDsv, &depthSrv, &depthTex);
     }
 
     const GraphicsConfig graphicsCfg = GetEffectiveGraphicsConfig();
@@ -5552,11 +5739,11 @@ bool D3D11Backend::ExecuteVfxPass(
 
     VfxFrameInput vfxIn{};
     vfxIn.context = context_;
-    vfxIn.targetRtv = targetRtv;
-    vfxIn.targetColorTex = targetColorTex;
-    vfxIn.depthTex = depthTex;
-    vfxIn.targetDsv = targetDsv;
-    vfxIn.depthSrv = depthSrv;
+    vfxIn.targetRtv = targetRtv.Get();
+    vfxIn.targetColorTex = targetColorTex.Get();
+    vfxIn.depthTex = depthTex.Get();
+    vfxIn.targetDsv = targetDsv.Get();
+    vfxIn.depthSrv = depthSrv.Get();
     vfxIn.fxaaScratchTex = scratchTex;
     vfxIn.fxaaScratchSrv = scratchSrv;
     vfxIn.dynamicLightsCb = dynamicLightsCb_;
@@ -5624,9 +5811,10 @@ bool D3D11Backend::ExecuteFxaaPass(
         return false;
     }
 
-    ID3D11RenderTargetView* targetRtv = EnsureSurfaceRtv(targetSurface);
-    ID3D11Texture2D* targetTex = targetSurface->GetGpuTexture();
-    if (!targetRtv || !targetTex) {
+    ComRef<ID3D11RenderTargetView> targetRtv;
+    ComRef<ID3D11Texture2D> targetTex;
+    if (!SyncSurfaceTextureLocked(targetSurface, /*wantRenderTarget=*/true, nullptr, &targetRtv, &targetTex) ||
+        !targetRtv || !targetTex) {
         return false;
     }
     if (!EnsureFxaaScratch(rtW, rtH)) {
@@ -5653,7 +5841,7 @@ bool D3D11Backend::ExecuteFxaaPass(
     UnbindPipelineViews();
 
     // GPU-local copy of mip 0 into scratch SRV texture before filtering back into targetRtv.
-    context_->CopySubresourceRegion(fxaaScratchTex_, 0u, 0u, 0u, 0u, targetTex, 0u, nullptr);
+    context_->CopySubresourceRegion(fxaaScratchTex_, 0u, 0u, 0u, 0u, targetTex.Get(), 0u, nullptr);
 
     const float invW = 1.0f / static_cast<float>(rtW);
     const float invH = 1.0f / static_cast<float>(rtH);
@@ -5701,7 +5889,8 @@ bool D3D11Backend::ExecuteFxaaPass(
     const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     ID3D11SamplerState* samplers[2] = {pointSampler_, linearSampler_};
 
-    context_->OMSetRenderTargets(1u, &targetRtv, nullptr);
+    ID3D11RenderTargetView* targetRtvPtr = targetRtv.Get();
+    context_->OMSetRenderTargets(1u, &targetRtvPtr, nullptr);
     context_->RSSetViewports(1u, &vp);
     context_->RSSetState(presentRs_);
     context_->OMSetDepthStencilState(presentDss_, 0u);
@@ -5742,7 +5931,7 @@ bool D3D11Backend::ExecuteLootOverlayPass(
         return false;
     }
 
-    ID3D11RenderTargetView* targetRtv = EnsureSurfaceRtv(targetSurface);
+    ComRef<ID3D11RenderTargetView> targetRtv = AcquireSurfaceRtv(targetSurface);
     if (!targetRtv) {
         return false;
     }
@@ -5910,7 +6099,8 @@ bool D3D11Backend::ExecuteLootOverlayPass(
     const UINT stride = static_cast<UINT>(sizeof(LootOverlayVertex));
     const UINT offset = static_cast<UINT>(vbOffset);
 
-    context_->OMSetRenderTargets(1u, &targetRtv, nullptr);
+    ID3D11RenderTargetView* targetRtvPtr = targetRtv.Get();
+    context_->OMSetRenderTargets(1u, &targetRtvPtr, nullptr);
     context_->RSSetViewports(1u, &fullVp);
     context_->RSSetState(presentRs_);
     context_->OMSetDepthStencilState(presentDss_, 0u);
@@ -5960,7 +6150,7 @@ bool D3D11Backend::ExecutePauseOverlayPass(
         return false;
     }
 
-    ID3D11RenderTargetView* targetRtv = EnsureSurfaceRtv(targetSurface);
+    ComRef<ID3D11RenderTargetView> targetRtv = AcquireSurfaceRtv(targetSurface);
     if (!targetRtv) {
         return false;
     }
@@ -6212,7 +6402,8 @@ bool D3D11Backend::ExecutePauseOverlayPass(
     const UINT stride = static_cast<UINT>(sizeof(LootOverlayVertex));
     const UINT offset = static_cast<UINT>(vbOffset);
 
-    context_->OMSetRenderTargets(1u, &targetRtv, nullptr);
+    ID3D11RenderTargetView* targetRtvPtr = targetRtv.Get();
+    context_->OMSetRenderTargets(1u, &targetRtvPtr, nullptr);
     context_->RSSetViewports(1u, &fullVp);
     context_->RSSetState(presentRs_);
     context_->OMSetDepthStencilState(presentDss_, 0u);
@@ -7124,7 +7315,7 @@ bool D3D11Backend::RenderSurfaceToTarget(
     if (!IsInitialized() || IsDeviceLost() || !ArePresentShadersReady()) return false;
     if (!srcSurface || !targetRtv || targetWidth == 0u || targetHeight == 0u) return false;
 
-    ID3D11ShaderResourceView* srv = SyncSurfaceTexture(srcSurface, false);
+    ComRef<ID3D11ShaderResourceView> srv = AcquireSurfaceTextureSrv(srcSurface, false);
     if (!srv) return false;
 
     const uint32_t srcW = srcSurface->GetWidth();
@@ -7197,7 +7388,8 @@ bool D3D11Backend::RenderSurfaceToTarget(
     context_->VSSetConstantBuffers(0u, 1u, &presentCb_);
     context_->PSSetShader(presentPs_, nullptr, 0u);
     context_->PSSetSamplers(0u, 1u, &sampler);
-    context_->PSSetShaderResources(0u, 1u, &srv);
+    ID3D11ShaderResourceView* srvPtr = srv.Get();
+    context_->PSSetShaderResources(0u, 1u, &srvPtr);
 
     context_->Draw(3u, 0u);
 
@@ -7215,10 +7407,10 @@ bool D3D11Backend::RenderSurfaceToSurface(
 ) {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     if (!srcSurface || !dstSurface) return false;
-    ID3D11RenderTargetView* rtv = EnsureSurfaceRtv(dstSurface);
+    ComRef<ID3D11RenderTargetView> rtv = AcquireSurfaceRtv(dstSurface);
     if (!rtv) return false;
 
-    if (!RenderSurfaceToTarget(srcSurface, rtv, dstSurface->GetWidth(), dstSurface->GetHeight(), srcRect, dstRect)) {
+    if (!RenderSurfaceToTarget(srcSurface, rtv.Get(), dstSurface->GetWidth(), dstSurface->GetHeight(), srcRect, dstRect)) {
         return false;
     }
     dstSurface->MarkGpuAuthoritative();

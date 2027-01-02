@@ -4,8 +4,10 @@
 #include "dx7/dx7_surface.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -52,9 +54,183 @@ std::atomic<bool> g_charVanillaTag{false};
 std::atomic<bool> g_dualPassRecording{false};
 std::atomic<bool> g_vfxVanillaTag{false};
 
+struct BoundaryInFlightSlot {
+    bool used = false;
+    void* userData = nullptr;
+    DWORD threadId = 0u;
+    uint64_t generation = 0u;
+    bool waitingInDrain = false;
+    void* waitUserData = nullptr;
+    uint64_t waitMaxGeneration = 0u;
+};
+
+constexpr size_t kMaxTrackedBoundaryInFlight = 64u;
+
 std::mutex g_boundaryCbMutex;
+std::condition_variable g_boundaryCbCv;
 BridgeBoundaryCallback g_boundaryCb = nullptr;
 void* g_boundaryCbUserData = nullptr;
+BridgeBoundaryRetainCallback g_boundaryCbRetain = nullptr;
+BridgeBoundaryReleaseCallback g_boundaryCbRelease = nullptr;
+uint64_t g_boundaryCbGeneration = 0u;
+uint32_t g_boundaryCbInFlight = 0u;
+uint32_t g_boundaryCbWaiters = 0u;
+uint32_t g_boundaryCbInFlightOverflow = 0u;
+uint32_t g_boundaryCbOverflowWaiters = 0u;
+std::array<BoundaryInFlightSlot, kMaxTrackedBoundaryInFlight> g_boundaryCbInFlightSlots{};
+thread_local uint32_t t_boundaryCbDepth = 0u;
+thread_local uint32_t t_boundaryCbOverflowDepth = 0u;
+
+bool SlotMatchesDrainLocked(
+    const BoundaryInFlightSlot& slot,
+    void* expectedUserData,
+    uint64_t maxGen
+) noexcept {
+    return slot.used &&
+           slot.generation <= maxGen &&
+           (expectedUserData == nullptr || slot.userData == expectedUserData);
+}
+
+// Zero-allocation BFS over the active wait-for graph under g_boundaryCbMutex.
+// A waiting thread T has directed wait edges to every other thread Q != T owning an active
+// slot matching (T.waitUserData, T.waitMaxGeneration), plus any overflow thread when overflow
+// is active. Returns true iff targetTid is reachable from startTid.
+bool DoesWaitGraphReachLocked(
+    DWORD startTid,
+    DWORD targetTid,
+    bool targetHasOverflow
+) noexcept {
+    if (startTid == targetTid) {
+        return true;
+    }
+
+    std::array<DWORD, kMaxTrackedBoundaryInFlight> queue{};
+    size_t queueCount = 0u;
+    size_t queueHead = 0u;
+    queue[queueCount++] = startTid;
+
+    while (queueHead < queueCount) {
+        const DWORD cur = queue[queueHead++];
+        for (const BoundaryInFlightSlot& ws : g_boundaryCbInFlightSlots) {
+            if (!ws.used || ws.threadId != cur || !ws.waitingInDrain) {
+                continue;
+            }
+            if (targetHasOverflow && cur != targetTid) {
+                return true;
+            }
+            for (const BoundaryInFlightSlot& other : g_boundaryCbInFlightSlots) {
+                if (other.threadId == cur ||
+                    !SlotMatchesDrainLocked(other, ws.waitUserData, ws.waitMaxGeneration)) {
+                    continue;
+                }
+                if (other.threadId == targetTid) {
+                    return true;
+                }
+                bool seen = false;
+                for (size_t i = 0u; i < queueCount; ++i) {
+                    if (queue[i] == other.threadId) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen && queueCount < queue.size()) {
+                    queue[queueCount++] = other.threadId;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// External callers (selfDepth == 0) strictly drain every matching in-flight callback (and any
+// overflow). Single-sided re-entrant callers (selfDepth > 0) drain all non-cyclic other threads
+// while exempting their own depth. Simultaneous mutual re-entry detects wait-for cycles under
+// g_boundaryCbMutex and breaks the cycle deterministically so callbacks unwind without deadlock;
+// retainCb/releaseCb (e.g. Dx7Direct3DDevice::RetainBoundaryDevice/ReleaseBoundaryDevice run in
+// outer BoundaryReleaseGuard) preserve userData lifetime until every in-flight invocation exits.
+bool HasNonCyclicOtherThreadBoundaryInFlightLocked(
+    void* expectedUserData,
+    uint64_t maxGen,
+    DWORD curTid,
+    uint32_t selfDepth,
+    uint32_t selfOverflowWaitContribution = 0u
+) noexcept {
+    if (selfDepth == 0u) {
+        if (g_boundaryCbInFlightOverflow > 0u) {
+            return true;
+        }
+        for (const BoundaryInFlightSlot& slot : g_boundaryCbInFlightSlots) {
+            if (SlotMatchesDrainLocked(slot, expectedUserData, maxGen)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const bool selfHasOverflow = (t_boundaryCbOverflowDepth > 0u);
+    for (const BoundaryInFlightSlot& slot : g_boundaryCbInFlightSlots) {
+        if (slot.threadId != curTid &&
+            SlotMatchesDrainLocked(slot, expectedUserData, maxGen) &&
+            !DoesWaitGraphReachLocked(slot.threadId, curTid, selfHasOverflow)) {
+            return true;
+        }
+    }
+
+    if (g_boundaryCbInFlightOverflow > t_boundaryCbOverflowDepth) {
+        const uint32_t otherOverflow = g_boundaryCbInFlightOverflow - t_boundaryCbOverflowDepth;
+        // Exclude this thread's own active ScopedBoundaryDrainWait contribution so wait()
+        // compares otherOverflow strictly against OTHER waiting overflow threads.
+        const uint32_t otherOverflowWaiters =
+            (g_boundaryCbOverflowWaiters > selfOverflowWaitContribution)
+                ? (g_boundaryCbOverflowWaiters - selfOverflowWaitContribution)
+                : 0u;
+        if (otherOverflow > otherOverflowWaiters) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Must be constructed and destroyed while holding g_boundaryCbMutex.
+struct ScopedBoundaryDrainWait final {
+    DWORD curTid = 0u;
+    uint32_t addedOverflowWaiters = 0u;
+
+    ScopedBoundaryDrainWait(DWORD tid, void* expectedUserData, uint64_t maxGen) noexcept
+        : curTid(tid) {
+        ++g_boundaryCbWaiters;
+        for (BoundaryInFlightSlot& slot : g_boundaryCbInFlightSlots) {
+            if (slot.used && slot.threadId == curTid) {
+                slot.waitingInDrain = true;
+                slot.waitUserData = expectedUserData;
+                slot.waitMaxGeneration = maxGen;
+            }
+        }
+        if (t_boundaryCbOverflowDepth > 0u) {
+            addedOverflowWaiters = t_boundaryCbOverflowDepth;
+            g_boundaryCbOverflowWaiters += addedOverflowWaiters;
+        }
+    }
+
+    ~ScopedBoundaryDrainWait() noexcept {
+        for (BoundaryInFlightSlot& slot : g_boundaryCbInFlightSlots) {
+            if (slot.used && slot.threadId == curTid) {
+                slot.waitingInDrain = false;
+                slot.waitUserData = nullptr;
+                slot.waitMaxGeneration = 0u;
+            }
+        }
+        if (addedOverflowWaiters > 0u) {
+            g_boundaryCbOverflowWaiters -= addedOverflowWaiters;
+        }
+        if (g_boundaryCbWaiters > 0u) {
+            --g_boundaryCbWaiters;
+        }
+    }
+
+    ScopedBoundaryDrainWait(const ScopedBoundaryDrainWait&) = delete;
+    ScopedBoundaryDrainWait& operator=(const ScopedBoundaryDrainWait&) = delete;
+};
 
 std::mutex g_blastDataMutex;
 bool g_pendingBlastClear = false;
@@ -167,14 +343,93 @@ bool EnqueueOrCoalesceVfxEmitterLocked(const BwDx7VfxEmitter& clean) {
 void NotifyBoundaryCallback(BridgeBoundaryEvent evt) noexcept {
     BridgeBoundaryCallback cb = nullptr;
     void* userData = nullptr;
+    BridgeBoundaryReleaseCallback releaseCb = nullptr;
+    int slotIdx = -1;
+    const DWORD curTid = GetCurrentThreadId();
     {
         std::lock_guard<std::mutex> lock(g_boundaryCbMutex);
         cb = g_boundaryCb;
         userData = g_boundaryCbUserData;
+        BridgeBoundaryRetainCallback retainCb = g_boundaryCbRetain;
+        releaseCb = g_boundaryCbRelease;
+        if (!cb) {
+            return;
+        }
+        if (retainCb != nullptr && !retainCb(userData)) {
+            return;
+        }
+        ++g_boundaryCbInFlight;
+        ++t_boundaryCbDepth;
+        for (size_t i = 0u; i < g_boundaryCbInFlightSlots.size(); ++i) {
+            if (!g_boundaryCbInFlightSlots[i].used) {
+                g_boundaryCbInFlightSlots[i].used = true;
+                g_boundaryCbInFlightSlots[i].userData = userData;
+                g_boundaryCbInFlightSlots[i].threadId = curTid;
+                g_boundaryCbInFlightSlots[i].generation = g_boundaryCbGeneration;
+                g_boundaryCbInFlightSlots[i].waitingInDrain = false;
+                g_boundaryCbInFlightSlots[i].waitUserData = nullptr;
+                g_boundaryCbInFlightSlots[i].waitMaxGeneration = 0u;
+                slotIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (slotIdx < 0) {
+            ++g_boundaryCbInFlightOverflow;
+            ++t_boundaryCbOverflowDepth;
+        }
     }
-    if (cb) {
-        cb(evt, userData);
-    }
+
+    // Outer guard runs strictly AFTER BoundaryInFlightGuard has decremented t_boundaryCbDepth,
+    // cleared the in-flight slot, decremented g_boundaryCbInFlight, and notified g_boundaryCbCv.
+    struct BoundaryReleaseGuard {
+        BridgeBoundaryReleaseCallback releaseCb = nullptr;
+        void* userData = nullptr;
+        ~BoundaryReleaseGuard() noexcept {
+            if (releaseCb != nullptr) {
+                releaseCb(userData);
+            }
+        }
+    } releaseGuard{releaseCb, userData};
+
+    struct BoundaryInFlightGuard {
+        int slotIdx = -1;
+        ~BoundaryInFlightGuard() noexcept {
+            bool shouldNotify = false;
+            {
+                std::lock_guard<std::mutex> lock(g_boundaryCbMutex);
+                if (t_boundaryCbDepth > 0u) {
+                    --t_boundaryCbDepth;
+                }
+                if (slotIdx >= 0 &&
+                    static_cast<size_t>(slotIdx) < g_boundaryCbInFlightSlots.size()) {
+                    BoundaryInFlightSlot& slot = g_boundaryCbInFlightSlots[static_cast<size_t>(slotIdx)];
+                    slot.used = false;
+                    slot.userData = nullptr;
+                    slot.threadId = 0u;
+                    slot.generation = 0u;
+                    slot.waitingInDrain = false;
+                    slot.waitUserData = nullptr;
+                    slot.waitMaxGeneration = 0u;
+                } else {
+                    if (t_boundaryCbOverflowDepth > 0u) {
+                        --t_boundaryCbOverflowDepth;
+                    }
+                    if (g_boundaryCbInFlightOverflow > 0u) {
+                        --g_boundaryCbInFlightOverflow;
+                    }
+                }
+                if (g_boundaryCbInFlight > 0u) {
+                    --g_boundaryCbInFlight;
+                }
+                shouldNotify = (g_boundaryCbWaiters > 0u) || (g_boundaryCbInFlight == 0u);
+            }
+            if (shouldNotify) {
+                g_boundaryCbCv.notify_all();
+            }
+        }
+    } inFlightGuard{slotIdx};
+
+    cb(evt, userData);
 }
 
 } // namespace
@@ -1127,17 +1382,72 @@ void CopyBridgeSubmittedPauseOverlay(
     outMarkers = g_submittedPauseMarkers;
 }
 
-void SetBridgeBoundaryCallback(BridgeBoundaryCallback cb, void* userData) noexcept {
-    std::lock_guard<std::mutex> lock(g_boundaryCbMutex);
+void SetBridgeBoundaryCallback(
+    BridgeBoundaryCallback cb,
+    void* userData,
+    BridgeBoundaryRetainCallback retainCb,
+    BridgeBoundaryReleaseCallback releaseCb
+) noexcept {
+    std::unique_lock<std::mutex> lock(g_boundaryCbMutex);
+    if (cb != nullptr &&
+        g_boundaryCb == cb &&
+        g_boundaryCbUserData == userData &&
+        g_boundaryCbRetain == retainCb &&
+        g_boundaryCbRelease == releaseCb) {
+        return;
+    }
+    const DWORD curTid = GetCurrentThreadId();
+    const uint32_t selfDepth = t_boundaryCbDepth;
+    while (true) {
+        if (g_boundaryCb != nullptr) {
+            // Unpublish the previous callback first so new callers cannot keep earlier-generation
+            // callbacks alive while we drain.
+            g_boundaryCb = nullptr;
+            g_boundaryCbUserData = nullptr;
+            g_boundaryCbRetain = nullptr;
+            g_boundaryCbRelease = nullptr;
+            ++g_boundaryCbGeneration;
+        }
+        const uint64_t drainMaxGen = g_boundaryCbGeneration;
+        if (!HasNonCyclicOtherThreadBoundaryInFlightLocked(nullptr, drainMaxGen, curTid, selfDepth)) {
+            break;
+        }
+        ScopedBoundaryDrainWait waitGuard(curTid, nullptr, drainMaxGen);
+        const uint32_t selfOvWait = waitGuard.addedOverflowWaiters;
+        g_boundaryCbCv.wait(lock, [curTid, selfDepth, drainMaxGen, selfOvWait]() {
+            return !HasNonCyclicOtherThreadBoundaryInFlightLocked(
+                nullptr, drainMaxGen, curTid, selfDepth, selfOvWait
+            );
+        });
+    }
+    ++g_boundaryCbGeneration;
     g_boundaryCb = cb;
     g_boundaryCbUserData = userData;
+    g_boundaryCbRetain = retainCb;
+    g_boundaryCbRelease = releaseCb;
 }
 
 void ClearBridgeBoundaryCallback(void* expectedUserData) noexcept {
-    std::lock_guard<std::mutex> lock(g_boundaryCbMutex);
-    if (expectedUserData == nullptr || g_boundaryCbUserData == expectedUserData) {
+    std::unique_lock<std::mutex> lock(g_boundaryCbMutex);
+    if ((expectedUserData == nullptr || g_boundaryCbUserData == expectedUserData) &&
+        g_boundaryCb != nullptr) {
         g_boundaryCb = nullptr;
         g_boundaryCbUserData = nullptr;
+        g_boundaryCbRetain = nullptr;
+        g_boundaryCbRelease = nullptr;
+        ++g_boundaryCbGeneration;
+    }
+    const uint64_t drainMaxGen = g_boundaryCbGeneration;
+    const DWORD curTid = GetCurrentThreadId();
+    const uint32_t selfDepth = t_boundaryCbDepth;
+    if (HasNonCyclicOtherThreadBoundaryInFlightLocked(expectedUserData, drainMaxGen, curTid, selfDepth)) {
+        ScopedBoundaryDrainWait waitGuard(curTid, expectedUserData, drainMaxGen);
+        const uint32_t selfOvWait = waitGuard.addedOverflowWaiters;
+        g_boundaryCbCv.wait(lock, [expectedUserData, drainMaxGen, curTid, selfDepth, selfOvWait]() {
+            return !HasNonCyclicOtherThreadBoundaryInFlightLocked(
+                expectedUserData, drainMaxGen, curTid, selfDepth, selfOvWait
+            );
+        });
     }
 }
 

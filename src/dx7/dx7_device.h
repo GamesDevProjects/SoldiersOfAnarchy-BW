@@ -2,12 +2,14 @@
 
 #include "dx7/dx7_abi.h"
 #include "dx7/dx7_bridge.h"
+#include "dx7/dx7_d3d11.h"
 #include "dx7/dx7_grass.h"
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_state.h"
 
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
 #include <cstdint>
 #include <limits>
@@ -40,6 +42,88 @@ bool ProjectLootMarkerToScreen(
 class D3D11Backend;
 class Dx7DirectDraw;
 class Dx7Surface;
+
+struct RecordedDrawData {
+    FfpState state{};
+    IDirectDrawSurface7* snapTextures[kMaxTextureStages]{nullptr, nullptr}; // AddRef'd
+    DWORD fvf = 0u;
+    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    uint32_t vertexOffset = 0u;
+    uint32_t vertexCount = 0u;
+    uint32_t indexOffset = 0u;
+    uint32_t indexCount = 0u;
+    uint32_t modelTagHash = 0u;
+    bool isSkinnedCharVanillaDraw = false;
+    bool isVfxVanillaDraw = false;
+    bool isTerrainDraw = false;
+    bool isCasterCandidate = false;
+    bool isTransformed2D = false;
+};
+
+// Releases COM / Dx7Surface / Dx7VertexBuffer references strictly AFTER deviceMutex_ is
+// unlocked and D3D11Backend::ScopedOperation has exited, so external private-data
+// IUnknown::Release() callbacks can never deadlock against RestoreAllSurfaces() or deviceMutex_.
+// Transfers recorded draw vectors via O(1) noexcept swap with zero heap allocations and zero
+// fallback Release() calls under lock.
+struct DeferredComReleaseList final {
+    std::array<IUnknown*, 16> inlineRefs{};
+    size_t inlineCount = 0u;
+    std::array<std::vector<RecordedDrawData>, 2> recordedDrawBatches{};
+    size_t recordedDrawBatchCount = 0u;
+
+    DeferredComReleaseList() noexcept = default;
+    DeferredComReleaseList(const DeferredComReleaseList&) = delete;
+    DeferredComReleaseList& operator=(const DeferredComReleaseList&) = delete;
+
+    bool Push(IUnknown* unk) noexcept {
+        if (!unk) {
+            return true;
+        }
+        if (inlineCount < inlineRefs.size()) {
+            inlineRefs[inlineCount++] = unk;
+            return true;
+        }
+        assert(false && "DeferredComReleaseList inlineRefs capacity exceeded");
+        return false;
+    }
+
+    void TakeRecordedDraws(std::vector<RecordedDrawData>& draws) noexcept {
+        if (draws.empty()) {
+            return;
+        }
+        if (recordedDrawBatchCount < recordedDrawBatches.size()) {
+            recordedDrawBatches[recordedDrawBatchCount++].swap(draws);
+            return;
+        }
+        assert(false && "DeferredComReleaseList recordedDrawBatches capacity exceeded");
+    }
+
+    void ReleaseAll() noexcept {
+        for (size_t i = 0u; i < inlineCount; ++i) {
+            if (inlineRefs[i]) {
+                inlineRefs[i]->Release();
+                inlineRefs[i] = nullptr;
+            }
+        }
+        inlineCount = 0u;
+        for (size_t b = 0u; b < recordedDrawBatchCount; ++b) {
+            for (RecordedDrawData& draw : recordedDrawBatches[b]) {
+                for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
+                    if (draw.snapTextures[s]) {
+                        draw.snapTextures[s]->Release();
+                        draw.snapTextures[s] = nullptr;
+                    }
+                }
+            }
+            recordedDrawBatches[b].clear();
+        }
+        recordedDrawBatchCount = 0u;
+    }
+
+    ~DeferredComReleaseList() noexcept {
+        ReleaseAll();
+    }
+};
 
 // Clean-room Direct3D 7 IDirect3DDevice7 implementation executing fixed-function draws,
 // StateBlocks, ProcessVerticesLink world-space terrain draws, and DXATextureRender
@@ -77,6 +161,14 @@ public:
     bool WasWorldEndFlushedInScene() const noexcept { return worldEndFlushedInScene_; }
     bool HasWorldMutatingFlushThisScene() const noexcept { return hasWorldMutatingFlushThisScene_; }
     bool HasCapturedSceneCamera() const noexcept { return sceneCameraPriority_ > 0u; }
+    DWORD GetRttOwnerThreadIdForTest() const noexcept {
+        std::lock_guard<std::mutex> lock(deviceMutex_);
+        return rttOwnerThreadId_;
+    }
+    void SetDeviceTurnTimeoutMsForTest(uint32_t timeoutMs) noexcept {
+        std::lock_guard<std::mutex> lock(deviceMutex_);
+        deviceTurnTimeoutMs_ = (timeoutMs > 0u) ? timeoutMs : 1u;
+    }
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -149,23 +241,6 @@ private:
         float depthValue = 1.0f;
     };
 
-    struct RecordedDrawData {
-        FfpState state{};
-        IDirectDrawSurface7* snapTextures[kMaxTextureStages]{nullptr, nullptr}; // AddRef'd
-        DWORD fvf = 0u;
-        D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-        uint32_t vertexOffset = 0u;
-        uint32_t vertexCount = 0u;
-        uint32_t indexOffset = 0u;
-        uint32_t indexCount = 0u;
-        uint32_t modelTagHash = 0u;
-        bool isSkinnedCharVanillaDraw = false;
-        bool isVfxVanillaDraw = false;
-        bool isTerrainDraw = false;
-        bool isCasterCandidate = false;
-        bool isTransformed2D = false;
-    };
-
     struct RecordedCommand {
         RecordedCmdKind kind = RecordedCmdKind::Draw;
         uint32_t payloadIndex = 0u;
@@ -199,6 +274,9 @@ private:
     );
     ~Dx7Direct3DDevice();
 
+    bool TryAddRef() noexcept;
+    static bool RetainBoundaryDevice(void* userData) noexcept;
+    static void ReleaseBoundaryDevice(void* userData) noexcept;
     static void OnBridgeBoundaryEvent(BridgeBoundaryEvent evt, void* userData) noexcept;
 
     bool CanProceedOnDeviceLocked(DWORD curTid) const noexcept;
@@ -211,12 +289,12 @@ private:
     void RefreshCapturedSunFromLiveState(bool clearIfDisabled) noexcept;
     void CaptureMainSceneCamera(const FfpState& drawState, bool isTerrainDraw, bool isCasterCandidate) noexcept;
     uint32_t AppendToRecordedArena(const void* data, uint32_t byteSize, uint32_t alignment);
-    void ClearRecordedFrame() noexcept;
+    void ClearRecordedFrame(DeferredComReleaseList* deferredReleases = nullptr) noexcept;
     void ResetScenePostProcessState() noexcept;
-    void ExecuteWorldEndVfx(D3D11Backend* backend) noexcept;
+    void ExecuteWorldEndVfx(D3D11Backend* backend, DeferredComReleaseList* deferredReleases = nullptr) noexcept;
     void ExecuteWorldEndFxaa(D3D11Backend* backend) noexcept;
     void ExecuteWorldEndLootOverlay(D3D11Backend* backend) noexcept;
-    void ExecuteWorldEndPostPasses(D3D11Backend* backend) noexcept;
+    void ExecuteWorldEndPostPasses(D3D11Backend* backend, DeferredComReleaseList* deferredReleases = nullptr) noexcept;
     void ExecuteRecordedGrassPass(
         D3D11Backend* backend,
         ID3D11RenderTargetView* targetRtv,
@@ -242,7 +320,8 @@ private:
         D3D11Backend* backend,
         bool isEndOfScene,
         bool vanillaOverride = false,
-        bool isPreWorldRttFlush = false
+        bool isPreWorldRttFlush = false,
+        DeferredComReleaseList* deferredReleases = nullptr
     );
 
     HRESULT SubmitNormalizedDrawToBackend(
@@ -267,6 +346,8 @@ private:
     );
 
     HRESULT SubmitRawDraw(
+        DeferredComReleaseList& deferredReleases,
+        D3D11Backend::ScopedOperation& backendOp,
         const FfpState& drawState,
         IDirectDrawSurface7* const drawTextures[kMaxTextureStages],
         DWORD dptPrimitiveType,
@@ -279,6 +360,8 @@ private:
     );
 
     HRESULT SubmitVertexBufferDraw(
+        DeferredComReleaseList& deferredReleases,
+        D3D11Backend::ScopedOperation& backendOp,
         DWORD dptPrimitiveType,
         IDirect3DVertexBuffer7* vertexBuffer,
         DWORD startVertex,
@@ -294,6 +377,7 @@ private:
     // main-thread RenderFrame so scene/RTT state transitions never interleave or corrupt liveState_.
     mutable std::mutex deviceMutex_;
     std::condition_variable deviceTurnCv_;
+    uint32_t deviceTurnTimeoutMs_ = 5000u;
     DWORD sceneOwnerThreadId_ = 0u;
     DWORD rttOwnerThreadId_ = 0u;
     DWORD stateBlockOwnerThreadId_ = 0u;
@@ -311,7 +395,11 @@ private:
     bool hasFlushedThisScene_ = false;
     bool hasWorldMutatingFlushThisScene_ = false;
 #ifdef BW_ENABLE_CAPTURE_AB
-    std::array<std::thread, 4> pendingVideoJoins_{};
+    struct PendingVideoJoin {
+        std::shared_ptr<D3D11Backend> backend;
+        std::thread thread;
+    };
+    std::array<PendingVideoJoin, 4> pendingVideoJoins_{};
     size_t pendingVideoJoinCount_ = 0u;
 #endif
     bool ssaoExecutedThisScene_ = false;

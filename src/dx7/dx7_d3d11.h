@@ -13,13 +13,16 @@
 #include "dx7/dx7_shaders.h"
 #include "dx7/dx7_skinned_char.h"
 #include "dx7/dx7_state.h"
+#include "dx7/dx7_surface.h"
 #include "dx7/dx7_vfx.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -158,6 +161,52 @@ private:
 //   and released deterministically before ID3D11Device teardown.
 class D3D11Backend final {
 public:
+    // Scoped active-operation lease keeping all local ComRef<T> handles, capture enqueues,
+    // and blast-mask syncs strictly bounded before RestoreAllSurfaces() / Shutdown() tears
+    // down the D3D11 device (without ever acquiring deviceMutex_ under backendMutex_).
+    class ScopedOperation final {
+    public:
+        ScopedOperation() noexcept = default;
+        ~ScopedOperation() noexcept { Reset(); }
+
+        ScopedOperation(const ScopedOperation&) = delete;
+        ScopedOperation& operator=(const ScopedOperation&) = delete;
+
+        ScopedOperation(ScopedOperation&& other) noexcept
+            : backend_(std::move(other.backend_)) {}
+
+        ScopedOperation& operator=(ScopedOperation&& other) noexcept {
+            if (this != &other) {
+                Reset();
+                backend_ = std::move(other.backend_);
+            }
+            return *this;
+        }
+
+        explicit operator bool() const noexcept { return backend_ != nullptr; }
+        D3D11Backend* Get() const noexcept { return backend_.get(); }
+        D3D11Backend* operator->() const noexcept { return backend_.get(); }
+        const std::shared_ptr<D3D11Backend>& Shared() const noexcept { return backend_; }
+
+        void Reset() noexcept {
+            if (backend_) {
+                D3D11Backend* raw = backend_.get();
+                raw->ExitOperation();
+                backend_.reset();
+            }
+        }
+
+    private:
+        friend class D3D11Backend;
+        explicit ScopedOperation(std::shared_ptr<D3D11Backend> backend) noexcept
+            : backend_(std::move(backend)) {}
+
+        std::shared_ptr<D3D11Backend> backend_;
+    };
+
+    static ScopedOperation TryEnterOperation(std::shared_ptr<D3D11Backend> backend) noexcept;
+    void DrainActiveOperationsForShutdown() noexcept;
+
     D3D11Backend() = default;
     ~D3D11Backend();
 
@@ -205,36 +254,47 @@ public:
     D3D_DRIVER_TYPE GetDriverType() const noexcept { return driverType_; }
     D3D_FEATURE_LEVEL GetFeatureLevel() const noexcept { return featureLevel_; }
     bool IsDebugLayerActive() const noexcept { return debugLayerActive_; }
-    bool ArePresentShadersReady() const noexcept { return presentVs_ != nullptr && presentPs_ != nullptr; }
+    bool ArePresentShadersReady() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return presentVs_ != nullptr && presentPs_ != nullptr;
+    }
     bool AreFfpShadersReady() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return ffpVs_ != nullptr && ffpPs_ != nullptr && ffpInputLayout_ != nullptr &&
                ffpVsCb_ != nullptr && ffpPsCb_ != nullptr && dynamicLightsCb_ != nullptr &&
                rotorShadowCb_ != nullptr;
     }
     bool ArePbrShadersReady() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return AreFfpShadersReady() && pbrPs_ != nullptr && pbrMatCb_ != nullptr;
     }
     bool AreShadowShadersReady() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return featureLevel_ >= D3D_FEATURE_LEVEL_10_1 &&
                shadowVs_ != nullptr && shadowPs_ != nullptr && shadowPassCb_ != nullptr &&
                csmTerrainCb_ != nullptr && csmCmpSampler_ != nullptr &&
                shadowRs_ != nullptr && shadowDss_ != nullptr;
     }
     bool ArePostProcessShadersReady() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return postVs_ != nullptr && ssaoPs_ != nullptr && ssaoBlurPs_ != nullptr &&
                ssaoCompositePs_ != nullptr && fxaaPs_ != nullptr &&
                ssaoCb_ != nullptr && fxaaCb_ != nullptr && ssaoMultiplyBs_ != nullptr;
     }
     bool AreGrassShadersReady() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return grassPass_.IsReady();
     }
     bool AreInstancedMeshShadersReady() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return instancedMeshPass_.IsReady();
     }
     bool AreSkinnedCharShadersReady() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return skinnedCharPass_.IsReady();
     }
     bool AreVfxShadersReady() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return vfxPass_.IsReady();
     }
     bool IsVfxAssetsAvailable() const noexcept {
@@ -251,12 +311,14 @@ public:
         return effGraphics.vfxWeather && vfxPass_.HasWeatherPresets();
     }
     bool AreLootOverlayShadersReady() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return lootOverlayVs_ != nullptr && lootOverlayPs_ != nullptr &&
                lootOverlayInputLayout_ != nullptr && lootOverlayBs_ != nullptr &&
                vertexRing_.IsValid();
     }
 #ifdef BW_ENABLE_CAPTURE_AB
     bool AreCaptureDownsampleShadersReady() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
         return captureDownVs_ != nullptr && captureDownPs_ != nullptr &&
                captureDownCb_ != nullptr && linearSampler_ != nullptr &&
                presentRs_ != nullptr && presentDss_ != nullptr && presentBs_ != nullptr;
@@ -274,6 +336,18 @@ public:
     ID3D11Texture2D* GetCaptureScratchColorTexture() const noexcept { return captureScratchColorTex_; }
     ID3D11RenderTargetView* GetCaptureScratchRtv() const noexcept { return captureScratchRtv_; }
     ID3D11DepthStencilView* GetCaptureScratchDsv() const noexcept { return captureScratchDsv_; }
+    ComRef<ID3D11Texture2D> AcquireCaptureScratchColorTexture() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return ComRef<ID3D11Texture2D>::CopyFrom(captureScratchColorTex_);
+    }
+    ComRef<ID3D11RenderTargetView> AcquireCaptureScratchRtv() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return ComRef<ID3D11RenderTargetView>::CopyFrom(captureScratchRtv_);
+    }
+    ComRef<ID3D11DepthStencilView> AcquireCaptureScratchDsv() const noexcept {
+        std::lock_guard<std::recursive_mutex> lock(contextMutex_);
+        return ComRef<ID3D11DepthStencilView>::CopyFrom(captureScratchDsv_);
+    }
 #endif
     uint32_t GetCsmResolution() const noexcept { return csmResolution_; }
     ID3D11ShaderResourceView* GetCsmSrv() const noexcept { return csmSrv_; }
@@ -344,6 +418,7 @@ public:
 
     // Stage 5.6 world-space blast/fire burn mask sync & BlastMaskCB (b5) upload helpers.
     bool DrainAndSyncBlastMask();
+    bool QueryBlastMaskState(float& outMapW, float& outMapH, bool& outHasAnyBurn) const noexcept;
     bool DetachAndTakeBlastMaskSnapshot(BlastMaskCpuSnapshot& outSnapshot) noexcept;
     using BlastTestHook = void(*)(void* userData);
     void SetBlastLoadEnterHookForTest(BlastTestHook hook, void* userData) noexcept;
@@ -507,8 +582,14 @@ public:
     void ExitFullscreenIfActive();
 
     // Render-thread lazy CPU -> GPU synchronization for color surfaces (including mipmap chains
-    // and root DDCKEY_SRCBLT colorkey inheritance). Returns non-owning SRV (valid while surface lives
-    // and until GPU resources are invalidated or released).
+    // and root DDCKEY_SRCBLT colorkey inheritance). Acquire* variants return AddRef'd ComRef<T>
+    // views captured atomically under Dx7Surface::gpuMutex_ so concurrent Surface::Restore() cannot
+    // release the underlying COM objects while in use; raw wrappers are preserved for single-threaded tests.
+    ComRef<ID3D11ShaderResourceView> AcquireSurfaceTextureSrv(Dx7Surface* surface, bool wantRenderTarget = false);
+    ComRef<ID3D11RenderTargetView> AcquireSurfaceRtv(Dx7Surface* surface);
+    ComRef<ID3D11DepthStencilView> AcquireSurfaceDsv(Dx7Surface* surface, bool shaderReadable = false);
+    ComRef<ID3D11ShaderResourceView> AcquireSurfaceDepthSrv(Dx7Surface* surface);
+
     ID3D11ShaderResourceView* SyncSurfaceTexture(Dx7Surface* surface, bool wantRenderTarget = false);
 
     // Render-thread RTV allocation/sync for render-target capable color surfaces.
@@ -536,7 +617,13 @@ public:
     // WorldGeometryEnd immediately after SSAO and strictly before particles/weather/FXAA/HUD.
     bool ExecuteGrassPass(const GrassFrameInput& input);
 
-    // Stage 7 GPU-instanced static .glb mesh & 3D foliage pass helpers.
+    // Stage 7 GPU-instanced static .glb mesh & 3D foliage pass helpers (serialized under contextMutex_).
+    bool HasInstancedMeshOverrides();
+    void BeginInstancedMeshFrameBatches(size_t drawCount);
+    void ClearInstancedMeshFrameBatches() noexcept;
+    bool HasQueuedInstancedMeshes() const noexcept;
+    bool HasQueuedInstancedSubmeshesForFilter(InstancedMeshSubmeshFilter filter) const noexcept;
+    bool IsInstancedMeshDrawSkipped(size_t drawIndex) const noexcept;
     bool TryInterceptInstancedMeshDraw(
         size_t drawIndex,
         uint32_t modelTagHash,
@@ -597,7 +684,9 @@ public:
         const TerrainConfig* terrainCfg
     );
 
-    // Stage 9 Tier-3 VFX simulation & Post-Grass / Pre-FXAA pass helpers.
+    // Stage 9 Tier-3 VFX simulation & Post-Grass / Pre-FXAA pass helpers (serialized under contextMutex_).
+    bool HasActiveVfxVisuals() const noexcept;
+    uint32_t GetActiveVfxWeatherType() const noexcept;
     void PrepareVfxFrame(
         float simTimeSec,
         const std::vector<BwDx7VfxEvent>& events,
@@ -756,6 +845,7 @@ public:
     static void TrackGpuResourceReleased(int64_t count = 1) noexcept;
 
 private:
+    void ExitOperation() noexcept;
     bool CreateDeviceAndContext(const D3D11BackendOptions& options);
     bool CreatePresentPipeline();
     bool CreateFfpPipeline();
@@ -795,6 +885,20 @@ private:
     bool BuildAchievementToastTexture(const BwDx7AchievementToast& toast, uint32_t targetHeight);
     void ReleaseAchievementToastTexture() noexcept;
     void PlayAchievementChimeAsync() const noexcept;
+    bool SyncSurfaceTextureLocked(
+        Dx7Surface* surface,
+        bool wantRenderTarget,
+        ComRef<ID3D11ShaderResourceView>* outSrv,
+        ComRef<ID3D11RenderTargetView>* outRtv,
+        ComRef<ID3D11Texture2D>* outTex
+    );
+    bool EnsureSurfaceDepthLocked(
+        Dx7Surface* surface,
+        bool shaderReadable,
+        ComRef<ID3D11DepthStencilView>* outDsv,
+        ComRef<ID3D11ShaderResourceView>* outDepthSrv,
+        ComRef<ID3D11Texture2D>* outDepthTex
+    );
     bool CreateBackBufferRtv();
     void CheckDeviceRemoved(HRESULT hr) noexcept;
     void PacePresentFrame(int maxFps) noexcept;
@@ -1019,6 +1123,10 @@ private:
 #endif
 
     mutable std::recursive_mutex contextMutex_;
+    mutable std::mutex opDrainMutex_;
+    std::condition_variable opDrainCv_;
+    uint32_t activeOpCount_ = 0u;
+    bool closingForShutdown_ = false;
     std::mutex pacerMutex_;
     int64_t pacerQpcFreq_ = 0;
     int64_t pacerLastTargetTick_ = 0;
@@ -1027,6 +1135,7 @@ private:
     std::vector<uint8_t> readbackScratch_;
 
     mutable std::atomic<bool> deviceLost_{false};
+    std::atomic<bool> needsShutdown_{false};
     std::atomic<bool> forceDepthSrvFailureForTest_{false};
     std::atomic<BlastTestHook> blastLoadEnterHookForTest_{nullptr};
     std::atomic<void*> blastLoadEnterHookUserDataForTest_{nullptr};

@@ -469,7 +469,15 @@ HRESULT GetLiveTextureStageState(const FfpState& state, DWORD stage, DWORD state
     return kD3D_OK;
 }
 
-HRESULT SetLiveTexture(FfpState& state, DWORD stage, IDirectDrawSurface7* texture) noexcept {
+HRESULT SetLiveTexture(
+    FfpState& state,
+    DWORD stage,
+    IDirectDrawSurface7* texture,
+    IDirectDrawSurface7** outReplaced
+) noexcept {
+    if (outReplaced) {
+        *outReplaced = nullptr;
+    }
     if (stage >= 8u) {
         return kDDERR_INVALIDPARAMS;
     }
@@ -482,7 +490,11 @@ HRESULT SetLiveTexture(FfpState& state, DWORD stage, IDirectDrawSurface7* textur
     IDirectDrawSurface7* prev = state.textures[stage];
     state.textures[stage] = texture;
     if (prev) {
-        prev->Release();
+        if (outReplaced) {
+            *outReplaced = prev;
+        } else {
+            prev->Release();
+        }
     }
     return kD3D_OK;
 }
@@ -853,11 +865,15 @@ HRESULT StateBlockManager::CreateStateBlock(
     return kD3D_OK;
 }
 
-HRESULT StateBlockManager::BeginStateBlock() {
+HRESULT StateBlockManager::BeginStateBlock(StateBlockRecord* outDiscarded) {
     if (recording_) {
         return kD3DERR_INBEGINSTATEBLOCK;
     }
-    recordingBlock_.Clear();
+    if (outDiscarded != nullptr) {
+        *outDiscarded = std::move(recordingBlock_);
+    } else {
+        recordingBlock_.Clear();
+    }
     recording_ = true;
     return kD3D_OK;
 }
@@ -878,7 +894,16 @@ HRESULT StateBlockManager::EndStateBlock(DWORD* outHandle) {
     return kD3D_OK;
 }
 
-HRESULT StateBlockManager::ApplyStateBlock(DWORD handle, FfpState& liveState) {
+HRESULT StateBlockManager::ApplyStateBlock(
+    DWORD handle,
+    FfpState& liveState,
+    IDirectDrawSurface7** outReplacedTextures,
+    size_t replacedCapacity,
+    size_t* outReplacedCount
+) {
+    if (outReplacedCount) {
+        *outReplacedCount = 0u;
+    }
     if (recording_) {
         return kD3DERR_INBEGINSTATEBLOCK;
     }
@@ -898,7 +923,19 @@ HRESULT StateBlockManager::ApplyStateBlock(DWORD handle, FfpState& liveState) {
         SetLiveTextureStageState(liveState, t.stage, t.state, t.value);
     }
     for (const auto& tex : rec.textures) {
-        SetLiveTexture(liveState, tex.stage, tex.texture);
+        if (outReplacedTextures != nullptr && outReplacedCount != nullptr) {
+            IDirectDrawSurface7* prev = nullptr;
+            SetLiveTexture(liveState, tex.stage, tex.texture, &prev);
+            if (prev != nullptr) {
+                if (*outReplacedCount < replacedCapacity) {
+                    outReplacedTextures[(*outReplacedCount)++] = prev;
+                } else {
+                    prev->Release();
+                }
+            }
+        } else {
+            SetLiveTexture(liveState, tex.stage, tex.texture);
+        }
     }
     for (const auto& tr : rec.transforms) {
         SetLiveTransform(liveState, tr.type, tr.matrix);
@@ -918,7 +955,16 @@ HRESULT StateBlockManager::ApplyStateBlock(DWORD handle, FfpState& liveState) {
     return kD3D_OK;
 }
 
-HRESULT StateBlockManager::CaptureStateBlock(DWORD handle, const FfpState& liveState) {
+HRESULT StateBlockManager::CaptureStateBlock(
+    DWORD handle,
+    const FfpState& liveState,
+    IDirectDrawSurface7** outReplacedTextures,
+    size_t replacedCapacity,
+    size_t* outReplacedCount
+) {
+    if (outReplacedCount) {
+        *outReplacedCount = 0u;
+    }
     if (recording_) {
         return kD3DERR_INBEGINSTATEBLOCK;
     }
@@ -943,10 +989,17 @@ HRESULT StateBlockManager::CaptureStateBlock(DWORD handle, const FfpState& liveS
             if (liveTex) {
                 liveTex->AddRef();
             }
-            if (tex.texture) {
-                tex.texture->Release();
-            }
+            IDirectDrawSurface7* prev = tex.texture;
             tex.texture = liveTex;
+            if (prev) {
+                if (outReplacedTextures != nullptr &&
+                    outReplacedCount != nullptr &&
+                    *outReplacedCount < replacedCapacity) {
+                    outReplacedTextures[(*outReplacedCount)++] = prev;
+                } else {
+                    prev->Release();
+                }
+            }
         }
     }
     for (auto& tr : rec.transforms) {
@@ -969,7 +1022,7 @@ HRESULT StateBlockManager::CaptureStateBlock(DWORD handle, const FfpState& liveS
     return kD3D_OK;
 }
 
-HRESULT StateBlockManager::DeleteStateBlock(DWORD handle) {
+HRESULT StateBlockManager::DeleteStateBlock(DWORD handle, StateBlockRecord* outDeleted) {
     if (recording_) {
         return kD3DERR_INBEGINSTATEBLOCK;
     }
@@ -980,7 +1033,11 @@ HRESULT StateBlockManager::DeleteStateBlock(DWORD handle) {
     if (it == blocks_.end()) {
         return kD3DERR_INVALIDSTATEBLOCK;
     }
-    it->second.Clear();
+    if (outDeleted != nullptr) {
+        *outDeleted = std::move(it->second);
+    } else {
+        it->second.Clear();
+    }
     blocks_.erase(it);
     return kD3D_OK;
 }
@@ -1056,7 +1113,14 @@ HRESULT StateBlockManager::RecordTextureStageState(DWORD stage, DWORD stateType,
     return kD3D_OK;
 }
 
-HRESULT StateBlockManager::RecordTexture(DWORD stage, IDirectDrawSurface7* texture) {
+HRESULT StateBlockManager::RecordTexture(
+    DWORD stage,
+    IDirectDrawSurface7* texture,
+    IDirectDrawSurface7** outReplaced
+) {
+    if (outReplaced) {
+        *outReplaced = nullptr;
+    }
     if (!recording_) {
         return kD3DERR_NOTINBEGINSTATEBLOCK;
     }
@@ -1072,10 +1136,15 @@ HRESULT StateBlockManager::RecordTexture(DWORD stage, IDirectDrawSurface7* textu
     }
     for (auto& entry : recordingBlock_.textures) {
         if (entry.stage == stage) {
-            if (entry.texture) {
-                entry.texture->Release();
-            }
+            IDirectDrawSurface7* prev = entry.texture;
             entry.texture = texture;
+            if (prev) {
+                if (outReplaced) {
+                    *outReplaced = prev;
+                } else {
+                    prev->Release();
+                }
+            }
             return kD3D_OK;
         }
     }
@@ -1179,10 +1248,16 @@ HRESULT DispatchSetTextureStageState(FfpState& live, StateBlockManager& sb, DWOR
         : SetLiveTextureStageState(live, stage, stateType, value);
 }
 
-HRESULT DispatchSetTexture(FfpState& live, StateBlockManager& sb, DWORD stage, IDirectDrawSurface7* texture) {
+HRESULT DispatchSetTexture(
+    FfpState& live,
+    StateBlockManager& sb,
+    DWORD stage,
+    IDirectDrawSurface7* texture,
+    IDirectDrawSurface7** outReplaced
+) {
     return sb.IsRecording()
-        ? sb.RecordTexture(stage, texture)
-        : SetLiveTexture(live, stage, texture);
+        ? sb.RecordTexture(stage, texture, outReplaced)
+        : SetLiveTexture(live, stage, texture, outReplaced);
 }
 
 HRESULT DispatchSetTransform(FfpState& live, StateBlockManager& sb, DWORD transformType, const D3DMATRIX& matrix) {
