@@ -647,28 +647,28 @@ bool MaybeReloadDx7GrassConfig() noexcept {
         return false;
     }
 
-    std::wstring iniPath;
-    bool hasLastWriteTime = false;
-    FILETIME lastWriteTime{};
-    {
-        std::lock_guard<std::mutex> lock(g_runtimeMutex);
-        if (!g_runtimeInitialized || g_iniPath.empty()) {
+    try {
+        std::wstring iniPath;
+        bool hasLastWriteTime = false;
+        FILETIME lastWriteTime{};
+        {
+            std::lock_guard<std::mutex> lock(g_runtimeMutex);
+            if (!g_runtimeInitialized || g_iniPath.empty()) {
+                return false;
+            }
+            iniPath = g_iniPath;
+            hasLastWriteTime = g_hasIniLastWriteTime;
+            lastWriteTime = g_iniLastWriteTime;
+        }
+
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        if (!GetFileAttributesExW(iniPath.c_str(), GetFileExInfoStandard, &attr)) {
             return false;
         }
-        iniPath = g_iniPath;
-        hasLastWriteTime = g_hasIniLastWriteTime;
-        lastWriteTime = g_iniLastWriteTime;
-    }
+        if (hasLastWriteTime && SameFileTime(attr.ftLastWriteTime, lastWriteTime)) {
+            return false;
+        }
 
-    WIN32_FILE_ATTRIBUTE_DATA attr{};
-    if (!GetFileAttributesExW(iniPath.c_str(), GetFileExInfoStandard, &attr)) {
-        return false;
-    }
-    if (hasLastWriteTime && SameFileTime(attr.ftLastWriteTime, lastWriteTime)) {
-        return false;
-    }
-
-    try {
         Dx7Config temp{};
         if (!ReloadDx7GrassConfigFromFile(iniPath, temp)) {
             return false;

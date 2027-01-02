@@ -2675,17 +2675,72 @@ VfxResolveDecision Dx7VfxPass::ResolveBridgeSubmission(
         return VfxResolveDecision::Reject;
     }
 
+    // Fast path: check cheap rejection and existing/pending membership before running
+    // O(N^2) pending deduplication and the 256-instance unstepped scan.
+    if (!isSustained) {
+        if (key != 0u) {
+            if (HasSeenEventKey(key)) {
+                return VfxResolveDecision::SuppressOnly;
+            }
+            if (pendingEventKeys != nullptr && pendingEventCount > 0u) {
+                for (size_t i = 0u; i < pendingEventCount; ++i) {
+                    if (pendingEventKeys[i] == key) {
+                        return VfxResolveDecision::SuppressOnly;
+                    }
+                }
+            }
+        }
+    } else {
+        if (key == 0u) {
+            return VfxResolveDecision::Reject;
+        }
+        if (HasActiveSustainedEmitter(key)) {
+            return VfxResolveDecision::AcceptExisting;
+        }
+        if (pendingEmitterKeys != nullptr && pendingEmitterCount > 0u) {
+            for (size_t i = 0u; i < pendingEmitterCount; ++i) {
+                if (pendingEmitterKeys[i] == key) {
+                    return VfxResolveDecision::AcceptExisting;
+                }
+            }
+        }
+        if (activeSustainedCount_ >= kVfxMaxSustainedInstances) {
+            return VfxResolveDecision::Reject;
+        }
+    }
+
+    size_t effectivePendingNewEmitters = 0u;
+    if (pendingEmitterKeys != nullptr && pendingEmitterCount > 0u) {
+        for (size_t i = 0u; i < pendingEmitterCount; ++i) {
+            const uint64_t pk = pendingEmitterKeys[i];
+            if (pk == 0u || HasActiveSustainedEmitter(pk)) {
+                continue;
+            }
+            bool dup = false;
+            for (size_t j = 0u; j < i; ++j) {
+                if (pendingEmitterKeys[j] == pk) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                ++effectivePendingNewEmitters;
+            }
+        }
+    }
+
+    if (isSustained &&
+        activeSustainedCount_ + effectivePendingNewEmitters >= kVfxMaxSustainedInstances) {
+        return VfxResolveDecision::Reject;
+    }
+
     size_t effectivePendingNewEvents = 0u;
-    bool keyIsAlreadyPendingEvent = false;
     if (pendingEventKeys != nullptr && pendingEventCount > 0u) {
         for (size_t i = 0u; i < pendingEventCount; ++i) {
             const uint64_t pk = pendingEventKeys[i];
             if (pk == 0u) {
                 ++effectivePendingNewEvents;
                 continue;
-            }
-            if (!isSustained && pk == key) {
-                keyIsAlreadyPendingEvent = true;
             }
             if (HasSeenEventKey(pk)) {
                 continue;
@@ -2703,33 +2758,6 @@ VfxResolveDecision Dx7VfxPass::ResolveBridgeSubmission(
         }
     }
 
-    size_t effectivePendingNewEmitters = 0u;
-    bool keyIsAlreadyPendingEmitter = false;
-    if (pendingEmitterKeys != nullptr && pendingEmitterCount > 0u) {
-        for (size_t i = 0u; i < pendingEmitterCount; ++i) {
-            const uint64_t pk = pendingEmitterKeys[i];
-            if (pk == 0u) {
-                continue;
-            }
-            if (isSustained && pk == key) {
-                keyIsAlreadyPendingEmitter = true;
-            }
-            if (HasActiveSustainedEmitter(pk)) {
-                continue;
-            }
-            bool dup = false;
-            for (size_t j = 0u; j < i; ++j) {
-                if (pendingEmitterKeys[j] == pk) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
-                ++effectivePendingNewEmitters;
-            }
-        }
-    }
-
     size_t unsteppedActiveOneShots = 0u;
     for (const VfxInstance& inst : instances_) {
         if (inst.active && !inst.isSustained && !(inst.age > 0.0f)) {
@@ -2742,24 +2770,7 @@ VfxResolveDecision Dx7VfxPass::ResolveBridgeSubmission(
         effectivePendingNewEmitters +
         effectivePendingNewEvents;
 
-    if (!isSustained) {
-        if (key != 0u && (HasSeenEventKey(key) || keyIsAlreadyPendingEvent)) {
-            return VfxResolveDecision::SuppressOnly;
-        }
-        if (nonEvictableUsed >= kVfxMaxActiveInstances) {
-            return VfxResolveDecision::Reject;
-        }
-        return VfxResolveDecision::AllocateNew;
-    }
-
-    if (key == 0u) {
-        return VfxResolveDecision::Reject;
-    }
-    if (HasActiveSustainedEmitter(key) || keyIsAlreadyPendingEmitter) {
-        return VfxResolveDecision::AcceptExisting;
-    }
-    if (activeSustainedCount_ + effectivePendingNewEmitters >= kVfxMaxSustainedInstances ||
-        nonEvictableUsed >= kVfxMaxActiveInstances) {
+    if (nonEvictableUsed >= kVfxMaxActiveInstances) {
         return VfxResolveDecision::Reject;
     }
     return VfxResolveDecision::AllocateNew;

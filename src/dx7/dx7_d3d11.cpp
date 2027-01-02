@@ -62,6 +62,19 @@ std::wstring ToWin32LongPath(const std::wstring& path) {
     return normalized;
 }
 
+template <typename T>
+struct ScopedComRelease {
+    T* ptr = nullptr;
+    explicit ScopedComRelease(T* p) noexcept : ptr(p) {}
+    ~ScopedComRelease() {
+        if (ptr) {
+            ptr->Release();
+        }
+    }
+    ScopedComRelease(const ScopedComRelease&) = delete;
+    ScopedComRelease& operator=(const ScopedComRelease&) = delete;
+};
+
 struct ScopedTexture2DRelease {
     ID3D11Texture2D* tex = nullptr;
     explicit ScopedTexture2DRelease(ID3D11Texture2D* t) noexcept : tex(t) {}
@@ -2175,14 +2188,15 @@ bool D3D11Backend::CreateDeviceAndContext(const D3D11BackendOptions& options) {
         BW_LOG_ERROR("ID3D11Device::QueryInterface(IDXGIDevice) failed (hr=0x%08X)", static_cast<unsigned>(hr));
         return false;
     }
+    ScopedComRelease<IDXGIDevice> dxgiDeviceGuard(dxgiDevice);
 
     IDXGIAdapter* adapter = nullptr;
     hr = dxgiDevice->GetAdapter(&adapter);
-    SafeRelease(dxgiDevice);
     if (FAILED(hr) || !adapter) {
         BW_LOG_ERROR("IDXGIDevice::GetAdapter failed (hr=0x%08X)", static_cast<unsigned>(hr));
         return false;
     }
+    ScopedComRelease<IDXGIAdapter> adapterGuard(adapter);
 
     DXGI_ADAPTER_DESC adapterDesc{};
     if (SUCCEEDED(adapter->GetDesc(&adapterDesc))) {
@@ -2192,7 +2206,6 @@ bool D3D11Backend::CreateDeviceAndContext(const D3D11BackendOptions& options) {
     }
 
     hr = adapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory_));
-    SafeRelease(adapter);
     if (FAILED(hr) || !dxgiFactory_) {
         BW_LOG_ERROR("IDXGIAdapter::GetParent(IDXGIFactory) failed (hr=0x%08X)", static_cast<unsigned>(hr));
         return false;

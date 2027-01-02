@@ -3639,6 +3639,8 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     if (backend) {
         backend->GetInstancedMeshPass().ClearFrameBatches();
         backend->ClearQueuedSkinnedChars();
+        DynamicLightsConstants zeroDyn{};
+        (void)backend->UpdateDynamicLightsConstants(zeroDyn);
         backend->ClearBlastMaskConstantsIfActive();
         backend->ClearRotorShadowConstantsIfActive();
     }
@@ -3653,6 +3655,8 @@ HRESULT Dx7Direct3DDevice::FlushRecordedFrame(D3D11Backend* backend, bool isEndO
     if (backend) {
         backend->GetInstancedMeshPass().ClearFrameBatches();
         backend->ClearQueuedSkinnedChars();
+        DynamicLightsConstants zeroDyn{};
+        (void)backend->UpdateDynamicLightsConstants(zeroDyn);
         backend->ClearBlastMaskConstantsIfActive();
         backend->ClearRotorShadowConstantsIfActive();
     }

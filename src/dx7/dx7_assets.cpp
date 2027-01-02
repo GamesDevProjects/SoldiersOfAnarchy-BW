@@ -988,7 +988,7 @@ bool Dx7AssetManager::LoadOrReloadEntryLocked(
 
     ++loadAttemptCount_;
 
-    auto markLoadFailed = [&]() noexcept {
+    auto markLoadFailed = [&]() {
         entry.resolvedPath = resolvedPath;
         entry.lastWriteTime = writeTime;
         entry.fileSize = fileSize;

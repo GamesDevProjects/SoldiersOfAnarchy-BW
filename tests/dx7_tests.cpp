@@ -33854,6 +33854,214 @@ void TestAuditC4BlastMaskAndSurfaceRestore() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestAuditP3DVfxResolveFastPath() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const auto tempDir = MakeUniqueTempDir(L"audit_p3d_vfx_fastpath");
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\catalog.json", R"({
+      "schemaVersion": 1,
+      "mappings": [
+        { "retailClass": "Ex01", "preset": "p3d_explosion", "scaleMul": 1.0 },
+        { "retailClass": "ExpSmoke01", "preset": "__suppress__" },
+        { "retailClass": "Fire01", "preset": "p3d_fire", "scaleMul": 1.0 }
+      ]
+    })");
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\p3d_explosion.vfx.json", R"({
+      "schemaVersion": 1,
+      "id": "p3d_explosion",
+      "category": "explosion",
+      "duration": 2.0,
+      "layers": [{
+        "type": "billboard",
+        "timing": { "delay": 0.0, "duration": 1.0, "burstCount": 1 },
+        "spawn": { "life": 1.5, "size": 1.5 }
+      }]
+    })");
+    WriteTextFileVfx(tempDir / L"bw_assets\\vfx\\presets\\p3d_fire.vfx.json", R"({
+      "schemaVersion": 1,
+      "id": "p3d_fire",
+      "category": "fire",
+      "looping": true,
+      "duration": 2.0,
+      "layers": [{
+        "type": "billboard",
+        "timing": { "delay": 0.0, "duration": 2.0, "spawnRate": 2.0 },
+        "spawn": { "life": 1.0, "size": 1.0 }
+      }]
+    })");
+
+    const uint32_t hEx01 = HashVfxClassIdAscii("Ex01", 4u);
+    const uint32_t hExpSmoke01 = HashVfxClassIdAscii("ExpSmoke01", 10u);
+    const uint32_t hUnmapped = HashVfxClassIdAscii("UnknownFx", 9u);
+    const uint32_t hFire01 = HashVfxClassIdAscii("Fire01", 6u);
+
+    Dx7VfxPass vfx;
+    EXPECT(vfx.EnsureAssetsLoadedAt(tempDir.wstring(), 1000u));
+
+    // 1. Catalog early-outs and key == 0u handling (sustained rejects; one-shot allocates if room).
+    {
+        const uint64_t pendingZero[] = {0u, 0x101ull};
+        EXPECT(vfx.ResolveBridgeSubmission(hUnmapped, 1.0f, 0x1ull, false) == VfxResolveDecision::Reject);
+        EXPECT(vfx.ResolveBridgeSubmission(hExpSmoke01, 1.0f, 0x1ull, false) == VfxResolveDecision::SuppressOnly);
+        EXPECT(vfx.ResolveBridgeSubmission(hFire01, 1.0f, 0u, true, nullptr, 0u, pendingZero, 2u) ==
+               VfxResolveDecision::Reject);
+        // One-shot key == 0u must NOT match pending 0u as SuppressOnly.
+        EXPECT(vfx.ResolveBridgeSubmission(hEx01, 1.0f, 0u, false, pendingZero, 2u, nullptr, 0u) ==
+               VfxResolveDecision::AllocateNew);
+    }
+
+    // 2. Active & pending membership fast-paths under completely saturated pools
+    //    (192 active sustained + 64 unstepped age==0 one-shots = 256 non-evictable).
+    {
+        std::vector<BwDx7VfxEmitter> sustained;
+        sustained.reserve(kVfxMaxSustainedInstances);
+        for (uint32_t i = 0u; i < kVfxMaxSustainedInstances; ++i) {
+            BwDx7VfxEmitter em{};
+            em.structSize = sizeof(em);
+            em.emitterKey = 0x10000ull + i;
+            em.classIdHash = hFire01;
+            em.scale = 1.0f;
+            sustained.push_back(em);
+        }
+        std::vector<BwDx7VfxEvent> oneShots;
+        oneShots.reserve(kVfxReservedOneShotInstances);
+        for (uint32_t i = 0u; i < kVfxReservedOneShotInstances; ++i) {
+            BwDx7VfxEvent ev{};
+            ev.structSize = sizeof(ev);
+            ev.eventKey = 0x20000ull + i;
+            ev.classIdHash = hEx01;
+            ev.scale = 1.0f;
+            oneShots.push_back(ev);
+        }
+        vfx.IngestFrameInputs(oneShots, sustained, true);
+        EXPECT(vfx.GetActiveSustainedCount() == kVfxMaxSustainedInstances);
+        EXPECT(vfx.GetActiveInstanceCount() == kVfxMaxActiveInstances);
+
+        const uint64_t pendingEvs[] = {0x30001ull, 0x30002ull, 0x30001ull};
+        const uint64_t pendingEms[] = {0x40001ull, 0x40002ull, 0x40001ull};
+
+        // Already-seen one-shot & pending-duplicate one-shot return SuppressOnly even when saturated.
+        EXPECT(vfx.ResolveBridgeSubmission(hEx01, 1.0f, 0x20000ull, false, pendingEvs, 3u, pendingEms, 3u) ==
+               VfxResolveDecision::SuppressOnly);
+        EXPECT(vfx.ResolveBridgeSubmission(hEx01, 1.0f, 0x30002ull, false, pendingEvs, 3u, pendingEms, 3u) ==
+               VfxResolveDecision::SuppressOnly);
+        // Brand-new one-shot (including key==0u) rejects while all 64 one-shots are unstepped.
+        EXPECT(vfx.ResolveBridgeSubmission(hEx01, 1.0f, 0x39999ull, false, pendingEvs, 3u, pendingEms, 3u) ==
+               VfxResolveDecision::Reject);
+        EXPECT(vfx.ResolveBridgeSubmission(hEx01, 1.0f, 0u, false, pendingEvs, 3u, pendingEms, 3u) ==
+               VfxResolveDecision::Reject);
+
+        // Already-active sustained & pending-duplicate sustained return AcceptExisting even when saturated.
+        EXPECT(vfx.ResolveBridgeSubmission(hFire01, 1.0f, 0x10000ull, true, pendingEvs, 3u, pendingEms, 3u) ==
+               VfxResolveDecision::AcceptExisting);
+        EXPECT(vfx.ResolveBridgeSubmission(hFire01, 1.0f, 0x40002ull, true, pendingEvs, 3u, pendingEms, 3u) ==
+               VfxResolveDecision::AcceptExisting);
+        // Brand-new sustained rejects at sustained pool cap.
+        EXPECT(vfx.ResolveBridgeSubmission(hFire01, 1.0f, 0x49999ull, true, pendingEvs, 3u, pendingEms, 3u) ==
+               VfxResolveDecision::Reject);
+        // Action::Suppress stays SuppressOnly even when saturated.
+        EXPECT(vfx.ResolveBridgeSubmission(hExpSmoke01, 1.0f, 0x99999ull, false, pendingEvs, 3u, pendingEms, 3u) ==
+               VfxResolveDecision::SuppressOnly);
+
+        // Once the 64 one-shots step (age > 0, evictable), a brand-new one-shot allocates,
+        // while duplicate/seen pending keys do not over-count against headroom.
+        vfx.StepSimulation(0.05f, 0.3f);
+        std::vector<uint64_t> dupAndSeenEvs;
+        dupAndSeenEvs.reserve(kVfxReservedOneShotInstances * 3u);
+        for (uint32_t i = 0u; i < kVfxReservedOneShotInstances - 1u; ++i) {
+            dupAndSeenEvs.push_back(0x50000ull + i);
+            dupAndSeenEvs.push_back(0x50000ull + i); // duplicate pending key
+            dupAndSeenEvs.push_back(0x20000ull + i); // already-seen key
+        }
+        // 63 unique new pending events < 64 reserved headroom -> 64th new one-shot allocates.
+        EXPECT(vfx.ResolveBridgeSubmission(
+                   hEx01, 1.0f, 0x59999ull, false,
+                   dupAndSeenEvs.data(), dupAndSeenEvs.size(), nullptr, 0u) ==
+               VfxResolveDecision::AllocateNew);
+        // Adding one more unique pending event fills all 64 headroom slots -> new one-shot rejects,
+        // while a duplicate of a pending event still returns SuppressOnly.
+        dupAndSeenEvs.push_back(0x50000ull + kVfxReservedOneShotInstances - 1u);
+        EXPECT(vfx.ResolveBridgeSubmission(
+                   hEx01, 1.0f, 0x59999ull, false,
+                   dupAndSeenEvs.data(), dupAndSeenEvs.size(), nullptr, 0u) ==
+               VfxResolveDecision::Reject);
+        EXPECT(vfx.ResolveBridgeSubmission(
+                   hEx01, 1.0f, 0x50000ull, false,
+                   dupAndSeenEvs.data(), dupAndSeenEvs.size(), nullptr, 0u) ==
+               VfxResolveDecision::SuppressOnly);
+    }
+
+    // 3. Partial active sustained + pending emitter dedup & interleaved one-shot saturation.
+    {
+        vfx.ResetSimulation();
+        constexpr uint32_t kActiveSust = 100u;
+        std::vector<BwDx7VfxEmitter> activeSust;
+        activeSust.reserve(kActiveSust);
+        for (uint32_t i = 0u; i < kActiveSust; ++i) {
+            BwDx7VfxEmitter em{};
+            em.structSize = sizeof(em);
+            em.emitterKey = 0x60000ull + i;
+            em.classIdHash = hFire01;
+            em.scale = 1.0f;
+            activeSust.push_back(em);
+        }
+        vfx.IngestFrameInputs({}, activeSust, true);
+        EXPECT(vfx.GetActiveSustainedCount() == kActiveSust);
+
+        // 91 unique new pending emitters + duplicates + active keys + 0u -> 191 < 192 cap.
+        std::vector<uint64_t> pendingEms;
+        for (uint32_t i = 0u; i < (kVfxMaxSustainedInstances - kActiveSust - 1u); ++i) {
+            pendingEms.push_back(0x70000ull + i);
+            pendingEms.push_back(0x70000ull + i); // duplicate pending
+        }
+        pendingEms.push_back(0u);
+        pendingEms.push_back(0x60000ull); // already active
+        EXPECT(vfx.ResolveBridgeSubmission(
+                   hFire01, 1.0f, 0x79999ull, true,
+                   nullptr, 0u, pendingEms.data(), pendingEms.size()) ==
+               VfxResolveDecision::AllocateNew);
+
+        // 92nd unique new pending emitter hits kVfxMaxSustainedInstances (192) -> brand-new rejects,
+        // while pending/active keys still return AcceptExisting.
+        pendingEms.push_back(0x78888ull);
+        EXPECT(vfx.ResolveBridgeSubmission(
+                   hFire01, 1.0f, 0x79999ull, true,
+                   nullptr, 0u, pendingEms.data(), pendingEms.size()) ==
+               VfxResolveDecision::Reject);
+        EXPECT(vfx.ResolveBridgeSubmission(
+                   hFire01, 1.0f, 0x78888ull, true,
+                   nullptr, 0u, pendingEms.data(), pendingEms.size()) ==
+               VfxResolveDecision::AcceptExisting);
+        EXPECT(vfx.ResolveBridgeSubmission(
+                   hFire01, 1.0f, 0x60000ull, true,
+                   nullptr, 0u, pendingEms.data(), pendingEms.size()) ==
+               VfxResolveDecision::AcceptExisting);
+
+        // Interleaved saturation: 100 active sustained + 156 unique pending one-shots = 256 total
+        // (< 192 sustained cap), so brand-new sustained rejects on total pool while active/pending
+        // sustained still returns AcceptExisting.
+        std::vector<uint64_t> pendingManyEvs;
+        const size_t fillEvents = kVfxMaxActiveInstances - kActiveSust;
+        pendingManyEvs.reserve(fillEvents);
+        for (size_t i = 0u; i < fillEvents; ++i) {
+            pendingManyEvs.push_back(0x80000ull + i);
+        }
+        const uint64_t onePendingEm[] = {0x7AAAAull};
+        EXPECT(vfx.ResolveBridgeSubmission(
+                   hFire01, 1.0f, 0x7BBBBull, true,
+                   pendingManyEvs.data(), pendingManyEvs.size(), onePendingEm, 1u) ==
+               VfxResolveDecision::Reject);
+        EXPECT(vfx.ResolveBridgeSubmission(
+                   hFire01, 1.0f, 0x7AAAAull, true,
+                   pendingManyEvs.data(), pendingManyEvs.size(), onePendingEm, 1u) ==
+               VfxResolveDecision::AcceptExisting);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -33948,6 +34156,7 @@ int main() {
     TestAuditBatch3RendererVfxQuickfixes();
     TestAuditC3VfxPoolsAndDedup();
     TestAuditC4BlastMaskAndSurfaceRestore();
+    TestAuditP3DVfxResolveFastPath();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
