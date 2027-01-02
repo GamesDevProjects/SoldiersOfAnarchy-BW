@@ -647,7 +647,8 @@ Dx7Direct3DDevice::Dx7Direct3DDevice(
       capturedCameraView_(MakeIdentityD3DMatrix()),
       capturedCameraProj_(MakeIdentityD3DMatrix()),
       sceneCameraView_(MakeIdentityD3DMatrix()),
-      sceneCameraProj_(MakeIdentityD3DMatrix()) {
+      sceneCameraProj_(MakeIdentityD3DMatrix()),
+      recordedDrawsRecyclePool_(std::make_shared<RecordedDrawsRecyclePool>()) {
     sceneGeometryViewport_ = liveState_.viewport;
     capturedCameraViewport_ = liveState_.viewport;
     sceneCameraViewport_ = liveState_.viewport;
@@ -2643,7 +2644,7 @@ void Dx7Direct3DDevice::ResetScenePostProcessState() noexcept {
 
 void Dx7Direct3DDevice::ClearRecordedFrame(DeferredComReleaseList* deferredReleases) noexcept {
     if (deferredReleases != nullptr) {
-        deferredReleases->TakeRecordedDraws(recordedDraws_);
+        deferredReleases->TakeRecordedDraws(recordedDraws_, recordedDrawsRecyclePool_);
     } else {
         for (RecordedDrawData& draw : recordedDraws_) {
             for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
@@ -4318,6 +4319,9 @@ HRESULT Dx7Direct3DDevice::SubmitRawDraw(
         rec.isCasterCandidate = isCasterCandidate;
         rec.isTransformed2D = layout.isTransformed;
 
+        if (recordedDraws_.empty() && recordedDrawsRecyclePool_) {
+            recordedDrawsRecyclePool_->TakeSpareIfLarger(recordedDraws_);
+        }
         const uint32_t payloadIdx = static_cast<uint32_t>(recordedDraws_.size());
         recordedDraws_.push_back(rec);
         recordedCommands_.push_back(RecordedCommand{RecordedCmdKind::Draw, payloadIdx});

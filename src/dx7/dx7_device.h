@@ -60,16 +60,66 @@ struct RecordedDrawData {
     bool isTransformed2D = false;
 };
 
+// Lifetime-safe recycle slot for cleared std::vector<RecordedDrawData> buffers.
+// Held via std::shared_ptr by both Dx7Direct3DDevice and any in-flight DeferredComReleaseList
+// so ~DeferredComReleaseList() can safely return a cleared vector even if a re-entrant
+// private-data IUnknown::Release() callback destroyed Dx7Direct3DDevice.
+// Strict leaf-lock discipline: mutex_ never nests with deviceMutex_/backendMutex_/contextMutex_,
+// never invokes COM Release(), and never allocates or frees heap memory while locked.
+struct RecordedDrawsRecyclePool final {
+    mutable std::mutex mutex_;
+    std::vector<RecordedDrawData> spare_;
+
+    void TakeSpareIfLarger(std::vector<RecordedDrawData>& target) noexcept {
+        assert(target.empty());
+        if (!target.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (spare_.capacity() > target.capacity()) {
+            target.swap(spare_);
+        }
+    }
+
+    void ReturnSpare(std::vector<RecordedDrawData>& cleared) noexcept {
+        assert(cleared.empty());
+        if (!cleared.empty() || cleared.capacity() == 0u) {
+            return;
+        }
+        std::vector<RecordedDrawData> displaced;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (cleared.capacity() > spare_.capacity()) {
+                spare_.swap(cleared);
+                displaced.swap(cleared);
+            }
+        }
+        // displaced (if any) is destroyed here, strictly outside mutex_.
+    }
+
+    size_t GetSpareCapacityForTest() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return spare_.capacity();
+    }
+
+    const RecordedDrawData* GetSpareDataPtrForTest() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return spare_.data();
+    }
+};
+
 // Releases COM / Dx7Surface / Dx7VertexBuffer references strictly AFTER deviceMutex_ is
 // unlocked and D3D11Backend::ScopedOperation has exited, so external private-data
 // IUnknown::Release() callbacks can never deadlock against RestoreAllSurfaces() or deviceMutex_.
 // Transfers recorded draw vectors via O(1) noexcept swap with zero heap allocations and zero
-// fallback Release() calls under lock.
+// fallback Release() calls under lock, recycling cleared capacity through a lifetime-safe
+// shared pool once all COM refs have been released outside locks.
 struct DeferredComReleaseList final {
     std::array<IUnknown*, 16> inlineRefs{};
     size_t inlineCount = 0u;
     std::array<std::vector<RecordedDrawData>, 2> recordedDrawBatches{};
     size_t recordedDrawBatchCount = 0u;
+    std::shared_ptr<RecordedDrawsRecyclePool> recordedDrawsPool_;
 
     DeferredComReleaseList() noexcept = default;
     DeferredComReleaseList(const DeferredComReleaseList&) = delete;
@@ -87,12 +137,24 @@ struct DeferredComReleaseList final {
         return false;
     }
 
-    void TakeRecordedDraws(std::vector<RecordedDrawData>& draws) noexcept {
+    void TakeRecordedDraws(
+        std::vector<RecordedDrawData>& draws,
+        const std::shared_ptr<RecordedDrawsRecyclePool>& pool = nullptr
+    ) noexcept {
         if (draws.empty()) {
+            if (pool) {
+                pool->TakeSpareIfLarger(draws);
+            }
             return;
         }
         if (recordedDrawBatchCount < recordedDrawBatches.size()) {
+            if (pool && !recordedDrawsPool_) {
+                recordedDrawsPool_ = pool;
+            }
             recordedDrawBatches[recordedDrawBatchCount++].swap(draws);
+            if (pool) {
+                pool->TakeSpareIfLarger(draws);
+            }
             return;
         }
         assert(false && "DeferredComReleaseList recordedDrawBatches capacity exceeded");
@@ -106,6 +168,8 @@ struct DeferredComReleaseList final {
             }
         }
         inlineCount = 0u;
+        size_t bestBatchIdx = recordedDrawBatchCount;
+        size_t bestBatchCap = 0u;
         for (size_t b = 0u; b < recordedDrawBatchCount; ++b) {
             for (RecordedDrawData& draw : recordedDrawBatches[b]) {
                 for (uint32_t s = 0u; s < kMaxTextureStages; ++s) {
@@ -116,8 +180,21 @@ struct DeferredComReleaseList final {
                 }
             }
             recordedDrawBatches[b].clear();
+            if (recordedDrawBatches[b].capacity() > bestBatchCap) {
+                bestBatchCap = recordedDrawBatches[b].capacity();
+                bestBatchIdx = b;
+            }
+        }
+        if (recordedDrawsPool_ && bestBatchIdx < recordedDrawBatchCount && bestBatchCap > 0u) {
+            recordedDrawsPool_->ReturnSpare(recordedDrawBatches[bestBatchIdx]);
+        }
+        for (size_t b = 0u; b < recordedDrawBatchCount; ++b) {
+            if (recordedDrawBatches[b].capacity() > 0u) {
+                std::vector<RecordedDrawData>{}.swap(recordedDrawBatches[b]);
+            }
         }
         recordedDrawBatchCount = 0u;
+        recordedDrawsPool_.reset();
     }
 
     ~DeferredComReleaseList() noexcept {
@@ -149,6 +226,20 @@ public:
     uint64_t GetRecordedDrawCount() const noexcept { return recordedDrawCount_; }
     uint64_t GetMidSceneFlushCount() const noexcept { return midSceneFlushes_; }
     size_t GetRecordedArenaCapacity() const noexcept { return recordedArena_.capacity(); }
+    size_t GetRecordedDrawsCapacity() const noexcept {
+        std::lock_guard<std::mutex> lock(deviceMutex_);
+        return recordedDraws_.capacity();
+    }
+    const RecordedDrawData* GetRecordedDrawsDataPtrForTest() const noexcept {
+        std::lock_guard<std::mutex> lock(deviceMutex_);
+        return recordedDraws_.data();
+    }
+    size_t GetRecordedDrawsRecyclePoolCapacity() const noexcept {
+        return recordedDrawsRecyclePool_ ? recordedDrawsRecyclePool_->GetSpareCapacityForTest() : 0u;
+    }
+    const RecordedDrawData* GetRecordedDrawsRecyclePoolDataPtrForTest() const noexcept {
+        return recordedDrawsRecyclePool_ ? recordedDrawsRecyclePool_->GetSpareDataPtrForTest() : nullptr;
+    }
 
     static constexpr uint32_t kInvalidRecordedCmdIndex = std::numeric_limits<uint32_t>::max();
     uint32_t GetWorldGeometryEndCmdIndex() const noexcept { return worldGeometryEndCmdIndex_; }
@@ -444,6 +535,7 @@ private:
     std::vector<RecordedCommand> recordedCommands_;
     std::vector<RecordedClearData> recordedClears_;
     std::vector<RecordedDrawData> recordedDraws_;
+    std::shared_ptr<RecordedDrawsRecyclePool> recordedDrawsRecyclePool_;
 
     // Reusable per-draw scratch buffers (render thread only).
     std::vector<NormalizedFfpVertex> normVertScratch_;

@@ -38035,6 +38035,597 @@ void TestAuditP3AThreadingAndLifetimeWarp() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestAuditP4ARecordedDrawsCapacityRecycleWarp() {
+    using namespace bw::dx7;
+    using BwDD7 = bw::dx7::IDirectDraw7;
+    using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+    using BwD3D7 = bw::dx7::IDirect3D7;
+    using BwDev7 = bw::dx7::IDirect3DDevice7;
+    using BwDesc2 = bw::dx7::DDSURFACEDESC2;
+    using BwVp7 = bw::dx7::D3DVIEWPORT7;
+
+    ResetBridgeState();
+    const int64_t baselineDev = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    // -----------------------------------------------------------------------
+    // 1. Direct unit tests: RecordedDrawsRecyclePool + DeferredComReleaseList
+    // -----------------------------------------------------------------------
+    {
+        struct CountingSurfStub final {
+            struct Vtbl {
+                HRESULT (STDMETHODCALLTYPE *qi)(void*, REFIID, void**);
+                ULONG (STDMETHODCALLTYPE *addRef)(void*);
+                ULONG (STDMETHODCALLTYPE *release)(void*);
+            };
+            const Vtbl* vtbl = nullptr;
+            std::atomic<int>* releaseCounter = nullptr;
+            std::shared_ptr<RecordedDrawsRecyclePool>* ownerPoolToDrop = nullptr;
+        };
+        static const CountingSurfStub::Vtbl kStubVtbl = {
+            [](void*, REFIID, void** ppv) -> HRESULT {
+                if (ppv) *ppv = nullptr;
+                return E_NOINTERFACE;
+            },
+            [](void*) -> ULONG { return 2u; },
+            [](void* self) -> ULONG {
+                auto* s = static_cast<CountingSurfStub*>(self);
+                if (s != nullptr) {
+                    if (s->ownerPoolToDrop != nullptr) {
+                        s->ownerPoolToDrop->reset();
+                        s->ownerPoolToDrop = nullptr;
+                    }
+                    if (s->releaseCounter != nullptr) {
+                        s->releaseCounter->fetch_add(1, std::memory_order_acq_rel);
+                    }
+                }
+                return 0u;
+            },
+        };
+
+        // 1a. Repeated flush cycles retain exact capacity and buffer pointer (zero reallocation)
+        //     while keeping all COM Release() calls strictly in ~DeferredComReleaseList().
+        {
+            auto pool = std::make_shared<RecordedDrawsRecyclePool>();
+            std::atomic<int> stubReleases{0};
+            constexpr size_t kDrawCount = 32u;
+            std::array<CountingSurfStub, kDrawCount> stubs{};
+            for (size_t i = 0u; i < kDrawCount; ++i) {
+                stubs[i].vtbl = &kStubVtbl;
+                stubs[i].releaseCounter = &stubReleases;
+            }
+
+            std::vector<RecordedDrawData> srcDraws;
+            for (size_t i = 0u; i < kDrawCount; ++i) {
+                RecordedDrawData rec{};
+                rec.snapTextures[0] = reinterpret_cast<BwSurf7*>(&stubs[i]);
+                srcDraws.push_back(rec);
+            }
+            const size_t warmCap = srcDraws.capacity();
+            const RecordedDrawData* warmPtr = srcDraws.data();
+            EXPECT(warmCap >= kDrawCount);
+            EXPECT(warmPtr != nullptr);
+
+            for (int cycle = 0; cycle < 5; ++cycle) {
+                const int releasesBefore = stubReleases.load(std::memory_order_acquire);
+                {
+                    DeferredComReleaseList deferred;
+                    deferred.TakeRecordedDraws(srcDraws, pool);
+                    EXPECT(srcDraws.empty());
+                    EXPECT(deferred.recordedDrawBatchCount == 1u);
+                    EXPECT(deferred.recordedDrawBatches[0].size() == kDrawCount);
+                    EXPECT(deferred.recordedDrawBatches[0].data() == warmPtr);
+                    // Zero COM Release() calls before ~DeferredComReleaseList().
+                    EXPECT(stubReleases.load(std::memory_order_acquire) == releasesBefore);
+                }
+                EXPECT(stubReleases.load(std::memory_order_acquire) == releasesBefore + static_cast<int>(kDrawCount));
+                EXPECT(pool->GetSpareCapacityForTest() == warmCap);
+                EXPECT(pool->GetSpareDataPtrForTest() == warmPtr);
+
+                // Next cycle pulls the recycled buffer back into empty srcDraws (O(1) swap).
+                {
+                    DeferredComReleaseList beginDeferred;
+                    beginDeferred.TakeRecordedDraws(srcDraws, pool);
+                    EXPECT(beginDeferred.recordedDrawBatchCount == 0u);
+                }
+                EXPECT(srcDraws.empty());
+                EXPECT(srcDraws.capacity() == warmCap);
+                EXPECT(srcDraws.data() == warmPtr);
+                EXPECT(pool->GetSpareCapacityForTest() == 0u);
+
+                // Refill kDrawCount draws with zero heap reallocation.
+                for (size_t i = 0u; i < kDrawCount; ++i) {
+                    RecordedDrawData rec{};
+                    rec.snapTextures[0] = reinterpret_cast<BwSurf7*>(&stubs[i]);
+                    srcDraws.push_back(rec);
+                }
+                EXPECT(srcDraws.capacity() == warmCap);
+                EXPECT(srcDraws.data() == warmPtr);
+            }
+
+            // Final flush to release stub refs cleanly.
+            {
+                DeferredComReleaseList finalDeferred;
+                finalDeferred.TakeRecordedDraws(srcDraws, pool);
+            }
+            EXPECT(stubReleases.load(std::memory_order_acquire) == 6 * static_cast<int>(kDrawCount));
+            EXPECT(pool->GetSpareCapacityForTest() == warmCap);
+            EXPECT(pool->GetSpareDataPtrForTest() == warmPtr);
+        }
+
+        // 1b. Two batches in one DeferredComReleaseList: returns highest-capacity cleared buffer
+        //     to pool and never downgrades an existing larger spare.
+        {
+            auto pool = std::make_shared<RecordedDrawsRecyclePool>();
+            std::atomic<int> stubReleases{0};
+            CountingSurfStub stubSmall{&kStubVtbl, &stubReleases, nullptr};
+            CountingSurfStub stubLarge{&kStubVtbl, &stubReleases, nullptr};
+
+            std::vector<RecordedDrawData> smallDraws;
+            smallDraws.reserve(16u);
+            RecordedDrawData rSmall{};
+            rSmall.snapTextures[0] = reinterpret_cast<BwSurf7*>(&stubSmall);
+            smallDraws.push_back(rSmall);
+
+            std::vector<RecordedDrawData> largeDraws;
+            largeDraws.reserve(64u);
+            RecordedDrawData rLarge{};
+            rLarge.snapTextures[0] = reinterpret_cast<BwSurf7*>(&stubLarge);
+            largeDraws.push_back(rLarge);
+            const size_t largeCap = largeDraws.capacity();
+            const RecordedDrawData* largePtr = largeDraws.data();
+
+            {
+                DeferredComReleaseList deferred;
+                deferred.TakeRecordedDraws(smallDraws, pool);
+                deferred.TakeRecordedDraws(largeDraws, pool);
+                EXPECT(deferred.recordedDrawBatchCount == 2u);
+                EXPECT(stubReleases.load(std::memory_order_acquire) == 0);
+            }
+            EXPECT(stubReleases.load(std::memory_order_acquire) == 2);
+            EXPECT(pool->GetSpareCapacityForTest() == largeCap);
+            EXPECT(pool->GetSpareDataPtrForTest() == largePtr);
+
+            // Returning a smaller buffer must NOT overwrite the larger pooled spare.
+            std::vector<RecordedDrawData> tinyCleared;
+            tinyCleared.reserve(8u);
+            pool->ReturnSpare(tinyCleared);
+            EXPECT(pool->GetSpareCapacityForTest() == largeCap);
+            EXPECT(pool->GetSpareDataPtrForTest() == largePtr);
+
+            // Returning an even larger buffer upgrades the pool and frees displaced outside lock.
+            std::vector<RecordedDrawData> hugeCleared;
+            hugeCleared.reserve(128u);
+            const size_t hugeCap = hugeCleared.capacity();
+            const RecordedDrawData* hugePtr = hugeCleared.data();
+            pool->ReturnSpare(hugeCleared);
+            EXPECT(pool->GetSpareCapacityForTest() == hugeCap);
+            EXPECT(pool->GetSpareDataPtrForTest() == hugePtr);
+        }
+
+        // 1c. Lifetime safety: if a re-entrant COM Release() destroys the owning device
+        //     (dropping the device's shared_ptr<RecordedDrawsRecyclePool>), DeferredComReleaseList
+        //     still holds its own shared_ptr, safely completes ReturnSpare with zero UAF, and
+        //     frees the pool cleanly with zero leaks on destruction.
+        {
+            auto deviceOwnedPool = std::make_shared<RecordedDrawsRecyclePool>();
+            std::weak_ptr<RecordedDrawsRecyclePool> weakPool = deviceOwnedPool;
+            std::atomic<int> stubReleases{0};
+            CountingSurfStub dropPoolStub{&kStubVtbl, &stubReleases, &deviceOwnedPool};
+
+            std::vector<RecordedDrawData> draws;
+            draws.reserve(24u);
+            RecordedDrawData rec{};
+            rec.snapTextures[0] = reinterpret_cast<BwSurf7*>(&dropPoolStub);
+            draws.push_back(rec);
+
+            {
+                DeferredComReleaseList deferred;
+                deferred.TakeRecordedDraws(draws, deviceOwnedPool);
+                EXPECT(!weakPool.expired());
+                EXPECT(stubReleases.load(std::memory_order_acquire) == 0);
+            }
+            EXPECT(stubReleases.load(std::memory_order_acquire) == 1);
+            EXPECT(deviceOwnedPool == nullptr);
+            EXPECT(weakPool.expired());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. End-to-end WARP Dx7Direct3DDevice: steady-state capacity retention
+    //    across EndScene + WorldEnd flushes, deferred release safety, and
+    //    re-entrant device destruction safety
+    // -----------------------------------------------------------------------
+    auto createColorSurf = [](BwDD7* dd, DWORD w, DWORD h, DWORD extraCaps) -> BwSurf7* {
+        BwDesc2 d{};
+        d.dwSize = sizeof(d);
+        d.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        d.dwWidth = w;
+        d.dwHeight = h;
+        d.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | extraCaps;
+        d.ddpfPixelFormat.dwSize = sizeof(d.ddpfPixelFormat);
+        d.ddpfPixelFormat.dwFlags = kDDPF_RGB | kDDPF_ALPHAPIXELS;
+        d.ddpfPixelFormat.dwRGBBitCount = 32u;
+        d.ddpfPixelFormat.dwRBitMask = 0x00FF0000u;
+        d.ddpfPixelFormat.dwGBitMask = 0x0000FF00u;
+        d.ddpfPixelFormat.dwBBitMask = 0x000000FFu;
+        d.ddpfPixelFormat.dwRGBAlphaBitMask = 0xFF000000u;
+        BwSurf7* s = nullptr;
+        EXPECT(dd->CreateSurface(&d, &s, nullptr) == kDD_OK);
+        return s;
+    };
+
+    auto createDepthSurf = [](BwDD7* dd, DWORD w, DWORD h) -> BwSurf7* {
+        BwDesc2 d{};
+        d.dwSize = sizeof(d);
+        d.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        d.dwWidth = w;
+        d.dwHeight = h;
+        d.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER;
+        d.ddpfPixelFormat.dwSize = sizeof(d.ddpfPixelFormat);
+        d.ddpfPixelFormat.dwFlags = kDDPF_ZBUFFER;
+        d.ddpfPixelFormat.dwZBufferBitDepth = 24u;
+        d.ddpfPixelFormat.dwZBitMask = 0x00FFFFFFu;
+        BwSurf7* s = nullptr;
+        EXPECT(dd->CreateSurface(&d, &s, nullptr) == kDD_OK);
+        return s;
+    };
+
+    {
+        BwDD7* dd = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<LPVOID*>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        ddImpl->ConfigureD3D11Backend(opts);
+
+        BwSurf7* mainRt = createColorSurf(dd, 64u, 64u, 0u);
+        BwSurf7* zSurf = createDepthSurf(dd, 64u, 64u);
+        BwSurf7* texSurf = createColorSurf(dd, 16u, 16u, kDDSCAPS_TEXTURE);
+        EXPECT(mainRt->AddAttachedSurface(zSurf) == kDD_OK);
+
+        BwD3D7* d3d = nullptr;
+        EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+        BwDev7* dev = nullptr;
+        EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &dev) == kD3D_OK);
+        auto* devImpl = Dx7Direct3DDevice::FromInterface(dev);
+        EXPECT(devImpl != nullptr);
+
+        if (auto b = ddImpl->AcquireD3D11Backend()) {
+            ShadowsConfig sc{};
+            sc.enabled = true;
+            b->SetShadowsConfigOverride(true, sc);
+        }
+        SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
+
+        struct TlTexVert {
+            float x, y, z, rhw;
+            DWORD color;
+            float u, v;
+        };
+        TlTexVert tri[3] = {
+            {4.0f, 4.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+            {60.0f, 4.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+            {32.0f, 60.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.5f, 1.0f},
+        };
+
+        // 2a. Frame 1 warmup -> Frames 2..6 steady-state zero reallocation across EndScene flushes.
+        constexpr int kDrawsPerFrame = 24;
+        EXPECT(dev->BeginScene() == kD3D_OK);
+        EXPECT(dev->SetTexture(0u, texSurf) == kD3D_OK);
+        for (int i = 0; i < kDrawsPerFrame; ++i) {
+            EXPECT(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x144u, tri, 3u, 0u) == kD3D_OK);
+        }
+        EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+        EXPECT(dev->EndScene() == kD3D_OK);
+
+        const size_t warmCap = devImpl ? devImpl->GetRecordedDrawsRecyclePoolCapacity() : 0u;
+        const RecordedDrawData* warmPtr = devImpl ? devImpl->GetRecordedDrawsRecyclePoolDataPtrForTest() : nullptr;
+        EXPECT(warmCap >= static_cast<size_t>(kDrawsPerFrame));
+        EXPECT(warmPtr != nullptr);
+
+        for (int frame = 2; frame <= 6; ++frame) {
+            EXPECT(dev->BeginScene() == kD3D_OK);
+            // BeginScene's ClearRecordedFrame(&deferred) immediately recycled the pooled buffer.
+            EXPECT(devImpl->GetRecordedDrawsCapacity() == warmCap);
+            EXPECT(devImpl->GetRecordedDrawsDataPtrForTest() == warmPtr);
+
+            EXPECT(dev->SetTexture(0u, texSurf) == kD3D_OK);
+            for (int i = 0; i < kDrawsPerFrame; ++i) {
+                EXPECT(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x144u, tri, 3u, 0u) == kD3D_OK);
+            }
+            // Exact same capacity and backing pointer after pushing all draws (zero reallocation).
+            EXPECT(devImpl->GetRecordedDrawsCapacity() == warmCap);
+            EXPECT(devImpl->GetRecordedDrawsDataPtrForTest() == warmPtr);
+
+            EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+            EXPECT(dev->EndScene() == kD3D_OK);
+            EXPECT(devImpl->GetRecordedDrawsRecyclePoolCapacity() == warmCap);
+            EXPECT(devImpl->GetRecordedDrawsRecyclePoolDataPtrForTest() == warmPtr);
+        }
+
+        // 2b. Mid-scene SetRenderTarget RTT flush -> resume mainBackbuffer draws (no intervening
+        //     BeginScene) -> MarkBridgeWorldEnd -> EndScene: SubmitRawDraw recycles the exact
+        //     pooled buffer before the first post-RTT recorded draw (zero reallocation).
+        {
+            BwSurf7* rttSurf = createColorSurf(dd, 32u, 32u, kDDSCAPS_TEXTURE);
+            EXPECT(dev->BeginScene() == kD3D_OK);
+            EXPECT(devImpl->GetRecordedDrawsCapacity() == warmCap);
+            EXPECT(devImpl->GetRecordedDrawsDataPtrForTest() == warmPtr);
+            EXPECT(dev->SetTexture(0u, texSurf) == kD3D_OK);
+            for (int i = 0; i < 8; ++i) {
+                EXPECT(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x144u, tri, 3u, 0u) == kD3D_OK);
+            }
+
+            // Switching to an RTT flushes the recorded batch mid-scene and returns warmPtr to pool.
+            EXPECT(dev->SetRenderTarget(rttSurf, 0u) == kD3D_OK);
+            EXPECT(devImpl->GetRecordedDrawsRecyclePoolCapacity() == warmCap);
+            EXPECT(devImpl->GetRecordedDrawsRecyclePoolDataPtrForTest() == warmPtr);
+
+            // Switching back to mainRt and recording more draws in the SAME scene (no BeginScene)
+            // recycles warmPtr via SubmitRawDraw with zero heap reallocation.
+            EXPECT(dev->SetRenderTarget(mainRt, 0u) == kD3D_OK);
+            for (int i = 0; i < 8; ++i) {
+                EXPECT(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x144u, tri, 3u, 0u) == kD3D_OK);
+            }
+            EXPECT(devImpl->GetRecordedDrawsCapacity() == warmCap);
+            EXPECT(devImpl->GetRecordedDrawsDataPtrForTest() == warmPtr);
+
+            // WorldEnd flushes the post-RTT batch and returns warmPtr to the pool again.
+            MarkBridgeWorldEnd();
+            EXPECT(devImpl->GetRecordedDrawsRecyclePoolCapacity() == warmCap);
+            EXPECT(devImpl->GetRecordedDrawsRecyclePoolDataPtrForTest() == warmPtr);
+
+            EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+            EXPECT(dev->EndScene() == kD3D_OK);
+            EXPECT(devImpl->GetRecordedDrawsRecyclePoolCapacity() == warmCap);
+            EXPECT(devImpl->GetRecordedDrawsRecyclePoolDataPtrForTest() == warmPtr);
+            rttSurf->Release();
+        }
+
+        // 2c. Deferred COM texture Release() still executes strictly outside deviceMutex_
+        //     and D3D11Backend::ScopedOperation, and recycles capacity once Release() finishes.
+        {
+            struct ReleaseGate {
+                BwDD7* dd = nullptr;
+                BwDev7* dev = nullptr;
+                std::mutex mtx;
+                std::condition_variable cv;
+                bool entered = false;
+                bool proceed = false;
+                std::atomic<bool> timedOut{false};
+                std::atomic<int> invoked{0};
+                std::atomic<HRESULT> vpHr{kDDERR_GENERIC};
+                std::atomic<HRESULT> coopHr{kDDERR_GENERIC};
+            };
+
+            class DeferredRecycleCheckUnk final : public IUnknown {
+            public:
+                explicit DeferredRecycleCheckUnk(ReleaseGate* g) noexcept : g_(g) {}
+                HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+                    if (!ppv) return E_POINTER;
+                    if (GuidEquals(riid, kIID_IUnknown)) {
+                        *ppv = static_cast<IUnknown*>(this);
+                        AddRef();
+                        return S_OK;
+                    }
+                    *ppv = nullptr;
+                    return E_NOINTERFACE;
+                }
+                ULONG STDMETHODCALLTYPE AddRef() override {
+                    return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+                }
+                ULONG STDMETHODCALLTYPE Release() override {
+                    const LONG next = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+                    if (next == 0) {
+                        if (g_ != nullptr) {
+                            {
+                                std::lock_guard<std::mutex> lk(g_->mtx);
+                                g_->entered = true;
+                            }
+                            g_->cv.notify_all();
+                            bool signaled = false;
+                            {
+                                std::unique_lock<std::mutex> lk(g_->mtx);
+                                signaled = g_->cv.wait_for(
+                                    lk,
+                                    std::chrono::seconds(15),
+                                    [&]() { return g_->proceed; }
+                                );
+                            }
+                            if (!signaled) {
+                                g_->timedOut.store(true, std::memory_order_release);
+                            } else {
+                                if (g_->dev) {
+                                    BwVp7 vp{};
+                                    g_->vpHr.store(g_->dev->GetViewport(&vp), std::memory_order_release);
+                                }
+                                if (g_->dd) {
+                                    g_->coopHr.store(g_->dd->TestCooperativeLevel(), std::memory_order_release);
+                                }
+                                g_->invoked.fetch_add(1, std::memory_order_release);
+                            }
+                        }
+                        delete this;
+                        return 0u;
+                    }
+                    return static_cast<ULONG>(next);
+                }
+            private:
+                std::atomic<LONG> refCount_{1};
+                ReleaseGate* g_ = nullptr;
+            };
+
+            constexpr GUID kRecycleTestTag = {
+                0xA1B2C3D4u, 0x2027u, 0x4F15u, {0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u}
+            };
+
+            ReleaseGate gate{};
+            gate.dd = dd;
+            gate.dev = dev;
+
+            BwSurf7* tempTex = createColorSurf(dd, 16u, 16u, kDDSCAPS_TEXTURE);
+            auto* unk = new DeferredRecycleCheckUnk(&gate);
+            EXPECT(tempTex->SetPrivateData(
+                kRecycleTestTag, static_cast<IUnknown*>(unk), sizeof(IUnknown*), kDDSPD_IUNKNOWNPOINTER
+            ) == kDD_OK);
+            unk->Release();
+
+            std::atomic<HRESULT> endHr{kDDERR_GENERIC};
+            std::thread drawThread([&]() {
+                EXPECT(dev->BeginScene() == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, tempTex) == kD3D_OK);
+                EXPECT(dev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x144u, tri, 3u, 0u) == kD3D_OK);
+                EXPECT(dev->SetTexture(0u, nullptr) == kD3D_OK);
+                tempTex->Release(); // recordedDraws_[0].snapTextures[0] holds sole ref.
+                endHr.store(dev->EndScene(), std::memory_order_release);
+            });
+
+            {
+                std::unique_lock<std::mutex> lk(gate.mtx);
+                EXPECT(gate.cv.wait_for(lk, std::chrono::seconds(5), [&]() { return gate.entered; }));
+            }
+
+            // While paused in snapTextures[0]->Release():
+            // 1) deviceMutex_ is already unlocked (GetViewport succeeds immediately).
+            {
+                BwVp7 vp{};
+                EXPECT(dev->GetViewport(&vp) == kD3D_OK);
+            }
+            // 2) ScopedOperation has already exited (device-lost RestoreAllSurfaces drains cleanly).
+            std::shared_ptr<D3D11Backend> oldB = ddImpl->TryAcquireD3D11Backend();
+            EXPECT(oldB != nullptr);
+            if (oldB) {
+                oldB->SimulateDeviceLostForTest();
+            }
+            EXPECT(dd->RestoreAllSurfaces() == kDD_OK);
+            if (oldB) {
+                EXPECT(oldB->GetLastShutdownDeviceRefCount() == 0u);
+                oldB.reset();
+            }
+            // 3) Pool has NOT received the buffer back yet while Release() is still running.
+            EXPECT(devImpl->GetRecordedDrawsRecyclePoolCapacity() == 0u);
+
+            {
+                std::lock_guard<std::mutex> lk(gate.mtx);
+                gate.proceed = true;
+            }
+            gate.cv.notify_all();
+            drawThread.join();
+
+            EXPECT(!gate.timedOut.load(std::memory_order_acquire));
+            EXPECT(endHr.load(std::memory_order_acquire) == kD3D_OK);
+            EXPECT(gate.invoked.load(std::memory_order_acquire) == 1);
+            EXPECT(gate.vpHr.load(std::memory_order_acquire) == kD3D_OK);
+            EXPECT(gate.coopHr.load(std::memory_order_acquire) == kDD_OK);
+            // Once deferred Release() completed, the cleared vector was returned to the pool.
+            EXPECT(devImpl->GetRecordedDrawsRecyclePoolCapacity() == warmCap);
+            EXPECT(devImpl->GetRecordedDrawsRecyclePoolDataPtrForTest() == warmPtr);
+        }
+
+        // 2d. Re-entrant destruction of Dx7Direct3DDevice inside EndScene()'s deferred
+        //     snapTextures[0]->Release(): ~DeferredComReleaseList() safely returns the cleared
+        //     vector to the shared_ptr pool with zero UAF and zero leaked devices.
+        {
+            const int64_t devCountBefore = Dx7Direct3DDevice::GetLiveDeviceCount();
+            BwDev7* ephDev = nullptr;
+            EXPECT(d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &ephDev) == kD3D_OK);
+            EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == devCountBefore + 1);
+
+            if (auto freshB = ddImpl->AcquireD3D11Backend()) {
+                ShadowsConfig sc{};
+                sc.enabled = true;
+                freshB->SetShadowsConfigOverride(true, sc);
+            }
+            SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Mission));
+
+            class DestroyDeviceOnReleaseUnk final : public IUnknown {
+            public:
+                DestroyDeviceOnReleaseUnk(BwDev7* targetDev, std::atomic<int>* count) noexcept
+                    : dev_(targetDev), count_(count) {}
+                HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+                    if (!ppv) return E_POINTER;
+                    if (GuidEquals(riid, kIID_IUnknown)) {
+                        *ppv = static_cast<IUnknown*>(this);
+                        AddRef();
+                        return S_OK;
+                    }
+                    *ppv = nullptr;
+                    return E_NOINTERFACE;
+                }
+                ULONG STDMETHODCALLTYPE AddRef() override {
+                    return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+                }
+                ULONG STDMETHODCALLTYPE Release() override {
+                    const LONG next = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+                    if (next == 0) {
+                        if (dev_ != nullptr) {
+                            dev_->Release();
+                            dev_ = nullptr;
+                        }
+                        if (count_ != nullptr) {
+                            count_->fetch_add(1, std::memory_order_acq_rel);
+                        }
+                        delete this;
+                        return 0u;
+                    }
+                    return static_cast<ULONG>(next);
+                }
+            private:
+                std::atomic<LONG> refCount_{1};
+                BwDev7* dev_ = nullptr;
+                std::atomic<int>* count_ = nullptr;
+            };
+
+            constexpr GUID kDestroyDevTag = {
+                0xD00DF150u, 0x2027u, 0x4E15u, {0xAAu, 0xBBu, 0xCCu, 0xDDu, 0x01u, 0x02u, 0x03u, 0x04u}
+            };
+
+            std::atomic<int> destroyRan{0};
+            BwSurf7* killTex = createColorSurf(dd, 16u, 16u, kDDSCAPS_TEXTURE);
+            auto* killUnk = new DestroyDeviceOnReleaseUnk(ephDev, &destroyRan);
+            EXPECT(killTex->SetPrivateData(
+                kDestroyDevTag, static_cast<IUnknown*>(killUnk), sizeof(IUnknown*), kDDSPD_IUNKNOWNPOINTER
+            ) == kDD_OK);
+            killUnk->Release();
+
+            EXPECT(ephDev->BeginScene() == kD3D_OK);
+            EXPECT(ephDev->SetTexture(0u, killTex) == kD3D_OK);
+            EXPECT(ephDev->DrawPrimitive(kD3DPT_TRIANGLELIST, 0x144u, tri, 3u, 0u) == kD3D_OK);
+            EXPECT(ephDev->SetTexture(0u, nullptr) == kD3D_OK);
+            killTex->Release(); // recordedDraws_[0] holds sole ref to killTex.
+
+            // EndScene() invokes ~DeferredComReleaseList() after unlocking deviceMutex_ and
+            // exiting ScopedOperation; killUnk::Release() drops ephDev's sole remaining COM ref,
+            // destroying ephDev BEFORE ~DeferredComReleaseList() returns the cleared vector to
+            // the shared_ptr pool.
+            EXPECT(ephDev->EndScene() == kD3D_OK);
+            EXPECT(destroyRan.load(std::memory_order_acquire) == 1);
+            EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == devCountBefore);
+        }
+
+        SetBridgeSceneMode(static_cast<uint32_t>(bw::dx7_bridge::SceneMode::Unknown));
+        ResetBridgeState();
+
+        dev->Release();
+        d3d->Release();
+        texSurf->Release();
+        zSurf->Release();
+        mainRt->Release();
+        if (auto finalB = ddImpl->TryAcquireD3D11Backend()) {
+            finalB->Shutdown();
+            EXPECT(finalB->GetLastShutdownDeviceRefCount() == 0u);
+        }
+        dd->Release();
+    }
+
+    ResetBridgeState();
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDev);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -38135,6 +38726,7 @@ int main() {
 #endif
     TestAuditP3BStage7And8BayerFadeWarp();
     TestAuditP3AThreadingAndLifetimeWarp();
+    TestAuditP4ARecordedDrawsCapacityRecycleWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);
