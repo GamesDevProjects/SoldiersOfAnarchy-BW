@@ -51,6 +51,14 @@ inline constexpr SignatureSpec kMinimize2{
 inline constexpr uintptr_t kMinimize2CallOffset = 0x07;
 inline constexpr uintptr_t kMinimize2ReturnOffset = 0x0D;
 
+inline constexpr SignatureSpec kWmSizeStyle{
+    "WM_SIZE_STYLE",
+    ".text",
+    "0D 00 00 08 00 50 8B 46 78 6A F0 50 FF 15 ?? ?? ?? ?? E9 ?? ?? ?? ??"
+};
+inline constexpr uintptr_t kWmSizeStyleCallOffset = 0x0C;
+inline constexpr uintptr_t kWmSizeStyleReturnOffset = 0x12;
+
 inline constexpr SignatureSpec kWmActivateAppStyle{
     "WM_ACTIVATEAPP_STYLE",
     ".text",
@@ -1603,14 +1611,15 @@ inline std::optional<uint32_t> DecodeAchMissionExtroContextSlotVa(
     return slotVa;
 }
 
-inline constexpr size_t kStage1And2SignatureCount = 71;
+inline constexpr size_t kStage1And2SignatureCount = 72;
 
-inline constexpr std::array<SignatureSpec, 196> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 197> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
     kMessageHandlerMinimize1,
     kMinimize2,
+    kWmSizeStyle,
     kWmActivateAppStyle,
     kRenderFrame,
     kSurfaceBusyCheck,

@@ -26,6 +26,8 @@ constexpr int32_t kFallbackWidth = 800;
 constexpr int32_t kFallbackHeight = 600;
 constexpr int32_t kMinValidWidth = 320;
 constexpr int32_t kMinValidHeight = 240;
+constexpr int32_t kMinTargetWidth = 640;
+constexpr int32_t kMinTargetHeight = 480;
 constexpr int32_t kMaxValidDimension = 16384;
 
 constexpr const char* kSettingsRegSubKey =
@@ -70,6 +72,7 @@ std::atomic<uintptr_t> g_createWindowReturnAddr{0};
 std::atomic<uintptr_t> g_minimize1ReturnAddr{0};
 std::atomic<uintptr_t> g_minimize2ReturnAddr{0};
 std::atomic<uintptr_t> g_wmActivateAppStyleReturnAddr{0};
+std::atomic<uintptr_t> g_wmSizeStyleReturnAddr{0};
 
 std::atomic<bool> g_loggedMinimizeSuppressed{false};
 std::atomic<bool> g_loggedStyleSuppressed{false};
@@ -305,7 +308,8 @@ LONG WINAPI HookedSetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong) {
             nIndex,
             static_cast<int32_t>(dwNewLong),
             retAddr,
-            g_wmActivateAppStyleReturnAddr.load(std::memory_order_acquire))) {
+            g_wmActivateAppStyleReturnAddr.load(std::memory_order_acquire),
+            g_wmSizeStyleReturnAddr.load(std::memory_order_acquire))) {
         if (!g_loggedStyleSuppressed.exchange(true, std::memory_order_relaxed)) {
             BW_LOG_INFO(
                 "WindowFocus: suppressed WS_SYSMENU mutation on borderless HWND (ret=0x%08X).",
@@ -374,6 +378,121 @@ MonitorMetrics QueryPrimaryMonitorMetrics() {
     return MonitorMetrics{fallbackMonitor, fallbackMonitor};
 }
 
+void QueryWindowedNonClientFrame(int32_t& outFrameWidth, int32_t& outFrameHeight) {
+    outFrameWidth = 0;
+    outFrameHeight = 0;
+
+    RECT rc{0, 0, 0, 0};
+    if (AdjustWindowRectEx(
+            &rc,
+            static_cast<DWORD>(WS_OVERLAPPEDWINDOW),
+            FALSE,
+            static_cast<DWORD>(WS_EX_APPWINDOW))) {
+        const int32_t fw = static_cast<int32_t>(rc.right - rc.left);
+        const int32_t fh = static_cast<int32_t>(rc.bottom - rc.top);
+        if (fw > 0 && fw <= kMaxValidDimension) {
+            outFrameWidth = fw;
+        }
+        if (fh > 0 && fh <= kMaxValidDimension) {
+            outFrameHeight = fh;
+        }
+    }
+}
+
+bool ResolveTargetDisplayResolutionWithFrame(
+    DisplayMode mode,
+    int32_t cfgWidth,
+    int32_t cfgHeight,
+    const MonitorMetrics& metrics,
+    int32_t windowedFrameWidth,
+    int32_t windowedFrameHeight,
+    int32_t& outWidth,
+    int32_t& outHeight
+) {
+    outWidth = 0;
+    outHeight = 0;
+
+    if (cfgWidth >= kMinTargetWidth && cfgHeight >= kMinTargetHeight &&
+        cfgWidth <= kMaxValidDimension && cfgHeight <= kMaxValidDimension) {
+        outWidth = cfgWidth;
+        outHeight = cfgHeight;
+        return true;
+    }
+
+    const int64_t monW64 =
+        static_cast<int64_t>(metrics.monitor.right) - static_cast<int64_t>(metrics.monitor.left);
+    const int64_t monH64 =
+        static_cast<int64_t>(metrics.monitor.bottom) - static_cast<int64_t>(metrics.monitor.top);
+    const bool hasValidMonitor =
+        monW64 >= kMinTargetWidth && monH64 >= kMinTargetHeight &&
+        monW64 <= kMaxValidDimension && monH64 <= kMaxValidDimension;
+
+    if (mode == DisplayMode::Windowed) {
+        const int64_t frameW =
+            (windowedFrameWidth > 0 && windowedFrameWidth <= kMaxValidDimension)
+                ? static_cast<int64_t>(windowedFrameWidth)
+                : 0;
+        const int64_t frameH =
+            (windowedFrameHeight > 0 && windowedFrameHeight <= kMaxValidDimension)
+                ? static_cast<int64_t>(windowedFrameHeight)
+                : 0;
+
+        const int64_t workW64 =
+            static_cast<int64_t>(metrics.workArea.right) - static_cast<int64_t>(metrics.workArea.left);
+        const int64_t workH64 =
+            static_cast<int64_t>(metrics.workArea.bottom) - static_cast<int64_t>(metrics.workArea.top);
+        const bool hasWorkDims =
+            workW64 > 0 && workH64 > 0 &&
+            workW64 <= kMaxValidDimension && workH64 <= kMaxValidDimension;
+        const bool hasValidWorkArea =
+            hasWorkDims &&
+            ((workW64 >= kMinTargetWidth && workH64 >= kMinTargetHeight) || hasValidMonitor);
+
+        if (hasValidWorkArea) {
+            const int64_t fitW = workW64 - frameW;
+            const int64_t fitH = workH64 - frameH;
+            outWidth = static_cast<int32_t>((fitW < kMinTargetWidth) ? kMinTargetWidth : fitW);
+            outHeight = static_cast<int32_t>((fitH < kMinTargetHeight) ? kMinTargetHeight : fitH);
+            return true;
+        }
+
+        if (hasValidMonitor) {
+            const int64_t fitW = monW64 - frameW;
+            const int64_t fitH = monH64 - frameH;
+            outWidth = static_cast<int32_t>((fitW < kMinTargetWidth) ? kMinTargetWidth : fitW);
+            outHeight = static_cast<int32_t>((fitH < kMinTargetHeight) ? kMinTargetHeight : fitH);
+            return true;
+        }
+
+        return false;
+    }
+
+    if (hasValidMonitor) {
+        outWidth = static_cast<int32_t>(monW64);
+        outHeight = static_cast<int32_t>(monH64);
+        return true;
+    }
+
+    return false;
+}
+
+bool ResolveTargetDisplayResolution(
+    DisplayMode mode,
+    int32_t cfgWidth,
+    int32_t cfgHeight,
+    const MonitorMetrics& metrics,
+    int32_t& outWidth,
+    int32_t& outHeight
+) {
+    int32_t frameW = 0;
+    int32_t frameH = 0;
+    if (mode == DisplayMode::Windowed) {
+        QueryWindowedNonClientFrame(frameW, frameH);
+    }
+    return ResolveTargetDisplayResolutionWithFrame(
+        mode, cfgWidth, cfgHeight, metrics, frameW, frameH, outWidth, outHeight);
+}
+
 bool ResolveTargetDisplayResolution(
     int32_t cfgWidth,
     int32_t cfgHeight,
@@ -381,26 +500,8 @@ bool ResolveTargetDisplayResolution(
     int32_t& outWidth,
     int32_t& outHeight
 ) {
-    outWidth = 0;
-    outHeight = 0;
-
-    if (cfgWidth >= 640 && cfgHeight >= 480 &&
-        cfgWidth <= kMaxValidDimension && cfgHeight <= kMaxValidDimension) {
-        outWidth = cfgWidth;
-        outHeight = cfgHeight;
-        return true;
-    }
-
-    const int32_t monW = metrics.monitor.right - metrics.monitor.left;
-    const int32_t monH = metrics.monitor.bottom - metrics.monitor.top;
-    if (monW >= 640 && monH >= 480 &&
-        monW <= kMaxValidDimension && monH <= kMaxValidDimension) {
-        outWidth = monW;
-        outHeight = monH;
-        return true;
-    }
-
-    return false;
+    return ResolveTargetDisplayResolution(
+        DisplayMode::Borderless, cfgWidth, cfgHeight, metrics, outWidth, outHeight);
 }
 
 bool HasLegacyOptionsDialogFlag(const wchar_t* cmdLine) {
@@ -447,7 +548,7 @@ bool SyncRegistryDisplayResolution(const Config& cfg) {
     int32_t targetW = 0;
     int32_t targetH = 0;
     if (!ResolveTargetDisplayResolution(
-            cfg.resolutionWidth, cfg.resolutionHeight, metrics, targetW, targetH)) {
+            cfg.displayMode, cfg.resolutionWidth, cfg.resolutionHeight, metrics, targetW, targetH)) {
         BW_LOG_WARN("WindowFocus: unable to determine valid target display resolution for registry sync.");
         return false;
     }
@@ -513,12 +614,18 @@ bool SyncRegistryDisplayResolution(const Config& cfg) {
     RegCloseKey(hKey);
 
     if (updated) {
+        const bool hasExplicit =
+            cfg.resolutionWidth >= kMinTargetWidth && cfg.resolutionHeight >= kMinTargetHeight &&
+            cfg.resolutionWidth <= kMaxValidDimension && cfg.resolutionHeight <= kMaxValidDimension;
+        const char* const sourceLabel = hasExplicit
+            ? "soa_bw.ini"
+            : (cfg.displayMode == DisplayMode::Windowed ? "workarea_auto" : "desktop_auto");
         BW_LOG_INFO(
             "WindowFocus: synced registry display mode to %ux%ux%u (source=%s).",
             static_cast<unsigned>(wantW),
             static_cast<unsigned>(wantH),
             static_cast<unsigned>(wantBpp),
-            (cfg.resolutionWidth > 0 && cfg.resolutionHeight > 0) ? "soa_bw.ini" : "desktop_auto"
+            sourceLabel
         );
     }
     return true;
@@ -637,25 +744,36 @@ bool ShouldSuppressShowWindow(
     return false;
 }
 
+WindowFocusHookPlan ComputeWindowFocusHookPlan(const Config& cfg) {
+    WindowFocusHookPlan plan{};
+    plan.hookShowWindow = cfg.keepFocus;
+    plan.hookSetWindowLong = (cfg.displayMode == DisplayMode::Borderless);
+    plan.installAny = (cfg.displayMode != DisplayMode::Fullscreen) || cfg.keepFocus;
+    return plan;
+}
+
 bool ShouldSuppressSetWindowLongStyle(
-    bool keepFocus,
+    bool /*keepFocus*/,
     DisplayMode mode,
     const void* mainHwnd,
     const void* hwnd,
     int nIndex,
     int32_t newLong,
     uintptr_t returnAddress,
-    uintptr_t wmActivateAppStyleReturnAddress
+    uintptr_t wmActivateAppStyleReturnAddress,
+    uintptr_t wmSizeStyleReturnAddress
 ) {
-    if (!keepFocus) return false;
     if (mode != DisplayMode::Borderless) return false;
     if (!mainHwnd || hwnd != mainHwnd) return false;
     if (nIndex != GWL_STYLE) return false;
     if ((static_cast<uint32_t>(newLong) & static_cast<uint32_t>(WS_SYSMENU)) == 0) return false;
-    if (wmActivateAppStyleReturnAddress == 0 || returnAddress != wmActivateAppStyleReturnAddress) {
-        return false;
+    if (wmActivateAppStyleReturnAddress != 0 && returnAddress == wmActivateAppStyleReturnAddress) {
+        return true;
     }
-    return true;
+    if (wmSizeStyleReturnAddress != 0 && returnAddress == wmSizeStyleReturnAddress) {
+        return true;
+    }
+    return false;
 }
 
 void* GetTrackedMainWindow() {
@@ -663,8 +781,8 @@ void* GetTrackedMainWindow() {
 }
 
 bool InstallWindowFocusPatch(const Config& cfg) {
-    const bool needsWindowHook = (cfg.displayMode != DisplayMode::Fullscreen) || cfg.keepFocus;
-    if (!needsWindowHook) {
+    const WindowFocusHookPlan plan = ComputeWindowFocusHookPlan(cfg);
+    if (!plan.installAny) {
         BW_LOG_INFO(
             "WindowFocus: stock fullscreen with KeepFocus=0; no window/focus hooks needed."
         );
@@ -694,9 +812,10 @@ bool InstallWindowFocusPatch(const Config& cfg) {
 
     uintptr_t min1Ret = 0;
     uintptr_t min2Ret = 0;
-    uintptr_t styleRet = 0;
+    uintptr_t wmActivateAppStyleRet = 0;
+    uintptr_t wmSizeStyleRet = 0;
 
-    if (cfg.keepFocus) {
+    if (plan.hookShowWindow) {
         const auto min1Site = ScanModuleSectionUnique(
             exeBase, sig::kMessageHandlerMinimize1.section, sig::kMessageHandlerMinimize1.pattern);
         const auto min2Site = ScanModuleSectionUnique(
@@ -712,17 +831,24 @@ bool InstallWindowFocusPatch(const Config& cfg) {
         }
         min1Ret = *min1Site + sig::kMessageHandlerMinimize1ReturnOffset;
         min2Ret = *min2Site + sig::kMinimize2ReturnOffset;
+    }
 
-        if (cfg.displayMode == DisplayMode::Borderless) {
-            const auto styleSite = ScanModuleSectionUnique(
-                exeBase, sig::kWmActivateAppStyle.section, sig::kWmActivateAppStyle.pattern);
-            if (!styleSite) {
-                BW_LOG_WARN("WindowFocus: failed to resolve WM_ACTIVATEAPP_STYLE signature.");
-                g_installed.store(false, std::memory_order_release);
-                return false;
-            }
-            styleRet = *styleSite + sig::kWmActivateAppStyleReturnOffset;
+    if (plan.hookSetWindowLong) {
+        const auto activateStyleSite = ScanModuleSectionUnique(
+            exeBase, sig::kWmActivateAppStyle.section, sig::kWmActivateAppStyle.pattern);
+        const auto sizeStyleSite = ScanModuleSectionUnique(
+            exeBase, sig::kWmSizeStyle.section, sig::kWmSizeStyle.pattern);
+        if (!activateStyleSite || !sizeStyleSite) {
+            BW_LOG_WARN(
+                "WindowFocus: failed to resolve borderless style signatures (WM_ACTIVATEAPP_STYLE=%d, WM_SIZE_STYLE=%d).",
+                activateStyleSite.has_value() ? 1 : 0,
+                sizeStyleSite.has_value() ? 1 : 0
+            );
+            g_installed.store(false, std::memory_order_release);
+            return false;
         }
+        wmActivateAppStyleRet = *activateStyleSite + sig::kWmActivateAppStyleReturnOffset;
+        wmSizeStyleRet = *sizeStyleSite + sig::kWmSizeStyleReturnOffset;
     }
 
     g_displayMode.store(cfg.displayMode, std::memory_order_release);
@@ -731,7 +857,8 @@ bool InstallWindowFocusPatch(const Config& cfg) {
     g_createWindowReturnAddr.store(*createWindowSite + sig::kCreateWindowReturnOffset, std::memory_order_release);
     g_minimize1ReturnAddr.store(min1Ret, std::memory_order_release);
     g_minimize2ReturnAddr.store(min2Ret, std::memory_order_release);
-    g_wmActivateAppStyleReturnAddr.store(styleRet, std::memory_order_release);
+    g_wmActivateAppStyleReturnAddr.store(wmActivateAppStyleRet, std::memory_order_release);
+    g_wmSizeStyleReturnAddr.store(wmSizeStyleRet, std::memory_order_release);
     g_loggedMinimizeSuppressed.store(false, std::memory_order_release);
     g_loggedStyleSuppressed.store(false, std::memory_order_release);
 
@@ -778,7 +905,7 @@ bool InstallWindowFocusPatch(const Config& cfg) {
     }
     g_createWindowPatched = true;
 
-    if (cfg.keepFocus) {
+    if (plan.hookShowWindow) {
         g_origShowWindow.store(
             ResolveUser32Proc<ShowWindowFn>("ShowWindow"), std::memory_order_release);
         void* origShow = nullptr;
@@ -796,27 +923,27 @@ bool InstallWindowFocusPatch(const Config& cfg) {
             g_origShowWindow.store(reinterpret_cast<ShowWindowFn>(origShow), std::memory_order_release);
         }
         g_showWindowPatched = true;
+    }
 
-        if (cfg.displayMode == DisplayMode::Borderless) {
-            g_origSetWindowLongA.store(
-                ResolveUser32Proc<SetWindowLongAFn>("SetWindowLongA"), std::memory_order_release);
-            void* origSetLong = nullptr;
-            if (!PatchIatSlot(
-                    exeBase,
-                    "USER32.dll",
-                    "SetWindowLongA",
-                    reinterpret_cast<void*>(&HookedSetWindowLongA),
-                    &origSetLong)) {
-                BW_LOG_WARN("WindowFocus: failed to patch USER32!SetWindowLongA IAT slot.");
-                UninstallWindowFocusPatch();
-                return false;
-            }
-            if (origSetLong) {
-                g_origSetWindowLongA.store(
-                    reinterpret_cast<SetWindowLongAFn>(origSetLong), std::memory_order_release);
-            }
-            g_setWindowLongPatched = true;
+    if (plan.hookSetWindowLong) {
+        g_origSetWindowLongA.store(
+            ResolveUser32Proc<SetWindowLongAFn>("SetWindowLongA"), std::memory_order_release);
+        void* origSetLong = nullptr;
+        if (!PatchIatSlot(
+                exeBase,
+                "USER32.dll",
+                "SetWindowLongA",
+                reinterpret_cast<void*>(&HookedSetWindowLongA),
+                &origSetLong)) {
+            BW_LOG_WARN("WindowFocus: failed to patch USER32!SetWindowLongA IAT slot.");
+            UninstallWindowFocusPatch();
+            return false;
         }
+        if (origSetLong) {
+            g_origSetWindowLongA.store(
+                reinterpret_cast<SetWindowLongAFn>(origSetLong), std::memory_order_release);
+        }
+        g_setWindowLongPatched = true;
     }
 
     BW_LOG_INFO(
@@ -877,6 +1004,7 @@ void UninstallWindowFocusPatch() {
     g_minimize1ReturnAddr.store(0, std::memory_order_release);
     g_minimize2ReturnAddr.store(0, std::memory_order_release);
     g_wmActivateAppStyleReturnAddr.store(0, std::memory_order_release);
+    g_wmSizeStyleReturnAddr.store(0, std::memory_order_release);
 }
 
 } // namespace bw

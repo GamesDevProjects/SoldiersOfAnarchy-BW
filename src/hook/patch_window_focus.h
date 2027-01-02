@@ -31,8 +31,42 @@ struct WindowCreateParams {
 // from a single MONITORINFO call, falling back to GetSystemMetrics / SPI_GETWORKAREA on failure.
 MonitorMetrics QueryPrimaryMonitorMetrics();
 
-// Resolves target display resolution: uses explicit (cfgWidth, cfgHeight) when valid
-// (640..16384 x 480..16384), otherwise falls back to the primary monitor's native dimensions.
+// Queries non-client frame overhead (width, height) for a standard WS_OVERLAPPEDWINDOW
+// with WS_EX_APPWINDOW and no menu via AdjustWindowRectEx.
+void QueryWindowedNonClientFrame(int32_t& outFrameWidth, int32_t& outFrameHeight);
+
+// Resolves target display resolution for the given display mode using explicit non-client
+// frame overhead for Windowed mode:
+// - Uses explicit (cfgWidth, cfgHeight) when valid (640..16384 x 480..16384).
+// - In DisplayMode::Windowed with auto resolution (0x0), computes the client dimensions that
+//   fit inside metrics.workArea minus (windowedFrameWidth, windowedFrameHeight), enforcing
+//   safe minimum bounds (>= 640x480) and falling back to metrics.monitor minus frame if
+//   workArea is unavailable.
+// - In Borderless/Fullscreen with auto resolution (0x0), uses metrics.monitor dimensions.
+bool ResolveTargetDisplayResolutionWithFrame(
+    DisplayMode mode,
+    int32_t cfgWidth,
+    int32_t cfgHeight,
+    const MonitorMetrics& metrics,
+    int32_t windowedFrameWidth,
+    int32_t windowedFrameHeight,
+    int32_t& outWidth,
+    int32_t& outHeight
+);
+
+// Resolves target display resolution for the given display mode (querying WS_OVERLAPPEDWINDOW
+// non-client frame via AdjustWindowRectEx when mode == DisplayMode::Windowed).
+bool ResolveTargetDisplayResolution(
+    DisplayMode mode,
+    int32_t cfgWidth,
+    int32_t cfgHeight,
+    const MonitorMetrics& metrics,
+    int32_t& outWidth,
+    int32_t& outHeight
+);
+
+// Overload defaulting to DisplayMode::Borderless (uses explicit resolution when valid,
+// otherwise falls back to primary monitor native dimensions).
 bool ResolveTargetDisplayResolution(
     int32_t cfgWidth,
     int32_t cfgHeight,
@@ -85,7 +119,21 @@ bool ShouldSuppressShowWindow(
     uintptr_t minimize2ReturnAddress
 );
 
-// Returns true if SetWindowLongA should suppress adding WS_SYSMENU to a borderless main window.
+// Hook installation plan derived from DisplayMode and KeepFocus configuration.
+struct WindowFocusHookPlan {
+    bool installAny = false;
+    bool hookShowWindow = false;
+    bool hookSetWindowLong = false;
+};
+
+// Computes which window/focus hooks should be installed for the given configuration.
+// Borderless always requires SetWindowLongA hooking to suppress WS_SYSMENU injection
+// regardless of KeepFocus=0/1.
+WindowFocusHookPlan ComputeWindowFocusHookPlan(const Config& cfg);
+
+// Returns true if SetWindowLongA should suppress adding WS_SYSMENU to a borderless main window
+// at either the WM_ACTIVATEAPP or WM_SIZE(SIZE_MINIMIZED/SIZE_MAXHIDE) return site
+// (applies in Borderless regardless of keepFocus).
 bool ShouldSuppressSetWindowLongStyle(
     bool keepFocus,
     DisplayMode mode,
@@ -94,7 +142,8 @@ bool ShouldSuppressSetWindowLongStyle(
     int nIndex,
     int32_t newLong,
     uintptr_t returnAddress,
-    uintptr_t wmActivateAppStyleReturnAddress
+    uintptr_t wmActivateAppStyleReturnAddress,
+    uintptr_t wmSizeStyleReturnAddress
 );
 
 // Returns the tracked standalone game main window handle (or nullptr if not yet created).

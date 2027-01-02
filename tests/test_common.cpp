@@ -913,32 +913,93 @@ void TestWindowFocusLogic() {
     EXPECT(!bw::ShouldSuppressShowWindow(true, mainHwnd, mainHwnd, SW_SHOWNORMAL, kMin1Ret, kMin1Ret, kMin2Ret));
     EXPECT(!bw::ShouldSuppressShowWindow(true, mainHwnd, mainHwnd, SW_MINIMIZE, 0x00629999u, kMin1Ret, kMin2Ret));
 
-    // 6. SetWindowLongA WS_SYSMENU suppression predicate (borderless only).
-    constexpr uintptr_t kStyleRet = 0x00628641u;
+    // 6. SetWindowLongA WS_SYSMENU suppression predicate (borderless only, both return sites,
+    //    regardless of KeepFocus=0/1).
+    constexpr uintptr_t kActivateStyleRet = 0x00628641u;
+    constexpr uintptr_t kSizeStyleRet = 0x006285F6u;
     const auto styleWithSysMenu = static_cast<int32_t>(WS_POPUP | WS_VISIBLE | WS_SYSMENU);
     const auto styleNoSysMenu = static_cast<int32_t>(WS_POPUP | WS_VISIBLE);
+    // WM_ACTIVATEAPP return site: suppressed in Borderless for both KeepFocus=1 and KeepFocus=0.
     EXPECT(bw::ShouldSuppressSetWindowLongStyle(
-        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu,
+        kActivateStyleRet, kActivateStyleRet, kSizeStyleRet));
+    EXPECT(bw::ShouldSuppressSetWindowLongStyle(
+        false, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu,
+        kActivateStyleRet, kActivateStyleRet, kSizeStyleRet));
+    // WM_SIZE(SIZE_MINIMIZED/SIZE_MAXHIDE) return site: suppressed in Borderless for both KeepFocus=1 and KeepFocus=0.
+    EXPECT(bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu,
+        kSizeStyleRet, kActivateStyleRet, kSizeStyleRet));
+    EXPECT(bw::ShouldSuppressSetWindowLongStyle(
+        false, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu,
+        kSizeStyleRet, kActivateStyleRet, kSizeStyleRet));
+    // Non-borderless modes, other HWNDs, non-GWL_STYLE, non-WS_SYSMENU, or unrelated callers pass through.
     EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
-        false, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+        true, bw::DisplayMode::Windowed, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu,
+        kActivateStyleRet, kActivateStyleRet, kSizeStyleRet));
     EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
-        true, bw::DisplayMode::Windowed, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+        true, bw::DisplayMode::Windowed, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu,
+        kSizeStyleRet, kActivateStyleRet, kSizeStyleRet));
     EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
-        true, bw::DisplayMode::Fullscreen, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+        true, bw::DisplayMode::Fullscreen, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu,
+        kActivateStyleRet, kActivateStyleRet, kSizeStyleRet));
     EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
-        true, bw::DisplayMode::Borderless, mainHwnd, dialogHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+        true, bw::DisplayMode::Fullscreen, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu,
+        kSizeStyleRet, kActivateStyleRet, kSizeStyleRet));
     EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
-        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_EXSTYLE, styleWithSysMenu, kStyleRet, kStyleRet));
+        true, bw::DisplayMode::Borderless, mainHwnd, dialogHwnd, GWL_STYLE, styleWithSysMenu,
+        kActivateStyleRet, kActivateStyleRet, kSizeStyleRet));
     EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
-        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleNoSysMenu, kStyleRet, kStyleRet));
+        true, bw::DisplayMode::Borderless, nullptr, mainHwnd, GWL_STYLE, styleWithSysMenu,
+        kSizeStyleRet, kActivateStyleRet, kSizeStyleRet));
     EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
-        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu, kStyleRet + 2, kStyleRet));
+        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_EXSTYLE, styleWithSysMenu,
+        kActivateStyleRet, kActivateStyleRet, kSizeStyleRet));
+    EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleNoSysMenu,
+        kActivateStyleRet, kActivateStyleRet, kSizeStyleRet));
+    EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleNoSysMenu,
+        kSizeStyleRet, kActivateStyleRet, kSizeStyleRet));
+    EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu,
+        kActivateStyleRet + 2, kActivateStyleRet, kSizeStyleRet));
+    EXPECT(!bw::ShouldSuppressSetWindowLongStyle(
+        true, bw::DisplayMode::Borderless, mainHwnd, mainHwnd, GWL_STYLE, styleWithSysMenu,
+        0, 0, 0));
 
-    // 7. Stock fullscreen with KeepFocus=0 installs nothing.
-    bw::Config stockCfg{};
-    stockCfg.displayMode = bw::DisplayMode::Fullscreen;
-    stockCfg.keepFocus = false;
-    EXPECT(!bw::InstallWindowFocusPatch(stockCfg));
+    // 7. Hook plan across all (DisplayMode, KeepFocus) combinations; stock fullscreen + KeepFocus=0 installs nothing.
+    {
+        bw::Config cfg{};
+        cfg.displayMode = bw::DisplayMode::Borderless;
+        cfg.keepFocus = true;
+        auto p = bw::ComputeWindowFocusHookPlan(cfg);
+        EXPECT(p.installAny && p.hookShowWindow && p.hookSetWindowLong);
+
+        // Borderless + KeepFocus=0 must still hook SetWindowLongA to prevent WS_SYSMENU chrome corruption.
+        cfg.keepFocus = false;
+        p = bw::ComputeWindowFocusHookPlan(cfg);
+        EXPECT(p.installAny && !p.hookShowWindow && p.hookSetWindowLong);
+
+        cfg.displayMode = bw::DisplayMode::Windowed;
+        cfg.keepFocus = true;
+        p = bw::ComputeWindowFocusHookPlan(cfg);
+        EXPECT(p.installAny && p.hookShowWindow && !p.hookSetWindowLong);
+
+        cfg.keepFocus = false;
+        p = bw::ComputeWindowFocusHookPlan(cfg);
+        EXPECT(p.installAny && !p.hookShowWindow && !p.hookSetWindowLong);
+
+        cfg.displayMode = bw::DisplayMode::Fullscreen;
+        cfg.keepFocus = true;
+        p = bw::ComputeWindowFocusHookPlan(cfg);
+        EXPECT(p.installAny && p.hookShowWindow && !p.hookSetWindowLong);
+
+        cfg.keepFocus = false;
+        p = bw::ComputeWindowFocusHookPlan(cfg);
+        EXPECT(!p.installAny && !p.hookShowWindow && !p.hookSetWindowLong);
+        EXPECT(!bw::InstallWindowFocusPatch(cfg));
+    }
 
     // 8. ResolutionWidth/ResolutionHeight parsing, UTF-8 BOM handling, and target resolution resolution.
     {
@@ -971,8 +1032,133 @@ void TestWindowFocusLogic() {
         EXPECT(bw::ResolveTargetDisplayResolution(0, 0, primary1920, outW, outH));
         EXPECT(outW == 1920 && outH == 1080);
 
+        // Borderless and Fullscreen auto resolution use full monitor bounds (not shrunk to workArea).
+        EXPECT(bw::ResolveTargetDisplayResolution(bw::DisplayMode::Borderless, 0, 0, primary1920, outW, outH));
+        EXPECT(outW == 1920 && outH == 1080);
+        EXPECT(bw::ResolveTargetDisplayResolution(bw::DisplayMode::Fullscreen, 0, 0, primary1920, outW, outH));
+        EXPECT(outW == 1920 && outH == 1080);
+
         const bw::MonitorMetrics emptyMetrics{};
         EXPECT(!bw::ResolveTargetDisplayResolution(0, 0, emptyMetrics, outW, outH));
+        EXPECT(!bw::ResolveTargetDisplayResolution(bw::DisplayMode::Windowed, 0, 0, emptyMetrics, outW, outH));
+
+        // 9. Windowed workArea clamping math (deterministic frame dimensions + live AdjustWindowRectEx round-trip).
+        constexpr int32_t kTestFrameW = 16;
+        constexpr int32_t kTestFrameH = 39;
+
+        // 9a. Auto Windowed fits inside workArea minus WS_OVERLAPPEDWINDOW non-client frame.
+        EXPECT(bw::ResolveTargetDisplayResolutionWithFrame(
+            bw::DisplayMode::Windowed, 0, 0, primary1920, kTestFrameW, kTestFrameH, outW, outH));
+        EXPECT(outW == (1920 - kTestFrameW));
+        EXPECT(outH == (1040 - kTestFrameH));
+
+        // 9b. Left-docked vertical taskbar workArea and non-zero monitor origin.
+        const bw::MonitorMetrics leftTaskbar{
+            bw::WindowRect{0, 0, 1920, 1080},
+            bw::WindowRect{60, 0, 1920, 1080}
+        };
+        EXPECT(bw::ResolveTargetDisplayResolutionWithFrame(
+            bw::DisplayMode::Windowed, 0, 0, leftTaskbar, kTestFrameW, kTestFrameH, outW, outH));
+        EXPECT(outW == (1860 - kTestFrameW));
+        EXPECT(outH == (1080 - kTestFrameH));
+
+        EXPECT(bw::ResolveTargetDisplayResolutionWithFrame(
+            bw::DisplayMode::Windowed, 0, 0, offsetMonitor, kTestFrameW, kTestFrameH, outW, outH));
+        EXPECT(outW == (1920 - kTestFrameW));
+        EXPECT(outH == (1040 - kTestFrameH));
+
+        // 9c. Explicit user resolution in Windowed mode is NEVER overwritten (even if larger than workArea).
+        EXPECT(bw::ResolveTargetDisplayResolutionWithFrame(
+            bw::DisplayMode::Windowed, 1280, 720, primary1920, kTestFrameW, kTestFrameH, outW, outH));
+        EXPECT(outW == 1280 && outH == 720);
+        EXPECT(bw::ResolveTargetDisplayResolutionWithFrame(
+            bw::DisplayMode::Windowed, 1920, 1080, primary1920, kTestFrameW, kTestFrameH, outW, outH));
+        EXPECT(outW == 1920 && outH == 1080);
+
+        // 9d. Safe minimum bounds (>= 640x480) enforced on tight workAreas.
+        const bw::MonitorMetrics tinyValid640{
+            bw::WindowRect{0, 0, 640, 480},
+            bw::WindowRect{0, 0, 640, 440}
+        };
+        EXPECT(bw::ResolveTargetDisplayResolutionWithFrame(
+            bw::DisplayMode::Windowed, 0, 0, tinyValid640, kTestFrameW, kTestFrameH, outW, outH));
+        EXPECT(outW == 640 && outH == 480);
+
+        const bw::MonitorMetrics tightWork{
+            bw::WindowRect{0, 0, 700, 520},
+            bw::WindowRect{0, 0, 700, 490}
+        };
+        EXPECT(bw::ResolveTargetDisplayResolutionWithFrame(
+            bw::DisplayMode::Windowed, 0, 0, tightWork, kTestFrameW, kTestFrameH, outW, outH));
+        EXPECT(outW == (700 - kTestFrameW));
+        EXPECT(outH == 480);
+
+        // 9e. Sub-640x480 bogus monitor + workArea fails cleanly; missing workArea falls back to monitor - frame.
+        const bw::MonitorMetrics bogusSmall{
+            bw::WindowRect{0, 0, 320, 240},
+            bw::WindowRect{0, 0, 320, 200}
+        };
+        EXPECT(!bw::ResolveTargetDisplayResolutionWithFrame(
+            bw::DisplayMode::Windowed, 0, 0, bogusSmall, kTestFrameW, kTestFrameH, outW, outH));
+
+        const bw::MonitorMetrics missingWorkArea{
+            bw::WindowRect{0, 0, 1920, 1080},
+            bw::WindowRect{0, 0, 0, 0}
+        };
+        EXPECT(bw::ResolveTargetDisplayResolutionWithFrame(
+            bw::DisplayMode::Windowed, 0, 0, missingWorkArea, kTestFrameW, kTestFrameH, outW, outH));
+        EXPECT(outW == (1920 - kTestFrameW));
+        EXPECT(outH == (1080 - kTestFrameH));
+
+        // 9f. Empty monitor with valid workArea still resolves cleanly in Windowed mode.
+        EXPECT(bw::ResolveTargetDisplayResolutionWithFrame(
+            bw::DisplayMode::Windowed, 0, 0, emptyMonitor, kTestFrameW, kTestFrameH, outW, outH));
+        EXPECT(outW == (1920 - kTestFrameW));
+        EXPECT(outH == (1040 - kTestFrameH));
+
+        // 9g. End-to-end round-trip with live AdjustWindowRectEx + ComputeWindowCreateParams:
+        //     outer WS_OVERLAPPEDWINDOW fits completely inside workArea (no taskbar clipping)
+        //     and client dimensions match the synced DDraw/D3D7 surface resolution 1:1.
+        const bw::MonitorMetrics bottomTaskbar1920{
+            bw::WindowRect{0, 0, 1920, 1080},
+            bw::WindowRect{0, 0, 1920, 1040}
+        };
+        int32_t liveFrameW = 0;
+        int32_t liveFrameH = 0;
+        bw::QueryWindowedNonClientFrame(liveFrameW, liveFrameH);
+        EXPECT(liveFrameW > 0 && liveFrameH > 0);
+
+        int32_t syncedW = 0;
+        int32_t syncedH = 0;
+        EXPECT(bw::ResolveTargetDisplayResolution(
+            bw::DisplayMode::Windowed, 0, 0, bottomTaskbar1920, syncedW, syncedH));
+        EXPECT(syncedW == 1920 - liveFrameW);
+        EXPECT(syncedH == 1040 - liveFrameH);
+        EXPECT(syncedW >= 640 && syncedH >= 480);
+
+        bw::WindowCreateParams winIn{};
+        winIn.exStyle = WS_EX_APPWINDOW;
+        winIn.style = WS_OVERLAPPEDWINDOW;
+        winIn.x = 0;
+        winIn.y = 0;
+        winIn.width = 800;
+        winIn.height = 600;
+        const bw::WindowCreateParams winOut = bw::ComputeWindowCreateParams(
+            bw::DisplayMode::Windowed, winIn, bottomTaskbar1920, syncedW, syncedH, false);
+        EXPECT(winOut.x == bottomTaskbar1920.workArea.left);
+        EXPECT(winOut.y == bottomTaskbar1920.workArea.top);
+        EXPECT(winOut.x + winOut.width <= bottomTaskbar1920.workArea.right);
+        EXPECT(winOut.y + winOut.height <= bottomTaskbar1920.workArea.bottom);
+        EXPECT(winOut.width == syncedW + liveFrameW);
+        EXPECT(winOut.height == syncedH + liveFrameH);
+
+        // ComputeWindowCreateParams must NOT silently shrink an explicit registry/DDraw surface size.
+        const bw::WindowCreateParams explicitOut = bw::ComputeWindowCreateParams(
+            bw::DisplayMode::Windowed, winIn, bottomTaskbar1920, 1920, 1080, false);
+        EXPECT(explicitOut.width == 1920 + liveFrameW);
+        EXPECT(explicitOut.height == 1080 + liveFrameH);
+        EXPECT(explicitOut.x == bottomTaskbar1920.workArea.left);
+        EXPECT(explicitOut.y == bottomTaskbar1920.workArea.top);
 
         EXPECT(bw::HasLegacyOptionsDialogFlag(L"soa.exe -o"));
         EXPECT(bw::HasLegacyOptionsDialogFlag(L"\"C:\\Games\\SoA\\soa.exe\" /O"));
@@ -3960,10 +4146,39 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         bw::sig::kMinimize2ReturnOffset
     );
     verifyIatCallSite(
+        bw::sig::kWmSizeStyle,
+        bw::sig::kWmSizeStyleCallOffset,
+        bw::sig::kWmSizeStyleReturnOffset
+    );
+    verifyIatCallSite(
         bw::sig::kWmActivateAppStyle,
         bw::sig::kWmActivateAppStyleCallOffset,
         bw::sig::kWmActivateAppStyleReturnOffset
     );
+    // Verify exact RU == EN return VAs and matching SetWindowLongA IAT slot for both WS_SYSMENU sites.
+    {
+        const auto sizeSiteVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kWmSizeStyle.pattern);
+        const auto actSiteVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kWmActivateAppStyle.pattern);
+        EXPECT(sizeSiteVa.has_value() && actSiteVa.has_value());
+        if (sizeSiteVa && actSiteVa) {
+            EXPECT(*sizeSiteVa + static_cast<uint32_t>(bw::sig::kWmSizeStyleReturnOffset) == 0x006285F6u);
+            EXPECT(*actSiteVa + static_cast<uint32_t>(bw::sig::kWmActivateAppStyleReturnOffset) == 0x00628641u);
+            const uint64_t secBaseVa =
+                static_cast<uint64_t>(textSec->imageBase) + static_cast<uint64_t>(textSec->virtualAddress);
+            const size_t sizeIatOff =
+                static_cast<size_t>((*sizeSiteVa - secBaseVa) + bw::sig::kWmSizeStyleCallOffset + 2u);
+            const size_t actIatOff =
+                static_cast<size_t>((*actSiteVa - secBaseVa) + bw::sig::kWmActivateAppStyleCallOffset + 2u);
+            EXPECT(sizeIatOff + 4u <= textSec->bytes.size() && actIatOff + 4u <= textSec->bytes.size());
+            if (sizeIatOff + 4u <= textSec->bytes.size() && actIatOff + 4u <= textSec->bytes.size()) {
+                uint32_t sizeIatSlot = 0u;
+                uint32_t actIatSlot = 0u;
+                std::memcpy(&sizeIatSlot, textSec->bytes.data() + sizeIatOff, sizeof(sizeIatSlot));
+                std::memcpy(&actIatSlot, textSec->bytes.data() + actIatOff, sizeof(actIatSlot));
+                EXPECT(sizeIatSlot != 0u && sizeIatSlot == actIatSlot);
+            }
+        }
+    }
 
     // Verify RenderFrame, OptionGetter, and IntroCheck signatures and that INTRO_CHECK+0x04
     // is a rel32 E8 CALL directly targeting OPTION_GETTER (returning to INTRO_CHECK+0x09).
