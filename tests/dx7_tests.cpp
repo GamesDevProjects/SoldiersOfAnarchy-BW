@@ -34790,6 +34790,1109 @@ void TestAuditP3CCaptureHardeningWarp() {
 }
 #endif // BW_ENABLE_CAPTURE_AB
 
+void TestAuditP3BStage7And8BayerFadeWarp() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+
+    const int64_t baselineDev = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurf = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+    ResetBridgeState();
+
+    // 1. Verify BOTH FL 10_0 and FL 10_1+ shader compilation (including SkinnedCharShadowPSMain
+    //    and updated Bayer dither InstMeshPSMain/InstMeshCsmPSMain/SkinnedCharPSMain) with zero errors.
+    {
+        const auto logDir = MakeUniqueTempDir(L"audit_p3b_fl100_log");
+        const auto logPath = logDir / L"p3b_fl100.log";
+        bw::Logger::Init(logPath.wstring());
+
+        D3D11Backend fl100Backend;
+        D3D11BackendOptions opts{};
+        opts.forceWarp = true;
+        opts.forceFeatureLevel100 = true;
+        EXPECT(fl100Backend.Initialize(opts));
+        EXPECT(fl100Backend.GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0);
+        EXPECT(fl100Backend.AreInstancedMeshShadersReady());
+        EXPECT(fl100Backend.AreSkinnedCharShadersReady());
+
+        // Exercise ReleaseGpuResources + re-Initialize on FL 10_0 for both passes.
+        fl100Backend.GetInstancedMeshPass().ReleaseGpuResources();
+        EXPECT(!fl100Backend.AreInstancedMeshShadersReady());
+        EXPECT(fl100Backend.GetInstancedMeshPass().Initialize(
+            fl100Backend.GetDevice(), D3D_FEATURE_LEVEL_10_0));
+        EXPECT(fl100Backend.AreInstancedMeshShadersReady());
+
+        fl100Backend.GetSkinnedCharPass().ReleaseGpuResources();
+        EXPECT(!fl100Backend.AreSkinnedCharShadersReady());
+        EXPECT(fl100Backend.GetSkinnedCharPass().Initialize(
+            fl100Backend.GetDevice(), D3D_FEATURE_LEVEL_10_0));
+        EXPECT(fl100Backend.AreSkinnedCharShadersReady());
+
+        fl100Backend.Shutdown();
+        EXPECT(fl100Backend.GetLastShutdownDeviceRefCount() == 0u);
+
+        bw::Logger::Shutdown();
+        const std::string logText = ReadTextFile(logPath);
+        EXPECT(logText.find("[ERROR]") == std::string::npos);
+        EXPECT(!ContainsEmDash(logText));
+        std::error_code ec;
+        std::filesystem::remove_all(logDir, ec);
+    }
+
+    // Build synthetic Stage 7 (.glb + foliage textures + overrides.ini) and Stage 8 (.bwmesh/.bwanim) assets.
+    const auto tempDir = MakeUniqueTempDir(L"audit_p3b_bayer_fade");
+    const auto modelsDir = tempDir / L"bw_assets" / L"models";
+    const auto charDir = tempDir / L"bw_assets" / L"characters";
+    std::error_code ec;
+    std::filesystem::create_directories(modelsDir, ec);
+    std::filesystem::create_directories(charDir, ec);
+
+    auto writeBytes = [](const std::filesystem::path& p, const void* data, size_t size) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    };
+    auto makeSolidPng = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = a;
+        }
+        return EncodeTestRgbaPng(w, h, rgba);
+    };
+
+    const auto solidGreenPng = makeSolidPng(8u, 8u, 35u, 205u, 45u, 255u);
+    const auto leafMidAlphaPng = makeSolidPng(8u, 8u, 35u, 205u, 45u, 153u);  // a = 0.60 >= 0.45, but 0.60*0.50 = 0.30 < 0.45
+    const auto leafLowAlphaPng = makeSolidPng(8u, 8u, 35u, 205u, 45u, 51u);   // a = 0.20 < 0.45
+    writeBytes(modelsDir / L"opaque_green.png", solidGreenPng.data(), solidGreenPng.size());
+    writeBytes(modelsDir / L"leaf_a60.png", leafMidAlphaPng.data(), leafMidAlphaPng.size());
+    writeBytes(modelsDir / L"leaf_a20.png", leafLowAlphaPng.data(), leafLowAlphaPng.size());
+
+    // Synthetic 1-submesh 1.8x1.8x2.4 m opaque box .glb (glTF Y-up -> SoA Z-up).
+    {
+        struct VPos { float x, y, z; };
+        struct VCol { float r, g, b, a; };
+        const VPos boxPos[24] = {
+            {-0.9f, 0.0f,  0.9f}, { 0.9f, 0.0f,  0.9f}, { 0.9f, 2.4f,  0.9f}, {-0.9f, 2.4f,  0.9f},
+            { 0.9f, 0.0f, -0.9f}, {-0.9f, 0.0f, -0.9f}, {-0.9f, 2.4f, -0.9f}, { 0.9f, 2.4f, -0.9f},
+            {-0.9f, 0.0f, -0.9f}, {-0.9f, 0.0f,  0.9f}, {-0.9f, 2.4f,  0.9f}, {-0.9f, 2.4f, -0.9f},
+            { 0.9f, 0.0f,  0.9f}, { 0.9f, 0.0f, -0.9f}, { 0.9f, 2.4f, -0.9f}, { 0.9f, 2.4f,  0.9f},
+            {-0.9f, 2.4f,  0.9f}, { 0.9f, 2.4f,  0.9f}, { 0.9f, 2.4f, -0.9f}, {-0.9f, 2.4f, -0.9f},
+            {-0.9f, 0.0f, -0.9f}, { 0.9f, 0.0f, -0.9f}, { 0.9f, 0.0f,  0.9f}, {-0.9f, 0.0f,  0.9f},
+        };
+        const VPos boxNorm[24] = {
+            {0,0,1},{0,0,1},{0,0,1},{0,0,1},
+            {0,0,-1},{0,0,-1},{0,0,-1},{0,0,-1},
+            {-1,0,0},{-1,0,0},{-1,0,0},{-1,0,0},
+            {1,0,0},{1,0,0},{1,0,0},{1,0,0},
+            {0,1,0},{0,1,0},{0,1,0},{0,1,0},
+            {0,-1,0},{0,-1,0},{0,-1,0},{0,-1,0},
+        };
+        float boxUv[24][2]{};
+        VCol boxCol[24]{};
+        for (int i = 0; i < 24; ++i) {
+            const int c = i & 3;
+            boxUv[i][0] = (c == 1 || c == 2) ? 1.0f : 0.0f;
+            boxUv[i][1] = (c == 2 || c == 3) ? 1.0f : 0.0f;
+            boxCol[i] = {0.0f, 0.0f, 0.0f, 1.0f};
+        }
+        uint16_t boxIdx[36]{};
+        for (uint16_t f = 0u; f < 6u; ++f) {
+            const uint16_t b = static_cast<uint16_t>(f * 4u);
+            boxIdx[f * 6u + 0u] = b + 0u;
+            boxIdx[f * 6u + 1u] = b + 1u;
+            boxIdx[f * 6u + 2u] = b + 2u;
+            boxIdx[f * 6u + 3u] = b + 0u;
+            boxIdx[f * 6u + 4u] = b + 2u;
+            boxIdx[f * 6u + 5u] = b + 3u;
+        }
+        std::vector<uint8_t> bin;
+        const uint32_t bpOff = AppendBytesAligned4(bin, &boxPos[0].x, 72u);
+        const uint32_t bnOff = AppendBytesAligned4(bin, &boxNorm[0].x, 72u);
+        const uint32_t buOff = AppendBytesAligned4(bin, &boxUv[0][0], 48u);
+        const uint32_t bcOff = AppendBytesAligned4(bin, &boxCol[0].r, 96u);
+        const uint32_t biOff = AppendBytesAligned4(bin, boxIdx, 36u);
+
+        std::ostringstream js;
+        js << "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+           << "\"nodes\":[{\"mesh\":0}],\"materials\":[{\"name\":\"m0\"}],"
+           << "\"meshes\":[{\"primitives\":[{\"material\":0,\"attributes\":"
+           << "{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"COLOR_0\":3},\"indices\":4}]}],"
+           << "\"buffers\":[{\"byteLength\":" << bin.size() << "}],"
+           << "\"bufferViews\":["
+           << "{\"buffer\":0,\"byteOffset\":" << bpOff << ",\"byteLength\":288},"
+           << "{\"buffer\":0,\"byteOffset\":" << bnOff << ",\"byteLength\":288},"
+           << "{\"buffer\":0,\"byteOffset\":" << buOff << ",\"byteLength\":192},"
+           << "{\"buffer\":0,\"byteOffset\":" << bcOff << ",\"byteLength\":384},"
+           << "{\"buffer\":0,\"byteOffset\":" << biOff << ",\"byteLength\":72}],"
+           << "\"accessors\":["
+           << "{\"bufferView\":0,\"componentType\":5126,\"count\":24,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":1,\"componentType\":5126,\"count\":24,\"type\":\"VEC3\"},"
+           << "{\"bufferView\":2,\"componentType\":5126,\"count\":24,\"type\":\"VEC2\"},"
+           << "{\"bufferView\":3,\"componentType\":5126,\"count\":24,\"type\":\"VEC4\"},"
+           << "{\"bufferView\":4,\"componentType\":5123,\"count\":36,\"type\":\"SCALAR\"}]}";
+        const auto glb = BuildSyntheticGlbForTest(js.str(), bin);
+        writeBytes(modelsDir / L"fade_box.glb", glb.data(), glb.size());
+    }
+
+    // Write overrides.ini for:
+    // - opaque_box (no cutout, dedup=0)
+    // - opaque_dedup (no cutout, dedup=1)
+    // - foliage_a60 (Foliage=1, AlphaCutout=1, texture alpha=0.60)
+    // - foliage_a20 (Foliage=1, AlphaCutout=1, texture alpha=0.20)
+    {
+        std::ofstream ofs(modelsDir / L"overrides.ini", std::ios::binary | std::ios::trunc);
+        ofs << "[override.opaque_box]\n"
+            << "Model = fadebox\n"
+            << "Texture = *\n"
+            << "Biome = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/fade_box.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "Dedup = 0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Albedo = models/opaque_green.png\n"
+            << "Material0.Foliage = 0\n"
+            << "Material0.AlphaCutout = 0\n"
+            << "\n"
+            << "[override.opaque_dedup]\n"
+            << "Model = fadededup\n"
+            << "Texture = *\n"
+            << "Biome = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/fade_box.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "Dedup = 1\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Albedo = models/opaque_green.png\n"
+            << "Material0.Foliage = 0\n"
+            << "Material0.AlphaCutout = 0\n"
+            << "\n"
+            << "[override.foliage_a60]\n"
+            << "Model = fadeleaf60\n"
+            << "Texture = *\n"
+            << "Biome = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/fade_box.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "Dedup = 0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Albedo = models/leaf_a60.png\n"
+            << "Material0.Foliage = 1\n"
+            << "Material0.AlphaCutout = 1\n"
+            << "\n"
+            << "[override.foliage_a20]\n"
+            << "Model = fadeleaf20\n"
+            << "Texture = *\n"
+            << "Biome = *\n"
+            << "Action = replace\n"
+            << "Mesh = models/fade_box.glb\n"
+            << "UpAxis = gltf_y\n"
+            << "BaseZMode = origin\n"
+            << "Scale = 1.0\n"
+            << "Dedup = 0\n"
+            << "SwayAmplitude = 0.0\n"
+            << "LeafFlutter = 0.0\n"
+            << "Material0.Albedo = models/leaf_a20.png\n"
+            << "Material0.Foliage = 1\n"
+            << "Material0.AlphaCutout = 1\n";
+    }
+
+    // Build synthetic Stage 8 skinned character (.bwmesh + .bwanim + manifest.ini).
+    const uint32_t clipIdleHash = bw::CharKeyHash("idle");
+    {
+        writeBytes(charDir / L"body_green.png", solidGreenPng.data(), solidGreenPng.size());
+
+        bw::BwSkinnedMesh mesh{};
+        const bw::BwMat4 id = bw::BwMat4Identity();
+        bw::BwSkeletonBone b0{};
+        b0.parentIndex = -1;
+        std::memcpy(b0.invBindMatrix, id.m, sizeof(id.m));
+        b0.bindRot[3] = 1.0f;
+        b0.bindScale[0] = b0.bindScale[1] = b0.bindScale[2] = 1.0f;
+        b0.nameHash = bw::CharKeyHash("root");
+        mesh.bones = {b0};
+
+        auto pushFace = [&](const float p0[3], const float p1[3], const float p2[3], const float p3[3],
+                            const float n[3], const float t[4]) {
+            const uint32_t fv = static_cast<uint32_t>(mesh.vertices.size());
+            const float* ps[4] = {p0, p1, p2, p3};
+            const float uvs[4][2] = {{0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}};
+            for (int k = 0; k < 4; ++k) {
+                bw::BwSkinnedVertex v{};
+                v.pos[0] = ps[k][0]; v.pos[1] = ps[k][1]; v.pos[2] = ps[k][2];
+                v.normal[0] = n[0]; v.normal[1] = n[1]; v.normal[2] = n[2];
+                v.tangent[0] = t[0]; v.tangent[1] = t[1]; v.tangent[2] = t[2]; v.tangent[3] = t[3];
+                v.uv[0] = uvs[k][0]; v.uv[1] = uvs[k][1];
+                v.joints[0] = 0u;
+                v.weights[0] = 255u;
+                mesh.vertices.push_back(v);
+            }
+            mesh.indices.push_back(fv + 0u);
+            mesh.indices.push_back(fv + 1u);
+            mesh.indices.push_back(fv + 2u);
+            mesh.indices.push_back(fv + 0u);
+            mesh.indices.push_back(fv + 2u);
+            mesh.indices.push_back(fv + 3u);
+        };
+        const float x0 = -0.9f, x1 = 0.9f, y0 = -0.7f, y1 = 0.7f, z0 = 0.2f, z1 = 2.4f;
+        const float a[3] = {x0, y0, z0}, b[3] = {x1, y0, z0}, c[3] = {x1, y0, z1}, d[3] = {x0, y0, z1};
+        const float e[3] = {x0, y1, z0}, f[3] = {x1, y1, z0}, g[3] = {x1, y1, z1}, h[3] = {x0, y1, z1};
+        const float nMy[3] = {0,-1,0}, tMy[4] = {1,0,0,1};
+        const float nPy[3] = {0, 1,0}, tPy[4] = {-1,0,0,1};
+        const float nMx[3] = {-1,0,0}, tMx[4] = {0,-1,0,1};
+        const float nPx[3] = { 1,0,0}, tPx[4] = {0, 1,0,1};
+        const float nPz[3] = {0,0, 1}, tPz[4] = {1,0,0,1};
+        const float nMz[3] = {0,0,-1}, tMz[4] = {1,0,0,1};
+        pushFace(a, b, c, d, nMy, tMy);
+        pushFace(f, e, h, g, nPy, tPy);
+        pushFace(e, a, d, h, nMx, tMx);
+        pushFace(b, f, g, c, nPx, tPx);
+        pushFace(d, c, g, h, nPz, tPz);
+        pushFace(e, f, b, a, nMz, tMz);
+
+        bw::BwSkinnedSubmesh sub{};
+        sub.indexOffset = 0u;
+        sub.indexCount = static_cast<uint32_t>(mesh.indices.size());
+        sub.materialSlot = static_cast<uint32_t>(bw::BwCharMaterialSlot::Body);
+        mesh.submeshes.push_back(sub);
+
+        bw::BwSkinnedMeshHeader hdr{};
+        hdr.magic = bw::kBwSkinnedMeshMagic;
+        hdr.version = bw::kBwSkinnedMeshVersion;
+        hdr.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
+        hdr.indexCount = static_cast<uint32_t>(mesh.indices.size());
+        hdr.submeshCount = static_cast<uint32_t>(mesh.submeshes.size());
+        hdr.boneCount = static_cast<uint32_t>(mesh.bones.size());
+        hdr.socketCount = 0u;
+
+        std::vector<uint8_t> meshBytes;
+        auto appendBytes = [&](std::vector<uint8_t>& dst, const void* ptr, size_t n) {
+            const auto* bytes = static_cast<const uint8_t*>(ptr);
+            dst.insert(dst.end(), bytes, bytes + n);
+        };
+        appendBytes(meshBytes, &hdr, sizeof(hdr));
+        appendBytes(meshBytes, mesh.vertices.data(), mesh.vertices.size() * sizeof(bw::BwSkinnedVertex));
+        appendBytes(meshBytes, mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
+        appendBytes(meshBytes, mesh.submeshes.data(), mesh.submeshes.size() * sizeof(bw::BwSkinnedSubmesh));
+        appendBytes(meshBytes, mesh.bones.data(), mesh.bones.size() * sizeof(bw::BwSkeletonBone));
+        writeBytes(charDir / L"fade_char.bwmesh", meshBytes.data(), meshBytes.size());
+
+        bw::BwAnimBankHeader ahdr{};
+        ahdr.magic = bw::kBwAnimBankMagic;
+        ahdr.version = bw::kBwAnimBankVersion;
+        ahdr.boneCount = 1u;
+        ahdr.clipCount = 1u;
+        bw::BwAnimClipDesc clip{};
+        clip.stemHash = clipIdleHash;
+        clip.frameCount = 2u;
+        clip.fps = 10.0f;
+        clip.firstKeyOffset = 0u;
+        bw::BwBoneTransform keys[2]{};
+        for (int k = 0; k < 2; ++k) {
+            keys[k].rot[3] = 1.0f;
+            keys[k].scale[0] = keys[k].scale[1] = keys[k].scale[2] = 1.0f;
+        }
+        std::vector<uint8_t> animBytes;
+        appendBytes(animBytes, &ahdr, sizeof(ahdr));
+        appendBytes(animBytes, &clip, sizeof(clip));
+        appendBytes(animBytes, keys, sizeof(keys));
+        writeBytes(charDir / L"fade_char.bwanim", animBytes.data(), animBytes.size());
+
+        std::ofstream mfs(charDir / L"manifest.ini", std::ios::binary | std::ios::trunc);
+        mfs << "[characters]\n"
+            << "Enabled = 1\n"
+            << "\n"
+            << "[rig.con_mann]\n"
+            << "Mesh = characters/fade_char.bwmesh\n"
+            << "AnimBank = characters/fade_char.bwanim\n"
+            << "Scale = 1.0\n"
+            << "\n"
+            << "[material.body_green]\n"
+            << "Slot = body\n"
+            << "Albedo = characters/body_green.png\n"
+            << "Roughness = 0.85\n"
+            << "Metallic = 0.0\n";
+    }
+
+    using BwDD7 = bw::dx7::IDirectDraw7;
+    using BwD3D7 = bw::dx7::IDirect3D7;
+    using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+    using BwDev7 = bw::dx7::IDirect3DDevice7;
+    using BwSDesc2 = bw::dx7::DDSURFACEDESC2;
+    using BwMat4 = bw::dx7::D3DMATRIX;
+    using BwVp7 = bw::dx7::D3DVIEWPORT7;
+    using BwLight7 = bw::dx7::D3DLIGHT7;
+    using BwMaterial7 = bw::dx7::D3DMATERIAL7;
+
+    BwDD7* dd = nullptr;
+    EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd), kIID_IDirectDraw7, nullptr) == kDD_OK);
+    auto* ddImpl = static_cast<Dx7DirectDraw*>(dd);
+    if (!ddImpl) {
+        if (dd) dd->Release();
+        std::filesystem::remove_all(tempDir, ec);
+        return;
+    }
+
+    D3D11BackendOptions opts{};
+    opts.forceWarp = true;
+    opts.overrideVSync = true;
+    opts.vsyncValue = false;
+    ddImpl->ConfigureD3D11Backend(opts);
+
+    D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+    EXPECT(backend != nullptr && backend->IsInitialized());
+    EXPECT(backend != nullptr && backend->GetFeatureLevel() >= D3D_FEATURE_LEVEL_10_1);
+    EXPECT(backend != nullptr && backend->AreInstancedMeshShadersReady());
+    EXPECT(backend != nullptr && backend->AreSkinnedCharShadersReady());
+
+    constexpr uint32_t kW = 128u;
+    constexpr uint32_t kH = 128u;
+
+    BwD3D7* d3d = nullptr;
+    EXPECT(dd->QueryInterface(kIID_IDirect3D7, reinterpret_cast<void**>(&d3d)) == kDD_OK);
+
+    BwSurf7* mainRt = nullptr;
+    BwSurf7* mainZ = nullptr;
+    {
+        BwSDesc2 rtDesc{};
+        rtDesc.dwSize = sizeof(rtDesc);
+        rtDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        rtDesc.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+        rtDesc.dwWidth = kW;
+        rtDesc.dwHeight = kH;
+        rtDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+        EXPECT(dd->CreateSurface(&rtDesc, &mainRt, nullptr) == kDD_OK && mainRt != nullptr);
+
+        BwSDesc2 zDesc{};
+        zDesc.dwSize = sizeof(zDesc);
+        zDesc.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+        zDesc.ddsCaps.dwCaps = kDDSCAPS_ZBUFFER | kDDSCAPS_VIDEOMEMORY;
+        zDesc.dwWidth = kW;
+        zDesc.dwHeight = kH;
+        zDesc.ddpfPixelFormat = MakePixelFormat(PixelFormat::Z24X8);
+        EXPECT(dd->CreateSurface(&zDesc, &mainZ, nullptr) == kDD_OK && mainZ != nullptr);
+        if (mainRt && mainZ) {
+            EXPECT(mainRt->AddAttachedSurface(mainZ) == kDD_OK);
+        }
+    }
+
+    BwDev7* devIface = nullptr;
+    EXPECT(d3d && mainRt && d3d->CreateDevice(kIID_IDirect3DTnLHalDevice, mainRt, &devIface) == kD3D_OK);
+
+    if (backend && devIface && mainRt) {
+        backend->SetAssetBaseDirOverride(true, tempDir.wstring());
+
+        GraphicsConfig gfx{};
+        gfx.hdContent = true;
+        gfx.ssao = false;
+        gfx.fxaa = false;
+        gfx.dynamicLights = false;
+        gfx.vfxOverhaul = false;
+        backend->SetGraphicsConfigOverride(true, gfx);
+
+        ShadowsConfig csmOn{};
+        csmOn.enabled = true;
+        csmOn.resolution = 512u;
+        csmOn.strength = 0.70f;
+        csmOn.softness = 1.0f;
+
+        ShadowsConfig csmOff{};
+        csmOff.enabled = false;
+
+        TerrainConfig tc{};
+        tc.microDetail = false;
+        tc.grassQuality = 0u;
+        backend->SetTerrainConfigOverride(true, tc);
+
+        struct GroundV {
+            float x, y, z;
+            float nx, ny, nz;
+            DWORD diffuse;
+        };
+        const GroundV groundQuad[6] = {
+            {-14.0f, -14.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u},
+            { 14.0f, -14.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u},
+            { 14.0f,  14.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u},
+            {-14.0f, -14.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u},
+            { 14.0f,  14.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u},
+            {-14.0f,  14.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFB8B8B8u},
+        };
+        struct ObjV112 {
+            float x, y, z;
+            float nx, ny, nz;
+            float u, v;
+        };
+        const ObjV112 dummyQuad[6] = {
+            {-50.0f, 0.0f,   0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 50.0f, 0.0f,   0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 1.0f},
+            { 50.0f, 0.0f, 100.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-50.0f, 0.0f,   0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f},
+            { 50.0f, 0.0f, 100.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f},
+            {-50.0f, 0.0f, 100.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f},
+        };
+
+        auto makeLookAtZUp = [](float ex, float ey, float ez, float tx, float ty, float tz) -> BwMat4 {
+            float zx = tx - ex, zy = ty - ey, zz = tz - ez;
+            const float zInv = 1.0f / std::sqrt(zx * zx + zy * zy + zz * zz);
+            zx *= zInv; zy *= zInv; zz *= zInv;
+            float xx = -zy, xy = zx, xz = 0.0f;
+            const float xInv = 1.0f / std::sqrt(xx * xx + xy * xy + xz * xz);
+            xx *= xInv; xy *= xInv; xz *= xInv;
+            const float yx = zy * xz - zz * xy;
+            const float yy = zz * xx - zx * xz;
+            const float yz = zx * xy - zy * xx;
+            BwMat4 m = MakeIdentityD3DMatrix();
+            m.m[0][0] = xx; m.m[0][1] = yx; m.m[0][2] = zx;
+            m.m[1][0] = xy; m.m[1][1] = yy; m.m[1][2] = zy;
+            m.m[2][0] = xz; m.m[2][1] = yz; m.m[2][2] = zz;
+            m.m[3][0] = -(ex * xx + ey * xy + ez * xz);
+            m.m[3][1] = -(ex * yx + ey * yy + ez * yz);
+            m.m[3][2] = -(ex * zx + ey * zy + ez * zz);
+            return m;
+        };
+
+        BwMat4 idMat = MakeIdentityD3DMatrix();
+        BwMat4 view = makeLookAtZUp(0.0f, -10.0f, 5.2f, 0.0f, 0.0f, 1.0f);
+        BwMat4 proj{};
+        const float yScale = 1.0f / std::tan(3.14159265f / 6.0f);
+        const float zNear = 0.5f, zFar = 100.0f;
+        proj.m[0][0] = yScale;
+        proj.m[1][1] = yScale;
+        proj.m[2][2] = zFar / (zFar - zNear);
+        proj.m[2][3] = 1.0f;
+        proj.m[3][2] = (-zNear * zFar) / (zFar - zNear);
+        const BwVp7 vp{0u, 0u, kW, kH, 0.0f, 1.0f};
+
+        struct InstDrawItem {
+            uint32_t modelHash = 0u;
+            float x = 0.0f;
+            float y = 0.0f;
+            float z = 0.0f;
+            float fadeAlpha = 1.0f;
+        };
+
+        auto renderFrame = [&](
+            bool enableShadows,
+            bool drawGround,
+            DWORD clearArgb,
+            const std::vector<InstDrawItem>& instItems,
+            const std::vector<BwSkinnedCharDrawDesc>& charItems
+        ) -> std::vector<uint8_t> {
+            backend->SetShadowsConfigOverride(true, enableShadows ? csmOn : csmOff);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Mission));
+            EXPECT(devIface->BeginScene() == kD3D_OK);
+            EXPECT(devIface->SetViewport(const_cast<BwVp7*>(&vp)) == kD3D_OK);
+            EXPECT(devIface->Clear(0u, nullptr, kD3DCLEAR_TARGET | kD3DCLEAR_ZBUFFER, clearArgb, 1.0f, 0u) == kD3D_OK);
+
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &idMat) == kD3D_OK);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_VIEW, &view) == kD3D_OK);
+            EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_PROJECTION, &proj) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZENABLE, kD3DZB_TRUE) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_ZWRITEENABLE, 1u) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_CULLMODE, kD3DCULL_NONE) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_LIGHTING, 1u) == kD3D_OK);
+            EXPECT(devIface->SetRenderState(kD3DRENDERSTATE_AMBIENT, 0xFF404040u) == kD3D_OK);
+
+            BwLight7 sun{};
+            sun.dltType = kD3DLIGHT_DIRECTIONAL;
+            sun.dcvDiffuse = {0.95f, 0.92f, 0.88f, 1.0f};
+            sun.dcvAmbient = {0.25f, 0.25f, 0.25f, 1.0f};
+            sun.dvDirection = {0.42f, 0.50f, -0.76f};
+            EXPECT(devIface->SetLight(0u, &sun) == kD3D_OK);
+            EXPECT(devIface->LightEnable(0u, 1) == kD3D_OK);
+
+            BwMaterial7 mat{};
+            mat.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+            mat.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+            EXPECT(devIface->SetMaterial(&mat) == kD3D_OK);
+            EXPECT(devIface->SetTexture(0u, nullptr) == kD3D_OK);
+            EXPECT(devIface->SetTextureStageState(0u, kD3DTSS_COLOROP, kD3DTOP_SELECTARG1) == kD3D_OK);
+            EXPECT(devIface->SetTextureStageState(0u, kD3DTSS_COLORARG1, kD3DTA_DIFFUSE) == kD3D_OK);
+
+            if (drawGround) {
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::LandscapeTerrain));
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x052u, const_cast<GroundV*>(groundQuad), 6u, 0u) == kD3D_OK);
+                SetBridgePassTag(static_cast<uint32_t>(PassTag::Default));
+            }
+
+            for (const InstDrawItem& item : instItems) {
+                BwMat4 w = MakeIdentityD3DMatrix();
+                w.m[0][0] = 0.01f;
+                w.m[1][1] = 0.01f;
+                w.m[2][2] = 0.01f;
+                w.m[3][0] = item.x;
+                w.m[3][1] = item.y;
+                w.m[3][2] = item.z;
+                EXPECT(devIface->SetTransform(kD3DTRANSFORMSTATE_WORLD, &w) == kD3D_OK);
+                BwMaterial7 instMat = mat;
+                instMat.diffuse.a = item.fadeAlpha;
+                EXPECT(devIface->SetMaterial(&instMat) == kD3D_OK);
+                SetBridgeModelTag(item.modelHash);
+                EXPECT(devIface->DrawPrimitive(
+                    kD3DPT_TRIANGLELIST, 0x112u, const_cast<ObjV112*>(dummyQuad), 6u, 0u) == kD3D_OK);
+            }
+            SetBridgeModelTag(0u);
+
+            for (const BwSkinnedCharDrawDesc& cd : charItems) {
+                EXPECT(SubmitBridgeSkinnedChar(&cd));
+            }
+
+            MarkBridgeWorldGeometryEnd();
+            MarkBridgeWorldEnd();
+            EXPECT(devIface->EndScene() == kD3D_OK);
+            SetBridgeSceneMode(static_cast<uint32_t>(SceneMode::Unknown));
+
+            std::vector<uint8_t> rgba;
+            uint32_t rw = 0u, rh = 0u;
+            EXPECT(backend->ReadbackTexture2D(
+                Dx7Surface::FromInterface(mainRt)->GetGpuTexture(), 0u, rgba, rw, rh));
+            EXPECT(rw == kW && rh == kH);
+            return rgba;
+        };
+
+        constexpr size_t kExpectedImgBytes = static_cast<size_t>(kW) * kH * 4u;
+        auto hasValidImg = [&](const std::vector<uint8_t>& img) {
+            return img.size() == kExpectedImgBytes;
+        };
+        auto isBgPixel = [](const std::vector<uint8_t>& img, size_t idx, uint8_t br, uint8_t bg, uint8_t bb) {
+            return idx + 3u < img.size() &&
+                   std::abs(static_cast<int>(img[idx + 0u]) - static_cast<int>(br)) <= 1 &&
+                   std::abs(static_cast<int>(img[idx + 1u]) - static_cast<int>(bg)) <= 1 &&
+                   std::abs(static_cast<int>(img[idx + 2u]) - static_cast<int>(bb)) <= 1;
+        };
+        auto pixelsMatch = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, size_t idx, int tol = 1) {
+            return idx + 3u < a.size() && idx + 3u < b.size() &&
+                   std::abs(static_cast<int>(a[idx + 0u]) - static_cast<int>(b[idx + 0u])) <= tol &&
+                   std::abs(static_cast<int>(a[idx + 1u]) - static_cast<int>(b[idx + 1u])) <= tol &&
+                   std::abs(static_cast<int>(a[idx + 2u]) - static_cast<int>(b[idx + 2u])) <= tol &&
+                   std::abs(static_cast<int>(a[idx + 3u]) - static_cast<int>(b[idx + 3u])) <= tol;
+        };
+        auto countFgInRect = [&](
+            const std::vector<uint8_t>& img, uint32_t x0, uint32_t x1, uint8_t br, uint8_t bg, uint8_t bb
+        ) -> uint32_t {
+            if (!hasValidImg(img)) {
+                return 0u;
+            }
+            uint32_t c = 0u;
+            for (uint32_t y = 0u; y < kH; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                    if (!isBgPixel(img, idx, br, bg, bb)) {
+                        ++c;
+                    }
+                }
+            }
+            return c;
+        };
+        // Collects unoccluded ground pixels shadowed by an opaque caster so shadow intensity
+        // comparisons between opaque, 50%-dithered, and 0%-dithered renders sample the EXACT
+        // same ground pixel set (unaffected by newly visible shadow pixels behind dithered holes).
+        auto collectShadowMask = [&](
+            const std::vector<uint8_t>& baseNoShadow,
+            const std::vector<uint8_t>& fullShadow,
+            uint32_t x0, uint32_t x1
+        ) -> std::vector<size_t> {
+            std::vector<size_t> mask;
+            if (!hasValidImg(baseNoShadow) || !hasValidImg(fullShadow)) {
+                return mask;
+            }
+            for (uint32_t y = 0u; y < kH; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                    const uint8_t r0 = baseNoShadow[idx + 0u];
+                    const uint8_t g0 = baseNoShadow[idx + 1u];
+                    const uint8_t b0 = baseNoShadow[idx + 2u];
+                    const uint8_t r1 = fullShadow[idx + 0u];
+                    const uint8_t g1 = fullShadow[idx + 1u];
+                    const uint8_t b1 = fullShadow[idx + 2u];
+                    const bool baseIsNeutralGround =
+                        (r0 > 130 && g0 > 130 && b0 > 130 &&
+                         std::abs(static_cast<int>(r0) - static_cast<int>(g0)) < 12 &&
+                         std::abs(static_cast<int>(g0) - static_cast<int>(b0)) < 12);
+                    const bool fullIsNeutralGround =
+                        (std::abs(static_cast<int>(r1) - static_cast<int>(g1)) < 12 &&
+                         std::abs(static_cast<int>(g1) - static_cast<int>(b1)) < 12);
+                    if (baseIsNeutralGround && fullIsNeutralGround) {
+                        const int drop = static_cast<int>(g0) - static_cast<int>(g1);
+                        if (drop >= 15) {
+                            mask.push_back(idx);
+                        }
+                    }
+                }
+            }
+            return mask;
+        };
+        auto meanDropOnMask = [&](
+            const std::vector<uint8_t>& baseNoShadow,
+            const std::vector<uint8_t>& img,
+            const std::vector<size_t>& mask,
+            int& outMaxDrop
+        ) -> double {
+            outMaxDrop = 0;
+            if (mask.empty() || !hasValidImg(baseNoShadow) || !hasValidImg(img)) {
+                return 0.0;
+            }
+            double sum = 0.0;
+            for (const size_t idx : mask) {
+                const int drop = static_cast<int>(baseNoShadow[idx + 1u]) - static_cast<int>(img[idx + 1u]);
+                if (drop > outMaxDrop) {
+                    outMaxDrop = drop;
+                }
+                sum += static_cast<double>(std::max(0, drop));
+            }
+            return sum / static_cast<double>(mask.size());
+        };
+
+        const uint32_t hOpaque = HashModelTagAscii("fadebox", 7u);
+        const uint32_t hDedup = HashModelTagAscii("fadededup", 9u);
+        const uint32_t hLeaf60 = HashModelTagAscii("fadeleaf60", 10u);
+        const uint32_t hLeaf20 = HashModelTagAscii("fadeleaf20", 10u);
+        constexpr DWORD kMagentaClear = 0xFFDC14C8u; // RGB (220, 20, 200)
+        constexpr uint8_t kBgR = 220u, kBgG = 20u, kBgB = 200u;
+
+        // Note: in makeLookAtZUp(0, -10, 5.2 -> 0, 0, 1), camera +X points toward world -X,
+        // so world x = +2.4 projects to the LEFT half (x < kW/2) and x = -2.4 to the RIGHT half (x >= kW/2).
+
+        // --- 2a. Stage 7 mixed opaque + faded batch: zero whole-batch alpha-blend contamination ---
+        {
+            // Keep Shadows=1 so recorded-frame batching runs both instances in ONE GPU batch,
+            // with shadow strength=0 so CSM self-shadow dither does not shift lighting on the
+            // faded box (CSM shadow dither itself is verified in 2c below).
+            ShadowsConfig csmBatchNoShade = csmOn;
+            csmBatchNoShade.strength = 0.0f;
+            const ShadowsConfig savedCsmOn = csmOn;
+            csmOn = csmBatchNoShade;
+
+            const auto imgLeftOnlyBatched = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/false, kMagentaClear,
+                {{hOpaque, +2.4f, 0.0f, 0.0f, 1.0f}}, {});
+            const auto imgRightOpaqueBatched = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/false, kMagentaClear,
+                {{hOpaque, -2.4f, 0.0f, 0.0f, 1.0f}}, {});
+
+            const uint64_t bBefore = backend->GetStats().instancedMeshMainBatches;
+            const uint64_t iBefore = backend->GetStats().instancedMeshInstances;
+            const auto imgMixed = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/false, kMagentaClear,
+                {{hOpaque, +2.4f, 0.0f, 0.0f, 1.0f}, {hOpaque, -2.4f, 0.0f, 0.0f, 0.50f}}, {});
+            EXPECT(backend->GetStats().instancedMeshMainBatches == bBefore + 1u);
+            EXPECT(backend->GetStats().instancedMeshInstances == iBefore + 2u);
+
+            // Opaque left instance in mixed batch MUST be pixel-for-pixel identical to solo opaque render!
+            EXPECT(hasValidImg(imgLeftOnlyBatched) && hasValidImg(imgRightOpaqueBatched) && hasValidImg(imgMixed));
+            if (hasValidImg(imgLeftOnlyBatched) && hasValidImg(imgRightOpaqueBatched) && hasValidImg(imgMixed)) {
+                uint32_t leftDiffs = 0u;
+                uint32_t leftFg = 0u;
+                for (uint32_t y = 0u; y < kH; ++y) {
+                    for (uint32_t x = 0u; x < kW / 2u; ++x) {
+                        const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                        if (!pixelsMatch(imgMixed, imgLeftOnlyBatched, idx, 0)) {
+                            ++leftDiffs;
+                        }
+                        if (!isBgPixel(imgMixed, idx, kBgR, kBgG, kBgB)) {
+                            ++leftFg;
+                            EXPECT(imgMixed[idx + 3u] == 255u);
+                        }
+                    }
+                }
+                EXPECT(leftFg > 150u);
+                EXPECT(leftDiffs == 0u);
+
+                // Faded right instance (fadeAlpha = 0.50) must be Bayer screen-door dithered (~50% coverage)
+                // with ZERO alpha-blended mid-tone pixels: every pixel inside the opaque footprint must
+                // equal EITHER the exact opaque pixel (alpha 255) OR the exact magenta background!
+                uint32_t rightOpaquePx = 0u;
+                uint32_t rightKeptExact = 0u;
+                uint32_t rightDiscardedExact = 0u;
+                uint32_t rightBlendedMismatch = 0u;
+                for (uint32_t y = 0u; y < kH; ++y) {
+                    for (uint32_t x = kW / 2u; x < kW; ++x) {
+                        const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                        if (!isBgPixel(imgRightOpaqueBatched, idx, kBgR, kBgG, kBgB)) {
+                            ++rightOpaquePx;
+                            if (pixelsMatch(imgMixed, imgRightOpaqueBatched, idx, 1)) {
+                                ++rightKeptExact;
+                                EXPECT(imgMixed[idx + 3u] == 255u);
+                            } else if (isBgPixel(imgMixed, idx, kBgR, kBgG, kBgB)) {
+                                ++rightDiscardedExact;
+                            } else {
+                                ++rightBlendedMismatch;
+                            }
+                        }
+                    }
+                }
+                EXPECT(rightOpaquePx > 150u);
+                EXPECT(rightKeptExact >= (rightOpaquePx * 35u) / 100u);
+                EXPECT(rightKeptExact <= (rightOpaquePx * 65u) / 100u);
+                EXPECT(rightDiscardedExact >= (rightOpaquePx * 35u) / 100u);
+                EXPECT(rightBlendedMismatch == 0u);
+            }
+
+            // Zero depth-write holes: draw a closer faded box (y=-1.2, fade=0.50) BEFORE a farther
+            // opaque box (y=+0.4, fade=1.0) in the same batch. Discarded dither pixels must NOT write
+            // depth, so the farther opaque box fills every discarded pixel with ZERO magenta holes!
+            const auto imgFarOnly = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/false, kMagentaClear,
+                {{hOpaque, 0.0f, +0.4f, 0.0f, 1.0f}}, {});
+            const auto imgOverlap = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/false, kMagentaClear,
+                {{hOpaque, 0.0f, -1.2f, 0.0f, 0.50f}, {hOpaque, 0.0f, +0.4f, 0.0f, 1.0f}}, {});
+            EXPECT(hasValidImg(imgFarOnly) && hasValidImg(imgOverlap));
+            if (hasValidImg(imgFarOnly) && hasValidImg(imgOverlap)) {
+                uint32_t farPx = 0u;
+                uint32_t depthHoleBgPx = 0u;
+                for (uint32_t y = 0u; y < kH; ++y) {
+                    for (uint32_t x = 0u; x < kW; ++x) {
+                        const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                        if (!isBgPixel(imgFarOnly, idx, kBgR, kBgG, kBgB)) {
+                            ++farPx;
+                            if (isBgPixel(imgOverlap, idx, kBgR, kBgG, kBgB)) {
+                                ++depthHoleBgPx;
+                            }
+                        }
+                    }
+                }
+                EXPECT(farPx > 150u);
+                EXPECT(depthHoleBgPx == 0u);
+            }
+
+            csmOn = savedCsmOn;
+        }
+
+        // --- 2b. Foliage ALPHA_CUTOUT independent of fadeAlpha (a=0.60 at fade=0.50 survives; a=0.20 discarded) ---
+        {
+            const auto imgLeaf60Full = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/false, kMagentaClear,
+                {{hLeaf60, 0.0f, 0.0f, 0.0f, 1.0f}}, {});
+            const auto imgLeaf60Half = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/false, kMagentaClear,
+                {{hLeaf60, 0.0f, 0.0f, 0.0f, 0.50f}}, {});
+            const auto imgLeaf20Full = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/false, kMagentaClear,
+                {{hLeaf20, 0.0f, 0.0f, 0.0f, 1.0f}}, {});
+
+            const uint32_t px60Full = countFgInRect(imgLeaf60Full, 0u, kW, kBgR, kBgG, kBgB);
+            const uint32_t px60Half = countFgInRect(imgLeaf60Half, 0u, kW, kBgR, kBgG, kBgB);
+            const uint32_t px20Full = countFgInRect(imgLeaf20Full, 0u, kW, kBgR, kBgG, kBgB);
+            EXPECT(px60Full > 150u);
+            EXPECT(px60Half >= (px60Full * 35u) / 100u);
+            EXPECT(px60Half <= (px60Full * 65u) / 100u);
+            EXPECT(px20Full == 0u);
+        }
+
+        // --- 2c. Stage 7 CSM shadow dither for non-cutout opaque batch + dedup in-place fade update ---
+        {
+            const auto imgGroundBare = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u, {}, {});
+            const auto imgShadowFull = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u,
+                {{hOpaque, 0.0f, 0.0f, 0.0f, 1.0f}}, {});
+            const auto imgShadowHalf = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u,
+                {{hOpaque, 0.0f, 0.0f, 0.0f, 0.50f}}, {});
+            const auto imgShadowZero = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u,
+                {{hOpaque, 0.0f, 0.0f, 0.0f, 0.02f}}, {});
+            // Dedup same-batch replacement: opaque at z=0.5 replaced in place by faded (0.02) at z=0.0.
+            const auto imgShadowDedupZero = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u,
+                {{hDedup, 0.0f, 0.0f, 0.5f, 1.0f}, {hDedup, 0.0f, 0.0f, 0.0f, 0.02f}}, {});
+            // Reverse dedup replacement: faded (0.02) at z=0.5 replaced in place by opaque (1.0) at z=0.0.
+            const auto imgShadowDedupOpaque = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u,
+                {{hDedup, 0.0f, 0.0f, 0.5f, 0.02f}, {hDedup, 0.0f, 0.0f, 0.0f, 1.0f}}, {});
+
+            const std::vector<size_t> mask = collectShadowMask(imgGroundBare, imgShadowFull, 0u, kW);
+            EXPECT(mask.size() > 40u);
+
+            int maxFull = 0, maxHalf = 0, maxZero = 0, maxDedupZero = 0, maxDedupOpaque = 0;
+            const double meanFull = meanDropOnMask(imgGroundBare, imgShadowFull, mask, maxFull);
+            const double meanHalf = meanDropOnMask(imgGroundBare, imgShadowHalf, mask, maxHalf);
+            const double meanZero = meanDropOnMask(imgGroundBare, imgShadowZero, mask, maxZero);
+            const double meanDedupZero = meanDropOnMask(imgGroundBare, imgShadowDedupZero, mask, maxDedupZero);
+            const double meanDedupOpaque = meanDropOnMask(imgGroundBare, imgShadowDedupOpaque, mask, maxDedupOpaque);
+
+            EXPECT(meanFull > 25.0);
+            EXPECT(meanHalf > 6.0);
+            EXPECT(meanHalf < meanFull * 0.78);
+            EXPECT(meanZero < 1.0 && maxZero <= 2);
+            EXPECT(meanDedupZero < 1.0 && maxDedupZero <= 2);
+            EXPECT(meanDedupOpaque > 25.0);
+        }
+
+        // --- 2c2. Stage 7 hasFadedInstance exact tracking across dedup fade->opaque & cross-batch moves ---
+        {
+            Dx7InstancedMeshPass& instPass = backend->GetInstancedMeshPass();
+            Dx7AssetManager& assetMgr = backend->GetAssetManager();
+            const std::wstring baseDir = tempDir.wstring();
+            const float fowFull[3] = {1.0f, 1.0f, 1.0f};
+            auto makeWorld = [](float x, float y, float z, bool mirrored) {
+                BwMat4 w = MakeIdentityD3DMatrix();
+                w.m[0][0] = mirrored ? -0.01f : 0.01f;
+                w.m[1][1] = 0.01f;
+                w.m[2][2] = 0.01f;
+                w.m[3][0] = x;
+                w.m[3][1] = y;
+                w.m[3][2] = z;
+                return w;
+            };
+
+            // (i) Same-batch dedup: fade (0.50) -> replaced by opaque (1.0) clears hasFadedInstance (restores CSM fast path).
+            instPass.BeginFrameBatches(4u);
+            bool skip = false;
+            EXPECT(instPass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDir, 0u, hDedup, "", "",
+                makeWorld(0.0f, 0.0f, 0.5f, false), fowFull, 0.50f, nullptr, 0u, skip));
+            bool hasFaded = false;
+            EXPECT(instPass.GetQueuedBatchCount() == 1u);
+            EXPECT(instPass.TryGetQueuedBatchHasFadedInstance(0u, hasFaded) && hasFaded);
+
+            EXPECT(instPass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDir, 1u, hDedup, "", "",
+                makeWorld(0.0f, 0.0f, 0.0f, false), fowFull, 1.0f, nullptr, 0u, skip));
+            EXPECT(instPass.GetQueuedBatchCount() == 1u);
+            EXPECT(instPass.TryGetQueuedBatchHasFadedInstance(0u, hasFaded) && !hasFaded);
+
+            // (ii) Multi-faded decrement: 2 faded instances -> replacing 1 with opaque keeps hasFadedInstance=true;
+            //      replacing the 2nd clears it to false.
+            instPass.BeginFrameBatches(4u);
+            EXPECT(instPass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDir, 0u, hDedup, "", "",
+                makeWorld(0.0f, 0.0f, 0.5f, false), fowFull, 0.50f, nullptr, 0u, skip));
+            EXPECT(instPass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDir, 1u, hDedup, "", "",
+                makeWorld(4.0f, 0.0f, 0.5f, false), fowFull, 0.992f, nullptr, 0u, skip)); // 0.992 < 0.995 -> faded
+            EXPECT(instPass.TryGetQueuedBatchHasFadedInstance(0u, hasFaded) && hasFaded);
+
+            EXPECT(instPass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDir, 2u, hDedup, "", "",
+                makeWorld(0.0f, 0.0f, 0.0f, false), fowFull, 1.0f, nullptr, 0u, skip));
+            EXPECT(instPass.TryGetQueuedBatchHasFadedInstance(0u, hasFaded) && hasFaded); // 0.992 instance still faded
+
+            EXPECT(instPass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDir, 3u, hDedup, "", "",
+                makeWorld(4.0f, 0.0f, 0.0f, false), fowFull, 0.996f, nullptr, 0u, skip)); // 0.996 >= 0.995 -> opaque
+            EXPECT(instPass.TryGetQueuedBatchHasFadedInstance(0u, hasFaded) && !hasFaded);
+
+            // (iii) Cross-batch dedup move: oldBatch has 1 faded + 1 opaque instance; winning lower-Z
+            //       mirrored opaque draw moves the faded instance out of oldBatch into a new mirrored batch,
+            //       leaving BOTH oldBatch and the new mirrored batch with hasFadedInstance == false!
+            instPass.BeginFrameBatches(4u);
+            EXPECT(instPass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDir, 0u, hDedup, "", "",
+                makeWorld(0.0f, 0.0f, 0.5f, false), fowFull, 0.50f, nullptr, 0u, skip));
+            EXPECT(instPass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDir, 1u, hDedup, "", "",
+                makeWorld(4.0f, 0.0f, 0.5f, false), fowFull, 1.0f, nullptr, 0u, skip));
+            EXPECT(instPass.GetQueuedBatchCount() == 1u);
+            EXPECT(instPass.TryGetQueuedBatchHasFadedInstance(0u, hasFaded) && hasFaded);
+
+            EXPECT(instPass.TryInterceptDraw(
+                backend->GetDevice(), assetMgr, baseDir, 2u, hDedup, "", "",
+                makeWorld(0.0f, 0.0f, 0.0f, true), fowFull, 1.0f, nullptr, 0u, skip));
+            EXPECT(instPass.GetQueuedBatchCount() == 2u);
+            bool hasFaded0 = true, hasFaded1 = true;
+            EXPECT(instPass.TryGetQueuedBatchHasFadedInstance(0u, hasFaded0) && !hasFaded0);
+            EXPECT(instPass.TryGetQueuedBatchHasFadedInstance(1u, hasFaded1) && !hasFaded1);
+
+            instPass.ClearFrameBatches();
+        }
+
+        // --- 2d. Stage 7 immediate-mode fallback (Shadows=0) uses Bayer dither, not alpha blend ---
+        {
+            const auto imgImmFull = renderFrame(
+                /*enableShadows=*/false, /*drawGround=*/false, kMagentaClear,
+                {{hOpaque, 0.0f, 0.0f, 0.0f, 1.0f}}, {});
+            const auto imgImmHalf = renderFrame(
+                /*enableShadows=*/false, /*drawGround=*/false, kMagentaClear,
+                {{hOpaque, 0.0f, 0.0f, 0.0f, 0.50f}}, {});
+
+            EXPECT(hasValidImg(imgImmFull) && hasValidImg(imgImmHalf));
+            if (hasValidImg(imgImmFull) && hasValidImg(imgImmHalf)) {
+                uint32_t immFullPx = 0u, immKept = 0u, immMismatch = 0u;
+                for (uint32_t y = 0u; y < kH; ++y) {
+                    for (uint32_t x = 0u; x < kW; ++x) {
+                        const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                        if (!isBgPixel(imgImmFull, idx, kBgR, kBgG, kBgB)) {
+                            ++immFullPx;
+                            if (pixelsMatch(imgImmHalf, imgImmFull, idx, 1)) {
+                                ++immKept;
+                                EXPECT(imgImmHalf[idx + 3u] == 255u);
+                            } else if (!isBgPixel(imgImmHalf, idx, kBgR, kBgG, kBgB)) {
+                                ++immMismatch;
+                            }
+                        }
+                    }
+                }
+                EXPECT(immFullPx > 150u);
+                EXPECT(immKept >= (immFullPx * 35u) / 100u);
+                EXPECT(immKept <= (immFullPx * 65u) / 100u);
+                EXPECT(immMismatch == 0u);
+            }
+        }
+
+        // --- 3. Stage 8 (Dx7SkinnedCharPass) Main + CSM SkinnedCharShadowPSMain Bayer dither ---
+        auto makeCharDesc = [&](uint64_t key, float x, float fadeAlpha) -> BwSkinnedCharDrawDesc {
+            BwSkinnedCharDrawDesc d{};
+            d.structSize = sizeof(BwSkinnedCharDrawDesc);
+            d.entityKey = key;
+            d.rigId = static_cast<uint32_t>(bw::BwCharRigId::ConMann);
+            d.animStemHash = clipIdleHash;
+            d.floatFrame = 0.0f;
+            d.deltaSec = 0.016f;
+            BwMat4 w = MakeIdentityD3DMatrix();
+            w.m[3][0] = x;
+            std::memcpy(d.worldMatrix, &w, sizeof(d.worldMatrix));
+            d.bodyTexHash = bw::CharKeyHash("body_green");
+            d.fadeAlpha = fadeAlpha;
+            d.tintRgb = 0x00FFFFFFu;
+            return d;
+        };
+
+        // 3a & 3b: Main pass Bayer screen-door dither (zero alpha-blend mid-tones, opaqueBs_).
+        {
+            const auto imgCharFull = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/false, kMagentaClear, {},
+                {makeCharDesc(0x8001ull, 0.0f, 1.0f)});
+            const auto imgCharHalf = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/false, kMagentaClear, {},
+                {makeCharDesc(0x8001ull, 0.0f, 0.50f)});
+
+            EXPECT(hasValidImg(imgCharFull) && hasValidImg(imgCharHalf));
+            if (hasValidImg(imgCharFull) && hasValidImg(imgCharHalf)) {
+                uint32_t charFullPx = 0u, charKept = 0u, charDiscarded = 0u, charMismatch = 0u;
+                for (uint32_t y = 0u; y < kH; ++y) {
+                    for (uint32_t x = 0u; x < kW; ++x) {
+                        const size_t idx = (static_cast<size_t>(y) * kW + x) * 4u;
+                        if (!isBgPixel(imgCharFull, idx, kBgR, kBgG, kBgB)) {
+                            ++charFullPx;
+                            if (pixelsMatch(imgCharHalf, imgCharFull, idx, 1)) {
+                                ++charKept;
+                                EXPECT(imgCharHalf[idx + 3u] == 255u);
+                            } else if (isBgPixel(imgCharHalf, idx, kBgR, kBgG, kBgB)) {
+                                ++charDiscarded;
+                            } else {
+                                ++charMismatch;
+                            }
+                        }
+                    }
+                }
+                EXPECT(charFullPx > 120u);
+                EXPECT(charKept >= (charFullPx * 35u) / 100u);
+                EXPECT(charKept <= (charFullPx * 65u) / 100u);
+                EXPECT(charDiscarded >= (charFullPx * 35u) / 100u);
+                EXPECT(charMismatch == 0u);
+            }
+        }
+
+        // 3c & 3d: Stage 8 CSM shadow dither via SkinnedCharShadowPSMain + PS b4 binding +
+        //          opaque fast-path switch (PSSetShader(nullptr)) in a mixed-character frame.
+        {
+            const auto imgGroundBare = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u, {}, {});
+            const auto imgCharShadowFull = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u, {},
+                {makeCharDesc(0x8002ull, 0.0f, 1.0f)});
+            const auto imgCharShadowHalf = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u, {},
+                {makeCharDesc(0x8002ull, 0.0f, 0.50f)});
+            // fadeAlpha = 0.025f is > 0.02f (NOT skipped by CPU early-out in RenderCsmPass)
+            // and < 0.03125f (minimum Bayer 4x4 threshold), so SkinnedCharShadowPSMain MUST run
+            // and discard 100% of shadow texels via gCharTintFade.a from PS b4!
+            const auto imgCharShadowSubBayer = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u, {},
+                {makeCharDesc(0x8002ull, 0.0f, 0.025f)});
+
+            const std::vector<size_t> cMask = collectShadowMask(imgGroundBare, imgCharShadowFull, 0u, kW);
+            EXPECT(cMask.size() > 40u);
+
+            int cMaxFull = 0, cMaxHalf = 0, cMaxSub = 0;
+            const double cMeanFull = meanDropOnMask(imgGroundBare, imgCharShadowFull, cMask, cMaxFull);
+            const double cMeanHalf = meanDropOnMask(imgGroundBare, imgCharShadowHalf, cMask, cMaxHalf);
+            const double cMeanSub = meanDropOnMask(imgGroundBare, imgCharShadowSubBayer, cMask, cMaxSub);
+
+            EXPECT(cMeanFull > 25.0);
+            EXPECT(cMeanHalf > 6.0);
+            EXPECT(cMeanHalf < cMeanFull * 0.78);
+            EXPECT(cMeanSub < 1.0 && cMaxSub <= 2);
+
+            // Also verify main pass discarded 100% of sub-Bayer character pixels (image matches bare ground).
+            EXPECT(hasValidImg(imgGroundBare) && hasValidImg(imgCharShadowSubBayer));
+            if (hasValidImg(imgGroundBare) && hasValidImg(imgCharShadowSubBayer)) {
+                uint32_t subDiffs = 0u;
+                for (size_t idx = 0u; idx + 3u < imgGroundBare.size(); idx += 4u) {
+                    if (!pixelsMatch(imgGroundBare, imgCharShadowSubBayer, idx, 1)) {
+                        ++subDiffs;
+                    }
+                }
+                EXPECT(subDiffs == 0u);
+            }
+
+            // Mixed frame: faded left char (world x=+2.6, screen left, fade=0.025 -> shadowPs_ discards all)
+            // followed by opaque right char (world x=-2.2, screen right, fade=1.0 -> switches back to
+            // PSSetShader(nullptr) fast path and casts full shadow). Because the faded char discards 100%
+            // of main + shadow pixels, the full 128x128 frame must match the solo opaque char render!
+            const auto imgRightCharSolo = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u, {},
+                {makeCharDesc(0x8004ull, -2.2f, 1.0f)});
+            const auto imgMixedChars = renderFrame(
+                /*enableShadows=*/true, /*drawGround=*/true, 0xFF0A1018u, {},
+                {makeCharDesc(0x8003ull, +2.6f, 0.025f), makeCharDesc(0x8004ull, -2.2f, 1.0f)});
+
+            EXPECT(hasValidImg(imgRightCharSolo) && hasValidImg(imgMixedChars));
+            if (hasValidImg(imgRightCharSolo) && hasValidImg(imgMixedChars)) {
+                uint32_t mixedDiffs = 0u;
+                for (size_t idx = 0u; idx + 3u < imgMixedChars.size(); idx += 4u) {
+                    if (!pixelsMatch(imgRightCharSolo, imgMixedChars, idx, 1)) {
+                        ++mixedDiffs;
+                    }
+                }
+                EXPECT(mixedDiffs == 0u);
+            }
+
+            const std::vector<size_t> rightMask = collectShadowMask(imgGroundBare, imgRightCharSolo, 0u, kW);
+            EXPECT(rightMask.size() > 30u);
+            int rightMaxDrop = 0;
+            const double rightMeanDrop = meanDropOnMask(imgGroundBare, imgMixedChars, rightMask, rightMaxDrop);
+            EXPECT(rightMeanDrop > 25.0);
+        }
+
+        backend->SetShadowsConfigOverride(false, ShadowsConfig{});
+        backend->SetTerrainConfigOverride(false, TerrainConfig{});
+        backend->SetGraphicsConfigOverride(false, GraphicsConfig{});
+        backend->SetAssetBaseDirOverride(false, std::wstring{});
+    }
+
+    if (devIface) devIface->Release();
+    if (mainZ) mainZ->Release();
+    if (mainRt) mainRt->Release();
+    if (d3d) d3d->Release();
+    if (backend) {
+        backend->Shutdown();
+        EXPECT(backend->GetLastShutdownDeviceRefCount() == 0u);
+    }
+    dd->Release();
+
+    ResetBridgeState();
+    std::filesystem::remove_all(tempDir, ec);
+
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDev);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurf);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -34888,6 +35991,7 @@ int main() {
 #ifdef BW_ENABLE_CAPTURE_AB
     TestAuditP3CCaptureHardeningWarp();
 #endif
+    TestAuditP3BStage7And8BayerFadeWarp();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

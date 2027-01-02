@@ -667,22 +667,6 @@ bool Dx7InstancedMeshPass::Initialize(ID3D11Device* device, D3D_FEATURE_LEVEL fe
         return false;
     }
 
-    D3D11_BLEND_DESC fadeBsDesc{};
-    fadeBsDesc.RenderTarget[0].BlendEnable = TRUE;
-    fadeBsDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-    fadeBsDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    fadeBsDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    fadeBsDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    fadeBsDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-    fadeBsDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    fadeBsDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    hr = device->CreateBlendState(&fadeBsDesc, &fadeBs_);
-    if (FAILED(hr) || !fadeBs_) {
-        BW_LOG_ERROR("Dx7InstancedMeshPass CreateBlendState(Fade) failed (hr=0x%08X)", static_cast<unsigned>(hr));
-        ReleaseGpuResources();
-        return false;
-    }
-
     D3D11_SAMPLER_DESC sampDesc{};
     sampDesc.Filter = D3D11_FILTER_ANISOTROPIC;
     sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -716,7 +700,6 @@ void Dx7InstancedMeshPass::ReleaseGpuResources() noexcept {
     ReleaseMeshCache();
 
     SafeReleaseInst(anisoSampler_);
-    SafeReleaseInst(fadeBs_);
     SafeReleaseInst(opaqueBs_);
     SafeReleaseInst(dss_);
     SafeReleaseInst(rsFoliageCcw_);
@@ -1017,7 +1000,15 @@ bool Dx7InstancedMeshPass::UploadQueuedInstances(ID3D11Device* device, ID3D11Dev
     flatInstances_.reserve(totalQueuedInstances_);
     for (QueuedBatch& batch : queuedBatches_) {
         batch.flatStartInstance = static_cast<uint32_t>(flatInstances_.size());
-        flatInstances_.insert(flatInstances_.end(), batch.instances.begin(), batch.instances.end());
+        uint32_t fadedCount = 0u;
+        for (const InstancedMeshInstance& inst : batch.instances) {
+            if (inst.fowFadeParams[3] < kInstancedMeshFadeThreshold) {
+                ++fadedCount;
+            }
+            flatInstances_.push_back(inst);
+        }
+        batch.fadedInstanceCount = fadedCount;
+        batch.hasFadedInstance = (fadedCount > 0u);
     }
 
     if (flatInstances_.empty()) {
@@ -1220,7 +1211,8 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
         if (!batch.dedupEntryIds.empty()) {
             batch.dedupEntryIds.push_back(kNoDedupEntryId);
         }
-        if (inst.fowFadeParams[3] < 0.99f) {
+        if (inst.fowFadeParams[3] < kInstancedMeshFadeThreshold) {
+            ++batch.fadedInstanceCount;
             batch.hasFadedInstance = true;
         }
         ++totalQueuedInstances_;
@@ -1311,14 +1303,20 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
 
             if (sameBatch) {
                 QueuedBatch& batch = queuedBatches_[oldBatchIdx];
+                const bool oldFaded = (oldInst.fowFadeParams[3] < kInstancedMeshFadeThreshold);
+                const bool newFaded = (inst.fowFadeParams[3] < kInstancedMeshFadeThreshold);
                 batch.instances[oldInstIdx] = inst;
-                if (inst.fowFadeParams[3] < 0.99f) {
-                    batch.hasFadedInstance = true;
+                if (oldFaded && !newFaded && batch.fadedInstanceCount > 0u) {
+                    --batch.fadedInstanceCount;
+                } else if (!oldFaded && newFaded) {
+                    ++batch.fadedInstanceCount;
                 }
+                batch.hasFadedInstance = (batch.fadedInstanceCount > 0u);
             } else {
                 // Remove oldInstIdx from oldBatch in O(1) via swap-with-back, updating the
                 // swapped entry's instIdx so all spatial bucket references stay valid.
                 QueuedBatch& oldBatch = queuedBatches_[oldBatchIdx];
+                const bool oldFaded = (oldInst.fowFadeParams[3] < kInstancedMeshFadeThreshold);
                 const size_t lastInstIdx = oldBatch.instances.size() - 1u;
                 if (oldInstIdx != lastInstIdx) {
                     oldBatch.instances[oldInstIdx] = oldBatch.instances[lastInstIdx];
@@ -1335,6 +1333,10 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
                 if (!oldBatch.dedupEntryIds.empty()) {
                     oldBatch.dedupEntryIds.pop_back();
                 }
+                if (oldFaded && oldBatch.fadedInstanceCount > 0u) {
+                    --oldBatch.fadedInstanceCount;
+                }
+                oldBatch.hasFadedInstance = (oldBatch.fadedInstanceCount > 0u);
 
                 if (oldBatch.instances.empty() && targetBatchIt == batchIndexByKey_.end()) {
                     // Repurpose oldBatch in place for the winning variant/mirrored batch.
@@ -1342,7 +1344,9 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
                     oldBatch.meshKey = std::move(resolvedMeshKey);
                     oldBatch.mirrored = mirrored;
                     oldBatch.mesh = mesh;
-                    oldBatch.hasFadedInstance = (inst.fowFadeParams[3] < 0.99f);
+                    const bool newFaded = (inst.fowFadeParams[3] < kInstancedMeshFadeThreshold);
+                    oldBatch.fadedInstanceCount = newFaded ? 1u : 0u;
+                    oldBatch.hasFadedInstance = newFaded;
                     oldBatch.instances.push_back(inst);
                     oldBatch.dedupEntryIds.clear();
                     oldBatch.dedupEntryIds.push_back(matchEntryId);
@@ -1403,7 +1407,8 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
                     }
                     targetBatch.instances.push_back(inst);
                     targetBatch.dedupEntryIds.push_back(matchEntryId);
-                    if (inst.fowFadeParams[3] < 0.99f) {
+                    if (inst.fowFadeParams[3] < kInstancedMeshFadeThreshold) {
+                        ++targetBatch.fadedInstanceCount;
                         targetBatch.hasFadedInstance = true;
                     }
                     ref.batchIdx = targetBatchIdx;
@@ -1440,7 +1445,8 @@ bool Dx7InstancedMeshPass::TryInterceptDraw(
         }
         batch.instances.push_back(inst);
         batch.dedupEntryIds.push_back(newEntryId);
-        if (inst.fowFadeParams[3] < 0.99f) {
+        if (inst.fowFadeParams[3] < kInstancedMeshFadeThreshold) {
+            ++batch.fadedInstanceCount;
             batch.hasFadedInstance = true;
         }
         if (hasCell) {
@@ -1628,15 +1634,20 @@ bool Dx7InstancedMeshPass::RenderCsmPass(
             const uint32_t matIdx = std::min<uint32_t>(sub.materialIndex, kGlbMaxMaterials - 1u);
             const MeshOverrideSubmeshMaterial& matSpec = batch.spec.materials[matIdx];
 
-            if (matSpec.alphaCutout) {
-                const ResolvedSubmeshViews views = ResolveSubmeshViews(
-                    device, &assetManager, baseDir, batch.spec, *batch.mesh, matIdx
-                );
+            if (matSpec.alphaCutout || batch.hasFadedInstance) {
                 InstMeshMatConstants matCbData{};
                 matCbData.foliageParams[2] = kInstancedMeshAlphaCutoutRef;
-                uint32_t mf = kInstMatFlagAlphaCutout;
-                if (views.albedoSrv != nullptr) {
-                    mf |= kInstMatFlagHasAlbedo;
+                uint32_t mf = 0u;
+                ID3D11ShaderResourceView* albedoSrv = nullptr;
+                if (matSpec.alphaCutout) {
+                    const ResolvedSubmeshViews views = ResolveSubmeshViews(
+                        device, &assetManager, baseDir, batch.spec, *batch.mesh, matIdx
+                    );
+                    mf |= kInstMatFlagAlphaCutout;
+                    if (views.albedoSrv != nullptr) {
+                        mf |= kInstMatFlagHasAlbedo;
+                        albedoSrv = views.albedoSrv;
+                    }
                 }
                 matCbData.matFlags[0] = mf;
 
@@ -1650,7 +1661,7 @@ bool Dx7InstancedMeshPass::RenderCsmPass(
                 context->Unmap(matCb_, 0u);
 
                 context->PSSetShader(csmPs_, nullptr, 0u);
-                context->PSSetShaderResources(0u, 1u, &views.albedoSrv);
+                context->PSSetShaderResources(0u, 1u, &albedoSrv);
             } else {
                 ID3D11ShaderResourceView* nullSrv = nullptr;
                 context->PSSetShader(nullptr, nullptr, 0u);
@@ -1711,7 +1722,6 @@ bool Dx7InstancedMeshPass::DrawBatchMainPass(
     const CachedGpuMesh& mesh,
     uint32_t startInstance,
     uint32_t instanceCount,
-    bool hasFadedInstance,
     bool mirrored,
     const InstMeshFrameConstants& baseFrameCb,
     InstancedMeshSubmeshFilter filter
@@ -1746,7 +1756,7 @@ bool Dx7InstancedMeshPass::DrawBatchMainPass(
     }
 
     const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    context->OMSetBlendState(hasFadedInstance ? fadeBs_ : opaqueBs_, blendFactor, 0xFFFFFFFFu);
+    context->OMSetBlendState(opaqueBs_, blendFactor, 0xFFFFFFFFu);
 
     ID3D11Buffer* vbs[2] = {mesh.vb, instanceVb_};
     const UINT strides[2] = {
@@ -1933,7 +1943,6 @@ bool Dx7InstancedMeshPass::RenderMainPass(
                 *batch.mesh,
                 batch.flatStartInstance,
                 instCount,
-                batch.hasFadedInstance,
                 batch.mirrored,
                 baseFrameCb,
                 filter)) {
@@ -2076,7 +2085,6 @@ bool Dx7InstancedMeshPass::RenderSingleImmediate(
         *mesh,
         0u,
         1u,
-        inst.fowFadeParams[3] < 0.99f,
         mirrored,
         baseFrameCb
     );

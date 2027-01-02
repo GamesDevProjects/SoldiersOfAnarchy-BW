@@ -18,6 +18,7 @@
 namespace bw::dx7 {
 
 inline constexpr uint32_t kMaxQueuedSkinnedChars = 512u;
+inline constexpr float kSkinnedCharFadeThreshold = 0.995f;
 
 // Computes the determinant of the upper 3x3 linear block of a row-vector D3DMATRIX in double precision.
 double ComputeUpper3x3Det(const D3DMATRIX& m) noexcept;
@@ -90,12 +91,12 @@ public:
 
     bool IsReady() const noexcept {
         return mainVs_ != nullptr && mainPs_ != nullptr &&
-               shadowVs_ != nullptr &&
+               shadowVs_ != nullptr && shadowPs_ != nullptr &&
                mainInputLayout_ != nullptr && shadowInputLayout_ != nullptr &&
                frameCb_ != nullptr && shadowCb_ != nullptr &&
                bonePaletteCb_ != nullptr && objectCb_ != nullptr && matCb_ != nullptr &&
                rsOpaqueCw_ != nullptr && rsOpaqueCcw_ != nullptr && rsTwoSided_ != nullptr &&
-               dss_ != nullptr && opaqueBs_ != nullptr && fadeBs_ != nullptr &&
+               dss_ != nullptr && opaqueBs_ != nullptr &&
                anisoSampler_ != nullptr;
     }
 
@@ -135,7 +136,8 @@ public:
     );
 
     // Renders all queued characters (and active modular attachments) into the currently bound
-    // CSM cascade DSV using SkinnedCharShadowVSMain (depth-only).
+    // CSM cascade DSV using SkinnedCharShadowVSMain (depth-only for opaque characters,
+    // and SkinnedCharShadowPSMain Bayer screen-door dither when fadeAlpha < 0.995).
     bool RenderCsmPass(
         ID3D11Device* device,
         ID3D11DeviceContext* context,
@@ -269,6 +271,7 @@ private:
     ID3D11VertexShader* mainVs_ = nullptr;
     ID3D11PixelShader* mainPs_ = nullptr;
     ID3D11VertexShader* shadowVs_ = nullptr;
+    ID3D11PixelShader* shadowPs_ = nullptr;
     ID3D11InputLayout* mainInputLayout_ = nullptr;
     ID3D11InputLayout* shadowInputLayout_ = nullptr;
 
@@ -283,7 +286,6 @@ private:
     ID3D11RasterizerState* rsTwoSided_ = nullptr;
     ID3D11DepthStencilState* dss_ = nullptr;
     ID3D11BlendState* opaqueBs_ = nullptr;
-    ID3D11BlendState* fadeBs_ = nullptr;
     ID3D11SamplerState* anisoSampler_ = nullptr;
 
     std::map<AssetCacheKey, CachedSkinnedGpuMesh> meshCache_;

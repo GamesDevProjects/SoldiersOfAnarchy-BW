@@ -285,6 +285,12 @@ bool Dx7SkinnedCharPass::Initialize(ID3D11Device* device, D3D_FEATURE_LEVEL feat
         {"BW_SKINNED_CHAR_SHADOW", "1"},
         {nullptr, nullptr},
     };
+    static constexpr D3D_SHADER_MACRO kShadowPsDefines[] = {
+        {"BW_SKINNED_CHAR_SHADER", "1"},
+        {"BW_SKINNED_CHAR_SHADOW", "1"},
+        {"BW_SKINNED_CHAR_PS", "1"},
+        {nullptr, nullptr},
+    };
     static constexpr D3D_SHADER_MACRO kMainPs101Defines[] = {
         {"BW_SKINNED_CHAR_SHADER", "1"},
         {"BW_SKINNED_CHAR_PS", "1"},
@@ -301,10 +307,12 @@ bool Dx7SkinnedCharPass::Initialize(ID3D11Device* device, D3D_FEATURE_LEVEL feat
 
     std::vector<uint8_t> mainVsBytes;
     std::vector<uint8_t> shadowVsBytes;
+    std::vector<uint8_t> shadowPsBytes;
     std::vector<uint8_t> mainPsBytes;
 
     if (!CompileSkinnedCharShaderBytecode("SkinnedCharVSMain", "vs_4_0", kMainVsDefines, mainVsBytes) ||
         !CompileSkinnedCharShaderBytecode("SkinnedCharShadowVSMain", "vs_4_0", kShadowVsDefines, shadowVsBytes) ||
+        !CompileSkinnedCharShaderBytecode("SkinnedCharShadowPSMain", "ps_4_0", kShadowPsDefines, shadowPsBytes) ||
         !CompileSkinnedCharShaderBytecode(
             "SkinnedCharPSMain",
             supportsPs41 ? "ps_4_1" : "ps_4_0",
@@ -346,6 +354,14 @@ bool Dx7SkinnedCharPass::Initialize(ID3D11Device* device, D3D_FEATURE_LEVEL feat
         shadowVsBytes.data(), shadowVsBytes.size(), nullptr, &shadowVs_);
     if (FAILED(hr) || !shadowVs_) {
         BW_LOG_ERROR("Dx7SkinnedCharPass CreateVertexShader(Shadow) failed (hr=0x%08X)", static_cast<unsigned>(hr));
+        ReleaseGpuResources();
+        return false;
+    }
+
+    hr = device->CreatePixelShader(
+        shadowPsBytes.data(), shadowPsBytes.size(), nullptr, &shadowPs_);
+    if (FAILED(hr) || !shadowPs_) {
+        BW_LOG_ERROR("Dx7SkinnedCharPass CreatePixelShader(Shadow) failed (hr=0x%08X)", static_cast<unsigned>(hr));
         ReleaseGpuResources();
         return false;
     }
@@ -450,21 +466,6 @@ bool Dx7SkinnedCharPass::Initialize(ID3D11Device* device, D3D_FEATURE_LEVEL feat
         return false;
     }
 
-    D3D11_BLEND_DESC fadeBsDesc{};
-    fadeBsDesc.RenderTarget[0].BlendEnable = TRUE;
-    fadeBsDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-    fadeBsDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    fadeBsDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    fadeBsDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    fadeBsDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-    fadeBsDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    fadeBsDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    hr = device->CreateBlendState(&fadeBsDesc, &fadeBs_);
-    if (FAILED(hr) || !fadeBs_) {
-        ReleaseGpuResources();
-        return false;
-    }
-
     D3D11_SAMPLER_DESC sampDesc{};
     sampDesc.Filter = D3D11_FILTER_ANISOTROPIC;
     sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -498,7 +499,6 @@ void Dx7SkinnedCharPass::ReleaseGpuResources() noexcept {
     ClearAssetCache();
 
     SafeReleaseChar(anisoSampler_);
-    SafeReleaseChar(fadeBs_);
     SafeReleaseChar(opaqueBs_);
     SafeReleaseChar(dss_);
     SafeReleaseChar(rsTwoSided_);
@@ -511,6 +511,7 @@ void Dx7SkinnedCharPass::ReleaseGpuResources() noexcept {
     SafeReleaseChar(frameCb_);
     SafeReleaseChar(shadowInputLayout_);
     SafeReleaseChar(mainInputLayout_);
+    SafeReleaseChar(shadowPs_);
     SafeReleaseChar(shadowVs_);
     SafeReleaseChar(mainPs_);
     SafeReleaseChar(mainVs_);
@@ -1136,7 +1137,7 @@ bool Dx7SkinnedCharPass::ResolveMaterialForSlot(
 }
 
 // ---------------------------------------------------------------------------
-// CSM Shadow Pass (SkinnedCharShadowVSMain)
+// CSM Shadow Pass (SkinnedCharShadowVSMain + Optional SkinnedCharShadowPSMain)
 // ---------------------------------------------------------------------------
 
 void Dx7SkinnedCharPass::UnbindShadowPass(ID3D11DeviceContext* context) noexcept {
@@ -1147,11 +1148,13 @@ void Dx7SkinnedCharPass::UnbindShadowPass(ID3D11DeviceContext* context) noexcept
     const UINT zeroStride = 0u;
     const UINT zeroOffset = 0u;
     ID3D11Buffer* nullVsCbs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    ID3D11Buffer* nullPsCb = nullptr;
 
     context->IASetVertexBuffers(0u, 1u, &nullVb, &zeroStride, &zeroOffset);
     context->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0u);
     context->IASetInputLayout(nullptr);
     context->VSSetConstantBuffers(0u, 5u, nullVsCbs);
+    context->PSSetConstantBuffers(4u, 1u, &nullPsCb);
     context->VSSetShader(nullptr, nullptr, 0u);
     context->PSSetShader(nullptr, nullptr, 0u);
 }
@@ -1212,7 +1215,9 @@ bool Dx7SkinnedCharPass::RenderCsmPass(
     ID3D11Buffer* vsCbs01[2] = {shadowCb_, bonePaletteCb_};
     context->VSSetConstantBuffers(0u, 2u, vsCbs01);
     context->VSSetConstantBuffers(4u, 1u, &objectCb_);
+    context->PSSetConstantBuffers(4u, 1u, &objectCb_);
 
+    ID3D11PixelShader* boundShadowPs = nullptr;
     for (const QueuedCharacter& qc : queuedChars_) {
         if (qc.tintFade[3] <= 0.02f) {
             continue;
@@ -1225,6 +1230,12 @@ bool Dx7SkinnedCharPass::RenderCsmPass(
         if (!UploadBonePalette(context, qc.pose) || !UploadObjectConstants(context, qc)) {
             UnbindShadowPass(context);
             return false;
+        }
+
+        ID3D11PixelShader* desiredPs = (qc.tintFade[3] < kSkinnedCharFadeThreshold) ? shadowPs_ : nullptr;
+        if (desiredPs != boundShadowPs) {
+            context->PSSetShader(desiredPs, nullptr, 0u);
+            boundShadowPs = desiredPs;
         }
 
         (void)DrawMeshSubmeshesShadow(context, *baseMesh, ioStats);
@@ -1413,6 +1424,7 @@ bool Dx7SkinnedCharPass::RenderMainPass(
 
     const bool useViewProjCcw = ShouldUseFrontCounterClockwiseForGlb(frameCbData.viewProj);
     const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    context->OMSetBlendState(opaqueBs_, blendFactor, 0xFFFFFFFFu);
 
     bool anyRendered = false;
     for (const QueuedCharacter& qc : queuedChars_) {
@@ -1430,8 +1442,6 @@ bool Dx7SkinnedCharPass::RenderMainPass(
         }
 
         const bool charUseCcw = (qc.worldDetSign < 0.0f) ? !useViewProjCcw : useViewProjCcw;
-        const bool useFadeBlend = (qc.tintFade[3] < 0.995f);
-        context->OMSetBlendState(useFadeBlend ? fadeBs_ : opaqueBs_, blendFactor, 0xFFFFFFFFu);
 
         if (!DrawMeshSubmeshesMain(
                 device,

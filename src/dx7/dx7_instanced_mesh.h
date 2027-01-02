@@ -23,6 +23,7 @@ namespace bw::dx7 {
 
 inline constexpr uint32_t kInstancedMeshInitialInstanceCapacity = 256u;
 inline constexpr float kInstancedMeshAlphaCutoutRef = 0.45f;
+inline constexpr float kInstancedMeshFadeThreshold = 0.995f;
 inline constexpr float kInstancedMeshDedupRadiusM = 0.15f;
 
 // Returns true when standard right-handed glTF 2.0 CCW front faces map to CCW on screen
@@ -113,7 +114,7 @@ public:
                bendersCb_ != nullptr && instanceVb_ != nullptr &&
                rsOpaqueCw_ != nullptr && rsOpaqueCcw_ != nullptr &&
                rsFoliageCw_ != nullptr && rsFoliageCcw_ != nullptr &&
-               dss_ != nullptr && opaqueBs_ != nullptr && fadeBs_ != nullptr &&
+               dss_ != nullptr && opaqueBs_ != nullptr &&
                anisoSampler_ != nullptr;
     }
 
@@ -142,6 +143,13 @@ public:
             return false;
         }
         outMirrored = queuedBatches_[batchIndex].mirrored;
+        return true;
+    }
+    bool TryGetQueuedBatchHasFadedInstance(size_t batchIndex, bool& outHasFaded) const noexcept {
+        if (batchIndex >= queuedBatches_.size()) {
+            return false;
+        }
+        outHasFaded = queuedBatches_[batchIndex].hasFadedInstance;
         return true;
     }
     bool TryGetQueuedInstance(
@@ -312,6 +320,7 @@ private:
         std::vector<InstancedMeshInstance> instances;
         std::vector<size_t> dedupEntryIds; // parallel to instances when spec.dedup is true; empty when dedup is false
         uint32_t flatStartInstance = 0u;
+        uint32_t fadedInstanceCount = 0u;
         bool hasFadedInstance = false;
         bool mainStatsCounted = false;
     };
@@ -387,7 +396,6 @@ private:
         const CachedGpuMesh& mesh,
         uint32_t startInstance,
         uint32_t instanceCount,
-        bool hasFadedInstance,
         bool mirrored,
         const InstMeshFrameConstants& baseFrameCb,
         InstancedMeshSubmeshFilter filter = InstancedMeshSubmeshFilter::All
@@ -420,7 +428,6 @@ private:
     ID3D11RasterizerState* rsFoliageCcw_ = nullptr;
     ID3D11DepthStencilState* dss_ = nullptr;
     ID3D11BlendState* opaqueBs_ = nullptr;
-    ID3D11BlendState* fadeBs_ = nullptr;
     ID3D11SamplerState* anisoSampler_ = nullptr;
 
     std::map<MeshCacheKey, CachedGpuMesh> meshCache_;

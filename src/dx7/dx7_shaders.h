@@ -2391,6 +2391,21 @@ float3x3 PbrCotangentFrameD3D11(float3 N, float3 p, float2 uv)
 }
 #endif
 
+#if (defined(BW_INST_MESH_SHADER) && defined(BW_INST_MESH_PS)) || (defined(BW_SKINNED_CHAR_SHADER) && defined(BW_SKINNED_CHAR_PS))
+static const float kBayer4x4Matrix[16] = {
+     0.0f,  8.0f,  2.0f, 10.0f,
+    12.0f,  4.0f, 14.0f,  6.0f,
+     3.0f, 11.0f,  1.0f,  9.0f,
+    15.0f,  7.0f, 13.0f,  5.0f
+};
+
+float Bayer4x4Threshold(float2 svPosXy)
+{
+    uint2 p = uint2(svPosXy) & uint2(3u, 3u);
+    return (kBayer4x4Matrix[(p.y << 2u) | p.x] + 0.5f) * (1.0f / 16.0f);
+}
+#endif
+
 #if !defined(BW_GRASS_SHADER) && !defined(BW_INST_MESH_SHADER) && !defined(BW_SKINNED_CHAR_SHADER)
 float4 FfpPSMain(VSOut i) : SV_Target
 {
@@ -3813,6 +3828,11 @@ InstMeshVSOut InstMeshVSMain(InstMeshVSIn input)
 #ifdef BW_INST_MESH_CSM
 void InstMeshCsmPSMain(InstMeshCsmVSOut i)
 {
+    float fadeAlpha = saturate(i.fadeAlpha);
+    if (fadeAlpha < 0.995f && fadeAlpha < Bayer4x4Threshold(i.pos.xy))
+    {
+        discard;
+    }
     if ((gInstMatFlags.x & INST_MAT_FLAG_ALPHA_CUTOUT) == 0u)
     {
         return;
@@ -3820,9 +3840,8 @@ void InstMeshCsmPSMain(InstMeshCsmVSOut i)
     float4 albedoSample = ((gInstMatFlags.x & INST_MAT_FLAG_HAS_ALBEDO) != 0u)
         ? gTex0.Sample(gSamp0, i.uv)
         : float4(1.0f, 1.0f, 1.0f, 1.0f);
-    float alpha = saturate(albedoSample.a * saturate(i.fadeAlpha));
     float cutoff = (gInstFoliageParams.z > 0.0f) ? gInstFoliageParams.z : 0.45f;
-    if (alpha < cutoff)
+    if (albedoSample.a < cutoff)
     {
         discard;
     }
@@ -3874,15 +3893,20 @@ float4 InstMeshPSMain(InstMeshVSOut i) : SV_Target
     const bool csmActive = (gInstFlags.x & INST_FRAME_FLAG_CSM_ACTIVE) != 0u;
     const bool dynLightsActive = (gInstFlags.x & INST_FRAME_FLAG_DYNAMIC_LIGHTS) != 0u;
 
+    float fadeAlpha = saturate(i.fowFade.a);
+    if (fadeAlpha < 0.995f && fadeAlpha < Bayer4x4Threshold(i.pos.xy))
+    {
+        discard;
+    }
+
     float4 albedoSample = ((matFlags & INST_MAT_FLAG_HAS_ALBEDO) != 0u)
         ? gTex0.Sample(gSamp0, i.uv)
         : float4(1.0f, 1.0f, 1.0f, 1.0f);
-    float outAlpha = saturate(albedoSample.a * saturate(i.fowFade.a));
 
     if ((matFlags & INST_MAT_FLAG_ALPHA_CUTOUT) != 0u)
     {
         float cutoff = (gInstFoliageParams.z > 0.0f) ? gInstFoliageParams.z : 0.45f;
-        if (outAlpha < cutoff)
+        if (albedoSample.a < cutoff)
         {
             discard;
         }
@@ -4078,7 +4102,7 @@ float4 InstMeshPSMain(InstMeshVSOut i) : SV_Target
         outRgb = lerp(gInstFogColorParams.rgb, outRgb, fogFactor);
     }
 
-    return float4(outRgb, outAlpha);
+    return float4(outRgb, 1.0f);
 }
 #endif
 #endif // !BW_INST_MESH_PS
@@ -4183,8 +4207,24 @@ SkinnedCharVSOut SkinnedCharVSMain(SkinnedCharVSIn input)
 }
 #endif
 #else // BW_SKINNED_CHAR_PS
+#ifdef BW_SKINNED_CHAR_SHADOW
+void SkinnedCharShadowPSMain(float4 svPos : SV_Position)
+{
+    float fadeAlpha = saturate(gCharTintFade.a);
+    if (fadeAlpha < 0.995f && fadeAlpha < Bayer4x4Threshold(svPos.xy))
+    {
+        discard;
+    }
+}
+#else
 float4 SkinnedCharPSMain(SkinnedCharVSOut i) : SV_Target
 {
+    float fadeAlpha = saturate(gCharTintFade.a);
+    if (fadeAlpha < 0.995f && fadeAlpha < Bayer4x4Threshold(i.pos.xy))
+    {
+        discard;
+    }
+
     const uint matFlags = gCharMatFlags.x;
     const bool csmActive = (gCharFlags.x & SKINNED_FRAME_FLAG_CSM_ACTIVE) != 0u;
     const bool dynLightsActive = (gCharFlags.x & SKINNED_FRAME_FLAG_DYNAMIC_LIGHTS) != 0u;
@@ -4193,7 +4233,6 @@ float4 SkinnedCharPSMain(SkinnedCharVSOut i) : SV_Target
     float4 albedoSample = ((matFlags & SKINNED_MAT_FLAG_HAS_ALBEDO) != 0u)
         ? gTex0.Sample(gSamp0, i.uv)
         : float4(0.55f, 0.55f, 0.55f, 1.0f);
-    float outAlpha = saturate(albedoSample.a * saturate(gCharTintFade.a));
 
     float3 albedoLin = albedoSample.rgb * PbrSrgbToLinear(saturate(gCharTintFade.rgb));
 
@@ -4357,8 +4396,9 @@ float4 SkinnedCharPSMain(SkinnedCharVSOut i) : SV_Target
         outRgb = lerp(gCharFogColorParams.rgb, outRgb, fogFactor);
     }
 
-    return float4(outRgb, outAlpha);
+    return float4(outRgb, 1.0f);
 }
+#endif
 #endif // !BW_SKINNED_CHAR_PS
 #endif // !BW_GRASS_SHADER && !BW_INST_MESH_SHADER && !BW_SKINNED_CHAR_SHADER
 )HLSL";
