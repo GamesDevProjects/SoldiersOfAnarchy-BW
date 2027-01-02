@@ -1149,6 +1149,18 @@ std::string SerializeAchievementSidecarJson(const AchievementRunSidecar& sidecar
     oss << "  \"tainted\": " << (sidecar.tainted ? "true" : "false") << ",\n";
     oss << "  \"m4_decided_side\": " << sidecar.m4DecidedSide << ",\n";
     oss << "  \"m8a_alarm_raised\": " << (sidecar.m8aAlarmRaised ? "true" : "false") << ",\n";
+    oss << "  \"player_placed_mine_ids\": [";
+    for (size_t i = 0u; i < sidecar.playerPlacedMineIds.size(); ++i) {
+        if (i > 0u) oss << ", ";
+        oss << sidecar.playerPlacedMineIds[i];
+    }
+    oss << "],\n";
+    oss << "  \"non_player_mine_ids\": [";
+    for (size_t i = 0u; i < sidecar.nonPlayerMineIds.size(); ++i) {
+        if (i > 0u) oss << ", ";
+        oss << sidecar.nonPlayerMineIds[i];
+    }
+    oss << "],\n";
     oss << "  \"defused_mine_ids\": [";
     for (size_t i = 0u; i < sidecar.defusedMineIds.size(); ++i) {
         if (i > 0u) oss << ", ";
@@ -1207,18 +1219,26 @@ bool ParseAchievementSidecarJson(const std::string& jsonText, AchievementRunSide
             } else if (key == "m8a_alarm_raised") {
                 if (!p.ParseBool(parsed.m8aAlarmRaised)) return false;
                 sawM8aAlarm = true;
-            } else if (key == "defused_mine_ids" || key == "hijack_candidate_unit_ids") {
-                auto& vec = (key == "defused_mine_ids")
-                    ? parsed.defusedMineIds
-                    : parsed.hijackCandidateUnitIds;
+            } else if (key == "player_placed_mine_ids" ||
+                       key == "non_player_mine_ids" ||
+                       key == "defused_mine_ids" ||
+                       key == "hijack_candidate_unit_ids") {
+                auto& vec = (key == "player_placed_mine_ids")
+                    ? parsed.playerPlacedMineIds
+                    : ((key == "non_player_mine_ids")
+                        ? parsed.nonPlayerMineIds
+                        : ((key == "defused_mine_ids")
+                            ? parsed.defusedMineIds
+                            : parsed.hijackCandidateUnitIds));
                 if (!p.Consume('[')) return false;
                 if (!p.Consume(']')) {
                     while (true) {
                         uint64_t v = 0u;
                         if (!p.ParseUint64(v)) return false;
-                        if (vec.size() < 256u) {
-                            vec.push_back(static_cast<uint32_t>(v));
+                        if (vec.size() >= kAchSidecarMaxIdListEntries || v > 0xFFFFFFFFull) {
+                            return false;
                         }
+                        vec.push_back(static_cast<uint32_t>(v));
                         if (p.Consume(']')) break;
                         if (!p.Consume(',')) return false;
                     }

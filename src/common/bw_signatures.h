@@ -1414,9 +1414,198 @@ inline constexpr SignatureSpec kAchTimeBombExplode{
     "56 8B F1 8A 86 B8 01 00 00 84 C0 75 56 8B 06 6A 00 6A 00 6A 00"
 };
 
+// Achievements Complex #1 verified 1:1 RU + EN v1.1.2.178 signatures:
+// - kAchDiplomacyLookupCallSite: CY2KKIPlayer::GetDiplomacy (0x5C37D0 RU == EN), E8 call at +0x18 -> read-only
+//   diplomacy RB-tree lower_bound (0x5C4630 RU == EN). Never call 0x5C37D0 (inserts on miss); call decoded 0x5C4630.
+// - kAchBasicObjSetDamageSource: CY2KKIBasicObject::SetDamageSource (0x57CE60 RU == EN), sets [obj+0x6C+0x10/+0x14].
+// - kAchMinePlaceCallSite: mine placement call site (RU 0x6FA655 / EN 0x6FA695), E8 call at +0x22 -> 0x57CE60.
+// - kAchMineCheckTrigger: CY2KKIMine::CheckTrigger (0x5A6F20 RU == EN); +0x97 loads [mine+0x6C], +0xB4 calls vfunc_1B4.
+// - kAchMineExplode: CY2KKIMine::Explode (0x5A7000 RU == EN).
+// - kAchUnitFindSmokeWeapon: CY2KKIUnit::FindSmokeWeapon (RU 0x7213A0 / EN 0x7213E0).
+// - AreaSplashDmg caller sites (all 8 E8 call sites targeting 0x56D9A0 RU == EN).
+inline constexpr SignatureSpec kAchDiplomacyLookupCallSite{
+    "ACH_DIPLOMACY_LOOKUP_CALL_SITE",
+    ".text",
+    "83 EC 10 56 57 8B B9 94 00 00 00 8D B1 90 00 00 00 8D 44 24 1C 8B CE 50 E8 ?? ?? ?? ?? 8B 4E 04 8B 54 24 1C 3B C1"
+};
+inline constexpr uintptr_t kAchDiplomacyLookupCallOffset = 0x18u;
+inline constexpr uintptr_t kAchDiplomacyLookupNextOffset = 0x1Du;
+
+inline constexpr SignatureSpec kAchBasicObjSetDamageSource{
+    "ACH_BASIC_OBJ_SET_DAMAGE_SOURCE",
+    ".text",
+    "8B 44 24 04 83 C1 6C 50 E8 ?? ?? ?? ?? C2 04 00"
+};
+
+inline constexpr SignatureSpec kAchMinePlaceCallSite{
+    "ACH_MINE_PLACE_CALL_SITE",
+    ".text",
+    "8B 8F 98 01 00 00 51 8B CE E8 ?? ?? ?? ?? 6A 0A 8B CE E8 ?? ?? ?? ?? 84 C0 0F 84 AE FE FF FF 57 8B CE E8 ?? ?? ?? ?? E9 A1 FE FF FF"
+};
+inline constexpr uintptr_t kAchMinePlaceCallOffset = 0x22u;
+inline constexpr uintptr_t kAchMinePlaceNextOffset = 0x27u;
+
+inline constexpr SignatureSpec kAchMineCheckTrigger{
+    "ACH_MINE_CHECK_TRIGGER",
+    ".text",
+    "56 57 8B F1 E8 ?? ?? ?? ?? 84 C0 0F 85 C4 00 00 00 8B 06 8B CE FF 50 44 E8 ?? ?? ?? ?? 8B 16 8B CE 8B F8 FF 52 40"
+};
+inline constexpr uintptr_t kAchMineTriggerDamageSrcLeaOffset = 0x97u;
+inline constexpr uintptr_t kAchMineTriggerVfunc1B4CallOffset = 0xB4u;
+
+inline constexpr SignatureSpec kAchMineExplode{
+    "ACH_MINE_EXPLODE",
+    ".text",
+    "56 57 8B F1 6A 00 6A 00 6A 00 8B 06 68 A3 86 01 00 FF 90 84 01 00 00 8B 16 6A 00 8B CE C6 86 B8 01 00 00 01"
+};
+
+inline constexpr SignatureSpec kAchUnitFindSmokeWeapon{
+    "ACH_UNIT_FIND_SMOKE_WEAPON",
+    ".text",
+    "56 57 8B F9 33 F6 E8 ?? ?? ?? ?? 85 C0 7E 43 56 8B CF E8 ?? ?? ?? ?? 84 C0 74 2B 56 8B CF E8 ?? ?? ?? ?? 8B 48 14 81 F9 8C 00 00 00"
+};
+
+inline constexpr SignatureSpec kAchBasicObjDestroySplashSite{
+    "ACH_BASIC_OBJ_DESTROY_SPLASH_SITE",
+    ".text",
+    "8B 04 B8 8D 4E 6C 56 51 8B 50 10 8B CA 89 54 24 18 8B 50 0C 8B 06 51 51 51 51 52 8B CE FF 50 48"
+};
+inline constexpr uintptr_t kAchBasicObjDestroySplashCallOffset = 0x3Au;
+inline constexpr uintptr_t kAchBasicObjDestroySplashRetOffset  = 0x3Fu;
+
+inline constexpr SignatureSpec kAchRocketSplashSite1{
+    "ACH_ROCKET_SPLASH_SITE_1",
+    ".text",
+    "FF 52 48 8B 06 51 8B CE D9 1C 24 FF 50 44 8B 16 51 8B CE D9 1C 24 FF 52 40 51 D9 1C 24 E8 ?? ?? ?? ?? 83 C4 28 89 9E 88 01 00 00"
+};
+inline constexpr uintptr_t kAchRocketSplashSite1CallOffset = 0x1Du;
+inline constexpr uintptr_t kAchRocketSplashSite1RetOffset  = 0x22u;
+
+inline constexpr SignatureSpec kAchRocketSplashSite2{
+    "ACH_ROCKET_SPLASH_SITE_2",
+    ".text",
+    "51 DF 6C 24 38 8B 4C 24 4C D9 1C 24 50 8B 44 24 48 51 52 50 E8 ?? ?? ?? ?? 83 C4 28 C7 86 88 01 00 00 FF FF FF FF"
+};
+inline constexpr uintptr_t kAchRocketSplashSite2CallOffset = 0x14u;
+inline constexpr uintptr_t kAchRocketSplashSite2RetOffset  = 0x19u;
+
+// CY2KKIRocket direct-hit vfunc +0x1AC (ApplyWeaponDamage) call site (0x005C957D RU == EN):
+// call [eax+0x1AC] at +0x09 (0x005C9586), return address at +0x0F (0x005C958C).
+inline constexpr SignatureSpec kAchRocketDirectHitSite{
+    "ACH_ROCKET_DIRECT_HIT_SITE",
+    ".text",
+    "8B 03 8D 4E 6C 51 55 8B CB FF 90 AC 01 00 00 3B EF 0F 84 ?? ?? ?? ?? D9 85 84 00 00 00"
+};
+inline constexpr uintptr_t kAchRocketDirectHitCallOffset = 0x09u;
+inline constexpr uintptr_t kAchRocketDirectHitRetOffset  = 0x0Fu;
+
+inline constexpr SignatureSpec kAchWeaponSplashSite1{
+    "ACH_WEAPON_SPLASH_SITE_1",
+    ".text",
+    "8D 46 4C 53 50 8B 86 9C 00 00 00 51 8B 8E AC 00 00 00 52 8B 96 98 00 00 00 50 8B 86 94 00 00 00 51 51 8B 8E 90 00 00 00 D9 1C 24 52 50 51 E8 ?? ?? ?? ??"
+};
+inline constexpr uintptr_t kAchWeaponSplashSite1CallOffset = 0x2Eu;
+inline constexpr uintptr_t kAchWeaponSplashSite1RetOffset  = 0x33u;
+
+inline constexpr SignatureSpec kAchWeaponSplashSite2{
+    "ACH_WEAPON_SPLASH_SITE_2",
+    ".text",
+    "8D 56 4C 89 4C 24 10 8B 4C 24 38 57 52 8B 17 50 51 55 53 51 8B CF D9 1C 24 FF 52 48"
+};
+inline constexpr uintptr_t kAchWeaponSplashSite2CallOffset = 0x36u;
+inline constexpr uintptr_t kAchWeaponSplashSite2RetOffset  = 0x3Bu;
+
+inline constexpr SignatureSpec kAchWeaponSplashSite3{
+    "ACH_WEAPON_SPLASH_SITE_3",
+    ".text",
+    "83 C6 4C D8 E9 6A 00 56 50 8B 44 24 50 D9 5C 24 2C 51 52 DD D8 DD D8 DD D8 D9 44 24 44 D8 0D ?? ?? ?? ?? 8B 54 24 3C 50"
+};
+inline constexpr uintptr_t kAchWeaponSplashSite3CallOffset = 0x37u;
+inline constexpr uintptr_t kAchWeaponSplashSite3RetOffset  = 0x3Cu;
+
+inline constexpr SignatureSpec kAchWeaponSplashSite4{
+    "ACH_WEAPON_SPLASH_SITE_4",
+    ".text",
+    "8D 46 4C 6A 00 D8 E9 50 8B 44 24 48 51 8B 4C 24 50 D9 5C 24 2C 52 8B 54 24 30 DD D8 DD D8 DD D8 D9 44 24 40"
+};
+inline constexpr uintptr_t kAchWeaponSplashSite4CallOffset = 0x3Bu;
+inline constexpr uintptr_t kAchWeaponSplashSite4RetOffset  = 0x40u;
+
+inline constexpr SignatureSpec kAchWeaponSplashSite5{
+    "ACH_WEAPON_SPLASH_SITE_5",
+    ".text",
+    "8D 46 4C 53 50 8B 44 24 34 51 8B 4C 24 3C 52 8B 54 24 28 50 8B 44 24 24 51 51 8B 4C 24 50 D9 1C 24 52 50 51 E8 ?? ?? ?? ?? 83 C4 28"
+};
+inline constexpr uintptr_t kAchWeaponSplashSite5CallOffset = 0x24u;
+inline constexpr uintptr_t kAchWeaponSplashSite5RetOffset  = 0x29u;
+
+inline constexpr uintptr_t kAchSetMissionExtroCtxSlotDispOffset = 0x01u;
+
+// Decodes a rel32 E8 call target VA at callOffset inside an AoB match.
+inline std::optional<uint32_t> DecodeRel32CallTargetVa(
+    const uint8_t* matchBytes,
+    size_t maxBytes,
+    uint32_t siteVa,
+    uintptr_t callOffset
+) noexcept {
+    if (!matchBytes || maxBytes < callOffset + 5u) {
+        return std::nullopt;
+    }
+    if (matchBytes[callOffset] != 0xE8u) {
+        return std::nullopt;
+    }
+    int32_t rel32 = 0;
+    std::memcpy(&rel32, matchBytes + callOffset + 1u, sizeof(rel32));
+    const int64_t nextVa =
+        static_cast<int64_t>(siteVa) + static_cast<int64_t>(callOffset + 5u);
+    const uint32_t targetVa = static_cast<uint32_t>(nextVa + static_cast<int64_t>(rel32));
+    if (targetVa == 0u) {
+        return std::nullopt;
+    }
+    return targetVa;
+}
+
+// Decodes the read-only diplomacy RB-tree lower_bound target VA (0x5C4630 RU == EN)
+// from a kAchDiplomacyLookupCallSite match without ever calling inserting 0x5C37D0.
+inline std::optional<uint32_t> DecodeAchDiplomacyLowerBoundVa(
+    const uint8_t* matchBytes,
+    size_t maxBytes,
+    uint32_t siteVa
+) noexcept {
+    if (!matchBytes || maxBytes < kAchDiplomacyLookupNextOffset) {
+        return std::nullopt;
+    }
+    if (matchBytes[0] != 0x83u || matchBytes[1] != 0xECu || matchBytes[2] != 0x10u ||
+        matchBytes[kAchDiplomacyLookupCallOffset] != 0xE8u) {
+        return std::nullopt;
+    }
+    return DecodeRel32CallTargetVa(matchBytes, maxBytes, siteVa, kAchDiplomacyLookupCallOffset);
+}
+
+// Decodes the global mission-context pointer slot VA checked by CY2KKIEvent_SetMissionExtro::Execute
+// (`A1 [slotVa]; 85 C0; 74 0F` at kAchSetMissionExtro + 0x00).
+inline std::optional<uint32_t> DecodeAchMissionExtroContextSlotVa(
+    const uint8_t* matchBytes,
+    size_t maxBytes
+) noexcept {
+    if (!matchBytes || maxBytes < 9u) {
+        return std::nullopt;
+    }
+    if (matchBytes[0] != 0xA1u || matchBytes[5] != 0x85u || matchBytes[6] != 0xC0u ||
+        matchBytes[7] != 0x74u) {
+        return std::nullopt;
+    }
+    uint32_t slotVa = 0u;
+    std::memcpy(&slotVa, matchBytes + kAchSetMissionExtroCtxSlotDispOffset, sizeof(slotVa));
+    if (slotVa == 0u) {
+        return std::nullopt;
+    }
+    return slotVa;
+}
+
 inline constexpr size_t kStage1And2SignatureCount = 71;
 
-inline constexpr std::array<SignatureSpec, 181> kAllSignatures{{
+inline constexpr std::array<SignatureSpec, 196> kAllSignatures{{
     kTraceFileCreateCall,
     kWindowSetup,
     kCreateWindowSite,
@@ -1598,6 +1787,21 @@ inline constexpr std::array<SignatureSpec, 181> kAllSignatures{{
     kAchCharPickUpObject,
     kAchRpgCharUseItem,
     kAchTimeBombExplode,
+    kAchDiplomacyLookupCallSite,
+    kAchBasicObjSetDamageSource,
+    kAchMinePlaceCallSite,
+    kAchMineCheckTrigger,
+    kAchMineExplode,
+    kAchUnitFindSmokeWeapon,
+    kAchBasicObjDestroySplashSite,
+    kAchRocketSplashSite1,
+    kAchRocketSplashSite2,
+    kAchRocketDirectHitSite,
+    kAchWeaponSplashSite1,
+    kAchWeaponSplashSite2,
+    kAchWeaponSplashSite3,
+    kAchWeaponSplashSite4,
+    kAchWeaponSplashSite5,
 }};
 
 } // namespace bw::sig

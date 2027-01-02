@@ -5636,6 +5636,156 @@ void VerifyRetailBinarySignatures(const wchar_t* envName, const char* buildLabel
         EXPECT(stage9Vas.size() == 4u);
     }
 
+    // Verify Achievements Complex #1 (REQ-6) signatures, call targets, and offsets on BOTH RU and EN v1.1.2.178.
+    {
+        const uint64_t achTextBaseVa =
+            static_cast<uint64_t>(textSec->imageBase) + static_cast<uint64_t>(textSec->virtualAddress);
+        const uint32_t enTextShift = expectSimonSchusterLogo ? 0x40u : 0u;
+        const uint32_t enDataShift = expectSimonSchusterLogo ? 0x10u : 0u;
+
+        // 1. Read-only diplomacy map lower_bound decoded from kAchDiplomacyLookupCallSite (0x5C37D0 -> 0x5C4630).
+        const auto diploSiteVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kAchDiplomacyLookupCallSite.pattern);
+        EXPECT(diploSiteVa.has_value() && *diploSiteVa == 0x005C37D0u);
+        if (diploSiteVa) {
+            const size_t idx = static_cast<size_t>(*diploSiteVa - achTextBaseVa);
+            const auto decodedLb = bw::sig::DecodeAchDiplomacyLowerBoundVa(
+                textSec->bytes.data() + idx,
+                textSec->bytes.size() - idx,
+                *diploSiteVa
+            );
+            EXPECT(decodedLb.has_value() && *decodedLb == 0x005C4630u);
+            if (decodedLb) {
+                const size_t lbIdx = static_cast<size_t>(*decodedLb - achTextBaseVa);
+                EXPECT(lbIdx + 9u <= textSec->bytes.size());
+                if (lbIdx + 9u <= textSec->bytes.size()) {
+                    // mov eax, [ecx+4]; mov edx, [_Nil]
+                    EXPECT(textSec->bytes[lbIdx + 0u] == 0x8Bu &&
+                           textSec->bytes[lbIdx + 1u] == 0x41u &&
+                           textSec->bytes[lbIdx + 2u] == 0x04u &&
+                           textSec->bytes[lbIdx + 3u] == 0x8Bu &&
+                           textSec->bytes[lbIdx + 4u] == 0x15u);
+                }
+            }
+        }
+
+        // 2. CY2KKIBasicObject::SetDamageSource (0x57CE60) and mine placement call site (RU 0x6FA677 / EN 0x6FA6B7).
+        const auto setDmgSrcVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kAchBasicObjSetDamageSource.pattern);
+        const auto minePlaceSiteVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kAchMinePlaceCallSite.pattern);
+        EXPECT(setDmgSrcVa.has_value() && *setDmgSrcVa == 0x0057CE60u);
+        EXPECT(minePlaceSiteVa.has_value() && *minePlaceSiteVa == (0x006FA655u + enTextShift));
+        if (setDmgSrcVa && minePlaceSiteVa) {
+            const size_t idx = static_cast<size_t>(*minePlaceSiteVa - achTextBaseVa);
+            const auto targetVa = bw::sig::DecodeRel32CallTargetVa(
+                textSec->bytes.data() + idx,
+                textSec->bytes.size() - idx,
+                *minePlaceSiteVa,
+                bw::sig::kAchMinePlaceCallOffset
+            );
+            EXPECT(targetVa.has_value() && *targetVa == *setDmgSrcVa);
+        }
+
+        // 3. CY2KKIMine::CheckTrigger (0x5A6F20) & Explode (0x5A7000): verify 0x5A6FB7 lea ecx,[esi+6C] & 0x5A6FD4 call [ebx+1B4].
+        const auto mineTriggerVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kAchMineCheckTrigger.pattern);
+        const auto mineExplodeVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kAchMineExplode.pattern);
+        EXPECT(mineTriggerVa.has_value() && *mineTriggerVa == 0x005A6F20u);
+        EXPECT(mineExplodeVa.has_value() && *mineExplodeVa == 0x005A7000u);
+        if (mineTriggerVa) {
+            const size_t baseIdx = static_cast<size_t>(*mineTriggerVa - achTextBaseVa);
+            const size_t leaIdx = baseIdx + bw::sig::kAchMineTriggerDamageSrcLeaOffset;
+            const size_t callIdx = baseIdx + bw::sig::kAchMineTriggerVfunc1B4CallOffset;
+            EXPECT(callIdx + 6u <= textSec->bytes.size());
+            if (callIdx + 6u <= textSec->bytes.size()) {
+                EXPECT(textSec->bytes[leaIdx + 0u] == 0x8Du &&
+                       textSec->bytes[leaIdx + 1u] == 0x4Eu &&
+                       textSec->bytes[leaIdx + 2u] == 0x6Cu);
+                EXPECT(textSec->bytes[callIdx + 0u] == 0xFFu &&
+                       textSec->bytes[callIdx + 1u] == 0x93u &&
+                       textSec->bytes[callIdx + 2u] == 0xB4u &&
+                       textSec->bytes[callIdx + 3u] == 0x01u &&
+                       textSec->bytes[callIdx + 4u] == 0x00u &&
+                       textSec->bytes[callIdx + 5u] == 0x00u);
+            }
+        }
+
+        // 4. CY2KKIUnit::FindSmokeWeapon (RU 0x7213A0 / EN 0x7213E0).
+        const auto findSmokeVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kAchUnitFindSmokeWeapon.pattern);
+        EXPECT(findSmokeVa.has_value() && *findSmokeVa == (0x007213A0u + enTextShift));
+
+        // 5. CY2KKIEvent_SetMissionExtro::Execute (0x595360) mission-context global slot (RU 0x875A94 / EN 0x875AA4).
+        const auto extroVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kAchSetMissionExtro.pattern);
+        EXPECT(extroVa.has_value() && *extroVa == 0x00595360u);
+        if (extroVa) {
+            const size_t idx = static_cast<size_t>(*extroVa - achTextBaseVa);
+            const auto ctxSlot = bw::sig::DecodeAchMissionExtroContextSlotVa(
+                textSec->bytes.data() + idx,
+                textSec->bytes.size() - idx
+            );
+            EXPECT(ctxSlot.has_value() && *ctxSlot == (0x00875A94u + enDataShift));
+        }
+
+        // 6. ApplyWeaponDamage (0x57CB70) ends with ret 8 (C2 08 00 at 0x57CCFC).
+        const auto applyWepVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kAchApplyWeaponDamage.pattern);
+        EXPECT(applyWepVa.has_value() && *applyWepVa == 0x0057CB70u);
+        if (applyWepVa) {
+            const size_t retIdx = static_cast<size_t>((*applyWepVa - achTextBaseVa) + 0x18Cu);
+            EXPECT(retIdx + 3u <= textSec->bytes.size());
+            if (retIdx + 3u <= textSec->bytes.size()) {
+                EXPECT(textSec->bytes[retIdx + 0u] == 0xC2u &&
+                       textSec->bytes[retIdx + 1u] == 0x08u &&
+                       textSec->bytes[retIdx + 2u] == 0x00u);
+            }
+        }
+
+        // 7. All 8 AreaSplashDmg caller sites resolve 1:1 and decode directly to kAchAreaSplashDmg (0x56D9A0).
+        const auto areaSplashVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kAchAreaSplashDmg.pattern);
+        EXPECT(areaSplashVa.has_value() && *areaSplashVa == 0x0056D9A0u);
+        if (areaSplashVa) {
+            struct SplashSiteCheck {
+                const bw::sig::SignatureSpec* spec;
+                uintptr_t callOffset;
+                uint32_t expectedSiteVa;
+            };
+            const SplashSiteCheck checks[8] = {
+                {&bw::sig::kAchBasicObjDestroySplashSite, bw::sig::kAchBasicObjDestroySplashCallOffset, 0x0057B50Cu},
+                {&bw::sig::kAchRocketSplashSite1,         bw::sig::kAchRocketSplashSite1CallOffset,     0x005C8D2Du},
+                {&bw::sig::kAchRocketSplashSite2,         bw::sig::kAchRocketSplashSite2CallOffset,     0x005C962Au},
+                {&bw::sig::kAchWeaponSplashSite1,         bw::sig::kAchWeaponSplashSite1CallOffset,     0x005E1D93u},
+                {&bw::sig::kAchWeaponSplashSite2,         bw::sig::kAchWeaponSplashSite2CallOffset,     0x005E2A16u},
+                {&bw::sig::kAchWeaponSplashSite3,         bw::sig::kAchWeaponSplashSite3CallOffset,     0x005E2F9Du},
+                {&bw::sig::kAchWeaponSplashSite4,         bw::sig::kAchWeaponSplashSite4CallOffset,     0x005E3416u},
+                {&bw::sig::kAchWeaponSplashSite5,         bw::sig::kAchWeaponSplashSite5CallOffset,     0x005E7309u},
+            };
+            for (const SplashSiteCheck& sc : checks) {
+                const auto siteVa = bw::ScanPeFileSectionUnique(*textSec, sc.spec->pattern);
+                EXPECT(siteVa.has_value() && *siteVa == sc.expectedSiteVa);
+                if (siteVa) {
+                    const size_t idx = static_cast<size_t>(*siteVa - achTextBaseVa);
+                    const auto targetVa = bw::sig::DecodeRel32CallTargetVa(
+                        textSec->bytes.data() + idx,
+                        textSec->bytes.size() - idx,
+                        *siteVa,
+                        sc.callOffset
+                    );
+                    EXPECT(targetVa.has_value() && *targetVa == *areaSplashVa);
+                }
+            }
+        }
+        const auto rocketDirectHitVa = bw::ScanPeFileSectionUnique(*textSec, bw::sig::kAchRocketDirectHitSite.pattern);
+        EXPECT(rocketDirectHitVa.has_value() && *rocketDirectHitVa == 0x005C957Du);
+        if (rocketDirectHitVa) {
+            const size_t idx = static_cast<size_t>(*rocketDirectHitVa - achTextBaseVa);
+            const size_t callIdx = idx + bw::sig::kAchRocketDirectHitCallOffset;
+            EXPECT(callIdx + 6u <= textSec->bytes.size());
+            if (callIdx + 6u <= textSec->bytes.size()) {
+                // call dword ptr [eax + 0x1AC] at 0x005C9586, return address at 0x005C958C
+                EXPECT(textSec->bytes[callIdx + 0u] == 0xFFu && textSec->bytes[callIdx + 1u] == 0x90u);
+                EXPECT(textSec->bytes[callIdx + 2u] == 0xACu && textSec->bytes[callIdx + 3u] == 0x01u);
+                EXPECT(textSec->bytes[callIdx + 4u] == 0x00u && textSec->bytes[callIdx + 5u] == 0x00u);
+                EXPECT(*rocketDirectHitVa + bw::sig::kAchRocketDirectHitRetOffset == 0x005C958Cu);
+            }
+        }
+    }
+
     // Sanity-check .data section scanning on real retail builds.
     // "tracefile.log\0"
     const auto traceLogStrCount = bw::CountPeFileSectionMatches(
@@ -15767,6 +15917,1153 @@ void TestAchievementsSystemLogic() {
         EXPECT(!trTaint.IsRunTainted());
         trTaint.OnDialogStarted("Walking_Dialog", true);
         EXPECT(beTaint.IsUnlocked(AchievementId::JokeM1EnjoyTheWalk));
+    }
+
+    // 6. Complex #1 (REQ-6) Binary Attribution & Hardening Unit Tests.
+    {
+        // 6a. Verified crew list offset constant (0x430) & passenger list offset (0x43C).
+        EXPECT(kAchUnitCrewListOffset == 0x430u);
+        EXPECT(kAchUnitPassListOffset == 0x43Cu);
+
+        // 6b. Read-only diplomacy map lookup (enemy == 1 vs neutral == 0 vs friend == 2 vs sentinel/mismatch/self).
+        struct FakeDiploNode {
+            FakeDiploNode* left = nullptr;
+            FakeDiploNode* parent = nullptr;
+            FakeDiploNode* right = nullptr;
+            uint32_t key = 0u;
+            uint32_t relation = 0u;
+        };
+        static_assert(offsetof(FakeDiploNode, key) == kAchDiplomacyNodeKeyOffset);
+        static_assert(offsetof(FakeDiploNode, relation) == kAchDiplomacyNodeRelationOffset);
+
+        struct FakeDiploMap {
+            uint32_t pad0 = 0u;
+            FakeDiploNode* head = nullptr; // +0x04
+            uint32_t size = 0u;
+        };
+        static_assert(offsetof(FakeDiploMap, head) == kAchDiplomacyMapHeadOffset);
+
+        struct FakeDiploLookup {
+            static const void* __thiscall LowerBound(const void* mapThis, const uint32_t* keyPtr) {
+                const auto* m = static_cast<const FakeDiploMap*>(mapThis);
+                if (!m || !m->head || !keyPtr) return nullptr;
+                const uint32_t targetKey = *keyPtr;
+                const FakeDiploNode* head = m->head;
+                const FakeDiploNode* cur = head->parent; // root
+                const FakeDiploNode* res = head;
+                while (cur != nullptr) {
+                    if (cur->key < targetKey) {
+                        cur = cur->right;
+                    } else {
+                        res = cur;
+                        cur = cur->left;
+                    }
+                }
+                return res;
+            }
+        };
+
+        FakeDiploNode head{};
+        FakeDiploNode nodeNeutral{};
+        FakeDiploNode nodeEnemy{};
+        FakeDiploNode nodeFriend{};
+        // BST: root = enemy (id 20, rel 1), left = neutral (id 10, rel 0), right = friend (id 30, rel 2)
+        nodeNeutral.key = 10u; nodeNeutral.relation = kAchDiplomacyRelationNeutral;
+        nodeEnemy.key   = 20u; nodeEnemy.relation   = kAchDiplomacyRelationEnemy;
+        nodeFriend.key  = 30u; nodeFriend.relation  = kAchDiplomacyRelationFriend;
+        nodeEnemy.left = &nodeNeutral;
+        nodeEnemy.right = &nodeFriend;
+        head.parent = &nodeEnemy;
+
+        alignas(16) uint8_t localPlayer[0xC0]{};
+        FakeDiploMap mapVal{};
+        mapVal.head = &head;
+        mapVal.size = 3u;
+        std::memcpy(localPlayer + kAchPlayerDiplomacyMapOffset, &mapVal, sizeof(mapVal));
+        const uint32_t localId = 1u;
+        std::memcpy(localPlayer + kAchPlayerIdOffset, &localId, sizeof(localId));
+
+        auto makePlayer = [](uint8_t (&buf)[0x60], uint32_t id) {
+            std::memset(buf, 0, sizeof(buf));
+            std::memcpy(buf + kAchPlayerIdOffset, &id, sizeof(id));
+        };
+        alignas(16) uint8_t neutralPlayer[0x60]{};
+        alignas(16) uint8_t enemyPlayer[0x60]{};
+        alignas(16) uint8_t allyPlayer[0x60]{};
+        alignas(16) uint8_t unlistedLowPlayer[0x60]{};  // id 15 (lower_bound returns key 20 -> key mismatch!)
+        alignas(16) uint8_t unlistedHighPlayer[0x60]{}; // id 99 (lower_bound returns head sentinel!)
+        makePlayer(neutralPlayer, 10u);
+        makePlayer(enemyPlayer, 20u);
+        makePlayer(allyPlayer, 30u);
+        makePlayer(unlistedLowPlayer, 15u);
+        makePlayer(unlistedHighPlayer, 99u);
+
+        auto makePartyObj = [](uint8_t (&buf)[0x1B0], const void* ownerPlayer) {
+            std::memset(buf, 0, sizeof(buf));
+            std::memcpy(buf + 0x198u, &ownerPlayer, sizeof(ownerPlayer));
+        };
+        alignas(16) uint8_t ownObj[0x1B0]{};
+        alignas(16) uint8_t neutralObj[0x1B0]{};
+        alignas(16) uint8_t enemyObj[0x1B0]{};
+        alignas(16) uint8_t allyObj[0x1B0]{};
+        alignas(16) uint8_t unlistedLowObj[0x1B0]{};
+        alignas(16) uint8_t unlistedHighObj[0x1B0]{};
+        alignas(16) uint8_t nullOwnerObj[0x1B0]{};
+        makePartyObj(ownObj, localPlayer);
+        makePartyObj(neutralObj, neutralPlayer);
+        makePartyObj(enemyObj, enemyPlayer);
+        makePartyObj(allyObj, allyPlayer);
+        makePartyObj(unlistedLowObj, unlistedLowPlayer);
+        makePartyObj(unlistedHighObj, unlistedHighPlayer);
+        makePartyObj(nullOwnerObj, nullptr);
+
+        const DiplomacyLowerBoundFn lbFn = &FakeDiploLookup::LowerBound;
+        EXPECT(IsPartyObjectHostileToPlayerWithLookup(enemyObj, localPlayer, lbFn));
+        EXPECT(!IsPartyObjectHostileToPlayerWithLookup(neutralObj, localPlayer, lbFn));
+        EXPECT(!IsPartyObjectHostileToPlayerWithLookup(allyObj, localPlayer, lbFn));
+        EXPECT(!IsPartyObjectHostileToPlayerWithLookup(ownObj, localPlayer, lbFn));
+        EXPECT(!IsPartyObjectHostileToPlayerWithLookup(nullOwnerObj, localPlayer, lbFn));
+        EXPECT(!IsPartyObjectHostileToPlayerWithLookup(unlistedLowObj, localPlayer, lbFn));
+        EXPECT(!IsPartyObjectHostileToPlayerWithLookup(unlistedHighObj, localPlayer, lbFn));
+        EXPECT(!IsPartyObjectHostileToPlayerWithLookup(enemyObj, localPlayer, nullptr)); // fail-closed
+        // Map size must remain untouched (read-only lookup never inserts).
+        FakeDiploMap mapAfter{};
+        std::memcpy(&mapAfter, localPlayer + kAchPlayerDiplomacyMapOffset, sizeof(mapAfter));
+        EXPECT(mapAfter.size == 3u);
+
+        // 6c. ApplyWeaponDamage context (ammoDataset+0x08, damageSource+0x10/+0x14) & DamageInfo.words[5].
+        alignas(16) uint8_t ammoDataset[0x90]{};
+        const uint32_t dragunovId = kAchAmmoDragunov;
+        std::memcpy(ammoDataset + kAchAmmoDatasetIdOffset, &dragunovId, sizeof(dragunovId));
+        alignas(16) uint8_t dmgSrc[0x30]{};
+        const void* shooterPtr = ownObj;
+        const void* playerPtr = localPlayer;
+        std::memcpy(dmgSrc + kAchDamageSourceOwnerObjOffset, &shooterPtr, sizeof(shooterPtr));
+        std::memcpy(dmgSrc + kAchDamageSourcePlayerOffset, &playerPtr, sizeof(playerPtr));
+
+        const ThreadDamageContext wepCtx = BuildWeaponDamageContext(ammoDataset, dmgSrc);
+        EXPECT(wepCtx.ammoId == kAchAmmoDragunov);
+        EXPECT(wepCtx.ownerPtr == shooterPtr);
+        EXPECT(wepCtx.ownerPlayerPtr == playerPtr);
+        EXPECT(wepCtx.sourcePtr == dmgSrc);
+
+        RetailDamageInfoPod dmgPod{};
+        dmgPod.words[5] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dmgSrc));
+        dmgPod.words[6] = 0xDEADBEEFu; // words[6] must NEVER be read as source pointer
+        EXPECT(ExtractDamageInfoSourcePtr(dmgPod) == dmgSrc);
+        dmgPod.words[5] = 0u;
+        EXPECT(ExtractDamageInfoSourcePtr(dmgPod) == nullptr);
+
+        // 6d. SafeResolveScriptCharOwner (+0x0C first with inner per-offset SEH resisting 0xFFFFFFFF at +0x10).
+        alignas(16) uint8_t fakeChar[0x40]{};
+        const uint32_t charClass = kAchObjClassChar;
+        std::memcpy(fakeChar + 0x08u, &charClass, sizeof(charClass));
+        const void* subobjPtr = fakeChar + 0x14u;
+        alignas(16) uint8_t scriptElem[0x30]{};
+        const uint32_t sentinelNegOne = 0xFFFFFFFFu;
+        std::memcpy(scriptElem + 0x0Cu, &subobjPtr, sizeof(subobjPtr));
+        std::memcpy(scriptElem + 0x10u, &sentinelNegOne, sizeof(sentinelNegOne));
+        EXPECT(SafeResolveScriptCharOwner(scriptElem) == fakeChar);
+
+        // Deterministically inaccessible PAGE_NOACCESS address at +0x0C must be caught by inner per-offset SEH
+        // so +0x14 still resolves cleanly.
+        auto* const noAccessPage = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS)
+        );
+        EXPECT(noAccessPage != nullptr);
+        if (noAccessPage) {
+            const uintptr_t badUnmapped = reinterpret_cast<uintptr_t>(noAccessPage + 0x100u);
+            std::memcpy(scriptElem + 0x0Cu, &badUnmapped, sizeof(badUnmapped));
+            std::memcpy(scriptElem + 0x14u, &subobjPtr, sizeof(subobjPtr));
+            EXPECT(SafeResolveScriptCharOwner(scriptElem) == fakeChar);
+            VirtualFree(noAccessPage, 0, MEM_RELEASE);
+        }
+        EXPECT(SafeResolveScriptCharOwner(nullptr) == nullptr);
+
+        // 6e. AreaSplashDmg caller-context ammoId & mine/C4 resolution (never reads DamageSource+0x14 Player* as ammoId).
+        AreaSplashCallerSites splashSites{};
+        splashSites.basicObjDestroyRet = 0x0057B54Bu;
+        splashSites.rocketRet1         = 0x005C8D4Fu;
+        splashSites.rocketRet2         = 0x005C9643u;
+        splashSites.rocketDirectHitRet = 0x005C958Cu;
+        splashSites.weaponRets[0]      = 0x005E1DC6u;
+
+        alignas(16) uint8_t grenadeDataset[0x90]{};
+        const uint32_t grenadeId = kAchAmmoGrenade;
+        std::memcpy(grenadeDataset + kAchAmmoDatasetIdOffset, &grenadeId, sizeof(grenadeId));
+
+        alignas(16) uint8_t fakeRocket[0x180]{};
+        const void* dsPtr = grenadeDataset;
+        std::memcpy(fakeRocket + kAchRocketAmmoDatasetOffset, &dsPtr, sizeof(dsPtr));
+        std::memcpy(fakeRocket + kAchObjDamageSourceOffset + kAchDamageSourceOwnerObjOffset, &shooterPtr, sizeof(shooterPtr));
+        std::memcpy(fakeRocket + kAchObjDamageSourceOffset + kAchDamageSourcePlayerOffset, &playerPtr, sizeof(playerPtr));
+        const ThreadDamageContext rocketCtx = BuildAreaSplashDamageContext(
+            splashSites.rocketRet2, splashSites, fakeRocket + kAchObjDamageSourceOffset, nullptr, 42u
+        );
+        EXPECT(rocketCtx.ammoId == kAchAmmoGrenade);
+        EXPECT(rocketCtx.ownerPtr == shooterPtr);
+        EXPECT(rocketCtx.ownerPlayerPtr == playerPtr);
+        EXPECT(rocketCtx.splashWaveId == 42u);
+        EXPECT(!rocketCtx.inMineOrC4);
+
+        alignas(16) uint8_t molotovDataset[0x90]{};
+        const uint32_t molotovId = kAchAmmoMolotov;
+        std::memcpy(molotovDataset + kAchAmmoDatasetIdOffset, &molotovId, sizeof(molotovId));
+        alignas(16) uint8_t fakeAmmoSlot[0x40]{};
+        const void* molDsPtr = molotovDataset;
+        std::memcpy(fakeAmmoSlot + kAchAmmoSlotDatasetOffset, &molDsPtr, sizeof(molDsPtr));
+        alignas(16) uint8_t fakeWeapon[0x120]{};
+        const void* slotPtr = fakeAmmoSlot;
+        std::memcpy(fakeWeapon + kAchWeaponAmmoSlotOffset, &slotPtr, sizeof(slotPtr));
+        std::memcpy(fakeWeapon + kAchWeaponDamageSourceOffset + kAchDamageSourceOwnerObjOffset, &shooterPtr, sizeof(shooterPtr));
+        std::memcpy(fakeWeapon + kAchWeaponDamageSourceOffset + kAchDamageSourcePlayerOffset, &playerPtr, sizeof(playerPtr));
+        const ThreadDamageContext weaponSplashCtx = BuildAreaSplashDamageContext(
+            splashSites.weaponRets[0], splashSites, fakeWeapon + kAchWeaponDamageSourceOffset, nullptr, 43u
+        );
+        EXPECT(weaponSplashCtx.ammoId == kAchAmmoMolotov);
+        EXPECT(weaponSplashCtx.ownerPtr == shooterPtr);
+        EXPECT(weaponSplashCtx.ownerPlayerPtr == playerPtr);
+
+        // BasicObj destroy splash: TimeBomb sets inMineOrC4=true, exploding Unit sets inMineOrC4=false.
+        alignas(16) uint8_t fakeC4[0x100]{};
+        const uint32_t c4Class = kAchObjClassTimeBomb;
+        std::memcpy(fakeC4 + 0x08u, &c4Class, sizeof(c4Class));
+        std::memcpy(fakeC4 + kAchMinePlanterPlayerOffset, &playerPtr, sizeof(playerPtr));
+        const ThreadDamageContext c4SplashCtx = BuildAreaSplashDamageContext(
+            splashSites.basicObjDestroyRet, splashSites, fakeC4 + kAchObjDamageSourceOffset, fakeC4, 44u
+        );
+        EXPECT(c4SplashCtx.inMineOrC4);
+        EXPECT(c4SplashCtx.ownerPlayerPtr == playerPtr);
+
+        alignas(16) uint8_t fakeVehicle[0x100]{};
+        const uint32_t unitClass = kAchObjClassUnit;
+        std::memcpy(fakeVehicle + 0x08u, &unitClass, sizeof(unitClass));
+        const ThreadDamageContext vehSplashCtx = BuildAreaSplashDamageContext(
+            splashSites.basicObjDestroyRet, splashSites, fakeVehicle + kAchObjDamageSourceOffset, fakeVehicle, 45u
+        );
+        EXPECT(!vehSplashCtx.inMineOrC4);
+        EXPECT(vehSplashCtx.ammoId == 0u);
+
+        // 6f. CY2KKIMine planter ownership at [mine+0x7C/+0x80] (independent of +0x198).
+        alignas(16) uint8_t playerMine[0x1B0]{};
+        std::memcpy(playerMine + kAchMinePlanterPlayerOffset, &playerPtr, sizeof(playerPtr));
+        EXPECT(IsExplosivePlantedByPlayer(playerMine, localPlayer));
+        std::memset(playerMine, 0, sizeof(playerMine));
+        std::memcpy(playerMine + kAchMinePlanterObjOffset, &shooterPtr, sizeof(shooterPtr));
+        EXPECT(IsExplosivePlantedByPlayer(playerMine, localPlayer));
+        alignas(16) uint8_t enemyMine[0x1B0]{};
+        const void* enemyObjPtr = enemyObj;
+        const void* enemyPlayerPtr = enemyPlayer;
+        std::memcpy(enemyMine + kAchMinePlanterObjOffset, &enemyObjPtr, sizeof(enemyObjPtr));
+        std::memcpy(enemyMine + kAchMinePlanterPlayerOffset, &enemyPlayerPtr, sizeof(enemyPlayerPtr));
+        std::memcpy(enemyMine + 0x198u, &playerPtr, sizeof(playerPtr)); // garbage at +0x198 must be ignored!
+        EXPECT(!IsExplosivePlantedByPlayer(enemyMine, localPlayer));
+
+        // 6g. Signed int32_t Fly timer normalization (<= 0 -> 0).
+        EXPECT(NormalizeSignedFlyTimerMs(25000) == 25000u);
+        EXPECT(NormalizeSignedFlyTimerMs(1) == 1u);
+        EXPECT(NormalizeSignedFlyTimerMs(0) == 0u);
+        EXPECT(NormalizeSignedFlyTimerMs(-1) == 0u);
+        EXPECT(NormalizeSignedFlyTimerMs(-5000) == 0u);
+        EXPECT(NormalizeSignedFlyTimerMs(std::numeric_limits<int32_t>::min()) == 0u);
+
+        // 6h. Nested TLS ScopedThreadDamageContext: zero bleed across chain explosions & clean restore.
+        EXPECT(GetCurrentThreadDamageContext().depth == 0);
+        {
+            ThreadDamageContext flameOuter{};
+            flameOuter.inFlameCone = true;
+            flameOuter.ammoId = kAchAmmoFlamer;
+            flameOuter.ownerPtr = const_cast<void*>(shooterPtr);
+            ScopedThreadDamageContext outerScope(flameOuter);
+            EXPECT(GetCurrentThreadDamageContext().depth == 1);
+            EXPECT(GetCurrentThreadDamageContext().inFlameCone);
+            EXPECT(GetCurrentThreadDamageContext().ammoId == kAchAmmoFlamer);
+
+            {
+                ThreadDamageContext chainInner{};
+                chainInner.splashWaveId = 77u;
+                ScopedThreadDamageContext innerScope(chainInner);
+                const ThreadDamageContext cur = GetCurrentThreadDamageContext();
+                EXPECT(cur.depth == 2);
+                EXPECT(!cur.inFlameCone); // must NOT bleed from outer flame
+                EXPECT(!cur.inMineOrC4);
+                EXPECT(cur.ammoId == 0u);
+                EXPECT(cur.splashWaveId == 77u);
+                EXPECT(cur.ownerPtr == nullptr);
+            }
+
+            const ThreadDamageContext restored = GetCurrentThreadDamageContext();
+            EXPECT(restored.depth == 1);
+            EXPECT(restored.inFlameCone);
+            EXPECT(restored.ammoId == kAchAmmoFlamer);
+            EXPECT(restored.splashWaveId == 0u);
+        }
+        EXPECT(GetCurrentThreadDamageContext().depth == 0);
+
+        // 6i. Tracker hardening: Fernglas erase-only grace, signed Fly timer kill, mine anti-farm sidecar persistence,
+        //     official campaign leaf allowlist, fail-closed anti-cheat hook flag, and MissionExtro null-context guard.
+        const std::wstring c1Store = (tempDir / L"tracker_c1_hardening.json").wstring();
+        LocalJsonAchievementBackend c1Be(c1Store);
+        AchievementTrackerCore c1Tr(&c1Be);
+
+        // Custom / skirmish map must block BOTH general and mission achievements!
+        c1Tr.OnMissionStartedFresh("Missions\\Custom\\Skirmish_Arena.mis");
+        {
+            AchievementKillEvent customKill{};
+            customKill.attackerIsPlayer = true;
+            customKill.victimIsHostile = true;
+            customKill.victimClassType = kAchObjClassChar;
+            customKill.ammoId = kAchAmmoKnife;
+            c1Tr.OnKillEvent(customKill, true);
+            EXPECT(!c1Be.IsUnlocked(AchievementId::MechSilentBlade));
+
+            c1Tr.OnPlayerUnitDamagedByEnemy(10u, 1000u);
+            c1Tr.OnPlayerUnitThrewSmoke(10u, 2000u, true);
+            EXPECT(!c1Be.IsUnlocked(AchievementId::MechSmokeScreen));
+        }
+
+        // Tutorial allows tutorial gags & general knife kill, blocks #4 SapperTrap and #5 DefusalExpert.
+        c1Tr.OnMissionStartedFresh("Missions\\Tutorial\\Tutorial.mis");
+        {
+            AchievementKillEvent tutMineKill{};
+            tutMineKill.attackerIsPlayer = true;
+            tutMineKill.victimIsHostile = true;
+            tutMineKill.victimClassType = kAchObjClassUnit;
+            tutMineKill.victimOlbId = 14u;
+            tutMineKill.viaPlayerMineOrC4 = true;
+            c1Tr.OnKillEvent(tutMineKill, true);
+            EXPECT(!c1Be.IsUnlocked(AchievementId::MechSapperTrap));
+        }
+
+        // Switch to official campaign map (Mission 1).
+        c1Tr.OnMissionStartedFresh("Missions\\Campaign\\Mission_1\\Mission_1.mis");
+
+        // Fernglas OnEnd without matching OnStart must NOT arm the 8s spotter grace window!
+        c1Tr.OnPlayerCharFernglasEnd(77u, 10000u);
+        {
+            AchievementKillEvent noStartSnipe{};
+            noStartSnipe.nowMs = 12000u;
+            noStartSnipe.attackerIsPlayer = true;
+            noStartSnipe.victimIsHostile = true;
+            noStartSnipe.victimClassType = kAchObjClassChar;
+            noStartSnipe.ammoId = kAchAmmoDragunov;
+            noStartSnipe.distance = 60.0f;
+            c1Tr.OnKillEvent(noStartSnipe, true);
+            EXPECT(!c1Be.IsUnlocked(AchievementId::MechSpotterSniper));
+        }
+        // Paired Start -> End DOES arm grace, and duplicate End after erase does NOT extend it!
+        c1Tr.OnPlayerCharFernglasStart(77u, 20000u);
+        c1Tr.OnPlayerCharFernglasEnd(77u, 21000u);
+        c1Tr.OnPlayerCharFernglasEnd(77u, 35000u); // already erased -> must NOT update lastFernglasEndMs_
+        {
+            AchievementKillEvent expiredSnipe{};
+            expiredSnipe.nowMs = 36000u; // 15s after 21000ms (> 8s grace), only 1s after bogus 35000ms!
+            expiredSnipe.attackerIsPlayer = true;
+            expiredSnipe.victimIsHostile = true;
+            expiredSnipe.victimClassType = kAchObjClassChar;
+            expiredSnipe.ammoId = kAchAmmoDragunov;
+            expiredSnipe.distance = 60.0f;
+            c1Tr.OnKillEvent(expiredSnipe, true);
+            EXPECT(!c1Be.IsUnlocked(AchievementId::MechSpotterSniper));
+
+            AchievementKillEvent validGraceSnipe = expiredSnipe;
+            validGraceSnipe.nowMs = 25000u; // within 8s of real End (21000ms)
+            c1Tr.OnKillEvent(validGraceSnipe, true);
+            EXPECT(c1Be.IsUnlocked(AchievementId::MechSpotterSniper));
+        }
+
+        // Negative Fly timer normalized to 0 breaks Fly streak and never unlocks #7.
+        c1Tr.OnPlayerCharUsedFly(88u, 0u);
+        for (int32_t rawT : {25000, 15000, -100, -50}) {
+            AchievementKillEvent fk{};
+            fk.attackerIsPlayer = true;
+            fk.attackerObjectId = 88u;
+            fk.attackerFlyTimerMs = NormalizeSignedFlyTimerMs(rawT);
+            fk.victimIsHostile = true;
+            fk.victimClassType = kAchObjClassChar;
+            c1Tr.OnKillEvent(fk, true);
+        }
+        EXPECT(!c1Be.IsUnlocked(AchievementId::MechFlyHigh));
+
+        // Mine placement sidecar persistence prevents self-mine farming across save/load!
+        c1Tr.OnPlayerMinePlaced(1234u);
+        const AchievementRunSidecar mineSnap = c1Tr.BuildSidecarSnapshot(50000u, 133000000000000000ull);
+        EXPECT(mineSnap.playerPlacedMineIds.size() == 1u && mineSnap.playerPlacedMineIds[0] == 1234u);
+        const std::string mineJson = SerializeAchievementSidecarJson(mineSnap);
+        AchievementRunSidecar parsedMineSnap{};
+        EXPECT(ParseAchievementSidecarJson(mineJson, parsedMineSnap));
+        EXPECT(parsedMineSnap.playerPlacedMineIds.size() == 1u && parsedMineSnap.playerPlacedMineIds[0] == 1234u);
+
+        c1Tr.OnMissionLoadedFromSave("mission_1", &parsedMineSnap, false);
+        c1Tr.OnPlayerCharDisarmedMine(1234u, true); // own mine after save/load -> MUST NOT count!
+        EXPECT(c1Be.GetRecord(AchievementId::MechDefusalExpert).progress == 0u);
+        c1Tr.OnPlayerCharDisarmedMine(5678u, true); // enemy mine -> counts!
+        EXPECT(c1Be.GetRecord(AchievementId::MechDefusalExpert).progress == 1u);
+
+        // Failed full-inventory PickUpObject on an enemy/world mine:
+        // retail PickUpObject overwrites [mine+0x7C/+0x80] with the player sapper before failing capacity check.
+        // Preserved non-player attribution must survive save/load, block false #4 unlocks on detonation,
+        // and still allow #5 credit on retry disarm.
+        alignas(16) uint8_t failedPickupMine[0x1B0]{};
+        const uint32_t mineClassId = kAchObjClassMine;
+        const uint32_t failedMineId = 9001u;
+        std::memcpy(failedPickupMine + 0x08u, &mineClassId, sizeof(mineClassId));
+        std::memcpy(failedPickupMine + 0x10u, &failedMineId, sizeof(failedMineId));
+        std::memcpy(failedPickupMine + kAchMinePlanterObjOffset, &enemyObjPtr, sizeof(enemyObjPtr));
+        std::memcpy(failedPickupMine + kAchMinePlanterPlayerOffset, &enemyPlayerPtr, sizeof(enemyPlayerPtr));
+        EXPECT(!IsMineOwnedByPlayerForDisarm(failedPickupMine, failedMineId, localPlayer, &c1Tr));
+
+        // Simulate retail SetDamageSource pollution during a failed full-inventory pickup.
+        std::memcpy(failedPickupMine + kAchMinePlanterObjOffset, &shooterPtr, sizeof(shooterPtr));
+        std::memcpy(failedPickupMine + kAchMinePlanterPlayerOffset, &playerPtr, sizeof(playerPtr));
+        EXPECT(IsExplosivePlantedByPlayer(failedPickupMine, localPlayer)); // raw retail fields are now polluted!
+        c1Tr.OnNonPlayerMineTouchedByFailedPickup(failedMineId);
+        // Own player-placed mine must never be reclassified as non-player.
+        c1Tr.OnNonPlayerMineTouchedByFailedPickup(1234u);
+        EXPECT(c1Tr.IsNonPlayerMine(failedMineId));
+        EXPECT(!c1Tr.IsNonPlayerMine(1234u));
+
+        // Verify non_player_mine_ids persists across sidecar save/load.
+        const AchievementRunSidecar fpSnap = c1Tr.BuildSidecarSnapshot(51000u, 133000000000000100ull);
+        EXPECT(fpSnap.nonPlayerMineIds.size() == 1u && fpSnap.nonPlayerMineIds[0] == failedMineId);
+        const std::string fpJson = SerializeAchievementSidecarJson(fpSnap);
+        AchievementRunSidecar parsedFpSnap{};
+        EXPECT(ParseAchievementSidecarJson(fpJson, parsedFpSnap));
+        EXPECT(parsedFpSnap.nonPlayerMineIds.size() == 1u && parsedFpSnap.nonPlayerMineIds[0] == failedMineId);
+
+        c1Tr.OnMissionLoadedFromSave("mission_1", &parsedFpSnap, false);
+        EXPECT(c1Tr.IsNonPlayerMine(failedMineId));
+        EXPECT(c1Tr.IsPlayerPlacedMine(1234u));
+
+        // Detonation of the polluted non-player mine after save/load must NOT credit #4 (neither CheckTrigger/Explode nor AreaSplashDmg).
+        {
+            const ThreadDamageContext detCtx =
+                BuildExplosiveDetonationContext(failedPickupMine, c1Tr.IsNonPlayerMine(failedMineId));
+            EXPECT(detCtx.inMineOrC4);
+            EXPECT(detCtx.ownerPtr == nullptr);
+            EXPECT(detCtx.ownerPlayerPtr == nullptr);
+            EXPECT(detCtx.suppressDamageSourceFallback);
+
+            RetailDamageInfoPod pollutedDmgPod{};
+            pollutedDmgPod.words[5] = static_cast<uint32_t>(
+                reinterpret_cast<uintptr_t>(failedPickupMine + kAchObjDamageSourceOffset)
+            );
+            const void* effAttackerObj = reinterpret_cast<const void*>(1u);
+            const void* effAttackerPlayer = reinterpret_cast<const void*>(1u);
+            ResolveEffectiveDamageAttacker(detCtx, pollutedDmgPod, effAttackerObj, effAttackerPlayer);
+            EXPECT(effAttackerObj == nullptr);
+            EXPECT(effAttackerPlayer == nullptr);
+
+            const ThreadDamageContext splashDetCtx = BuildAreaSplashDamageContext(
+                splashSites.basicObjDestroyRet,
+                splashSites,
+                failedPickupMine + kAchObjDamageSourceOffset,
+                failedPickupMine,
+                99u,
+                c1Tr.IsNonPlayerMine(failedMineId)
+            );
+            EXPECT(splashDetCtx.inMineOrC4);
+            EXPECT(splashDetCtx.ownerPtr == nullptr);
+            EXPECT(splashDetCtx.ownerPlayerPtr == nullptr);
+            EXPECT(splashDetCtx.suppressDamageSourceFallback);
+
+            const bool effAttackerIsPlayer =
+                (effAttackerPlayer == localPlayer) ||
+                (effAttackerObj == shooterPtr);
+            EXPECT(!effAttackerIsPlayer);
+
+            AchievementKillEvent pollutedMineKill{};
+            pollutedMineKill.attackerIsPlayer = effAttackerIsPlayer;
+            pollutedMineKill.victimIsHostile = true;
+            pollutedMineKill.victimClassType = kAchObjClassUnit;
+            pollutedMineKill.victimOlbId = 14u;
+            pollutedMineKill.viaPlayerMineOrC4 = detCtx.inMineOrC4 && effAttackerIsPlayer;
+            c1Tr.OnKillEvent(pollutedMineKill, true);
+            EXPECT(!c1Be.IsUnlocked(AchievementId::MechSapperTrap));
+        }
+
+        // Retry disarm of the same polluted enemy mine after save/load MUST still count toward #5.
+        EXPECT(!IsMineOwnedByPlayerForDisarm(failedPickupMine, failedMineId, localPlayer, &c1Tr));
+        c1Tr.OnPlayerCharDisarmedMine(failedMineId, true);
+        EXPECT(c1Be.GetRecord(AchievementId::MechDefusalExpert).progress == 2u);
+        EXPECT(!c1Tr.IsNonPlayerMine(failedMineId));
+
+        // Control: real player-placed mine stays owned by player and still unlocks #4 normally.
+        EXPECT(IsMineOwnedByPlayerForDisarm(playerMine, 1234u, localPlayer, &c1Tr));
+        {
+            const ThreadDamageContext ownMineDetCtx =
+                BuildExplosiveDetonationContext(playerMine, c1Tr.IsNonPlayerMine(1234u));
+            EXPECT(ownMineDetCtx.inMineOrC4);
+            EXPECT(!ownMineDetCtx.suppressDamageSourceFallback);
+            EXPECT(ownMineDetCtx.ownerPtr == shooterPtr);
+
+            RetailDamageInfoPod emptyDmgPod{};
+            const void* effObj = nullptr;
+            const void* effPlayer = nullptr;
+            ResolveEffectiveDamageAttacker(ownMineDetCtx, emptyDmgPod, effObj, effPlayer);
+            EXPECT(effObj == shooterPtr);
+            EXPECT(effPlayer == nullptr);
+        }
+
+        // Backwards compatibility: v1 sidecar JSON without non_player_mine_ids still parses cleanly.
+        {
+            const std::string legacySidecar =
+                "{\"schema_version\":1,\"mission_leaf\":\"mission_1\",\"save_size\":10,\"save_mtime\":20,"
+                "\"tainted\":false,\"m4_decided_side\":0,\"m8a_alarm_raised\":false,"
+                "\"player_placed_mine_ids\":[1234],\"defused_mine_ids\":[],\"hijack_candidate_unit_ids\":[]}";
+            AchievementRunSidecar legacyParsed{};
+            EXPECT(ParseAchievementSidecarJson(legacySidecar, legacyParsed));
+            EXPECT(legacyParsed.nonPlayerMineIds.empty());
+            EXPECT(legacyParsed.playerPlacedMineIds.size() == 1u && legacyParsed.playerPlacedMineIds[0] == 1234u);
+        }
+
+        // Missing console cheat hooks fail closed (blocks all unlocks).
+        c1Tr.SetAntiCheatHooksInstalled(false);
+        EXPECT(!c1Tr.AreAntiCheatHooksInstalled());
+        c1Tr.OnDialogStarted("Walking_Dialog", true);
+        EXPECT(!c1Be.IsUnlocked(AchievementId::JokeM1EnjoyTheWalk));
+        c1Tr.SetAntiCheatHooksInstalled(true);
+        c1Tr.OnDialogStarted("Walking_Dialog", true);
+        EXPECT(c1Be.IsUnlocked(AchievementId::JokeM1EnjoyTheWalk));
+
+        // MissionExtro null-context guard & decoder check.
+        int dummyMissionObj = 1;
+        EXPECT(!ShouldRecordMissionExtro(nullptr, S_OK, 1u));
+        EXPECT(!ShouldRecordMissionExtro(&dummyMissionObj, E_FAIL, 1u));
+        EXPECT(!ShouldRecordMissionExtro(&dummyMissionObj, S_OK, 0u));
+        EXPECT(ShouldRecordMissionExtro(&dummyMissionObj, S_OK, 1u));
+
+        const uint8_t validExtroBytes[9] = {0xA1u, 0x94u, 0x5Au, 0x87u, 0x00u, 0x85u, 0xC0u, 0x74u, 0x0Fu};
+        const auto decodedExtroSlot = bw::sig::DecodeAchMissionExtroContextSlotVa(validExtroBytes, sizeof(validExtroBytes));
+        EXPECT(decodedExtroSlot.has_value() && *decodedExtroSlot == 0x00875A94u);
+        EXPECT(!bw::sig::DecodeAchMissionExtroContextSlotVa(validExtroBytes, 4u).has_value());
+
+        // 6j. PickUpObject deferred-delete / world-link detach classification (both success and failure + retry).
+        struct FakeVtables {
+            static uint8_t __fastcall IsDestroyedFalse(void*) { return 0u; }
+            static uint8_t __fastcall IsDestroyedTrue(void*) { return 1u; }
+        };
+        void* vtableAlive[0x1A4u / sizeof(void*) + 1u]{};
+        void* vtableDead[0x1A4u / sizeof(void*) + 1u]{};
+        vtableAlive[0x1A0u / sizeof(void*)] = reinterpret_cast<void*>(&FakeVtables::IsDestroyedFalse);
+        vtableDead[0x1A0u / sizeof(void*)] = reinterpret_cast<void*>(&FakeVtables::IsDestroyedTrue);
+
+        {
+            struct FakeDeleteNode {
+                FakeDeleteNode* next = nullptr;
+                FakeDeleteNode* prev = nullptr;
+                void* vtbl = nullptr;
+                void* obj = nullptr;
+                uint32_t flag = 1u;
+            };
+            static_assert(offsetof(FakeDeleteNode, obj) == 0x0Cu, "Delete queue node obj offset must be +0x0C");
+
+            alignas(16) uint8_t fakeObjLib[0x100]{};
+            FakeDeleteNode delHead{};
+            delHead.next = &delHead;
+            delHead.prev = &delHead;
+            const void* delHeadPtr = &delHead;
+            std::memcpy(fakeObjLib + kAchObjLibDeleteQueueHeadOffset, &delHeadPtr, sizeof(delHeadPtr));
+
+            alignas(16) uint8_t groundMine[0x1C0]{};
+            void* vtAlivePtr = vtableAlive;
+            const uint32_t mCls = kAchObjClassMine;
+            const uint32_t mId = 9101u;
+            const uint8_t activeOne = 1u;
+            int dummyWorldWrapper = 42;
+            const void* worldWrapperPtr = &dummyWorldWrapper;
+            std::memcpy(groundMine + 0x00u, &vtAlivePtr, sizeof(vtAlivePtr));
+            std::memcpy(groundMine + 0x08u, &mCls, sizeof(mCls));
+            std::memcpy(groundMine + 0x10u, &mId, sizeof(mId));
+            std::memcpy(groundMine + kLootObjActiveFlagOffset, &activeOne, sizeof(activeOne));
+            std::memcpy(groundMine + kAchMinePlanterObjOffset, &enemyObjPtr, sizeof(enemyObjPtr));
+            std::memcpy(groundMine + kAchMinePlanterPlayerOffset, &enemyPlayerPtr, sizeof(enemyPlayerPtr));
+            std::memcpy(groundMine + kAchObjWorldLinkOffset, &worldWrapperPtr, sizeof(worldWrapperPtr));
+
+            void* itemsVec[1] = {groundMine};
+            const uintptr_t itemsBegin = reinterpret_cast<uintptr_t>(itemsVec);
+            const uintptr_t itemsEnd = reinterpret_cast<uintptr_t>(itemsVec + 1);
+            std::memcpy(fakeObjLib + kAchObjLibItemsVecBeginOffset, &itemsBegin, sizeof(itemsBegin));
+            std::memcpy(fakeObjLib + kAchObjLibItemsVecEndOffset, &itemsEnd, sizeof(itemsEnd));
+
+            // Attempt 1 (failed full-inventory pickup): retail pollutes +0x7C/+0x80, keeps +0x178 non-null,
+            // does NOT queue into +0x60, and leaves mine active in +0x6C/+0x70.
+            EXPECT(!IsMineOwnedByPlayerForDisarm(groundMine, mId, localPlayer, &c1Tr));
+            std::memcpy(groundMine + kAchMinePlanterObjOffset, &shooterPtr, sizeof(shooterPtr));
+            std::memcpy(groundMine + kAchMinePlanterPlayerOffset, &playerPtr, sizeof(playerPtr));
+            bool queuedBefore = false;
+            EXPECT(SafeIsObjectQueuedForDeleteInObjLib(fakeObjLib, groundMine, queuedBefore) && !queuedBefore);
+            const MinePickupOutcome failOutcome = EvaluateMinePickupOutcome(
+                fakeObjLib, groundMine, mId,
+                /*hadWorldLinkBefore=*/true,
+                /*wasQueuedForDeleteBefore=*/false,
+                /*wasCharAliveBefore=*/true,
+                /*isCharDestroyedAfter=*/false
+            );
+            EXPECT(failOutcome == MinePickupOutcome::FailedStillOnGround);
+            c1Tr.OnNonPlayerMineTouchedByFailedPickup(mId);
+            EXPECT(c1Tr.IsNonPlayerMine(mId));
+            const uint32_t progressBeforeRetry = c1Be.GetRecord(AchievementId::MechDefusalExpert).progress;
+
+            // Attempt 2 (retry succeeds): retail PickUpObject zeros [mine+0x178] via 0x575E70 and queues mine
+            // into [objLib+0x60] via 0x5AAEE0 while leaving mine in +0x6C/+0x70 with +0xB4==1 and IsDestroyed()==false!
+            EXPECT(!IsMineOwnedByPlayerForDisarm(groundMine, mId, localPlayer, &c1Tr));
+            const void* nullPtr = nullptr;
+            std::memcpy(groundMine + kAchObjWorldLinkOffset, &nullPtr, sizeof(nullPtr));
+            FakeDeleteNode delNode{};
+            delNode.next = &delHead;
+            delNode.prev = &delHead;
+            delNode.obj = groundMine;
+            delHead.next = &delNode;
+            delHead.prev = &delNode;
+
+            bool queuedAfter = false;
+            EXPECT(SafeIsObjectQueuedForDeleteInObjLib(fakeObjLib, groundMine, queuedAfter) && queuedAfter);
+            const MinePickupOutcome okOutcome = EvaluateMinePickupOutcome(
+                fakeObjLib, groundMine, mId,
+                /*hadWorldLinkBefore=*/true,
+                /*wasQueuedForDeleteBefore=*/false,
+                /*wasCharAliveBefore=*/true,
+                /*isCharDestroyedAfter=*/false
+            );
+            EXPECT(okOutcome == MinePickupOutcome::PickedUp);
+            c1Tr.OnPlayerCharDisarmedMine(mId, true);
+            EXPECT(c1Be.GetRecord(AchievementId::MechDefusalExpert).progress == progressBeforeRetry + 1u);
+            EXPECT(!c1Tr.IsNonPlayerMine(mId));
+
+            // Branch 3: successful pickup via deferred-delete queue alone when preWorldLink was null (0x6F69AF path).
+            const MinePickupOutcome queueOnlyOutcome = EvaluateMinePickupOutcome(
+                fakeObjLib, groundMine, mId,
+                /*hadWorldLinkBefore=*/false,
+                /*wasQueuedForDeleteBefore=*/false,
+                /*wasCharAliveBefore=*/true,
+                /*isCharDestroyedAfter=*/false
+            );
+            EXPECT(queueOnlyOutcome == MinePickupOutcome::PickedUp);
+
+            // Branch 4: exploded mine (+0x1B8 == 1) or dead sapper never counts as PickedUp.
+            const uint8_t explodedOne = 1u;
+            std::memcpy(groundMine + kAchMineExplodedFlagOffset, &explodedOne, sizeof(explodedOne));
+            EXPECT(EvaluateMinePickupOutcome(fakeObjLib, groundMine, mId, true, false, true, false) ==
+                   MinePickupOutcome::AbortedOrExploded);
+            const uint8_t explodedZero = 0u;
+            std::memcpy(groundMine + kAchMineExplodedFlagOffset, &explodedZero, sizeof(explodedZero));
+            EXPECT(EvaluateMinePickupOutcome(fakeObjLib, groundMine, mId, true, false, true, true) ==
+                   MinePickupOutcome::AbortedOrExploded);
+        }
+
+        // 6k. Synthetic ObjectLibrary Units vector (+0x88/+0x8C) lookup with crew list +0x430 & passenger list +0x43C (#11).
+        {
+            struct FakeCrewNode {
+                FakeCrewNode* next = nullptr;
+                FakeCrewNode* prev = nullptr;
+                uint32_t seatPad0 = 0u;
+                uint32_t seatPad1 = 0u;
+                const void* member = nullptr;
+            };
+            static_assert(offsetof(FakeCrewNode, member) == 0x10u, "Crew node member offset must be +0x10");
+
+            alignas(16) uint8_t fakeObjLib[0x100]{};
+            // Leave +0x6C/+0x70 items vector empty to prove Units are resolved from +0x88/+0x8C!
+            alignas(16) uint8_t enemyCrewChar[0x40]{};
+            alignas(16) uint8_t heliPassChar[0x40]{};
+            alignas(16) uint8_t allyCrewChar[0x40]{};
+            alignas(16) uint8_t deadVehCrewChar[0x40]{};
+
+            auto initUnit = [&](uint8_t* buf, void* vt, uint32_t cls, uint32_t id, const void* ownerPlayer,
+                                FakeCrewNode* crewHead, FakeCrewNode* passHead) {
+                std::memcpy(buf + 0x00u, &vt, sizeof(vt));
+                std::memcpy(buf + 0x08u, &cls, sizeof(cls));
+                std::memcpy(buf + 0x10u, &id, sizeof(id));
+                std::memcpy(buf + 0x198u, &ownerPlayer, sizeof(ownerPlayer));
+                std::memcpy(buf + kAchUnitCrewListOffset, &crewHead, sizeof(crewHead));
+                std::memcpy(buf + kAchUnitPassListOffset, &passHead, sizeof(passHead));
+            };
+
+            FakeCrewNode emptyHead{};
+            emptyHead.next = &emptyHead;
+            emptyHead.prev = &emptyHead;
+
+            FakeCrewNode enemyCrewHead{}, enemyCrewNode{};
+            enemyCrewHead.next = &enemyCrewNode;
+            enemyCrewHead.prev = &enemyCrewNode;
+            enemyCrewNode.next = &enemyCrewHead;
+            enemyCrewNode.prev = &enemyCrewHead;
+            enemyCrewNode.member = enemyCrewChar;
+
+            FakeCrewNode heliPassHead{}, heliPassNode{};
+            heliPassHead.next = &heliPassNode;
+            heliPassHead.prev = &heliPassNode;
+            heliPassNode.next = &heliPassHead;
+            heliPassNode.prev = &heliPassHead;
+            heliPassNode.member = heliPassChar;
+
+            FakeCrewNode allyCrewHead{}, allyCrewNode{};
+            allyCrewHead.next = &allyCrewNode;
+            allyCrewHead.prev = &allyCrewNode;
+            allyCrewNode.next = &allyCrewHead;
+            allyCrewNode.prev = &allyCrewHead;
+            allyCrewNode.member = allyCrewChar;
+
+            FakeCrewNode deadCrewHead{}, deadCrewNode{};
+            deadCrewHead.next = &deadCrewNode;
+            deadCrewHead.prev = &deadCrewNode;
+            deadCrewNode.next = &deadCrewHead;
+            deadCrewNode.prev = &deadCrewHead;
+            deadCrewNode.member = deadVehCrewChar;
+
+            alignas(16) uint8_t enemyUnit[0x460]{};
+            alignas(16) uint8_t enemyHeli[0x460]{};
+            alignas(16) uint8_t allyUnit[0x460]{};
+            alignas(16) uint8_t deadEnemyUnit[0x460]{};
+            initUnit(enemyUnit, vtableAlive, kAchObjClassUnit, 4401u, enemyPlayer, &enemyCrewHead, &emptyHead);
+            initUnit(enemyHeli, vtableAlive, kAchObjClassAirUnit, 4402u, enemyPlayer, &emptyHead, &heliPassHead);
+            initUnit(allyUnit, vtableAlive, kAchObjClassUnit, 4403u, allyPlayer, &allyCrewHead, &emptyHead);
+            initUnit(deadEnemyUnit, vtableDead, kAchObjClassUnit, 4404u, enemyPlayer, &deadCrewHead, &emptyHead);
+
+            void* unitsVec[4] = {allyUnit, deadEnemyUnit, enemyUnit, enemyHeli};
+            const uintptr_t uBegin = reinterpret_cast<uintptr_t>(unitsVec);
+            const uintptr_t uEnd = reinterpret_cast<uintptr_t>(unitsVec + 4);
+            std::memcpy(fakeObjLib + kAchObjLibUnitsVecBeginOffset, &uBegin, sizeof(uBegin));
+            std::memcpy(fakeObjLib + kAchObjLibUnitsVecEndOffset, &uEnd, sizeof(uEnd));
+
+            const HostileCrewVehicleSnapshot snapCrew =
+                FindIntactHostileVehicleHoldingCharInObjLib(fakeObjLib, enemyCrewChar, localPlayer, lbFn);
+            EXPECT(snapCrew.unitPtr == enemyUnit && snapCrew.unitObjId == 4401u);
+
+            const HostileCrewVehicleSnapshot snapHeli =
+                FindIntactHostileVehicleHoldingCharInObjLib(fakeObjLib, heliPassChar, localPlayer, lbFn);
+            EXPECT(snapHeli.unitPtr == enemyHeli && snapHeli.unitObjId == 4402u);
+
+            const HostileCrewVehicleSnapshot snapAlly =
+                FindIntactHostileVehicleHoldingCharInObjLib(fakeObjLib, allyCrewChar, localPlayer, lbFn);
+            EXPECT(snapAlly.unitPtr == nullptr && snapAlly.unitObjId == 0u);
+
+            const HostileCrewVehicleSnapshot snapDead =
+                FindIntactHostileVehicleHoldingCharInObjLib(fakeObjLib, deadVehCrewChar, localPlayer, lbFn);
+            EXPECT(snapDead.unitPtr == nullptr && snapDead.unitObjId == 0u);
+        }
+
+        // 6l. Synthetic ObjectLibrary Chars list ([objLib + 0x30], [node + 0x08]) lookup & Fly dose streak reset (#7).
+        {
+            struct FakeCharListNode {
+                FakeCharListNode* next = nullptr;
+                FakeCharListNode* prev = nullptr;
+                const void* charObj = nullptr;
+            };
+            static_assert(offsetof(FakeCharListNode, charObj) == 0x08u, "Chars list node ptr offset must be +0x08");
+
+            alignas(16) uint8_t fakeObjLib[0x100]{};
+            // Leave +0x6C/+0x70 items vector empty to prove Chars are resolved from [objLib + 0x30]!
+            alignas(16) uint8_t enemyRpg[0x80]{};
+            alignas(16) uint8_t playerRpg[0x80]{};
+            alignas(16) uint8_t enemyCharObj[0x340]{};
+            alignas(16) uint8_t playerCharObj[0x340]{};
+
+            const uint32_t clsChar = kAchObjClassChar;
+            const uint32_t enemyCharId = 7001u;
+            const uint32_t playerCharId = 7002u;
+            const void* enemyRpgPtr = enemyRpg;
+            const void* playerRpgPtr = playerRpg;
+            std::memcpy(enemyCharObj + 0x08u, &clsChar, sizeof(clsChar));
+            std::memcpy(enemyCharObj + 0x10u, &enemyCharId, sizeof(enemyCharId));
+            std::memcpy(enemyCharObj + 0x198u, &enemyPlayerPtr, sizeof(enemyPlayerPtr));
+            std::memcpy(enemyCharObj + 0x320u, &enemyRpgPtr, sizeof(enemyRpgPtr));
+
+            std::memcpy(playerCharObj + 0x08u, &clsChar, sizeof(clsChar));
+            std::memcpy(playerCharObj + 0x10u, &playerCharId, sizeof(playerCharId));
+            std::memcpy(playerCharObj + 0x198u, &playerPtr, sizeof(playerPtr));
+            std::memcpy(playerCharObj + 0x320u, &playerRpgPtr, sizeof(playerRpgPtr));
+
+            FakeCharListNode cHead{}, cNode1{}, cNode2{};
+            cHead.next = &cNode1;
+            cHead.prev = &cNode2;
+            cNode1.next = &cNode2;
+            cNode1.prev = &cHead;
+            cNode1.charObj = enemyCharObj;
+            cNode2.next = &cHead;
+            cNode2.prev = &cNode1;
+            cNode2.charObj = playerCharObj;
+            const void* cHeadPtr = &cHead;
+            std::memcpy(fakeObjLib + kAchObjLibCharsListHeadOffset, &cHeadPtr, sizeof(cHeadPtr));
+
+            EXPECT(FindPlayerCharIdForRpgCharInObjLib(fakeObjLib, enemyRpgPtr, localPlayer) == 0u);
+            const uint32_t resolvedId = FindPlayerCharIdForRpgCharInObjLib(fakeObjLib, playerRpgPtr, localPlayer);
+            EXPECT(resolvedId == playerCharId);
+
+            // Dose 1: 2 kills (25s -> 20s). Then Dose 2 resets streak via real resolved charId even when
+            // Dose 2's first kill timer (15s) is <= Dose 1's last kill timer (20s)!
+            c1Tr.OnPlayerCharUsedFly(resolvedId, 0u);
+            auto feedFlyKill = [&](uint32_t flyTimerMs) {
+                AchievementKillEvent fk{};
+                fk.attackerIsPlayer = true;
+                fk.attackerObjectId = resolvedId;
+                fk.attackerFlyTimerMs = flyTimerMs;
+                fk.victimIsHostile = true;
+                fk.victimClassType = kAchObjClassChar;
+                c1Tr.OnKillEvent(fk, true);
+            };
+            feedFlyKill(25000u);
+            feedFlyKill(20000u);
+            EXPECT(!c1Be.IsUnlocked(AchievementId::MechFlyHigh));
+
+            const uint32_t dose2CharId = FindPlayerCharIdForRpgCharInObjLib(fakeObjLib, playerRpgPtr, localPlayer);
+            EXPECT(dose2CharId == playerCharId);
+            c1Tr.OnPlayerCharUsedFly(dose2CharId, 18000u); // resets streak to 0!
+            feedFlyKill(15000u); // kill 1 of dose 2 (timer <= 20000ms -> would falsely unlock without reset!)
+            EXPECT(!c1Be.IsUnlocked(AchievementId::MechFlyHigh));
+            feedFlyKill(12000u); // kill 2 of dose 2
+            EXPECT(!c1Be.IsUnlocked(AchievementId::MechFlyHigh));
+            feedFlyKill(9000u);  // kill 3 of dose 2 -> unlocks #7!
+            EXPECT(c1Be.IsUnlocked(AchievementId::MechFlyHigh));
+        }
+
+        // 6m. Synthetic ObjectLibrary all-objects RB-tree ([objLib + 0x20]) lookup for ANIM_TIGER (class 3, olbId 4001),
+        //     including post-erase MSVC6 _Nil sentinel (_Nil->_Parent != nullptr and poisoned [_Nil + 0x10]) and empty map.
+        {
+            struct FakeObjMapNode {
+                FakeObjMapNode* left = nullptr;
+                FakeObjMapNode* parent = nullptr;
+                FakeObjMapNode* right = nullptr;
+                uint32_t key = 0u;
+                const void* obj = nullptr;
+                uint32_t color = 1u;
+            };
+            static_assert(offsetof(FakeObjMapNode, obj) == 0x10u, "ObjectLibrary map node obj offset must be +0x10");
+
+            auto* const poisonPage = static_cast<uint8_t*>(
+                VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS)
+            );
+            EXPECT(poisonPage != nullptr);
+
+            alignas(16) uint8_t fakeObjLib[0x100]{};
+            alignas(16) uint8_t fakeOtherObj[0x40]{};
+            const uint32_t otherCls = kAchObjClassBuild;
+            std::memcpy(fakeOtherObj + 0x08u, &otherCls, sizeof(otherCls));
+
+            alignas(16) uint8_t fakeTiger[0x100]{};
+            const uint32_t tigerOlb = kAchOlbAnimTiger;
+            const uint32_t tigerCls = kAchObjClassAnim;
+            const uint8_t oneByte = 1u;
+            std::memcpy(fakeTiger + 0x04u, &tigerOlb, sizeof(tigerOlb));
+            std::memcpy(fakeTiger + 0x08u, &tigerCls, sizeof(tigerCls));
+            std::memcpy(fakeTiger + kLootObjActiveFlagOffset, &oneByte, sizeof(oneByte));
+            std::memcpy(fakeTiger + kLootObjVisibleFlagOffset, &oneByte, sizeof(oneByte));
+
+            RetailVisibilityNode visHead{}, visNode{};
+            visHead.next = &visNode;
+            visHead.prev = &visNode;
+            visNode.next = &visHead;
+            visNode.prev = &visHead;
+            visNode.value = localPlayer;
+            RetailVisibilityList visList{};
+            visList.head = &visHead;
+            visList.size = 1u;
+            std::memcpy(fakeTiger + kLootObjVisibilityListOffset, &visList, sizeof(visList));
+
+            // Post-erase MSVC6 _Nil sentinel: _Left == _Right == nullptr permanently,
+            // while _Parent is dirty non-null (left over by _Tree::erase) and +0x10 is uninitialized/poisoned.
+            FakeObjMapNode nilNode{};
+            FakeObjMapNode mapHead{};
+            FakeObjMapNode rootNode{};
+            FakeObjMapNode tigerNode{};
+            nilNode.left = nullptr;
+            nilNode.right = nullptr;
+            nilNode.parent = &rootNode;
+            nilNode.obj = poisonPage ? (poisonPage + 0x100u) : nullptr;
+
+            // Place _Nil in rootNode.left (popped BEFORE right subtree in LIFO DFS) and ANIM_TIGER in rootNode.right.
+            mapHead.left = &rootNode;
+            mapHead.parent = &rootNode;
+            mapHead.right = &tigerNode;
+            rootNode.left = &nilNode;
+            rootNode.parent = &mapHead;
+            rootNode.right = &tigerNode;
+            rootNode.key = 100u;
+            rootNode.obj = fakeOtherObj;
+
+            tigerNode.left = &nilNode;
+            tigerNode.parent = &rootNode;
+            tigerNode.right = &nilNode;
+            tigerNode.key = 200u;
+            tigerNode.obj = fakeTiger;
+
+            const void* mapHeadPtr = &mapHead;
+            std::memcpy(fakeObjLib + kAchObjLibAllObjectsMapHeadOffset, &mapHeadPtr, sizeof(mapHeadPtr));
+
+            EXPECT(CheckTigerVisibleToPlayerInObjLib(fakeObjLib, localPlayer));
+            const uint8_t zeroByte = 0u;
+            std::memcpy(fakeTiger + kLootObjVisibleFlagOffset, &zeroByte, sizeof(zeroByte));
+            EXPECT(!CheckTigerVisibleToPlayerInObjLib(fakeObjLib, localPlayer));
+
+            // Empty map after erasures (_Head->_Left == _Head, _Head->_Parent == _Nil with dirty _Nil->_Parent).
+            mapHead.left = &mapHead;
+            mapHead.right = &mapHead;
+            mapHead.parent = &nilNode;
+            EXPECT(!CheckTigerVisibleToPlayerInObjLib(fakeObjLib, localPlayer));
+
+            if (poisonPage) {
+                VirtualFree(poisonPage, 0, MEM_RELEASE);
+            }
+        }
+
+        // 6n. Hand grenade (#10 Clean Sweep) direct-hit (0x5C9586 ApplyWeaponDamage, including CY2KKIUnit* crew
+        //     forwarding) + AreaSplashDmg (0x5C963E) wave pairing: 1 direct + 2 splash unlocks #10, vehicle hit +
+        //     crew forwarding + splash share one wave, duplicate victim deduplicates, nested vehicle explosion does
+        //     not clobber pending direct hit, and separate grenades (even reusing the same heap address) never merge.
+        {
+            const std::wstring grenStore = (tempDir / L"tracker_c1_grenade_1plus2.json").wstring();
+            LocalJsonAchievementBackend grenBe(grenStore);
+            AchievementTrackerCore grenTr(&grenBe);
+            grenTr.OnMissionStartedFresh("Missions\\Campaign\\Mission_1\\Mission_1.mis");
+
+            GrenadeWaveCoordinator coord{};
+            uint32_t nextWave = 100u;
+            auto allocWave = [&]() -> uint32_t { return nextWave++; };
+
+            alignas(16) uint8_t directVictim1[0x40]{};
+            alignas(16) uint8_t directVictim2[0x40]{};
+            alignas(16) uint8_t hitUnit[0x40]{};
+            alignas(16) uint8_t crewChar1[0x40]{};
+            alignas(16) uint8_t crewChar2[0x40]{};
+            alignas(16) uint8_t crewChar3[0x40]{};
+            void* const grenSource = fakeRocket + kAchObjDamageSourceOffset;
+            constexpr uintptr_t kUnitSelfApplyRet = 0x0071D5B8u;
+            constexpr uintptr_t kUnitCrewForwardRet = 0x0071D615u;
+
+            auto feedGrenKill = [&](AchievementTrackerCore& tr, uint32_t victimId, uint32_t waveId,
+                                    uint32_t victimCls = kAchObjClassChar) {
+                AchievementKillEvent gk{};
+                gk.attackerIsPlayer = true;
+                gk.victimIsHostile = true;
+                gk.victimClassType = victimCls;
+                gk.victimObjectId = victimId;
+                gk.ammoId = kAchAmmoGrenade;
+                gk.splashWaveId = waveId;
+                tr.OnKillEvent(gk, true);
+            };
+
+            // Throw #1: 1 direct hit + 1 splash = 2 kills (NOT 3).
+            // Also verify deduplication if same victim ID were reported twice in the same wave.
+            {
+                const ThreadDamageContext wCtx = BuildWeaponDamageContext(grenadeDataset, grenSource);
+                EXPECT(wCtx.ammoId == kAchAmmoGrenade);
+                const uint32_t wDirect = coord.BeginDirectHit(
+                    splashSites.rocketDirectHitRet, splashSites, directVictim1,
+                    kAchObjClassChar, wCtx.ammoId, grenSource, allocWave()
+                );
+                EXPECT(wDirect != 0u);
+                feedGrenKill(grenTr, 301u, wDirect);
+
+                // Nested vehicle explosion (basicObjDestroyRet) inside ApplyWeaponDamage must NOT clobber pending wave.
+                const uint32_t wNestedVeh = coord.ResolveAreaSplash(
+                    splashSites.basicObjDestroyRet, splashSites, fakeVehicle + kAchObjDamageSourceOffset,
+                    fakeVehicle, 0u, allocWave()
+                );
+                EXPECT(wNestedVeh != wDirect);
+
+                const ThreadDamageContext sCtx = BuildAreaSplashDamageContext(
+                    splashSites.rocketRet2, splashSites, grenSource, directVictim1, 0u
+                );
+                EXPECT(sCtx.ammoId == kAchAmmoGrenade);
+                const uint32_t wSplash = coord.ResolveAreaSplash(
+                    splashSites.rocketRet2, splashSites, grenSource, directVictim1, sCtx.ammoId, allocWave()
+                );
+                EXPECT(wSplash == wDirect); // paired into the same grenade wave!
+                feedGrenKill(grenTr, 301u, wSplash); // duplicate victim ID -> deduplicated
+                feedGrenKill(grenTr, 302u, wSplash); // 2nd distinct victim
+                EXPECT(!grenBe.IsUnlocked(AchievementId::MechGrenadeStrike));
+            }
+
+            // Throw #2 (reusing EXACT SAME grenSource heap address!): 1 direct + 1 splash = 2 kills -> MUST NOT merge with Throw #1!
+            {
+                const uint32_t wDirect2 = coord.BeginDirectHit(
+                    splashSites.rocketDirectHitRet, splashSites, directVictim2,
+                    kAchObjClassChar, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                const uint32_t wSplash2 = coord.ResolveAreaSplash(
+                    splashSites.rocketRet2, splashSites, grenSource, directVictim2, kAchAmmoGrenade, allocWave()
+                );
+                EXPECT(wSplash2 == wDirect2);
+                feedGrenKill(grenTr, 303u, wDirect2);
+                feedGrenKill(grenTr, 304u, wSplash2);
+                EXPECT(!grenBe.IsUnlocked(AchievementId::MechGrenadeStrike));
+            }
+
+            // Throw #3 (ground-only splash after an unconsumed direct hit, reusing same grenSource): must NOT merge!
+            {
+                const uint32_t wDirect3 = coord.BeginDirectHit(
+                    splashSites.rocketDirectHitRet, splashSites, directVictim1,
+                    kAchObjClassChar, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                feedGrenKill(grenTr, 305u, wDirect3);
+                // Next grenade hits ground (excludeObj == nullptr) -> gets fresh wave, clears stale pending!
+                const uint32_t wGroundSplash = coord.ResolveAreaSplash(
+                    splashSites.rocketRet1, splashSites, grenSource, nullptr, kAchAmmoGrenade, allocWave()
+                );
+                EXPECT(wGroundSplash != wDirect3);
+                feedGrenKill(grenTr, 306u, wGroundSplash);
+                feedGrenKill(grenTr, 307u, wGroundSplash);
+                EXPECT(!grenBe.IsUnlocked(AchievementId::MechGrenadeStrike));
+            }
+
+            // Throw #4: 1 direct hit + 2 splash kills by ONE grenade -> total 3 distinct victims -> UNLOCKS #10!
+            {
+                const uint32_t wDirect4 = coord.BeginDirectHit(
+                    splashSites.rocketDirectHitRet, splashSites, directVictim1,
+                    kAchObjClassChar, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                feedGrenKill(grenTr, 401u, wDirect4);
+                const uint32_t wSplash4 = coord.ResolveAreaSplash(
+                    splashSites.rocketRet2, splashSites, grenSource, directVictim1, kAchAmmoGrenade, allocWave()
+                );
+                EXPECT(wSplash4 == wDirect4);
+                feedGrenKill(grenTr, 402u, wSplash4);
+                EXPECT(!grenBe.IsUnlocked(AchievementId::MechGrenadeStrike));
+                feedGrenKill(grenTr, 403u, wSplash4);
+                EXPECT(grenBe.IsUnlocked(AchievementId::MechGrenadeStrike));
+            }
+
+            // Throw #5 (CY2KKIUnit* crew forwarding + splash pairing on a fresh tracker):
+            // Grenade hits a vehicle (`hitUnit`), CY2KKIUnit::ApplyWeaponDamage calls 0x57CB70 on `hitUnit` then
+            // forwards 0x57CB70 to 2 crewmen (2 kills), and 0x5C963E AreaSplashDmg(..., excludeObj = hitUnit) kills
+            // 1 nearby soldier -> all share ONE wave and unlock #10!
+            {
+                const std::wstring vehStore = (tempDir / L"tracker_c1_grenade_veh_crew_splash.json").wstring();
+                LocalJsonAchievementBackend vehBe(vehStore);
+                AchievementTrackerCore vehTr(&vehBe);
+                vehTr.OnMissionStartedFresh("Missions\\Campaign\\Mission_1\\Mission_1.mis");
+
+                // Control: unconsumed unit direct hit + 1 crew kill, followed by a SECOND grenade reusing exact same
+                // grenSource hitting a soldier directly at 0x5C9586 (rocketDirectHitRet) MUST NOT merge!
+                const uint32_t wUnconsumedUnit = coord.BeginDirectHit(
+                    kUnitSelfApplyRet, splashSites, hitUnit,
+                    kAchObjClassUnit, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                const uint32_t wUnconsumedCrew = coord.BeginDirectHit(
+                    kUnitCrewForwardRet, splashSites, crewChar1,
+                    kAchObjClassChar, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                EXPECT(wUnconsumedCrew == wUnconsumedUnit);
+                feedGrenKill(vehTr, 501u, wUnconsumedCrew);
+
+                const uint32_t wSecondGrenDirectChar = coord.BeginDirectHit(
+                    splashSites.rocketDirectHitRet, splashSites, directVictim1,
+                    kAchObjClassChar, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                EXPECT(wSecondGrenDirectChar != wUnconsumedUnit);
+                const uint32_t wSecondGrenSplash = coord.ResolveAreaSplash(
+                    splashSites.rocketRet2, splashSites, grenSource, directVictim1, kAchAmmoGrenade, allocWave()
+                );
+                EXPECT(wSecondGrenSplash == wSecondGrenDirectChar);
+                feedGrenKill(vehTr, 502u, wSecondGrenDirectChar);
+                feedGrenKill(vehTr, 503u, wSecondGrenSplash);
+                EXPECT(!vehBe.IsUnlocked(AchievementId::MechGrenadeStrike));
+
+                // Now one grenade hits `hitUnit`, forwards to crew1 + crew2 (2 kills), then AreaSplashDmg
+                // (excludeObj = hitUnit) kills 1 nearby soldier -> total 3 kills in one wave -> UNLOCKS #10!
+                const uint32_t wUnit = coord.BeginDirectHit(
+                    kUnitSelfApplyRet, splashSites, hitUnit,
+                    kAchObjClassUnit, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                const uint32_t wCrew1 = coord.BeginDirectHit(
+                    kUnitCrewForwardRet, splashSites, crewChar1,
+                    kAchObjClassChar, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                const uint32_t wCrew2 = coord.BeginDirectHit(
+                    kUnitCrewForwardRet, splashSites, crewChar2,
+                    kAchObjClassChar, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                EXPECT(wCrew1 == wUnit && wCrew2 == wUnit);
+                feedGrenKill(vehTr, 601u, wCrew1);
+                feedGrenKill(vehTr, 602u, wCrew2);
+                EXPECT(!vehBe.IsUnlocked(AchievementId::MechGrenadeStrike));
+
+                const uint32_t wUnitSplash = coord.ResolveAreaSplash(
+                    splashSites.rocketRet2, splashSites, grenSource, hitUnit, kAchAmmoGrenade, allocWave()
+                );
+                EXPECT(wUnitSplash == wUnit);
+                feedGrenKill(vehTr, 603u, wUnitSplash);
+                EXPECT(vehBe.IsUnlocked(AchievementId::MechGrenadeStrike));
+            }
+
+            // Throw #6: 3 crewmen killed inside one open vehicle (no splash kills needed) -> UNLOCKS #10!
+            {
+                const std::wstring crew3Store = (tempDir / L"tracker_c1_grenade_3crew.json").wstring();
+                LocalJsonAchievementBackend crew3Be(crew3Store);
+                AchievementTrackerCore crew3Tr(&crew3Be);
+                crew3Tr.OnMissionStartedFresh("Missions\\Campaign\\Mission_1\\Mission_1.mis");
+
+                const uint32_t wUnit = coord.BeginDirectHit(
+                    kUnitSelfApplyRet, splashSites, hitUnit,
+                    kAchObjClassUnit, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                const uint32_t wC1 = coord.BeginDirectHit(
+                    kUnitCrewForwardRet, splashSites, crewChar1,
+                    kAchObjClassChar, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                const uint32_t wC2 = coord.BeginDirectHit(
+                    kUnitCrewForwardRet, splashSites, crewChar2,
+                    kAchObjClassChar, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                const uint32_t wC3 = coord.BeginDirectHit(
+                    kUnitCrewForwardRet, splashSites, crewChar3,
+                    kAchObjClassChar, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                EXPECT(wC1 == wUnit && wC2 == wUnit && wC3 == wUnit);
+                feedGrenKill(crew3Tr, 701u, wC1);
+                feedGrenKill(crew3Tr, 702u, wC2);
+                EXPECT(!crew3Be.IsUnlocked(AchievementId::MechGrenadeStrike));
+                feedGrenKill(crew3Tr, 703u, wC3);
+                EXPECT(crew3Be.IsUnlocked(AchievementId::MechGrenadeStrike));
+
+                // Subsequent AreaSplashDmg consumes pending cleanly so a later grenade reusing grenSource gets a fresh wave.
+                const uint32_t wPost = coord.ResolveAreaSplash(
+                    splashSites.rocketRet2, splashSites, grenSource, hitUnit, kAchAmmoGrenade, allocWave()
+                );
+                EXPECT(wPost == wUnit);
+                const uint32_t wNext = coord.BeginDirectHit(
+                    kUnitSelfApplyRet, splashSites, hitUnit,
+                    kAchObjClassUnit, kAchAmmoGrenade, grenSource, allocWave()
+                );
+                EXPECT(wNext != wUnit);
+            }
+        }
+
+        // 6o. Sidecar ID-list capacity guard: kAchSidecarMaxIdListEntries (4096) IDs round-trip cleanly;
+        //     4097 IDs are rejected fail-closed (no silent drop).
+        {
+            EXPECT(kAchSidecarMaxIdListEntries == 4096u);
+            AchievementRunSidecar scMax{};
+            scMax.missionLeaf = "mission_1";
+            scMax.saveSize = 100u;
+            scMax.saveMtime = 200u;
+            scMax.playerPlacedMineIds.reserve(kAchSidecarMaxIdListEntries);
+            for (uint32_t i = 1u; i <= static_cast<uint32_t>(kAchSidecarMaxIdListEntries); ++i) {
+                scMax.playerPlacedMineIds.push_back(i);
+            }
+            const std::string jsonMax = SerializeAchievementSidecarJson(scMax);
+            AchievementRunSidecar parsedMax{};
+            EXPECT(ParseAchievementSidecarJson(jsonMax, parsedMax));
+            EXPECT(parsedMax.playerPlacedMineIds.size() == kAchSidecarMaxIdListEntries);
+            EXPECT(parsedMax.playerPlacedMineIds.back() == static_cast<uint32_t>(kAchSidecarMaxIdListEntries));
+
+            // 4097 IDs must fail parsing (fail-closed) rather than silently dropping entry #4097!
+            AchievementRunSidecar scOvf = scMax;
+            scOvf.playerPlacedMineIds.push_back(static_cast<uint32_t>(kAchSidecarMaxIdListEntries + 1u));
+            const std::string jsonOvf = SerializeAchievementSidecarJson(scOvf);
+            AchievementRunSidecar parsedOvf{};
+            EXPECT(!ParseAchievementSidecarJson(jsonOvf, parsedOvf));
+
+            // Loading a rejected/overflowing sidecar taints the run and blocks achievements fail-closed.
+            const std::wstring ovfStore = (tempDir / L"tracker_c1_sidecar_ovf.json").wstring();
+            LocalJsonAchievementBackend ovfBe(ovfStore);
+            AchievementTrackerCore ovfTr(&ovfBe);
+            ovfTr.OnMissionLoadedFromSave("mission_1", nullptr, true);
+            EXPECT(ovfTr.IsRunTainted());
+            ovfTr.OnPlayerCharDisarmedMine(9999u, true);
+            EXPECT(ovfBe.GetRecord(AchievementId::MechDefusalExpert).progress == 0u);
+        }
     }
 
     std::error_code ec;

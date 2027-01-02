@@ -12,7 +12,10 @@
 #include "hook/patch_render_pass.h"
 
 #include <MinHook.h>
+#include <intrin.h>
 #include <windows.h>
+
+#pragma intrinsic(_ReturnAddress)
 
 #include <algorithm>
 #include <atomic>
@@ -110,6 +113,7 @@ void AchievementTrackerCore::OnMissionStartedFresh(const std::string& missionLea
     lastGrenadeWaveId_ = 0u;
     grenadeWaveVictims_.clear();
     playerPlacedMineIds_.clear();
+    nonPlayerMineIds_.clear();
     defusedMineIds_.clear();
     hijackCandidateUnitIds_.clear();
 }
@@ -129,6 +133,7 @@ void AchievementTrackerCore::OnMissionLoadedFromSave(
     lastGrenadeWaveId_ = 0u;
     grenadeWaveVictims_.clear();
     playerPlacedMineIds_.clear();
+    nonPlayerMineIds_.clear();
     defusedMineIds_.clear();
     hijackCandidateUnitIds_.clear();
 
@@ -139,6 +144,14 @@ void AchievementTrackerCore::OnMissionLoadedFromSave(
         runTainted_ = sidecar->tainted;
         m4DecidedSide_ = sidecar->m4DecidedSide;
         m8aAlarmRaised_ = sidecar->m8aAlarmRaised;
+        for (uint32_t id : sidecar->playerPlacedMineIds) {
+            playerPlacedMineIds_.insert(id);
+        }
+        for (uint32_t id : sidecar->nonPlayerMineIds) {
+            if (playerPlacedMineIds_.count(id) == 0u) {
+                nonPlayerMineIds_.insert(id);
+            }
+        }
         for (uint32_t id : sidecar->defusedMineIds) {
             defusedMineIds_.insert(id);
         }
@@ -166,6 +179,7 @@ void AchievementTrackerCore::OnMissionEnded() {
     lastGrenadeWaveId_ = 0u;
     grenadeWaveVictims_.clear();
     playerPlacedMineIds_.clear();
+    nonPlayerMineIds_.clear();
 }
 
 AchievementRunSidecar AchievementTrackerCore::BuildSidecarSnapshot(
@@ -180,11 +194,25 @@ AchievementRunSidecar AchievementTrackerCore::BuildSidecarSnapshot(
     sc.tainted = runTainted_;
     sc.m4DecidedSide = m4DecidedSide_;
     sc.m8aAlarmRaised = m8aAlarmRaised_;
+    sc.playerPlacedMineIds.assign(playerPlacedMineIds_.begin(), playerPlacedMineIds_.end());
+    std::sort(sc.playerPlacedMineIds.begin(), sc.playerPlacedMineIds.end());
+    sc.nonPlayerMineIds.assign(nonPlayerMineIds_.begin(), nonPlayerMineIds_.end());
+    std::sort(sc.nonPlayerMineIds.begin(), sc.nonPlayerMineIds.end());
     sc.defusedMineIds.assign(defusedMineIds_.begin(), defusedMineIds_.end());
     std::sort(sc.defusedMineIds.begin(), sc.defusedMineIds.end());
     sc.hijackCandidateUnitIds.assign(hijackCandidateUnitIds_.begin(), hijackCandidateUnitIds_.end());
     std::sort(sc.hijackCandidateUnitIds.begin(), sc.hijackCandidateUnitIds.end());
     return sc;
+}
+
+void AchievementTrackerCore::SetAntiCheatHooksInstalled(bool installed) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    antiCheatHooksInstalled_ = installed;
+}
+
+bool AchievementTrackerCore::AreAntiCheatHooksInstalled() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return antiCheatHooksInstalled_;
 }
 
 void AchievementTrackerCore::OnMissionConsoleCommand(uint32_t cmdId) {
@@ -225,7 +253,11 @@ std::string AchievementTrackerCore::ActiveMissionLeaf() const {
 }
 
 bool AchievementTrackerCore::CanAwardGeneral(bool isSafeSp) const noexcept {
-    return backend_ != nullptr && isSafeSp && !runTainted_;
+    return backend_ != nullptr &&
+           isSafeSp &&
+           antiCheatHooksInstalled_ &&
+           !runTainted_ &&
+           IsOfficialCampaignOrTutorialLeaf(activeMissionLeaf_);
 }
 
 bool AchievementTrackerCore::CanAwardInMission(bool isSafeSp, const char* requiredLeaf) const noexcept {
@@ -308,8 +340,9 @@ void AchievementTrackerCore::OnPlayerCharFernglasStart(uint32_t charObjectId, ui
 
 void AchievementTrackerCore::OnPlayerCharFernglasEnd(uint32_t charObjectId, uint64_t nowMs) {
     std::lock_guard<std::mutex> lock(mutex_);
-    activeFernglasChars_.erase(charObjectId);
-    lastFernglasEndMs_ = nowMs;
+    if (activeFernglasChars_.erase(charObjectId) > 0u) {
+        lastFernglasEndMs_ = nowMs;
+    }
 }
 
 void AchievementTrackerCore::OnPlayerUnitDamagedByEnemy(uint32_t unitObjectId, uint64_t nowMs) {
@@ -320,12 +353,16 @@ void AchievementTrackerCore::OnPlayerUnitDamagedByEnemy(uint32_t unitObjectId, u
     unitLastEnemyHitMs_[unitObjectId] = nowMs;
 }
 
-void AchievementTrackerCore::OnPlayerUnitThrewSmoke(uint32_t unitObjectId, uint64_t nowMs) {
+void AchievementTrackerCore::OnPlayerUnitThrewSmoke(
+    uint32_t unitObjectId,
+    uint64_t nowMs,
+    bool isSafeSp
+) {
     if (unitObjectId == 0u) {
         return;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!CanAwardGeneral(true)) {
+    if (!CanAwardGeneral(isSafeSp)) {
         return;
     }
     const auto it = unitLastEnemyHitMs_.find(unitObjectId);
@@ -340,7 +377,34 @@ void AchievementTrackerCore::OnPlayerMinePlaced(uint32_t mineObjectId) {
         return;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    nonPlayerMineIds_.erase(mineObjectId);
     playerPlacedMineIds_.insert(mineObjectId);
+}
+
+void AchievementTrackerCore::OnNonPlayerMineTouchedByFailedPickup(uint32_t mineObjectId) {
+    if (mineObjectId == 0u) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (playerPlacedMineIds_.count(mineObjectId) == 0u) {
+        nonPlayerMineIds_.insert(mineObjectId);
+    }
+}
+
+bool AchievementTrackerCore::IsPlayerPlacedMine(uint32_t mineObjectId) const noexcept {
+    if (mineObjectId == 0u) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return playerPlacedMineIds_.count(mineObjectId) != 0u;
+}
+
+bool AchievementTrackerCore::IsNonPlayerMine(uint32_t mineObjectId) const noexcept {
+    if (mineObjectId == 0u) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return nonPlayerMineIds_.count(mineObjectId) != 0u;
 }
 
 void AchievementTrackerCore::OnPlayerCharDisarmedMine(uint32_t mineObjectId, bool isSafeSp) {
@@ -351,7 +415,7 @@ void AchievementTrackerCore::OnPlayerCharDisarmedMine(uint32_t mineObjectId, boo
     if (!CanAwardGeneral(isSafeSp)) {
         return;
     }
-    if (activeMissionLeaf_ == "tutorial") {
+    if (!IsOfficialCampaignLeaf(activeMissionLeaf_)) {
         return;
     }
     if (playerPlacedMineIds_.count(mineObjectId) != 0u) {
@@ -360,6 +424,7 @@ void AchievementTrackerCore::OnPlayerCharDisarmedMine(uint32_t mineObjectId, boo
     if (!defusedMineIds_.insert(mineObjectId).second) {
         return;
     }
+    nonPlayerMineIds_.erase(mineObjectId);
     TryAddProgress(AchievementId::MechDefusalExpert, 1u);
 }
 
@@ -435,7 +500,7 @@ void AchievementTrackerCore::OnKillEvent(const AchievementKillEvent& evt, bool i
 
     // #4 Road Gift: hostile armored vehicle destroyed by player-placed mine or C4 (outside Tutorial)
     if (isHostileUnit &&
-        activeMissionLeaf_ != "tutorial" &&
+        IsOfficialCampaignLeaf(activeMissionLeaf_) &&
         evt.viaPlayerMineOrC4 &&
         IsArmoredVehicleOlbId(evt.victimOlbId)) {
         TryUnlock(AchievementId::MechSapperTrap);
@@ -633,10 +698,8 @@ constexpr size_t kCharRpgSkill0Offset     = 0x58u;
 constexpr size_t kCharRpgSkill1Offset     = 0x5Cu;
 constexpr uint32_t kRpgSkillDemolition    = 1u;
 constexpr size_t kCharAliveFlagOffset     = 0x324u;
-constexpr size_t kUnitCrewListOffset      = 0x438u;
-constexpr size_t kUnitPassListOffset      = 0x43Cu;
-constexpr size_t kAmmoSourceOwnerOffset   = 0x10u;
-constexpr size_t kAmmoSourceIdOffset      = 0x14u;
+constexpr size_t kUnitCrewListOffset      = kAchUnitCrewListOffset; // 0x430 (verified RU 0x7241B2 / EN 0x7241F2)
+constexpr size_t kUnitPassListOffset      = kAchUnitPassListOffset; // 0x43C
 constexpr size_t kDialogLibActiveIdxOff   = 0x04u;
 constexpr size_t kDialogLibVecBeginOff    = 0x10u;
 constexpr size_t kDialogLibVecEndOff      = 0x14u;
@@ -647,20 +710,15 @@ constexpr size_t kEventMissionStateOff    = 0x20u;
 constexpr size_t kVfuncIsDestroyedSlot    = 0x1A0u / sizeof(void*);
 constexpr uint32_t kTigerPollIntervalMs   = 500u;
 
-struct RetailDamageInfoPod {
-    uint32_t words[8];
-};
-static_assert(sizeof(RetailDamageInfoPod) == 32u, "RetailDamageInfoPod must be 32 bytes");
-
 using ApplyDamageFn = void(__thiscall*)(void* self, RetailDamageInfoPod dmg);
-using ApplyWeaponDamageFn = void(__thiscall*)(void* self, void* ammoSource, float dist);
+using ApplyWeaponDamageFn = void(__thiscall*)(void* victim, const void* ammoDataset, const void* damageSource);
 using FlameConeDmgFn = void(__cdecl*)(
     void* p0, void* p1, void* p2, float f3, float f4, float f5, float f6, void* p7, void* p8
 );
 using AreaSplashDmgFn = void(__cdecl*)(
     float x, float y, float z, float radius,
     float charHp, float objHp, float armDmg, float pen,
-    void* source, uint32_t flags
+    void* source, void* excludeObj
 );
 using DialogStartFn = HRESULT(__thiscall*)(void* dialogLib, uint32_t dialogId);
 using SetMissionExtroFn = HRESULT(__thiscall*)(void* eventObj);
@@ -669,15 +727,22 @@ using MissionConsoleDispatchFn = void(__thiscall*)(void* mission, uint32_t cmdId
 using BunkerConsoleDispatchFn = uint8_t(__thiscall*)(void* bunker, uint32_t cmdId, Msvc6StringByVal argStr);
 using UnitSetPlayerFn = void(__thiscall*)(void* unit, void* newPlayer);
 using UnitThrowSmokeFn = void(__thiscall*)(void* unit, uint32_t arg1, uint32_t arg2);
+using UnitFindSmokeWeaponFn = void*(__thiscall*)(void* unit);
 using CharScriptVoidFn = void(__thiscall*)(void* scriptElem);
 using CharPickUpObjectFn = void(__thiscall*)(void* ch, void* obj);
 using RpgCharUseItemFn = void(__thiscall*)(void* rpgChar, uint32_t itemType);
+using BasicObjSetDamageSourceFn = void(__thiscall*)(void* obj, void* ownerObj);
+using MineVoidFn = void(__thiscall*)(void* mine);
 using TimeBombExplodeFn = void(__thiscall*)(void* timeBomb);
 
 std::atomic<bool> g_installed{false};
 std::atomic<int32_t> g_inFlightCallbacks{0};
 std::atomic<uintptr_t> g_objectLibrarySlotAddr{0u};
 std::atomic<uintptr_t> g_playerLibrarySlotAddr{0u};
+std::atomic<uintptr_t> g_missionExtroContextSlotAddr{0u};
+std::atomic<DiplomacyLowerBoundFn> g_diplomacyLowerBoundFn{nullptr};
+std::atomic<UnitFindSmokeWeaponFn> g_unitFindSmokeWeaponFn{nullptr};
+AreaSplashCallerSites g_areaSplashSites{};
 std::atomic<uint64_t> g_lastTigerPollMs{0u};
 std::atomic<uint32_t> g_nextSplashWaveId{1u};
 
@@ -697,17 +762,29 @@ struct CallbackScope {
     CallbackScope& operator=(const CallbackScope&) = delete;
 };
 
-// Thread-local damage context passed cleanly from ApplyWeaponDamage / AreaSplashDmg / FlameConeDmg / TimeBombExplode into ApplyDamage.
-struct ThreadDamageContext {
-    void* sourcePtr = nullptr;
-    void* ownerPtr = nullptr;
-    uint32_t ammoId = 0u;
-    uint32_t splashWaveId = 0u;
-    bool inFlameCone = false;
-    bool inMineOrC4 = false;
-    int depth = 0;
-};
 thread_local ThreadDamageContext t_dmgCtx{};
+thread_local GrenadeWaveCoordinator t_grenadeWaveCoord{};
+thread_local bool t_inPickUpObject = false;
+
+uint32_t NextSplashWaveId() noexcept {
+    uint32_t id = g_nextSplashWaveId.fetch_add(1u, std::memory_order_relaxed);
+    if (id == 0u) {
+        id = g_nextSplashWaveId.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return id;
+}
+
+struct ScopedPickUpFlag {
+    bool prev = false;
+    ScopedPickUpFlag() noexcept : prev(t_inPickUpObject) {
+        t_inPickUpObject = true;
+    }
+    ~ScopedPickUpFlag() noexcept {
+        t_inPickUpObject = prev;
+    }
+    ScopedPickUpFlag(const ScopedPickUpFlag&) = delete;
+    ScopedPickUpFlag& operator=(const ScopedPickUpFlag&) = delete;
+};
 
 // Hook target slots & originals
 void* g_applyDamageTarget = nullptr;
@@ -726,6 +803,9 @@ void* g_charFernglasOnStartTarget = nullptr;
 void* g_charFernglasOnEndTarget = nullptr;
 void* g_charPickUpObjectTarget = nullptr;
 void* g_rpgCharUseItemTarget = nullptr;
+void* g_basicObjSetDamageSourceTarget = nullptr;
+void* g_mineCheckTriggerTarget = nullptr;
+void* g_mineExplodeTarget = nullptr;
 void* g_timeBombExplodeTarget = nullptr;
 
 std::atomic<ApplyDamageFn> g_origApplyDamage{nullptr};
@@ -744,9 +824,32 @@ std::atomic<CharScriptVoidFn> g_origCharFernglasOnStart{nullptr};
 std::atomic<CharScriptVoidFn> g_origCharFernglasOnEnd{nullptr};
 std::atomic<CharPickUpObjectFn> g_origCharPickUpObject{nullptr};
 std::atomic<RpgCharUseItemFn> g_origRpgCharUseItem{nullptr};
+std::atomic<BasicObjSetDamageSourceFn> g_origBasicObjSetDamageSource{nullptr};
+std::atomic<MineVoidFn> g_origMineCheckTrigger{nullptr};
+std::atomic<MineVoidFn> g_origMineExplode{nullptr};
 std::atomic<TimeBombExplodeFn> g_origTimeBombExplode{nullptr};
 
+bool SafeReadU8Seh(const void* base, size_t offset, uint8_t& out) noexcept {
+    if (!base) return false;
+    __try {
+        std::memcpy(&out, static_cast<const uint8_t*>(base) + offset, sizeof(out));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool SafeReadU32Seh(const void* base, size_t offset, uint32_t& out) noexcept {
+    if (!base) return false;
+    __try {
+        std::memcpy(&out, static_cast<const uint8_t*>(base) + offset, sizeof(out));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeReadI32Seh(const void* base, size_t offset, int32_t& out) noexcept {
     if (!base) return false;
     __try {
         std::memcpy(&out, static_cast<const uint8_t*>(base) + offset, sizeof(out));
@@ -792,6 +895,43 @@ bool SafeCallIsDestroyedSeh(void* obj) noexcept {
     }
 }
 
+const void* SafeCallDiplomacyLowerBoundSeh(
+    DiplomacyLowerBoundFn fn,
+    const void* mapThis,
+    const uint32_t* keyPtr
+) noexcept {
+    if (!fn || !mapThis || !keyPtr) return nullptr;
+    __try {
+        return fn(mapThis, keyPtr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool SafeUnitHasReadySmokeWeaponSeh(void* unit) noexcept {
+    UnitFindSmokeWeaponFn fn = g_unitFindSmokeWeaponFn.load(std::memory_order_acquire);
+    if (!fn || !unit) {
+        return false;
+    }
+    __try {
+        return fn(unit) != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+const void* SafeReadMissionExtroContextSeh() noexcept {
+    const uintptr_t slotAddr = g_missionExtroContextSlotAddr.load(std::memory_order_acquire);
+    if (slotAddr == 0u) {
+        return nullptr;
+    }
+    __try {
+        return *reinterpret_cast<const void* const*>(slotAddr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
 const void* SafeGetLocalPlayerSeh() noexcept {
     const uintptr_t playerLibSlot = g_playerLibrarySlotAddr.load(std::memory_order_acquire);
     if (playerLibSlot == 0u) {
@@ -814,23 +954,20 @@ bool IsPartyObjectOwnedByPlayer(const void* obj, const void* localPlayer) noexce
     return ownerPlayer == localPlayer;
 }
 
+bool IsPlayerHostileToLocalPlayer(const void* targetPlayer, const void* localPlayer) noexcept {
+    return IsPlayerHostileToLocalPlayerWithLookup(
+        targetPlayer,
+        localPlayer,
+        g_diplomacyLowerBoundFn.load(std::memory_order_acquire)
+    );
+}
+
 bool IsPartyObjectHostileToPlayer(const void* obj, const void* localPlayer) noexcept {
-    if (!obj || !localPlayer) return false;
-    const void* objPlayer = nullptr;
-    if (!SafeReadPtrSeh(obj, kObjPartyPlayerOffset, objPlayer) || objPlayer == nullptr) {
-        return false;
-    }
-    if (objPlayer == localPlayer) {
-        return false;
-    }
-    // Check player faction type at [player + 0x48]: 1/3 = human/local; 2 = neutral/civilian?
-    // Even simpler: non-local player pointer with classType Unit/Char/AirUnit is non-player;
-    // exclude neutral civilians (playerType == 2 checked at 0x5C16D0).
-    uint32_t playerType = 0u;
-    if (SafeReadU32Seh(objPlayer, kPlayerIsLocalFlagOffset, playerType) && playerType == 2u) {
-        return false;
-    }
-    return true;
+    return IsPartyObjectHostileToPlayerWithLookup(
+        obj,
+        localPlayer,
+        g_diplomacyLowerBoundFn.load(std::memory_order_acquire)
+    );
 }
 
 uint32_t ReadCharFlyTimerMs(const void* charObj) noexcept {
@@ -839,8 +976,11 @@ uint32_t ReadCharFlyTimerMs(const void* charObj) noexcept {
     if (!SafeReadPtrSeh(charObj, kCharRpgOffset, rpgChar) || !rpgChar) {
         return 0u;
     }
-    uint32_t timerMs = 0u;
-    return SafeReadU32Seh(rpgChar, kCharRpgFlyTimerOffset, timerMs) ? timerMs : 0u;
+    int32_t rawTimerMs = 0;
+    if (!SafeReadI32Seh(rpgChar, kCharRpgFlyTimerOffset, rawTimerMs)) {
+        return 0u;
+    }
+    return NormalizeSignedFlyTimerMs(rawTimerMs);
 }
 
 // Matches retail CY2KKIRpgChar::HasSkill (0x604930): checks two skill slots at [rpgChar + 0x58] and [rpgChar + 0x5C].
@@ -861,28 +1001,37 @@ bool SafeCharHasSkillSeh(const void* charObj, uint32_t skillId) noexcept {
     return false;
 }
 
-// Queries ObjectLibrary for `targetObjId`. Returns true iff ObjectLibrary was read cleanly
-// (`outActive` then reports whether the object is still active & non-destroyed); returns false on read/SEH failure.
-bool SafeQueryObjectActiveInLibrarySeh(uint32_t targetObjId, bool& outActive) noexcept {
-    outActive = true;
+// Reads active CY2KKIObjectLibrary* from the AoB-resolved global slot.
+const void* SafeGetObjectLibrarySeh() noexcept {
     const uintptr_t objLibSlot = g_objectLibrarySlotAddr.load(std::memory_order_acquire);
-    if (objLibSlot == 0u || targetObjId == 0u) {
+    if (objLibSlot == 0u) {
+        return nullptr;
+    }
+    __try {
+        return *reinterpret_cast<const void* const*>(objLibSlot);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// Queries ObjectLibrary's item vector (+0x6C/+0x70) for `targetObjId`. Returns true iff read cleanly
+// (`outActive` then reports whether the object is still active & non-destroyed); returns false on read/SEH failure.
+bool SafeQueryObjectActiveInObjLibSeh(const void* objLib, uint32_t targetObjId, bool& outActive) noexcept {
+    outActive = true;
+    if (!objLib || targetObjId == 0u) {
         return false;
     }
     __try {
-        const void* const objLib = *reinterpret_cast<const void* const*>(objLibSlot);
-        if (!objLib) return false;
-
         const auto* const libBytes = static_cast<const uint8_t*>(objLib);
         uintptr_t beginAddr = 0u;
         uintptr_t endAddr = 0u;
-        std::memcpy(&beginAddr, libBytes + kObjectLibraryVecBeginOffset, sizeof(beginAddr));
-        std::memcpy(&endAddr, libBytes + kObjectLibraryVecEndOffset, sizeof(endAddr));
-        if (beginAddr == 0u || endAddr <= beginAddr || ((endAddr - beginAddr) % sizeof(void*)) != 0u) {
+        std::memcpy(&beginAddr, libBytes + kAchObjLibItemsVecBeginOffset, sizeof(beginAddr));
+        std::memcpy(&endAddr, libBytes + kAchObjLibItemsVecEndOffset, sizeof(endAddr));
+        if (beginAddr == 0u || endAddr < beginAddr || ((endAddr - beginAddr) % sizeof(void*)) != 0u) {
             return false;
         }
         const size_t count = (endAddr - beginAddr) / sizeof(void*);
-        if (count == 0u || count > kMaxObjectLibraryEntries) {
+        if (count > kMaxObjectLibraryEntries) {
             return false;
         }
 
@@ -908,62 +1057,94 @@ bool SafeQueryObjectActiveInLibrarySeh(uint32_t targetObjId, bool& outActive) no
     }
 }
 
-// Extracts owner CY2KKIChar* from a CY2KKISkriptElement_Char_* object.
-// Verified in CY2KKIChar_Disarm::OnStart (0x58D588): call 0x6A4BD0 returns [elem + 0x10] (or similar);
-// we safely read owner via [elem + 0x10] -> [owner - 0x14] checked for classType == 4.
-const void* SafeResolveScriptCharOwnerSeh(const void* scriptElem) noexcept {
-    if (!scriptElem) return nullptr;
+// Queries ObjectLibrary's deferred-delete list ([objLib + 0x60], [node + 0x0C] == objPtr, populated by 0x5AAEE0).
+bool SafeIsObjectQueuedForDeleteInObjLibSeh(const void* objLib, const void* targetObj, bool& outQueued) noexcept {
+    outQueued = false;
+    if (!objLib || !targetObj) {
+        return false;
+    }
     __try {
-        // Check candidate owner offsets (+0x10, +0x14, +0x18, +0x0C) for a pointer whose [p-0x14] or [p] has classType == 4.
-        static constexpr size_t kOffsets[] = {0x10u, 0x0Cu, 0x14u, 0x18u, 0x20u};
-        for (size_t off : kOffsets) {
-            const uint8_t* raw = nullptr;
-            std::memcpy(&raw, static_cast<const uint8_t*>(scriptElem) + off, sizeof(raw));
-            if (!raw || reinterpret_cast<uintptr_t>(raw) < 0x10000u) continue;
-            // Direct CY2KKIChar*
-            uint32_t ct = 0u;
-            std::memcpy(&ct, raw + kObjClassTypeOffset, sizeof(ct));
-            if (ct == kAchObjClassChar) {
-                return raw;
-            }
-            // Adjusted subobject ptr (eax - 0x14 pattern seen at 0x58D591)
-            const uint8_t* adj = raw - 0x14u;
-            std::memcpy(&ct, adj + kObjClassTypeOffset, sizeof(ct));
-            if (ct == kAchObjClassChar) {
-                return adj;
-            }
+        const auto* const libBytes = static_cast<const uint8_t*>(objLib);
+        const uint8_t* head = nullptr;
+        std::memcpy(&head, libBytes + kAchObjLibDeleteQueueHeadOffset, sizeof(head));
+        if (!head) {
+            return false;
         }
-        return nullptr;
+        const uint8_t* node = nullptr;
+        std::memcpy(&node, head, sizeof(node));
+        for (size_t step = 0u; node != nullptr && node != head && step < kMaxObjectLibraryEntries; ++step) {
+            const void* queuedObj = nullptr;
+            std::memcpy(&queuedObj, node + 0x0Cu, sizeof(queuedObj));
+            if (queuedObj == targetObj) {
+                outQueued = true;
+                return true;
+            }
+            std::memcpy(&node, node, sizeof(node));
+        }
+        outQueued = false;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
+        outQueued = false;
+        return false;
     }
 }
 
-struct HostileCrewVehicleSnapshot {
-    void* unitPtr = nullptr;
-    uint32_t unitObjId = 0u;
-};
+// Inner per-offset SEH helper so an invalid sentinel (e.g. 0xFFFFFFFF at +0x10) never aborts remaining probes.
+const void* SafeProbeScriptCharCandidateSeh(const void* scriptElem, size_t offset) noexcept {
+    const void* rawPtr = nullptr;
+    if (!SafeReadPtrSeh(scriptElem, offset, rawPtr) || !rawPtr) {
+        return nullptr;
+    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(rawPtr);
+    if (addr < 0x10000u || addr >= 0xFFFF0000u) {
+        return nullptr;
+    }
+    const auto* raw = static_cast<const uint8_t*>(rawPtr);
 
-// Scans active ObjectLibrary BEFORE ApplyDamage runs for an intact hostile CY2KKIUnit holding `ch`
-// in its crew/passenger lists (+0x438 / +0x43C), so we still know the vehicle even if OnDestroy unlinks `ch`.
-HostileCrewVehicleSnapshot SafeFindIntactHostileVehicleHoldingCharSeh(
+    // Prefer adjusted subobject ptr (raw - 0x14 pattern seen at 0x58D591 / CY2KKISkriptElement::GetOwner 0x6A4BD0).
+    const uint8_t* adj = raw - 0x14u;
+    uint32_t ct = 0u;
+    if (SafeReadU32Seh(adj, kObjClassTypeOffset, ct) && ct == kAchObjClassChar) {
+        return adj;
+    }
+    // Fallback: direct CY2KKIChar*.
+    if (SafeReadU32Seh(raw, kObjClassTypeOffset, ct) && ct == kAchObjClassChar) {
+        return raw;
+    }
+    return nullptr;
+}
+
+// Extracts owner CY2KKIChar* from a CY2KKISkriptElement_Char_* object.
+// Verified in CY2KKISkriptElement::GetOwner (0x6A4BD0): reads [elem + 0x0C] first, then adjusts -0x14.
+const void* SafeResolveScriptCharOwnerSeh(const void* scriptElem) noexcept {
+    if (!scriptElem) return nullptr;
+    static constexpr size_t kOffsets[] = {0x0Cu, 0x10u, 0x14u, 0x18u, 0x20u};
+    for (size_t off : kOffsets) {
+        if (const void* owner = SafeProbeScriptCharCandidateSeh(scriptElem, off)) {
+            return owner;
+        }
+    }
+    return nullptr;
+}
+
+// Scans ObjectLibrary's Units vector (+0x88/+0x8C, classes 0x00 and 0x0D per 0x5AA570/0x5AA5A6)
+// BEFORE ApplyDamage runs for an intact hostile CY2KKIUnit holding `ch` in its crew/passenger lists (+0x430 / +0x43C).
+HostileCrewVehicleSnapshot SafeFindIntactHostileVehicleHoldingCharInObjLibSeh(
+    const void* objLib,
     const void* ch,
-    const void* localPlayer
+    const void* localPlayer,
+    DiplomacyLowerBoundFn lowerBoundFn
 ) noexcept {
     HostileCrewVehicleSnapshot snap{};
-    const uintptr_t objLibSlot = g_objectLibrarySlotAddr.load(std::memory_order_acquire);
-    if (objLibSlot == 0u || !ch || !localPlayer) {
+    if (!objLib || !ch || !localPlayer) {
         return snap;
     }
     __try {
-        const void* const objLib = *reinterpret_cast<const void* const*>(objLibSlot);
-        if (!objLib) return snap;
-
         const auto* const libBytes = static_cast<const uint8_t*>(objLib);
         uintptr_t beginAddr = 0u;
         uintptr_t endAddr = 0u;
-        std::memcpy(&beginAddr, libBytes + kObjectLibraryVecBeginOffset, sizeof(beginAddr));
-        std::memcpy(&endAddr, libBytes + kObjectLibraryVecEndOffset, sizeof(endAddr));
+        std::memcpy(&beginAddr, libBytes + kAchObjLibUnitsVecBeginOffset, sizeof(beginAddr));
+        std::memcpy(&endAddr, libBytes + kAchObjLibUnitsVecEndOffset, sizeof(endAddr));
         if (beginAddr == 0u || endAddr <= beginAddr || ((endAddr - beginAddr) % sizeof(void*)) != 0u) {
             return snap;
         }
@@ -979,7 +1160,7 @@ HostileCrewVehicleSnapshot SafeFindIntactHostileVehicleHoldingCharSeh(
             uint32_t cls = 0u;
             std::memcpy(&cls, static_cast<const uint8_t*>(obj) + kObjClassTypeOffset, sizeof(cls));
             if (cls != kAchObjClassUnit && cls != kAchObjClassAirUnit) continue;
-            if (!IsPartyObjectHostileToPlayer(obj, localPlayer)) continue;
+            if (!IsPartyObjectHostileToPlayerWithLookup(obj, localPlayer, lowerBoundFn)) continue;
             if (SafeCallIsDestroyedSeh(obj)) continue;
 
             const size_t listOffsets[2] = {kUnitCrewListOffset, kUnitPassListOffset};
@@ -1007,6 +1188,18 @@ HostileCrewVehicleSnapshot SafeFindIntactHostileVehicleHoldingCharSeh(
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return {};
     }
+}
+
+HostileCrewVehicleSnapshot SafeFindIntactHostileVehicleHoldingCharSeh(
+    const void* ch,
+    const void* localPlayer
+) noexcept {
+    return SafeFindIntactHostileVehicleHoldingCharInObjLibSeh(
+        SafeGetObjectLibrarySeh(),
+        ch,
+        localPlayer,
+        g_diplomacyLowerBoundFn.load(std::memory_order_acquire)
+    );
 }
 
 // Checks AFTER ApplyDamage runs that a pre-snapshotted vehicle is still intact and has zero remaining living crew.
@@ -1040,43 +1233,45 @@ bool SafeIsVehicleIntactAndCrewlessSeh(void* unit, const void* deadChar) noexcep
     }
 }
 
-// Resolves owning CY2KKIChar objectId for a CY2KKIRpgChar* by scanning active ObjectLibrary ([char + 0x320] == rpgChar).
-uint32_t SafeFindCharIdForRpgCharSeh(const void* rpgChar) noexcept {
-    const uintptr_t objLibSlot = g_objectLibrarySlotAddr.load(std::memory_order_acquire);
-    if (objLibSlot == 0u || !rpgChar) {
+// Resolves owning player CY2KKIChar objectId for a CY2KKIRpgChar* by scanning ObjectLibrary's Chars list
+// ([objLib + 0x30] sentinel head, [node + 0x00] = _Next, [node + 0x08] = CY2KKIChar*, verified 0x5AA5C5 / 0x5AB768).
+uint32_t SafeFindPlayerCharIdForRpgCharInObjLibSeh(
+    const void* objLib,
+    const void* rpgChar,
+    const void* localPlayer
+) noexcept {
+    if (!objLib || !rpgChar || !localPlayer) {
         return 0u;
     }
     __try {
-        const void* const objLib = *reinterpret_cast<const void* const*>(objLibSlot);
-        if (!objLib) return 0u;
-
         const auto* const libBytes = static_cast<const uint8_t*>(objLib);
-        uintptr_t beginAddr = 0u;
-        uintptr_t endAddr = 0u;
-        std::memcpy(&beginAddr, libBytes + kObjectLibraryVecBeginOffset, sizeof(beginAddr));
-        std::memcpy(&endAddr, libBytes + kObjectLibraryVecEndOffset, sizeof(endAddr));
-        if (beginAddr == 0u || endAddr <= beginAddr || ((endAddr - beginAddr) % sizeof(void*)) != 0u) {
+        const uint8_t* head = nullptr;
+        std::memcpy(&head, libBytes + kAchObjLibCharsListHeadOffset, sizeof(head));
+        if (!head) {
             return 0u;
         }
-        const size_t count = (endAddr - beginAddr) / sizeof(void*);
-        if (count == 0u || count > kMaxObjectLibraryEntries) {
-            return 0u;
-        }
-
-        const auto* const objects = reinterpret_cast<void* const*>(beginAddr);
-        for (size_t i = 0u; i < count; ++i) {
-            const void* const obj = objects[i];
-            if (!obj) continue;
-            uint32_t cls = 0u;
-            std::memcpy(&cls, static_cast<const uint8_t*>(obj) + kObjClassTypeOffset, sizeof(cls));
-            if (cls != kAchObjClassChar) continue;
-            const void* objRpg = nullptr;
-            std::memcpy(&objRpg, static_cast<const uint8_t*>(obj) + kCharRpgOffset, sizeof(objRpg));
-            if (objRpg == rpgChar) {
-                uint32_t charId = 0u;
-                std::memcpy(&charId, static_cast<const uint8_t*>(obj) + kObjIdOffset, sizeof(charId));
-                return charId;
+        const uint8_t* node = nullptr;
+        std::memcpy(&node, head, sizeof(node));
+        for (size_t step = 0u; node != nullptr && node != head && step < kMaxObjectLibraryEntries; ++step) {
+            const void* obj = nullptr;
+            std::memcpy(&obj, node + 0x08u, sizeof(obj));
+            if (obj != nullptr) {
+                uint32_t cls = 0u;
+                std::memcpy(&cls, static_cast<const uint8_t*>(obj) + kObjClassTypeOffset, sizeof(cls));
+                if (cls == kAchObjClassChar) {
+                    const void* objRpg = nullptr;
+                    std::memcpy(&objRpg, static_cast<const uint8_t*>(obj) + kCharRpgOffset, sizeof(objRpg));
+                    if (objRpg == rpgChar) {
+                        if (!IsPartyObjectOwnedByPlayer(obj, localPlayer)) {
+                            return 0u;
+                        }
+                        uint32_t charId = 0u;
+                        std::memcpy(&charId, static_cast<const uint8_t*>(obj) + kObjIdOffset, sizeof(charId));
+                        return charId;
+                    }
+                }
             }
+            std::memcpy(&node, node, sizeof(node));
         }
         return 0u;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1084,59 +1279,96 @@ uint32_t SafeFindCharIdForRpgCharSeh(const void* rpgChar) noexcept {
     }
 }
 
-// Scans active ObjectLibrary for Mission 7's lone ANIM_TIGER (olbId == 4001) visible to localPlayer.
-bool SafeCheckTigerVisibleToPlayerSeh() noexcept {
-    const uintptr_t objLibSlot = g_objectLibrarySlotAddr.load(std::memory_order_acquire);
-    const void* const localPlayer = SafeGetLocalPlayerSeh();
-    if (objLibSlot == 0u || !localPlayer) {
+uint32_t SafeFindPlayerCharIdForRpgCharSeh(const void* rpgChar, const void* localPlayer) noexcept {
+    return SafeFindPlayerCharIdForRpgCharInObjLibSeh(SafeGetObjectLibrarySeh(), rpgChar, localPlayer);
+}
+
+// Scans ObjectLibrary's all-objects RB-tree ([objLib + 0x1C], _Head at +0x20, [node + 0x10] = CY2KKIBasicObject*)
+// for Mission 7's lone ANIM_TIGER (class 3, olbId == 4001) visible to localPlayer.
+// Verified in 0x5AA618 / 0x5AE030 / 0x5AE158 / 0x5AE380 / 0x5ADA9F (RU == EN):
+// MSVC6 _Tree _Nil sentinel permanently keeps _Left == _Right == nullptr (while _Tree::erase overwrites _Nil->_Parent
+// to non-null), every real node keeps non-null _Left and _Right (children or _Nil), and an empty map has _Head->_Left == _Head.
+bool SafeCheckTigerVisibleToPlayerInObjLibSeh(const void* objLib, const void* localPlayer) noexcept {
+    if (!objLib || !localPlayer) {
         return false;
     }
     __try {
-        const void* const objLib = *reinterpret_cast<const void* const*>(objLibSlot);
-        if (!objLib) return false;
-
         const auto* const libBytes = static_cast<const uint8_t*>(objLib);
-        uintptr_t beginAddr = 0u;
-        uintptr_t endAddr = 0u;
-        std::memcpy(&beginAddr, libBytes + kObjectLibraryVecBeginOffset, sizeof(beginAddr));
-        std::memcpy(&endAddr, libBytes + kObjectLibraryVecEndOffset, sizeof(endAddr));
-        if (beginAddr == 0u || endAddr <= beginAddr || ((endAddr - beginAddr) % sizeof(void*)) != 0u) {
+        const uint8_t* head = nullptr;
+        std::memcpy(&head, libBytes + kAchObjLibAllObjectsMapHeadOffset, sizeof(head));
+        if (!head) {
             return false;
         }
-        const size_t count = (endAddr - beginAddr) / sizeof(void*);
-        if (count == 0u || count > kMaxObjectLibraryEntries) {
+        const uint8_t* headLeft = nullptr;
+        std::memcpy(&headLeft, head + 0x00u, sizeof(headLeft));
+        if (!headLeft || headLeft == head) {
+            return false;
+        }
+        const uint8_t* root = nullptr;
+        std::memcpy(&root, head + 0x04u, sizeof(root));
+        if (!root || root == head) {
             return false;
         }
 
-        const auto* const objects = reinterpret_cast<const void* const*>(beginAddr);
-        for (size_t i = 0u; i < count; ++i) {
-            const void* const obj = objects[i];
-            if (!obj) continue;
-            const auto* const b = static_cast<const uint8_t*>(obj);
-            uint32_t cls = 0u;
-            uint32_t olbId = 0u;
-            std::memcpy(&cls, b + kObjClassTypeOffset, sizeof(cls));
-            std::memcpy(&olbId, b + kObjOlbIdOffset, sizeof(olbId));
-            if (cls != kAchObjClassAnim || olbId != kAchOlbAnimTiger) {
+        // Bounded iterative DFS stack (no heap allocations inside __try).
+        constexpr size_t kMaxTreeStack = 128u;
+        const uint8_t* stack[kMaxTreeStack]{};
+        size_t sp = 0u;
+        stack[sp++] = root;
+
+        for (size_t visited = 0u; sp > 0u && visited < kMaxObjectLibraryEntries; ++visited) {
+            const uint8_t* const node = stack[--sp];
+            if (!node || node == head) {
                 continue;
             }
-            uint8_t active = 0u;
-            uint8_t visible = 0u;
-            std::memcpy(&active, b + kLootObjActiveFlagOffset, sizeof(active));
-            std::memcpy(&visible, b + kLootObjVisibleFlagOffset, sizeof(visible));
-            if (active == 0u || visible == 0u) {
+            const uint8_t* left = nullptr;
+            const uint8_t* right = nullptr;
+            std::memcpy(&left, node + 0x00u, sizeof(left));
+            std::memcpy(&right, node + 0x08u, sizeof(right));
+            if (!left || !right) {
+                // MSVC6 _Tree _Nil sentinel has _Left == _Right == nullptr permanently;
+                // never dereference [_Nil + 0x10] (uninitialized heap memory).
                 continue;
             }
-            RetailVisibilityList visList{};
-            std::memcpy(&visList, b + kLootObjVisibilityListOffset, sizeof(visList));
-            if (VisibilityListContains(&visList, localPlayer)) {
-                return true;
+
+            const void* obj = nullptr;
+            std::memcpy(&obj, node + 0x10u, sizeof(obj));
+            if (obj != nullptr) {
+                const auto* const b = static_cast<const uint8_t*>(obj);
+                uint32_t cls = 0u;
+                uint32_t olbId = 0u;
+                std::memcpy(&cls, b + kObjClassTypeOffset, sizeof(cls));
+                std::memcpy(&olbId, b + kObjOlbIdOffset, sizeof(olbId));
+                if (cls == kAchObjClassAnim && olbId == kAchOlbAnimTiger) {
+                    uint8_t active = 0u;
+                    uint8_t visible = 0u;
+                    std::memcpy(&active, b + kLootObjActiveFlagOffset, sizeof(active));
+                    std::memcpy(&visible, b + kLootObjVisibleFlagOffset, sizeof(visible));
+                    if (active != 0u && visible != 0u) {
+                        RetailVisibilityList visList{};
+                        std::memcpy(&visList, b + kLootObjVisibilityListOffset, sizeof(visList));
+                        if (VisibilityListContains(&visList, localPlayer)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            if (right != head && sp < kMaxTreeStack) {
+                stack[sp++] = right;
+            }
+            if (left != head && sp < kMaxTreeStack) {
+                stack[sp++] = left;
             }
         }
         return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+bool SafeCheckTigerVisibleToPlayerSeh() noexcept {
+    return SafeCheckTigerVisibleToPlayerInObjLibSeh(SafeGetObjectLibrarySeh(), SafeGetLocalPlayerSeh());
 }
 
 bool SafeExtractDialogNameSeh(void* dialogLib, std::string& outName) noexcept {
@@ -1214,109 +1446,158 @@ void PushAchievementToastToDdraw(AchievementId id) {
 // Detours
 // ---------------------------------------------------------------------------
 
-void __fastcall HookedApplyWeaponDamage(void* self, void* /*edx*/, void* ammoSource, float dist) {
+void __fastcall HookedApplyWeaponDamage(
+    void* victim,
+    void* /*edx*/,
+    const void* ammoDataset,
+    const void* damageSource
+) {
     CallbackScope scope;
-    const ThreadDamageContext prev = t_dmgCtx;
-    t_dmgCtx.depth = prev.depth + 1;
-    t_dmgCtx.sourcePtr = ammoSource;
-    t_dmgCtx.ownerPtr = nullptr;
-    t_dmgCtx.ammoId = 0u;
-    if (ammoSource) {
-        const void* owner = nullptr;
-        uint32_t ammoId = 0u;
-        if (SafeReadPtrSeh(ammoSource, kAmmoSourceOwnerOffset, owner)) {
-            t_dmgCtx.ownerPtr = const_cast<void*>(owner);
-        }
-        if (SafeReadU32Seh(ammoSource, kAmmoSourceIdOffset, ammoId)) {
-            t_dmgCtx.ammoId = ammoId;
-        }
+    const uintptr_t callerRetAddr = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    ThreadDamageContext ctx = BuildWeaponDamageContext(ammoDataset, damageSource);
+    if (ctx.ammoId == kAchAmmoGrenade && victim != nullptr && damageSource != nullptr) {
+        uint32_t victimClass = 0xFFFFFFFFu;
+        SafeReadU32Seh(victim, kObjClassTypeOffset, victimClass);
+        ctx.splashWaveId = t_grenadeWaveCoord.BeginDirectHit(
+            callerRetAddr, g_areaSplashSites, victim, victimClass, ctx.ammoId, damageSource, NextSplashWaveId()
+        );
     }
+    ScopedThreadDamageContext dmgScope(ctx);
 
     ApplyWeaponDamageFn orig = g_origApplyWeaponDamage.load(std::memory_order_acquire);
     if (orig) {
-        orig(self, ammoSource, dist);
+        orig(victim, ammoDataset, damageSource);
     }
-
-    t_dmgCtx = prev;
 }
 
 void __cdecl HookedFlameConeDmg(
     void* p0, void* p1, void* p2, float f3, float f4, float f5, float f6, void* p7, void* p8
 ) {
     CallbackScope scope;
-    const ThreadDamageContext prev = t_dmgCtx;
-    t_dmgCtx.depth = prev.depth + 1;
-    t_dmgCtx.inFlameCone = true;
-    t_dmgCtx.ammoId = kAchAmmoFlamer;
+    ThreadDamageContext next{};
+    next.inFlameCone = true;
+    next.ammoId = kAchAmmoFlamer;
+    next.sourcePtr = p7;
     if (p7) {
-        t_dmgCtx.sourcePtr = p7;
-        const void* owner = nullptr;
-        if (SafeReadPtrSeh(p7, kAmmoSourceOwnerOffset, owner) && owner) {
-            t_dmgCtx.ownerPtr = const_cast<void*>(owner);
-        } else {
-            t_dmgCtx.ownerPtr = p7;
+        const void* ownerObj = nullptr;
+        const void* ownerPlayer = nullptr;
+        if (SafeReadPtrSeh(p7, kAchDamageSourceOwnerObjOffset, ownerObj)) {
+            next.ownerPtr = const_cast<void*>(ownerObj);
+        }
+        if (SafeReadPtrSeh(p7, kAchDamageSourcePlayerOffset, ownerPlayer)) {
+            next.ownerPlayerPtr = const_cast<void*>(ownerPlayer);
         }
     }
+    ScopedThreadDamageContext dmgScope(next);
 
     FlameConeDmgFn orig = g_origFlameConeDmg.load(std::memory_order_acquire);
     if (orig) {
         orig(p0, p1, p2, f3, f4, f5, f6, p7, p8);
     }
+}
 
-    t_dmgCtx = prev;
+bool SafeIsTrackedNonPlayerMineObj(const void* obj) noexcept {
+    if (!obj || !g_tracker) {
+        return false;
+    }
+    uint32_t objClass = 0u;
+    uint32_t objId = 0u;
+    if (!SafeReadU32Seh(obj, kObjClassTypeOffset, objClass) ||
+        objClass != kAchObjClassMine ||
+        !SafeReadU32Seh(obj, kObjIdOffset, objId) ||
+        objId == 0u) {
+        return false;
+    }
+    return g_tracker->IsNonPlayerMine(objId);
 }
 
 void __cdecl HookedAreaSplashDmg(
     float x, float y, float z, float radius,
     float charHp, float objHp, float armDmg, float pen,
-    void* source, uint32_t flags
+    void* source, void* excludeObj
 ) {
     CallbackScope scope;
-    const ThreadDamageContext prev = t_dmgCtx;
-    t_dmgCtx.depth = prev.depth + 1;
-    t_dmgCtx.splashWaveId = g_nextSplashWaveId.fetch_add(1u, std::memory_order_relaxed);
-    t_dmgCtx.sourcePtr = source;
-    t_dmgCtx.ownerPtr = nullptr;
-    t_dmgCtx.ammoId = 0u;
-    if (source) {
-        uint32_t srcClass = 0u;
-        if (SafeReadU32Seh(source, kObjClassTypeOffset, srcClass) &&
-            (srcClass == kAchObjClassMine || srcClass == kAchObjClassTimeBomb)) {
-            t_dmgCtx.inMineOrC4 = true;
-            t_dmgCtx.ownerPtr = source;
-        } else {
-            const void* owner = nullptr;
-            uint32_t ammoId = 0u;
-            if (SafeReadPtrSeh(source, kAmmoSourceOwnerOffset, owner)) {
-                t_dmgCtx.ownerPtr = const_cast<void*>(owner);
-            }
-            if (SafeReadU32Seh(source, kAmmoSourceIdOffset, ammoId)) {
-                t_dmgCtx.ammoId = ammoId;
+    const uintptr_t callerRetAddr = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    bool isTrackedNonPlayerMine = false;
+    if (scope.active &&
+        g_areaSplashSites.basicObjDestroyRet != 0u &&
+        callerRetAddr == g_areaSplashSites.basicObjDestroyRet) {
+        const void* basicObj = excludeObj;
+        if (!basicObj && source) {
+            const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(source);
+            if (srcAddr >= kAchObjDamageSourceOffset + 0x10000u) {
+                basicObj = static_cast<const uint8_t*>(source) - kAchObjDamageSourceOffset;
             }
         }
+        isTrackedNonPlayerMine = SafeIsTrackedNonPlayerMineObj(basicObj);
     }
+    ThreadDamageContext ctx = BuildAreaSplashDamageContext(
+        callerRetAddr, g_areaSplashSites, source, excludeObj, 0u, isTrackedNonPlayerMine
+    );
+    ctx.splashWaveId = t_grenadeWaveCoord.ResolveAreaSplash(
+        callerRetAddr, g_areaSplashSites, source, excludeObj, ctx.ammoId, NextSplashWaveId()
+    );
+    ScopedThreadDamageContext dmgScope(ctx);
 
     AreaSplashDmgFn orig = g_origAreaSplashDmg.load(std::memory_order_acquire);
     if (orig) {
-        orig(x, y, z, radius, charHp, objHp, armDmg, pen, source, flags);
+        orig(x, y, z, radius, charHp, objHp, armDmg, pen, source, excludeObj);
     }
+}
 
-    t_dmgCtx = prev;
+void __fastcall HookedMineCheckTrigger(void* mine, void* /*edx*/) {
+    CallbackScope scope;
+    const bool isTrackedNonPlayerMine = scope.active && SafeIsTrackedNonPlayerMineObj(mine);
+    ScopedThreadDamageContext dmgScope(BuildExplosiveDetonationContext(mine, isTrackedNonPlayerMine));
+
+    MineVoidFn orig = g_origMineCheckTrigger.load(std::memory_order_acquire);
+    if (orig) {
+        orig(mine);
+    }
+}
+
+void __fastcall HookedMineExplode(void* mine, void* /*edx*/) {
+    CallbackScope scope;
+    const bool isTrackedNonPlayerMine = scope.active && SafeIsTrackedNonPlayerMineObj(mine);
+    ScopedThreadDamageContext dmgScope(BuildExplosiveDetonationContext(mine, isTrackedNonPlayerMine));
+
+    MineVoidFn orig = g_origMineExplode.load(std::memory_order_acquire);
+    if (orig) {
+        orig(mine);
+    }
 }
 
 void __fastcall HookedTimeBombExplode(void* timeBomb, void* /*edx*/) {
     CallbackScope scope;
-    const ThreadDamageContext prev = t_dmgCtx;
-    t_dmgCtx.depth = prev.depth + 1;
-    t_dmgCtx.inMineOrC4 = true;
-    t_dmgCtx.ownerPtr = timeBomb;
+    ScopedThreadDamageContext dmgScope(BuildExplosiveDetonationContext(timeBomb, false));
 
     TimeBombExplodeFn orig = g_origTimeBombExplode.load(std::memory_order_acquire);
     if (orig) {
         orig(timeBomb);
     }
+}
 
-    t_dmgCtx = prev;
+void __fastcall HookedBasicObjSetDamageSource(void* obj, void* /*edx*/, void* ownerObj) {
+    CallbackScope scope;
+    BasicObjSetDamageSourceFn orig = g_origBasicObjSetDamageSource.load(std::memory_order_acquire);
+    if (orig) {
+        orig(obj, ownerObj);
+    }
+
+    // Track player-planted mines (covers DropEquipment, PlantMine, DropAllEquipment; excludes PickUpObject disarm).
+    if (scope.active && !t_inPickUpObject && obj != nullptr && ownerObj != nullptr && IsSafeSinglePlayerSession()) {
+        uint32_t objClass = 0u;
+        uint32_t objId = 0u;
+        if (SafeReadU32Seh(obj, kObjClassTypeOffset, objClass) &&
+            objClass == kAchObjClassMine &&
+            SafeReadU32Seh(obj, kObjIdOffset, objId) &&
+            objId != 0u) {
+            const void* const localPlayer = SafeGetLocalPlayerSeh();
+            if (IsPartyObjectOwnedByPlayer(ownerObj, localPlayer)) {
+                g_tracker->OnPlayerMinePlaced(objId);
+            }
+        }
+    }
 }
 
 void __fastcall HookedApplyDamage(void* victim, void* /*edx*/, RetailDamageInfoPod dmg) {
@@ -1370,22 +1651,19 @@ void __fastcall HookedApplyDamage(void* victim, void* /*edx*/, RetailDamageInfoP
 
     const uint64_t nowMs = GetTickCount64();
 
-    // Resolve attacker object from thread-local damage context or DamageInfo[6] (source ptr).
-    const void* attackerObj = t_dmgCtx.ownerPtr;
-    if (!attackerObj && dmg.words[6] > 0x10000u) {
-        const void* dmgSrc = reinterpret_cast<const void*>(static_cast<uintptr_t>(dmg.words[6]));
-        const void* resolved = nullptr;
-        if (SafeReadPtrSeh(dmgSrc, kAmmoSourceOwnerOffset, resolved) && resolved) {
-            attackerObj = resolved;
-        } else {
-            attackerObj = dmgSrc;
-        }
-    }
+    // Resolve attacker object & player from thread-local damage context or DamageInfo.words[5] (+0x14 DamageSource*).
+    // Respects suppressDamageSourceFallback so non-player mines polluted by a failed PickUpObject never credit player.
+    const void* attackerObj = nullptr;
+    const void* attackerPlayer = nullptr;
+    ResolveEffectiveDamageAttacker(t_dmgCtx, dmg, attackerObj, attackerPlayer);
 
     // Track enemy hits on player ground vehicles for #6 Smoke Break.
     if ((victimClass == kAchObjClassUnit || victimClass == kAchObjClassAirUnit) &&
         IsPartyObjectOwnedByPlayer(victim, localPlayer)) {
-        if (attackerObj != nullptr && IsPartyObjectHostileToPlayer(attackerObj, localPlayer)) {
+        const bool attackerIsHostile =
+            (attackerObj != nullptr && IsPartyObjectHostileToPlayer(attackerObj, localPlayer)) ||
+            (attackerPlayer != nullptr && IsPlayerHostileToLocalPlayer(attackerPlayer, localPlayer));
+        if (attackerIsHostile) {
             g_tracker->OnPlayerUnitDamagedByEnemy(victimObjId, nowMs);
         }
         return;
@@ -1397,8 +1675,8 @@ void __fastcall HookedApplyDamage(void* victim, void* /*edx*/, RetailDamageInfoP
     }
 
     const bool attackerIsPlayer =
-        (attackerObj != nullptr && IsPartyObjectOwnedByPlayer(attackerObj, localPlayer)) ||
-        (t_dmgCtx.inMineOrC4 && attackerObj != nullptr && IsPartyObjectOwnedByPlayer(attackerObj, localPlayer));
+        (attackerPlayer == localPlayer) ||
+        (attackerObj != nullptr && IsPartyObjectOwnedByPlayer(attackerObj, localPlayer));
 
     const bool victimIsHostile = IsPartyObjectHostileToPlayer(victim, localPlayer);
 
@@ -1465,9 +1743,11 @@ HRESULT __fastcall HookedSetMissionExtro(void* eventObj, void* /*edx*/) {
     if (eventObj) {
         SafeReadU32Seh(eventObj, kEventExtroNumberOff, extroNumber);
     }
+    // Retail CY2KKIEvent_SetMissionExtro::Execute (0x595360) checks [g_mission] and returns S_OK as a no-op if null.
+    const void* const missionCtx = SafeReadMissionExtroContextSeh();
     SetMissionExtroFn orig = g_origSetMissionExtro.load(std::memory_order_acquire);
-    const HRESULT hr = orig ? orig(eventObj) : S_OK;
-    if (scope.active && extroNumber != 0u) {
+    const HRESULT hr = orig ? orig(eventObj) : E_FAIL;
+    if (scope.active && ShouldRecordMissionExtro(missionCtx, static_cast<long>(hr), extroNumber)) {
         g_tracker->OnMissionExtroExecuted(extroNumber, IsSafeSinglePlayerSession());
     }
     return hr;
@@ -1544,18 +1824,25 @@ void __fastcall HookedUnitSetPlayer(void* unit, void* /*edx*/, void* newPlayer) 
 
 void __fastcall HookedUnitThrowSmoke(void* unit, void* /*edx*/, uint32_t arg1, uint32_t arg2) {
     CallbackScope scope;
+    bool smokeCanExecute = false;
+    uint32_t unitObjId = 0u;
+    if (scope.active && unit != nullptr && IsSafeSinglePlayerSession()) {
+        const void* const localPlayer = SafeGetLocalPlayerSeh();
+        if (IsPartyObjectOwnedByPlayer(unit, localPlayer) &&
+            !SafeCallIsDestroyedSeh(unit) &&
+            SafeReadU32Seh(unit, kObjIdOffset, unitObjId) &&
+            SafeUnitHasReadySmokeWeaponSeh(unit)) {
+            smokeCanExecute = true;
+        }
+    }
+
     UnitThrowSmokeFn orig = g_origUnitThrowSmoke.load(std::memory_order_acquire);
     if (orig) {
         orig(unit, arg1, arg2);
     }
-    if (scope.active && IsSafeSinglePlayerSession()) {
-        const void* const localPlayer = SafeGetLocalPlayerSeh();
-        if (IsPartyObjectOwnedByPlayer(unit, localPlayer)) {
-            uint32_t unitObjId = 0u;
-            if (SafeReadU32Seh(unit, kObjIdOffset, unitObjId)) {
-                g_tracker->OnPlayerUnitThrewSmoke(unitObjId, GetTickCount64());
-            }
-        }
+
+    if (smokeCanExecute && scope.active && IsSafeSinglePlayerSession()) {
+        g_tracker->OnPlayerUnitThrewSmoke(unitObjId, GetTickCount64(), true);
     }
 }
 
@@ -1597,9 +1884,10 @@ void __fastcall HookedCharFernglasOnStart(void* scriptElem, void* /*edx*/) {
 
 void __fastcall HookedCharFernglasOnEnd(void* scriptElem, void* /*edx*/) {
     CallbackScope scope;
-    if (scope.active) {
+    if (scope.active && IsSafeSinglePlayerSession()) {
         const void* const ch = SafeResolveScriptCharOwnerSeh(scriptElem);
-        if (ch) {
+        const void* const localPlayer = SafeGetLocalPlayerSeh();
+        if (ch && IsPartyObjectOwnedByPlayer(ch, localPlayer)) {
             uint32_t charId = 0u;
             if (SafeReadU32Seh(ch, kObjIdOffset, charId)) {
                 g_tracker->OnPlayerCharFernglasEnd(charId, GetTickCount64());
@@ -1620,27 +1908,58 @@ void __fastcall HookedCharPickUpObject(void* ch, void* /*edx*/, void* obj) {
         obj != nullptr &&
         SafeReadU32Seh(obj, kObjClassTypeOffset, objClass) &&
         objClass == kAchObjClassMine &&
-        SafeReadU32Seh(obj, kObjIdOffset, objId);
+        SafeReadU32Seh(obj, kObjIdOffset, objId) &&
+        objId != 0u;
 
     const void* const localPlayer = SafeGetLocalPlayerSeh();
     const bool isPlayerChar = (ch != nullptr && IsPartyObjectOwnedByPlayer(ch, localPlayer));
-    const bool isOwnMine = (isMine && IsPartyObjectOwnedByPlayer(obj, localPlayer));
+    // CY2KKIMine does not inherit CY2KKIBasicPartyObject (+0x198); planter ownership lives at [mine+0x7C/+0x80].
+    // Honor preserved non-player attribution for mines previously left on the ground after a failed full-inventory pickup.
+    const bool isOwnMine = (isMine && IsMineOwnedByPlayerForDisarm(obj, objId, localPlayer, scope.active ? g_tracker.get() : nullptr));
     const bool isSapper = (isMine && isPlayerChar && SafeCharHasSkillSeh(ch, kRpgSkillDemolition));
     const bool wasCharAlive = (ch != nullptr && !SafeCallIsDestroyedSeh(ch));
 
-    CharPickUpObjectFn orig = g_origCharPickUpObject.load(std::memory_order_acquire);
-    if (orig) {
-        orig(ch, obj);
+    // Pre-snapshot ground attachment link ([mine+0x178]) and deferred-delete queue ([objLib+0x60])
+    // BEFORE orig(ch, obj) runs: successful PickUpObject zeros [mine+0x178] via 0x585D70 -> 0x5E0360 -> 0x575E70
+    // and queues the mine for deferred removal via 0x5AAEE0, while leaving it in +0x6C/+0x70 until 0x5AB6A0.
+    const void* const preObjLib = isMine ? SafeGetObjectLibrarySeh() : nullptr;
+    const void* preWorldLink = nullptr;
+    const bool hadWorldLinkBefore =
+        isMine && SafeReadPtrSeh(obj, kAchObjWorldLinkOffset, preWorldLink) && preWorldLink != nullptr;
+    bool wasQueuedForDeleteBefore = false;
+    if (isMine && preObjLib != nullptr) {
+        SafeIsObjectQueuedForDeleteInObjLibSeh(preObjLib, obj, wasQueuedForDeleteBefore);
+    }
+
+    {
+        ScopedPickUpFlag pickUpGuard;
+        CharPickUpObjectFn orig = g_origCharPickUpObject.load(std::memory_order_acquire);
+        if (orig) {
+            orig(ch, obj);
+        }
     }
 
     // Count only when a player sapper (DEMOLITION skill == 1) actually lifted an enemy/world mine
-    // off the ground (confirmed via clean ObjectLibrary query: not a non-sapper explosion,
-    // not an own mine, not a full-inventory no-op, and fail-closed on ObjectLibrary read error).
-    bool mineStillActive = true;
-    if (scope.active && isMine && !isOwnMine && isPlayerChar && isSapper &&
-        wasCharAlive && !SafeCallIsDestroyedSeh(ch) &&
-        SafeQueryObjectActiveInLibrarySeh(objId, mineStillActive) && !mineStillActive) {
-        g_tracker->OnPlayerCharDisarmedMine(objId, IsSafeSinglePlayerSession());
+    // off the ground (confirmed via [mine+0x178] detach, deferred-delete queue [objLib+0x60], or library removal).
+    // If pickup failed (e.g. full inventory), retail PickUpObject already overwrote [mine+0x7C/+0x80]
+    // with the player sapper at RU 0x6F6130 / EN 0x6F6170 before checking capacity; record the mine ID
+    // as non-player so subsequent retries still count for #5 and detonation never counts for #4.
+    if (scope.active && isMine && !isOwnMine && isPlayerChar && isSapper && IsSafeSinglePlayerSession()) {
+        const bool isCharDestroyedAfter = SafeCallIsDestroyedSeh(ch);
+        const MinePickupOutcome outcome = EvaluateMinePickupOutcome(
+            SafeGetObjectLibrarySeh(),
+            obj,
+            objId,
+            hadWorldLinkBefore,
+            wasQueuedForDeleteBefore,
+            wasCharAlive,
+            isCharDestroyedAfter
+        );
+        if (outcome == MinePickupOutcome::PickedUp) {
+            g_tracker->OnPlayerCharDisarmedMine(objId, true);
+        } else if (outcome == MinePickupOutcome::FailedStillOnGround) {
+            g_tracker->OnNonPlayerMineTouchedByFailedPickup(objId);
+        }
     }
 }
 
@@ -1648,19 +1967,23 @@ void __fastcall HookedRpgCharUseItem(void* rpgChar, void* /*edx*/, uint32_t item
     CallbackScope scope;
     uint32_t prevFlyMs = 0u;
     if (rpgChar && itemType == 5u) {
-        SafeReadU32Seh(rpgChar, kCharRpgFlyTimerOffset, prevFlyMs);
+        int32_t rawPrevFlyMs = 0;
+        if (SafeReadI32Seh(rpgChar, kCharRpgFlyTimerOffset, rawPrevFlyMs)) {
+            prevFlyMs = NormalizeSignedFlyTimerMs(rawPrevFlyMs);
+        }
     }
     RpgCharUseItemFn orig = g_origRpgCharUseItem.load(std::memory_order_acquire);
     if (orig) {
         orig(rpgChar, itemType);
     }
-    if (itemType == 5u && scope.active) {
-        const uint32_t charId = SafeFindCharIdForRpgCharSeh(rpgChar);
+    if (itemType == 5u && scope.active && IsSafeSinglePlayerSession()) {
+        const void* const localPlayer = SafeGetLocalPlayerSeh();
+        const uint32_t charId = SafeFindPlayerCharIdForRpgCharSeh(rpgChar, localPlayer);
         if (charId != 0u) {
             g_tracker->OnPlayerCharUsedFly(charId, prevFlyMs);
-        }
-        if (prevFlyMs == 0u) {
-            BW_LOG_INFO("Achievements: Fly stimulant activated (charId=%u).", charId);
+            if (prevFlyMs == 0u) {
+                BW_LOG_INFO("Achievements: Fly stimulant activated (charId=%u).", charId);
+            }
         }
     }
 }
@@ -1692,6 +2015,7 @@ void OnMissionSavedAchievements(const std::string& savePath, const std::wstring&
 
 void OnMissionLoadedAchievements(const std::string& loadPath, bool isSavegame, const std::wstring& exeDir) {
     CallbackScope scope;
+    t_grenadeWaveCoord.Reset();
     if (!scope.active) {
         return;
     }
@@ -1758,6 +2082,7 @@ void OnMissionLifecycleChangedAchievements(void* previousMission, void* currentM
         return;
     }
     if (previousMission != nullptr && currentMission == nullptr) {
+        t_grenadeWaveCoord.Reset();
         g_tracker->OnMissionEnded();
     }
 }
@@ -1787,6 +2112,436 @@ void OnPreWorldGeometryEndAchievements(dx7_bridge::SceneMode mode) noexcept {
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// Exported Pure Helpers (Unit-Tested Directly)
+// ---------------------------------------------------------------------------
+
+uint32_t NormalizeSignedFlyTimerMs(int32_t rawTimerMs) noexcept {
+    return (rawTimerMs > 0) ? static_cast<uint32_t>(rawTimerMs) : 0u;
+}
+
+const void* SafeResolveScriptCharOwner(const void* scriptElem) noexcept {
+    return SafeResolveScriptCharOwnerSeh(scriptElem);
+}
+
+bool SafeIsObjectQueuedForDeleteInObjLib(
+    const void* objLib,
+    const void* targetObj,
+    bool& outQueued
+) noexcept {
+    return SafeIsObjectQueuedForDeleteInObjLibSeh(objLib, targetObj, outQueued);
+}
+
+MinePickupOutcome EvaluateMinePickupOutcome(
+    const void* objLib,
+    const void* mineObj,
+    uint32_t mineObjId,
+    bool hadWorldLinkBefore,
+    bool wasQueuedForDeleteBefore,
+    bool wasCharAliveBefore,
+    bool isCharDestroyedAfter
+) noexcept {
+    if (!wasCharAliveBefore || isCharDestroyedAfter) {
+        return MinePickupOutcome::AbortedOrExploded;
+    }
+
+    uint8_t explodedFlag = 0u;
+    if (mineObj != nullptr && SafeReadU8Seh(mineObj, kAchMineExplodedFlagOffset, explodedFlag) && explodedFlag != 0u) {
+        return MinePickupOutcome::AbortedOrExploded;
+    }
+
+    const void* postWorldLink = nullptr;
+    const bool detachedFromWorld =
+        hadWorldLinkBefore &&
+        mineObj != nullptr &&
+        SafeReadPtrSeh(mineObj, kAchObjWorldLinkOffset, postWorldLink) &&
+        postWorldLink == nullptr;
+
+    bool queuedForDeleteAfter = false;
+    const bool deleteQueueOk = SafeIsObjectQueuedForDeleteInObjLibSeh(objLib, mineObj, queuedForDeleteAfter);
+    const bool newlyQueuedForDelete = deleteQueueOk && !wasQueuedForDeleteBefore && queuedForDeleteAfter;
+
+    bool mineStillActive = true;
+    const bool objLibOk = SafeQueryObjectActiveInObjLibSeh(objLib, mineObjId, mineStillActive);
+    const bool removedFromLibrary = objLibOk && !mineStillActive;
+
+    if (detachedFromWorld || newlyQueuedForDelete || removedFromLibrary) {
+        return MinePickupOutcome::PickedUp;
+    }
+    return MinePickupOutcome::FailedStillOnGround;
+}
+
+HostileCrewVehicleSnapshot FindIntactHostileVehicleHoldingCharInObjLib(
+    const void* objLib,
+    const void* ch,
+    const void* localPlayer,
+    DiplomacyLowerBoundFn lowerBoundFn
+) noexcept {
+    return SafeFindIntactHostileVehicleHoldingCharInObjLibSeh(objLib, ch, localPlayer, lowerBoundFn);
+}
+
+uint32_t FindPlayerCharIdForRpgCharInObjLib(
+    const void* objLib,
+    const void* rpgChar,
+    const void* localPlayer
+) noexcept {
+    return SafeFindPlayerCharIdForRpgCharInObjLibSeh(objLib, rpgChar, localPlayer);
+}
+
+bool CheckTigerVisibleToPlayerInObjLib(
+    const void* objLib,
+    const void* localPlayer
+) noexcept {
+    return SafeCheckTigerVisibleToPlayerInObjLibSeh(objLib, localPlayer);
+}
+
+bool IsPlayerHostileToLocalPlayerWithLookup(
+    const void* targetPlayer,
+    const void* localPlayer,
+    DiplomacyLowerBoundFn lowerBoundFn
+) noexcept {
+    if (!targetPlayer || !localPlayer || targetPlayer == localPlayer || !lowerBoundFn) {
+        return false;
+    }
+    uint32_t targetPlayerId = 0u;
+    if (!SafeReadU32Seh(targetPlayer, kAchPlayerIdOffset, targetPlayerId)) {
+        return false;
+    }
+    const auto* const localBytes = static_cast<const uint8_t*>(localPlayer);
+    const void* const mapThis = localBytes + kAchPlayerDiplomacyMapOffset;
+    const void* mapHead = nullptr;
+    if (!SafeReadPtrSeh(mapThis, kAchDiplomacyMapHeadOffset, mapHead) || !mapHead) {
+        return false;
+    }
+    const void* const node = SafeCallDiplomacyLowerBoundSeh(lowerBoundFn, mapThis, &targetPlayerId);
+    if (!node || node == mapHead) {
+        return false;
+    }
+    uint32_t nodeKey = 0u;
+    uint32_t relation = 0u;
+    if (!SafeReadU32Seh(node, kAchDiplomacyNodeKeyOffset, nodeKey) || nodeKey != targetPlayerId) {
+        return false;
+    }
+    if (!SafeReadU32Seh(node, kAchDiplomacyNodeRelationOffset, relation)) {
+        return false;
+    }
+    return relation == kAchDiplomacyRelationEnemy;
+}
+
+bool IsPartyObjectHostileToPlayerWithLookup(
+    const void* obj,
+    const void* localPlayer,
+    DiplomacyLowerBoundFn lowerBoundFn
+) noexcept {
+    if (!obj || !localPlayer || !lowerBoundFn) {
+        return false;
+    }
+    const void* objPlayer = nullptr;
+    if (!SafeReadPtrSeh(obj, kObjPartyPlayerOffset, objPlayer) || !objPlayer) {
+        return false;
+    }
+    return IsPlayerHostileToLocalPlayerWithLookup(objPlayer, localPlayer, lowerBoundFn);
+}
+
+bool IsExplosivePlantedByPlayer(const void* obj, const void* localPlayer) noexcept {
+    if (!obj || !localPlayer) {
+        return false;
+    }
+    const void* planterPlayer = nullptr;
+    if (SafeReadPtrSeh(obj, kAchMinePlanterPlayerOffset, planterPlayer) && planterPlayer == localPlayer) {
+        return true;
+    }
+    const void* planterObj = nullptr;
+    if (SafeReadPtrSeh(obj, kAchMinePlanterObjOffset, planterObj) &&
+        planterObj != nullptr &&
+        IsPartyObjectOwnedByPlayer(planterObj, localPlayer)) {
+        return true;
+    }
+    return false;
+}
+
+bool IsMineOwnedByPlayerForDisarm(
+    const void* mineObj,
+    uint32_t mineObjId,
+    const void* localPlayer,
+    const AchievementTrackerCore* tracker
+) noexcept {
+    if (tracker && mineObjId != 0u) {
+        if (tracker->IsNonPlayerMine(mineObjId)) {
+            return false;
+        }
+        if (tracker->IsPlayerPlacedMine(mineObjId)) {
+            return true;
+        }
+    }
+    return IsExplosivePlantedByPlayer(mineObj, localPlayer);
+}
+
+const void* ExtractDamageInfoSourcePtr(const RetailDamageInfoPod& dmg) noexcept {
+    // Retail CY2KKIBasicObject::ApplyDamage (0x57CE70) reads DamageSource* at [esp+0x2C] = DamageInfo.words[5] (+0x14).
+    const uintptr_t raw = static_cast<uintptr_t>(dmg.words[5]);
+    if (raw < 0x10000u || raw >= 0xFFFF0000u) {
+        return nullptr;
+    }
+    return reinterpret_cast<const void*>(raw);
+}
+
+void ResolveEffectiveDamageAttacker(
+    const ThreadDamageContext& ctx,
+    const RetailDamageInfoPod& dmg,
+    const void*& outAttackerObj,
+    const void*& outAttackerPlayer
+) noexcept {
+    if (ctx.suppressDamageSourceFallback) {
+        outAttackerObj = nullptr;
+        outAttackerPlayer = nullptr;
+        return;
+    }
+    outAttackerObj = ctx.ownerPtr;
+    outAttackerPlayer = ctx.ownerPlayerPtr;
+    if (!outAttackerObj && !outAttackerPlayer) {
+        if (const void* dmgSrc = ExtractDamageInfoSourcePtr(dmg)) {
+            SafeReadPtrSeh(dmgSrc, kAchDamageSourceOwnerObjOffset, outAttackerObj);
+            SafeReadPtrSeh(dmgSrc, kAchDamageSourcePlayerOffset, outAttackerPlayer);
+        }
+    }
+}
+
+uint32_t GrenadeWaveCoordinator::BeginDirectHit(
+    uintptr_t callerRetAddr,
+    const AreaSplashCallerSites& sites,
+    const void* victim,
+    uint32_t victimClass,
+    uint32_t ammoId,
+    const void* damageSource,
+    uint32_t freshWaveId
+) noexcept {
+    if (ammoId != kAchAmmoGrenade || victim == nullptr || damageSource == nullptr || freshWaveId == 0u) {
+        return 0u;
+    }
+    const bool victimIsUnit = (victimClass == kAchObjClassUnit || victimClass == kAchObjClassAirUnit);
+    // CY2KKIUnit*::ApplyWeaponDamage (RU 0x71D590 / EN 0x71D5D0 and open-hatch overrides 2S3/HUMMER/T55/T80)
+    // calls 0x57CB70 on `unit` first and then sequentially forwards crew_i->vfunc_1AC (0x57CB70) with the same
+    // ammoDataset and damageSource before 0x5C963E calls AreaSplashDmg(..., source, excludeObj = unit).
+    // Reuse pendingWaveId and preserve pendingDirectVictimPtr = unit across those crew-forwarding calls,
+    // while never treating a top-level direct hit at 0x5C9586 (rocketDirectHitRet) or a new vehicle hit as forwarding.
+    if (pendingActive &&
+        pendingDirectVictimIsUnit &&
+        victimClass == kAchObjClassChar &&
+        damageSource == pendingSourcePtr &&
+        sites.rocketDirectHitRet != 0u &&
+        callerRetAddr != sites.rocketDirectHitRet) {
+        return pendingWaveId;
+    }
+    pendingSourcePtr = damageSource;
+    pendingDirectVictimPtr = victim;
+    pendingDirectVictimIsUnit = victimIsUnit;
+    pendingWaveId = freshWaveId;
+    pendingActive = true;
+    return freshWaveId;
+}
+
+uint32_t GrenadeWaveCoordinator::ResolveAreaSplash(
+    uintptr_t callerRetAddr,
+    const AreaSplashCallerSites& sites,
+    const void* source,
+    const void* excludeObj,
+    uint32_t resolvedAmmoId,
+    uint32_t freshWaveId
+) noexcept {
+    if (pendingActive &&
+        resolvedAmmoId == kAchAmmoGrenade &&
+        sites.rocketRet2 != 0u &&
+        callerRetAddr == sites.rocketRet2 &&
+        source != nullptr &&
+        excludeObj != nullptr &&
+        source == pendingSourcePtr &&
+        excludeObj == pendingDirectVictimPtr) {
+        const uint32_t sharedWaveId = pendingWaveId;
+        Reset();
+        return sharedWaveId;
+    }
+    if (pendingActive &&
+        ((sites.rocketRet1 != 0u && callerRetAddr == sites.rocketRet1) ||
+         (sites.rocketRet2 != 0u && callerRetAddr == sites.rocketRet2))) {
+        Reset();
+    }
+    return freshWaveId;
+}
+
+void GrenadeWaveCoordinator::Reset() noexcept {
+    pendingSourcePtr = nullptr;
+    pendingDirectVictimPtr = nullptr;
+    pendingWaveId = 0u;
+    pendingDirectVictimIsUnit = false;
+    pendingActive = false;
+}
+
+ThreadDamageContext BuildWeaponDamageContext(
+    const void* ammoDataset,
+    const void* damageSource
+) noexcept {
+    ThreadDamageContext ctx{};
+    ctx.sourcePtr = const_cast<void*>(damageSource);
+    if (ammoDataset) {
+        uint32_t ammoId = 0u;
+        if (SafeReadU32Seh(ammoDataset, kAchAmmoDatasetIdOffset, ammoId)) {
+            ctx.ammoId = ammoId;
+        }
+    }
+    if (damageSource) {
+        const void* ownerObj = nullptr;
+        const void* ownerPlayer = nullptr;
+        if (SafeReadPtrSeh(damageSource, kAchDamageSourceOwnerObjOffset, ownerObj)) {
+            ctx.ownerPtr = const_cast<void*>(ownerObj);
+        }
+        if (SafeReadPtrSeh(damageSource, kAchDamageSourcePlayerOffset, ownerPlayer)) {
+            ctx.ownerPlayerPtr = const_cast<void*>(ownerPlayer);
+        }
+    }
+    return ctx;
+}
+
+ThreadDamageContext BuildExplosiveDetonationContext(
+    void* explosiveObj,
+    bool isTrackedNonPlayerMine
+) noexcept {
+    ThreadDamageContext next{};
+    next.inMineOrC4 = true;
+    if (explosiveObj) {
+        next.sourcePtr = static_cast<uint8_t*>(explosiveObj) + kAchObjDamageSourceOffset;
+        if (isTrackedNonPlayerMine) {
+            // Original enemy/world mine polluted by a failed PickUpObject: suppress player attribution
+            // and prevent ApplyDamage from falling back to polluted DamageInfo.words[5].
+            next.suppressDamageSourceFallback = true;
+            return next;
+        }
+        const void* planterObj = nullptr;
+        const void* planterPlayer = nullptr;
+        if (SafeReadPtrSeh(explosiveObj, kAchMinePlanterObjOffset, planterObj)) {
+            next.ownerPtr = const_cast<void*>(planterObj);
+        }
+        if (SafeReadPtrSeh(explosiveObj, kAchMinePlanterPlayerOffset, planterPlayer)) {
+            next.ownerPlayerPtr = const_cast<void*>(planterPlayer);
+        }
+    }
+    return next;
+}
+
+ThreadDamageContext BuildAreaSplashDamageContext(
+    uintptr_t callerRetAddr,
+    const AreaSplashCallerSites& sites,
+    void* source,
+    void* excludeObj,
+    uint32_t splashWaveId,
+    bool isTrackedNonPlayerMine
+) noexcept {
+    ThreadDamageContext ctx{};
+    ctx.splashWaveId = splashWaveId;
+    ctx.sourcePtr = source;
+
+    if (source) {
+        const void* ownerObj = nullptr;
+        const void* ownerPlayer = nullptr;
+        if (SafeReadPtrSeh(source, kAchDamageSourceOwnerObjOffset, ownerObj)) {
+            ctx.ownerPtr = const_cast<void*>(ownerObj);
+        }
+        if (SafeReadPtrSeh(source, kAchDamageSourcePlayerOffset, ownerPlayer)) {
+            ctx.ownerPlayerPtr = const_cast<void*>(ownerPlayer);
+        }
+    }
+
+    if (callerRetAddr == 0u || !source) {
+        return ctx;
+    }
+
+    // 1. CY2KKIRocket splash callers (source == rocket + 0x6C, ammoDataset == [rocket + 0x16C], ammoId == [ammoDataset + 0x08]).
+    if ((sites.rocketRet1 != 0u && callerRetAddr == sites.rocketRet1) ||
+        (sites.rocketRet2 != 0u && callerRetAddr == sites.rocketRet2)) {
+        const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(source);
+        if (srcAddr >= kAchObjDamageSourceOffset + 0x10000u) {
+            const uint8_t* const rocket = static_cast<const uint8_t*>(source) - kAchObjDamageSourceOffset;
+            const void* ammoDataset = nullptr;
+            uint32_t ammoId = 0u;
+            if (SafeReadPtrSeh(rocket, kAchRocketAmmoDatasetOffset, ammoDataset) &&
+                ammoDataset != nullptr &&
+                SafeReadU32Seh(ammoDataset, kAchAmmoDatasetIdOffset, ammoId)) {
+                ctx.ammoId = ammoId;
+            }
+        }
+        return ctx;
+    }
+
+    // 2. CY2KKIWeapon splash callers (source == weapon + 0x4C, ammoSlot == [weapon + 0xF4], ammoDataset == [ammoSlot + 0x30]).
+    for (uintptr_t weaponRet : sites.weaponRets) {
+        if (weaponRet != 0u && callerRetAddr == weaponRet) {
+            const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(source);
+            if (srcAddr >= kAchWeaponDamageSourceOffset + 0x10000u) {
+                const uint8_t* const weapon = static_cast<const uint8_t*>(source) - kAchWeaponDamageSourceOffset;
+                const void* ammoSlot = nullptr;
+                const void* ammoDataset = nullptr;
+                uint32_t ammoId = 0u;
+                if (SafeReadPtrSeh(weapon, kAchWeaponAmmoSlotOffset, ammoSlot) &&
+                    ammoSlot != nullptr &&
+                    SafeReadPtrSeh(ammoSlot, kAchAmmoSlotDatasetOffset, ammoDataset) &&
+                    ammoDataset != nullptr &&
+                    SafeReadU32Seh(ammoDataset, kAchAmmoDatasetIdOffset, ammoId)) {
+                    ctx.ammoId = ammoId;
+                }
+            }
+            return ctx;
+        }
+    }
+
+    // 3. CY2KKIBasicObject OnDestroy splash caller (source == basicObj + 0x6C, excludeObj == basicObj).
+    if (sites.basicObjDestroyRet != 0u && callerRetAddr == sites.basicObjDestroyRet) {
+        const void* basicObj = excludeObj;
+        if (!basicObj) {
+            const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(source);
+            if (srcAddr >= kAchObjDamageSourceOffset + 0x10000u) {
+                basicObj = static_cast<const uint8_t*>(source) - kAchObjDamageSourceOffset;
+            }
+        }
+        uint32_t srcClass = 0u;
+        if (basicObj &&
+            SafeReadU32Seh(basicObj, kObjClassTypeOffset, srcClass) &&
+            (srcClass == kAchObjClassMine || srcClass == kAchObjClassTimeBomb)) {
+            ctx.inMineOrC4 = true;
+            if (srcClass == kAchObjClassMine && isTrackedNonPlayerMine) {
+                ctx.ownerPtr = nullptr;
+                ctx.ownerPlayerPtr = nullptr;
+                ctx.suppressDamageSourceFallback = true;
+            }
+        }
+        return ctx;
+    }
+
+    return ctx;
+}
+
+ThreadDamageContext GetCurrentThreadDamageContext() noexcept {
+    return t_dmgCtx;
+}
+
+bool ShouldRecordMissionExtro(
+    const void* missionContext,
+    long origHr,
+    uint32_t extroNumber
+) noexcept {
+    return missionContext != nullptr && SUCCEEDED(static_cast<HRESULT>(origHr)) && extroNumber != 0u;
+}
+
+ScopedThreadDamageContext::ScopedThreadDamageContext(const ThreadDamageContext& next) noexcept
+    : prev_(t_dmgCtx) {
+    ThreadDamageContext clean = next;
+    clean.depth = prev_.depth + 1;
+    t_dmgCtx = clean;
+}
+
+ScopedThreadDamageContext::~ScopedThreadDamageContext() noexcept {
+    t_dmgCtx = prev_;
+}
+
 bool InstallAchievementsPatch(const Config& cfg) {
     if (!cfg.enabled) {
         return false;
@@ -1797,35 +2552,121 @@ bool InstallAchievementsPatch(const Config& cfg) {
         return true;
     }
 
-    g_backend = std::make_unique<LocalJsonAchievementBackend>(ResolveDefaultAchievementsPathW());
-    g_backend->Load();
-    g_tracker = std::make_unique<AchievementTrackerCore>(g_backend.get(), &PushAchievementToastToDdraw);
-
     void* const exeBase = GetModuleHandleW(nullptr);
 
-    // Resolve g_objectLibrary and g_playerLibrary slots (same AoBs used by Stage 4C LootHighlight).
-    if (const auto objSlotSite = ScanModuleSectionUnique(exeBase, sig::kObjectLibrarySlot.section, sig::kObjectLibrarySlot.pattern)) {
+    // Phase 1: Scan all AoB signatures BEFORE installing any MinHook prologue detours
+    // so adjacent hook sites (e.g. 0x57CE60 right before 0x57CE70) can never interfere.
+    auto scanUnique = [exeBase](const sig::SignatureSpec& spec) -> std::optional<uintptr_t> {
+        const auto addr = ScanModuleSectionUnique(exeBase, spec.section, spec.pattern);
+        if (!addr) {
+            BW_LOG_WARN("Achievements: signature not found for %s.", spec.name);
+        }
+        return addr;
+    };
+
+    const auto objSlotSite             = scanUnique(sig::kObjectLibrarySlot);
+    const auto playerSlotSite          = scanUnique(sig::kPlayerLibrarySlot);
+    const auto diplomacySite           = scanUnique(sig::kAchDiplomacyLookupCallSite);
+    const auto unitFindSmokeAddr       = scanUnique(sig::kAchUnitFindSmokeWeapon);
+    const auto missionConsoleAddr      = scanUnique(sig::kAchMissionConsoleDispatch);
+    const auto bunkerConsoleAddr       = scanUnique(sig::kAchBunkerConsoleDispatch);
+    const auto applyDamageAddr         = scanUnique(sig::kAchApplyDamage);
+    const auto applyWeaponDamageAddr   = scanUnique(sig::kAchApplyWeaponDamage);
+    const auto flameConeDmgAddr        = scanUnique(sig::kAchFlameConeDmg);
+    const auto areaSplashDmgAddr       = scanUnique(sig::kAchAreaSplashDmg);
+    const auto dialogStartAddr         = scanUnique(sig::kAchDialogStart);
+    const auto setMissionExtroAddr     = scanUnique(sig::kAchSetMissionExtro);
+    const auto missionStateExecAddr    = scanUnique(sig::kAchMissionStateExecute);
+    const auto unitSetPlayerAddr       = scanUnique(sig::kAchUnitSetPlayer);
+    const auto unitThrowSmokeAddr      = scanUnique(sig::kAchUnitThrowSmoke);
+    const auto charClimbOnStartAddr    = scanUnique(sig::kAchCharClimbOnStart);
+    const auto charFernglasOnStartAddr = scanUnique(sig::kAchCharFernglasOnStart);
+    const auto charFernglasOnEndAddr   = scanUnique(sig::kAchCharFernglasOnEnd);
+    const auto charPickUpObjectAddr    = scanUnique(sig::kAchCharPickUpObject);
+    const auto rpgCharUseItemAddr      = scanUnique(sig::kAchRpgCharUseItem);
+    const auto setDamageSourceAddr     = scanUnique(sig::kAchBasicObjSetDamageSource);
+    const auto mineCheckTriggerAddr    = scanUnique(sig::kAchMineCheckTrigger);
+    const auto mineExplodeAddr         = scanUnique(sig::kAchMineExplode);
+    const auto timeBombExplodeAddr     = scanUnique(sig::kAchTimeBombExplode);
+
+    const auto basicObjSplashSite = scanUnique(sig::kAchBasicObjDestroySplashSite);
+    const auto rocketSplashSite1  = scanUnique(sig::kAchRocketSplashSite1);
+    const auto rocketSplashSite2  = scanUnique(sig::kAchRocketSplashSite2);
+    const auto rocketDirectHitSite = scanUnique(sig::kAchRocketDirectHitSite);
+    const auto weaponSplashSite1  = scanUnique(sig::kAchWeaponSplashSite1);
+    const auto weaponSplashSite2  = scanUnique(sig::kAchWeaponSplashSite2);
+    const auto weaponSplashSite3  = scanUnique(sig::kAchWeaponSplashSite3);
+    const auto weaponSplashSite4  = scanUnique(sig::kAchWeaponSplashSite4);
+    const auto weaponSplashSite5  = scanUnique(sig::kAchWeaponSplashSite5);
+
+    // Resolve global slots and helper pointers before enabling any detours.
+    if (objSlotSite) {
         uint32_t slotVa = 0u;
         std::memcpy(&slotVa, reinterpret_cast<const uint8_t*>(*objSlotSite) + sig::kObjectLibrarySlotImmOffset, sizeof(slotVa));
         g_objectLibrarySlotAddr.store(slotVa, std::memory_order_release);
     }
-    if (const auto playerSlotSite = ScanModuleSectionUnique(exeBase, sig::kPlayerLibrarySlot.section, sig::kPlayerLibrarySlot.pattern)) {
+    if (playerSlotSite) {
         uint32_t slotVa = 0u;
         std::memcpy(&slotVa, reinterpret_cast<const uint8_t*>(*playerSlotSite) + sig::kPlayerLibrarySlotDispOffset, sizeof(slotVa));
         g_playerLibrarySlotAddr.store(slotVa, std::memory_order_release);
     }
+    if (diplomacySite) {
+        const auto lowerBoundVa = sig::DecodeAchDiplomacyLowerBoundVa(
+            reinterpret_cast<const uint8_t*>(*diplomacySite),
+            sig::kAchDiplomacyLookupNextOffset,
+            static_cast<uint32_t>(*diplomacySite)
+        );
+        if (lowerBoundVa) {
+            g_diplomacyLowerBoundFn.store(
+                reinterpret_cast<DiplomacyLowerBoundFn>(static_cast<uintptr_t>(*lowerBoundVa)),
+                std::memory_order_release
+            );
+        } else {
+            BW_LOG_WARN("Achievements: failed to decode diplomacy lower_bound from ACH_DIPLOMACY_LOOKUP_CALL_SITE.");
+        }
+    }
+    if (unitFindSmokeAddr) {
+        g_unitFindSmokeWeaponFn.store(
+            reinterpret_cast<UnitFindSmokeWeaponFn>(*unitFindSmokeAddr),
+            std::memory_order_release
+        );
+    }
+    if (setMissionExtroAddr) {
+        const auto ctxSlotVa = sig::DecodeAchMissionExtroContextSlotVa(
+            reinterpret_cast<const uint8_t*>(*setMissionExtroAddr),
+            16u
+        );
+        if (ctxSlotVa) {
+            g_missionExtroContextSlotAddr.store(static_cast<uintptr_t>(*ctxSlotVa), std::memory_order_release);
+        } else {
+            BW_LOG_WARN("Achievements: failed to decode mission context slot from ACH_SET_MISSION_EXTRO.");
+        }
+    }
 
-    auto installOne = [exeBase](const sig::SignatureSpec& spec, void* detour, void*& targetSlot, auto& origAtomic) -> bool {
-        const auto addr = ScanModuleSectionUnique(exeBase, spec.section, spec.pattern);
+    g_areaSplashSites = AreaSplashCallerSites{};
+    if (basicObjSplashSite)  g_areaSplashSites.basicObjDestroyRet = *basicObjSplashSite + sig::kAchBasicObjDestroySplashRetOffset;
+    if (rocketSplashSite1)   g_areaSplashSites.rocketRet1         = *rocketSplashSite1 + sig::kAchRocketSplashSite1RetOffset;
+    if (rocketSplashSite2)   g_areaSplashSites.rocketRet2         = *rocketSplashSite2 + sig::kAchRocketSplashSite2RetOffset;
+    if (rocketDirectHitSite) g_areaSplashSites.rocketDirectHitRet = *rocketDirectHitSite + sig::kAchRocketDirectHitRetOffset;
+    if (weaponSplashSite1)   g_areaSplashSites.weaponRets[0]      = *weaponSplashSite1 + sig::kAchWeaponSplashSite1RetOffset;
+    if (weaponSplashSite2)  g_areaSplashSites.weaponRets[1]      = *weaponSplashSite2 + sig::kAchWeaponSplashSite2RetOffset;
+    if (weaponSplashSite3)  g_areaSplashSites.weaponRets[2]      = *weaponSplashSite3 + sig::kAchWeaponSplashSite3RetOffset;
+    if (weaponSplashSite4)  g_areaSplashSites.weaponRets[3]      = *weaponSplashSite4 + sig::kAchWeaponSplashSite4RetOffset;
+    if (weaponSplashSite5)  g_areaSplashSites.weaponRets[4]      = *weaponSplashSite5 + sig::kAchWeaponSplashSite5RetOffset;
+
+    g_backend = std::make_unique<LocalJsonAchievementBackend>(ResolveDefaultAchievementsPathW());
+    g_backend->Load();
+    g_tracker = std::make_unique<AchievementTrackerCore>(g_backend.get(), &PushAchievementToastToDdraw);
+
+    auto installAt = [](const char* name, std::optional<uintptr_t> addr, void* detour, void*& targetSlot, auto& origAtomic) -> bool {
         if (!addr) {
-            BW_LOG_WARN("Achievements: signature not found for %s.", spec.name);
             return false;
         }
         void* const target = reinterpret_cast<void*>(*addr);
         void* orig = nullptr;
         const MH_STATUS createSt = MH_CreateHook(target, detour, &orig);
         if (createSt != MH_OK) {
-            BW_LOG_WARN("Achievements: MH_CreateHook(%s) failed: %d", spec.name, static_cast<int>(createSt));
+            BW_LOG_WARN("Achievements: MH_CreateHook(%s) failed: %d", name, static_cast<int>(createSt));
             return false;
         }
         targetSlot = target;
@@ -1833,7 +2674,7 @@ bool InstallAchievementsPatch(const Config& cfg) {
         origAtomic.store(reinterpret_cast<FnType>(orig), std::memory_order_release);
         const MH_STATUS enableSt = MH_EnableHook(target);
         if (enableSt != MH_OK) {
-            BW_LOG_WARN("Achievements: MH_EnableHook(%s) failed: %d", spec.name, static_cast<int>(enableSt));
+            BW_LOG_WARN("Achievements: MH_EnableHook(%s) failed: %d", name, static_cast<int>(enableSt));
             MH_RemoveHook(target);
             targetSlot = nullptr;
             origAtomic.store(nullptr, std::memory_order_release);
@@ -1842,37 +2683,58 @@ bool InstallAchievementsPatch(const Config& cfg) {
         return true;
     };
 
-    int hookedCount = 0;
-    hookedCount += installOne(sig::kAchApplyDamage, reinterpret_cast<void*>(&HookedApplyDamage), g_applyDamageTarget, g_origApplyDamage) ? 1 : 0;
-    hookedCount += installOne(sig::kAchApplyWeaponDamage, reinterpret_cast<void*>(&HookedApplyWeaponDamage), g_applyWeaponDamageTarget, g_origApplyWeaponDamage) ? 1 : 0;
-    hookedCount += installOne(sig::kAchFlameConeDmg, reinterpret_cast<void*>(&HookedFlameConeDmg), g_flameConeDmgTarget, g_origFlameConeDmg) ? 1 : 0;
-    hookedCount += installOne(sig::kAchAreaSplashDmg, reinterpret_cast<void*>(&HookedAreaSplashDmg), g_areaSplashDmgTarget, g_origAreaSplashDmg) ? 1 : 0;
-    hookedCount += installOne(sig::kAchDialogStart, reinterpret_cast<void*>(&HookedDialogStart), g_dialogStartTarget, g_origDialogStart) ? 1 : 0;
-    hookedCount += installOne(sig::kAchSetMissionExtro, reinterpret_cast<void*>(&HookedSetMissionExtro), g_setMissionExtroTarget, g_origSetMissionExtro) ? 1 : 0;
-    hookedCount += installOne(sig::kAchMissionStateExecute, reinterpret_cast<void*>(&HookedMissionStateExec), g_missionStateExecTarget, g_origMissionStateExec) ? 1 : 0;
-    hookedCount += installOne(sig::kAchMissionConsoleDispatch, reinterpret_cast<void*>(&HookedMissionConsoleDispatch), g_missionConsoleTarget, g_origMissionConsole) ? 1 : 0;
-    hookedCount += installOne(sig::kAchBunkerConsoleDispatch, reinterpret_cast<void*>(&HookedBunkerConsoleDispatch), g_bunkerConsoleTarget, g_origBunkerConsole) ? 1 : 0;
-    hookedCount += installOne(sig::kAchUnitSetPlayer, reinterpret_cast<void*>(&HookedUnitSetPlayer), g_unitSetPlayerTarget, g_origUnitSetPlayer) ? 1 : 0;
-    hookedCount += installOne(sig::kAchUnitThrowSmoke, reinterpret_cast<void*>(&HookedUnitThrowSmoke), g_unitThrowSmokeTarget, g_origUnitThrowSmoke) ? 1 : 0;
-    hookedCount += installOne(sig::kAchCharClimbOnStart, reinterpret_cast<void*>(&HookedCharClimbOnStart), g_charClimbOnStartTarget, g_origCharClimbOnStart) ? 1 : 0;
-    hookedCount += installOne(sig::kAchCharFernglasOnStart, reinterpret_cast<void*>(&HookedCharFernglasOnStart), g_charFernglasOnStartTarget, g_origCharFernglasOnStart) ? 1 : 0;
-    hookedCount += installOne(sig::kAchCharFernglasOnEnd, reinterpret_cast<void*>(&HookedCharFernglasOnEnd), g_charFernglasOnEndTarget, g_origCharFernglasOnEnd) ? 1 : 0;
-    hookedCount += installOne(sig::kAchCharPickUpObject, reinterpret_cast<void*>(&HookedCharPickUpObject), g_charPickUpObjectTarget, g_origCharPickUpObject) ? 1 : 0;
-    hookedCount += installOne(sig::kAchRpgCharUseItem, reinterpret_cast<void*>(&HookedRpgCharUseItem), g_rpgCharUseItemTarget, g_origRpgCharUseItem) ? 1 : 0;
-    hookedCount += installOne(sig::kAchTimeBombExplode, reinterpret_cast<void*>(&HookedTimeBombExplode), g_timeBombExplodeTarget, g_origTimeBombExplode) ? 1 : 0;
+    // Phase 2: Console cheat hooks are mandatory; fail closed if either fails to install.
+    const bool missionConsoleOk = installAt(
+        sig::kAchMissionConsoleDispatch.name, missionConsoleAddr,
+        reinterpret_cast<void*>(&HookedMissionConsoleDispatch), g_missionConsoleTarget, g_origMissionConsole
+    );
+    const bool bunkerConsoleOk = installAt(
+        sig::kAchBunkerConsoleDispatch.name, bunkerConsoleAddr,
+        reinterpret_cast<void*>(&HookedBunkerConsoleDispatch), g_bunkerConsoleTarget, g_origBunkerConsole
+    );
+    if (!missionConsoleOk || !bunkerConsoleOk) {
+        BW_LOG_ERROR(
+            "Achievements: mandatory console cheat hooks failed (mission=%d, bunker=%d); disabling achievements fail-closed.",
+            missionConsoleOk ? 1 : 0,
+            bunkerConsoleOk ? 1 : 0
+        );
+        g_tracker->SetAntiCheatHooksInstalled(false);
+        UninstallAchievementsPatch();
+        return false;
+    }
+
+    int hookedCount = 2;
+    hookedCount += installAt(sig::kAchApplyDamage.name, applyDamageAddr, reinterpret_cast<void*>(&HookedApplyDamage), g_applyDamageTarget, g_origApplyDamage) ? 1 : 0;
+    hookedCount += installAt(sig::kAchApplyWeaponDamage.name, applyWeaponDamageAddr, reinterpret_cast<void*>(&HookedApplyWeaponDamage), g_applyWeaponDamageTarget, g_origApplyWeaponDamage) ? 1 : 0;
+    hookedCount += installAt(sig::kAchFlameConeDmg.name, flameConeDmgAddr, reinterpret_cast<void*>(&HookedFlameConeDmg), g_flameConeDmgTarget, g_origFlameConeDmg) ? 1 : 0;
+    hookedCount += installAt(sig::kAchAreaSplashDmg.name, areaSplashDmgAddr, reinterpret_cast<void*>(&HookedAreaSplashDmg), g_areaSplashDmgTarget, g_origAreaSplashDmg) ? 1 : 0;
+    hookedCount += installAt(sig::kAchDialogStart.name, dialogStartAddr, reinterpret_cast<void*>(&HookedDialogStart), g_dialogStartTarget, g_origDialogStart) ? 1 : 0;
+    hookedCount += installAt(sig::kAchSetMissionExtro.name, setMissionExtroAddr, reinterpret_cast<void*>(&HookedSetMissionExtro), g_setMissionExtroTarget, g_origSetMissionExtro) ? 1 : 0;
+    hookedCount += installAt(sig::kAchMissionStateExecute.name, missionStateExecAddr, reinterpret_cast<void*>(&HookedMissionStateExec), g_missionStateExecTarget, g_origMissionStateExec) ? 1 : 0;
+    hookedCount += installAt(sig::kAchUnitSetPlayer.name, unitSetPlayerAddr, reinterpret_cast<void*>(&HookedUnitSetPlayer), g_unitSetPlayerTarget, g_origUnitSetPlayer) ? 1 : 0;
+    hookedCount += installAt(sig::kAchUnitThrowSmoke.name, unitThrowSmokeAddr, reinterpret_cast<void*>(&HookedUnitThrowSmoke), g_unitThrowSmokeTarget, g_origUnitThrowSmoke) ? 1 : 0;
+    hookedCount += installAt(sig::kAchCharClimbOnStart.name, charClimbOnStartAddr, reinterpret_cast<void*>(&HookedCharClimbOnStart), g_charClimbOnStartTarget, g_origCharClimbOnStart) ? 1 : 0;
+    hookedCount += installAt(sig::kAchCharFernglasOnStart.name, charFernglasOnStartAddr, reinterpret_cast<void*>(&HookedCharFernglasOnStart), g_charFernglasOnStartTarget, g_origCharFernglasOnStart) ? 1 : 0;
+    hookedCount += installAt(sig::kAchCharFernglasOnEnd.name, charFernglasOnEndAddr, reinterpret_cast<void*>(&HookedCharFernglasOnEnd), g_charFernglasOnEndTarget, g_origCharFernglasOnEnd) ? 1 : 0;
+    hookedCount += installAt(sig::kAchCharPickUpObject.name, charPickUpObjectAddr, reinterpret_cast<void*>(&HookedCharPickUpObject), g_charPickUpObjectTarget, g_origCharPickUpObject) ? 1 : 0;
+    hookedCount += installAt(sig::kAchRpgCharUseItem.name, rpgCharUseItemAddr, reinterpret_cast<void*>(&HookedRpgCharUseItem), g_rpgCharUseItemTarget, g_origRpgCharUseItem) ? 1 : 0;
+    hookedCount += installAt(sig::kAchBasicObjSetDamageSource.name, setDamageSourceAddr, reinterpret_cast<void*>(&HookedBasicObjSetDamageSource), g_basicObjSetDamageSourceTarget, g_origBasicObjSetDamageSource) ? 1 : 0;
+    hookedCount += installAt(sig::kAchMineCheckTrigger.name, mineCheckTriggerAddr, reinterpret_cast<void*>(&HookedMineCheckTrigger), g_mineCheckTriggerTarget, g_origMineCheckTrigger) ? 1 : 0;
+    hookedCount += installAt(sig::kAchMineExplode.name, mineExplodeAddr, reinterpret_cast<void*>(&HookedMineExplode), g_mineExplodeTarget, g_origMineExplode) ? 1 : 0;
+    hookedCount += installAt(sig::kAchTimeBombExplode.name, timeBombExplodeAddr, reinterpret_cast<void*>(&HookedTimeBombExplode), g_timeBombExplodeTarget, g_origTimeBombExplode) ? 1 : 0;
 
     RegisterMissionSaveLoadObserver(&OnMissionSavedAchievements, &OnMissionLoadedAchievements);
     RegisterMissionLifecycleCallback(&OnMissionLifecycleChangedAchievements);
     RegisterPreWorldGeometryEndCallback(&OnPreWorldGeometryEndAchievements);
 
     BW_LOG_INFO(
-        "Achievements: active (%d/17 hooks installed, unlocked=%u/%u, store='%s').",
+        "Achievements: active (%d/20 hooks installed, unlocked=%u/%u, store='%s').",
         hookedCount,
         g_backend->GetUnlockedCount(),
         kAchievementCount,
         WidePathToUtf8(g_backend->StoragePath()).c_str()
     );
-    return hookedCount > 0;
+    return true;
 }
 
 bool UninstallAchievementsPatch() {
@@ -1892,6 +2754,9 @@ bool UninstallAchievementsPatch() {
     };
 
     disableOne(g_timeBombExplodeTarget);
+    disableOne(g_mineExplodeTarget);
+    disableOne(g_mineCheckTriggerTarget);
+    disableOne(g_basicObjSetDamageSourceTarget);
     disableOne(g_rpgCharUseItemTarget);
     disableOne(g_charPickUpObjectTarget);
     disableOne(g_charFernglasOnEndTarget);
@@ -1925,6 +2790,9 @@ bool UninstallAchievementsPatch() {
         };
 
         removeOne(g_timeBombExplodeTarget, g_origTimeBombExplode);
+        removeOne(g_mineExplodeTarget, g_origMineExplode);
+        removeOne(g_mineCheckTriggerTarget, g_origMineCheckTrigger);
+        removeOne(g_basicObjSetDamageSourceTarget, g_origBasicObjSetDamageSource);
         removeOne(g_rpgCharUseItemTarget, g_origRpgCharUseItem);
         removeOne(g_charPickUpObjectTarget, g_origCharPickUpObject);
         removeOne(g_charFernglasOnEndTarget, g_origCharFernglasOnEnd);
@@ -1942,6 +2810,10 @@ bool UninstallAchievementsPatch() {
         removeOne(g_applyWeaponDamageTarget, g_origApplyWeaponDamage);
         removeOne(g_applyDamageTarget, g_origApplyDamage);
 
+        g_diplomacyLowerBoundFn.store(nullptr, std::memory_order_release);
+        g_unitFindSmokeWeaponFn.store(nullptr, std::memory_order_release);
+        g_missionExtroContextSlotAddr.store(0u, std::memory_order_release);
+        g_areaSplashSites = AreaSplashCallerSites{};
         g_tracker.reset();
         g_backend.reset();
     } else {

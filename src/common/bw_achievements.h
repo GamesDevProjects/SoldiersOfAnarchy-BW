@@ -143,6 +143,9 @@ private:
     bool readOnlyPreservation_ = false;
 };
 
+// Maximum allowed entries per ID list in `<savePath>.ach.json` (parser fails closed above this limit).
+inline constexpr size_t kAchSidecarMaxIdListEntries = 4096u;
+
 // Transient per-mission run state stored alongside retail saves in `<savePath>.ach.json`.
 struct AchievementRunSidecar {
     std::string missionLeaf;
@@ -151,6 +154,8 @@ struct AchievementRunSidecar {
     bool tainted = false;
     uint32_t m4DecidedSide = 0u; // 0 = none, 1 = TFR, 2 = Claws
     bool m8aAlarmRaised = false;
+    std::vector<uint32_t> playerPlacedMineIds;
+    std::vector<uint32_t> nonPlayerMineIds;
     std::vector<uint32_t> defusedMineIds;
     std::vector<uint32_t> hijackCandidateUnitIds;
 };
