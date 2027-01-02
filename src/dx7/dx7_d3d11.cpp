@@ -20,6 +20,7 @@
 #include <cstring>
 #include <cwchar>
 #include <exception>
+#include <new>
 #include <vector>
 
 namespace bw::dx7 {
@@ -497,7 +498,10 @@ D3D11Backend::~D3D11Backend() {
     Shutdown();
 }
 
-bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
+bool D3D11Backend::Initialize(
+    const D3D11BackendOptions& options,
+    BlastMaskCpuSnapshot* initialBlastMask
+) {
     {
         std::unique_lock<std::recursive_mutex> ctxLock(contextMutex_);
         if (IsInitialized()) {
@@ -505,6 +509,12 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
                 renderThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
             }
             return true;
+        }
+        if (options.forceInitBadAllocForTest) {
+            throw std::bad_alloc();
+        }
+        if (options.forceInitFailureForTest) {
+            return false;
         }
 
         options_ = options;
@@ -557,8 +567,11 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
             BW_LOG_WARN("D3D11Backend::Initialize: blast burn mask GPU init failed; continuing without burn mask");
         }
         blastMaskCbActive_ = false;
-        SetBlastPersistenceCallbacks(this, &D3D11Backend::OnBridgeBlastSave, &D3D11Backend::OnBridgeBlastLoad);
         RefreshSkinnedCharFastFlagsLocked();
+
+        if (options.forceLateInitBadAllocForTest) {
+            throw std::bad_alloc();
+        }
 
         BW_LOG_INFO(
             "D3D11 backend ready: adapter='%s', driver=%s, featureLevel=%s, debugLayer=%d, multithread=%d",
@@ -568,10 +581,17 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
             debugLayerActive_ ? 1 : 0,
             multithreadProtected_ ? 1 : 0
         );
+
+        // Adopt any preserved blast mask snapshot strictly AFTER all potentially throwing
+        // initialization steps have succeeded and strictly BEFORE registering bridge callbacks.
+        if (initialBlastMask && initialBlastMask->valid) {
+            (void)blastMask_.AdoptCpuSnapshot(*initialBlastMask);
+        }
     }
 
-    // Register Stage 8 & Stage 9 synchronous bridge callbacks outside contextMutex_ to maintain
-    // strict lock ordering (g_skinnedCharCbMutex / g_vfxCbMutex -> contextMutex_).
+    // Register bridge callbacks outside contextMutex_ (and strictly AFTER adopting any
+    // preserved blast mask snapshot) to maintain clean lock ordering and prevent races.
+    SetBlastPersistenceCallbacks(this, &D3D11Backend::OnBridgeBlastSave, &D3D11Backend::OnBridgeBlastLoad);
     SetSkinnedCharCallbacks(
         this,
         &D3D11Backend::OnBridgeSubmitSkinnedChar,
@@ -583,11 +603,13 @@ bool D3D11Backend::Initialize(const D3D11BackendOptions& options) {
 }
 
 void D3D11Backend::Shutdown() {
-    // Disarm lock-free Stage 8/9 fast-paths and unregister bridge callbacks BEFORE acquiring
-    // contextMutex_ so any in-flight bridge call completes cleanly without lock-order inversion.
+    // Disarm lock-free Stage 8/9 fast-paths and unregister ALL bridge callbacks BEFORE acquiring
+    // contextMutex_ so any in-flight bridge call (including LoadBridgeBlastMask/SaveBridgeBlastMask)
+    // completes cleanly without lock-order inversion.
     skinnedCharReadyFast_.store(false, std::memory_order_release);
     SetBridgeDualPassRecording(false);
     SetBridgeVfxReady(false);
+    ClearBlastPersistenceCallbacks(this);
     ClearSkinnedCharCallbacks(this);
     ClearVfxResolveCallback(this);
     ClearVfxWeatherResolveCallback(this);
@@ -602,7 +624,6 @@ void D3D11Backend::Shutdown() {
     std::lock_guard<std::recursive_mutex> ctxLock(contextMutex_);
     SetBridgeCsmReady(false);
     SetBridgeVfxReady(false);
-    ClearBlastPersistenceCallbacks(this);
     blastMask_.ReleaseGpuResources();
     blastMaskCbActive_ = false;
 #ifdef BW_ENABLE_CAPTURE_AB
@@ -661,6 +682,10 @@ void D3D11Backend::Shutdown() {
     lootOverlayVerts_.shrink_to_fit();
     deviceLost_.store(false, std::memory_order_release);
     forceDepthSrvFailureForTest_.store(false, std::memory_order_release);
+    blastLoadEnterHookForTest_.store(nullptr, std::memory_order_release);
+    blastLoadEnterHookUserDataForTest_.store(nullptr, std::memory_order_release);
+    blastSnapshotBeforeDetachHookForTest_.store(nullptr, std::memory_order_release);
+    blastSnapshotBeforeDetachHookUserDataForTest_.store(nullptr, std::memory_order_release);
     renderThreadId_.store(0u, std::memory_order_release);
     {
         std::lock_guard<std::mutex> pacerLock(pacerMutex_);
@@ -3236,6 +3261,10 @@ bool D3D11Backend::OnBridgeBlastLoad(void* ctx, const wchar_t* path) {
     if (!self) {
         return false;
     }
+    if (const BlastTestHook hook =
+            self->blastLoadEnterHookForTest_.load(std::memory_order_acquire)) {
+        hook(self->blastLoadEnterHookUserDataForTest_.load(std::memory_order_acquire));
+    }
     self->blastMask_.DrainBridgeOps();
     return self->blastMask_.LoadSidecar(path);
 }
@@ -3247,6 +3276,34 @@ bool D3D11Backend::DrainAndSyncBlastMask() {
         return false;
     }
     return blastMask_.SyncToGpu(device_, context_);
+}
+
+bool D3D11Backend::DetachAndTakeBlastMaskSnapshot(BlastMaskCpuSnapshot& outSnapshot) noexcept {
+    if (const BlastTestHook hook =
+            blastSnapshotBeforeDetachHookForTest_.load(std::memory_order_acquire)) {
+        hook(blastSnapshotBeforeDetachHookUserDataForTest_.load(std::memory_order_acquire));
+    }
+    // Synchronously wait for any active SaveBridgeBlastMask/LoadBridgeBlastMask callback
+    // and unregister callbacks BEFORE draining pending bridge ops and moving the CPU grid.
+    ClearBlastPersistenceCallbacks(this);
+    (void)blastMask_.DrainBridgeOps();
+    return blastMask_.TakeCpuSnapshot(outSnapshot);
+}
+
+void D3D11Backend::SetBlastLoadEnterHookForTest(
+    BlastTestHook hook,
+    void* userData
+) noexcept {
+    blastLoadEnterHookUserDataForTest_.store(userData, std::memory_order_release);
+    blastLoadEnterHookForTest_.store(hook, std::memory_order_release);
+}
+
+void D3D11Backend::SetBlastSnapshotBeforeDetachHookForTest(
+    BlastTestHook hook,
+    void* userData
+) noexcept {
+    blastSnapshotBeforeDetachHookUserDataForTest_.store(userData, std::memory_order_release);
+    blastSnapshotBeforeDetachHookForTest_.store(hook, std::memory_order_release);
 }
 
 bool D3D11Backend::UpdateBlastMaskConstants(const BlastMaskConstants& cb) {
@@ -5064,29 +5121,36 @@ bool D3D11Backend::OnBridgeEvalCharSocket(
 }
 
 void D3D11Backend::RefreshSkinnedCharFastFlagsLocked() noexcept {
-    const GraphicsConfig effGraphics = overrideGraphicsConfig_
-        ? graphicsConfigOverride_
-        : GetDx7Config().graphics;
-    hdContentEnabledFast_.store(effGraphics.hdContent, std::memory_order_release);
-    bool vfxReady =
-        (device_ != nullptr && context_ != nullptr && vfxPass_.IsReady()) &&
-        !deviceLost_.load(std::memory_order_acquire) &&
-        effGraphics.hdContent &&
-        effGraphics.vfxOverhaul;
+    bool hdContent = true;
+    bool vfxReady = false;
+    try {
+        const GraphicsConfig effGraphics = overrideGraphicsConfig_
+            ? graphicsConfigOverride_
+            : GetDx7Config().graphics;
+        hdContent = effGraphics.hdContent;
+        vfxReady =
+            (device_ != nullptr && context_ != nullptr && vfxPass_.IsReady()) &&
+            !deviceLost_.load(std::memory_order_acquire) &&
+            effGraphics.hdContent &&
+            effGraphics.vfxOverhaul;
 #ifdef BW_ENABLE_CAPTURE_AB
-    const Dx7CaptureConfig effCap = overrideCaptureConfig_
-        ? captureConfigOverride_
-        : GetDx7Config().capture;
-    captureEnabledFast_.store(effCap.enabled, std::memory_order_release);
-    if (captureController_.IsLiveVanillaPreview(effCap)) {
+        const Dx7CaptureConfig effCap = overrideCaptureConfig_
+            ? captureConfigOverride_
+            : GetDx7Config().capture;
+        captureEnabledFast_.store(effCap.enabled, std::memory_order_release);
+        if (captureController_.IsLiveVanillaPreview(effCap)) {
+            vfxReady = false;
+        }
+#endif
+        if (vfxReady) {
+            (void)vfxPass_.EnsureAssetsLoaded(GetEffectiveAssetBaseDir());
+            vfxReady = vfxPass_.HasLoadedAssets() ||
+                       (effGraphics.vfxWeather && vfxPass_.HasWeatherPresets());
+        }
+    } catch (...) {
         vfxReady = false;
     }
-#endif
-    if (vfxReady) {
-        (void)vfxPass_.EnsureAssetsLoaded(GetEffectiveAssetBaseDir());
-        vfxReady = vfxPass_.HasLoadedAssets() ||
-                   (effGraphics.vfxWeather && vfxPass_.HasWeatherPresets());
-    }
+    hdContentEnabledFast_.store(hdContent, std::memory_order_release);
     SetBridgeVfxReady(vfxReady);
     const bool ready = (device_ != nullptr && context_ != nullptr && skinnedCharPass_.IsReady());
     skinnedCharReadyFast_.store(ready, std::memory_order_release);

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <tuple>
 #include <vector>
 
@@ -270,32 +271,53 @@ void Dx7DirectDraw::ConfigureD3D11Backend(const D3D11BackendOptions& options) {
     }
 }
 
-D3D11Backend* Dx7DirectDraw::EnsureD3D11BackendLocked() {
+D3D11Backend* Dx7DirectDraw::EnsureD3D11BackendLocked(bool* outOutOfMemory) noexcept {
+    if (outOutOfMemory) {
+        *outOutOfMemory = false;
+    }
     if (d3d11Backend_ && d3d11Backend_->IsInitialized()) {
         return d3d11Backend_.get();
     }
 
-    D3D11BackendOptions opts{};
-    {
-        std::lock_guard<std::mutex> stateLock(stateMutex_);
-        if (d3d11OptionsConfigured_) {
-            opts = d3d11Options_;
-        } else {
-            const Dx7Config cfg = GetDx7Config();
-            opts.forceWarp = false;
-            opts.debugLayer = cfg.renderer.debugLayer;
-            opts.overrideVSync = false;
-            opts.vsyncValue = cfg.renderer.vsync;
+    try {
+        D3D11BackendOptions opts{};
+        {
+            std::lock_guard<std::mutex> stateLock(stateMutex_);
+            if (d3d11OptionsConfigured_) {
+                opts = d3d11Options_;
+            } else {
+                const Dx7Config cfg = GetDx7Config();
+                opts.forceWarp = false;
+                opts.debugLayer = cfg.renderer.debugLayer;
+                opts.overrideVSync = false;
+                opts.vsyncValue = cfg.renderer.vsync;
+            }
         }
-    }
 
-    if (!d3d11Backend_) {
-        d3d11Backend_ = std::make_unique<D3D11Backend>();
-    }
-    if (!d3d11Backend_->Initialize(opts)) {
+        if (!d3d11Backend_) {
+            d3d11Backend_ = std::make_unique<D3D11Backend>();
+        }
+        BlastMaskCpuSnapshot* snapshotArg =
+            pendingBlastMaskSnapshot_.valid ? &pendingBlastMaskSnapshot_ : nullptr;
+        if (!d3d11Backend_->Initialize(opts, snapshotArg)) {
+            d3d11Backend_.reset();
+            return nullptr;
+        }
+    } catch (const std::bad_alloc&) {
+        BW_LOG_ERROR("Dx7DirectDraw::EnsureD3D11BackendLocked failed: out of memory");
+        d3d11Backend_.reset();
+        if (outOutOfMemory) {
+            *outOutOfMemory = true;
+        }
+        return nullptr;
+    } catch (...) {
+        BW_LOG_ERROR("Dx7DirectDraw::EnsureD3D11BackendLocked failed: unexpected exception");
         d3d11Backend_.reset();
         return nullptr;
     }
+
+    pendingBlastMaskSnapshot_ = BlastMaskCpuSnapshot{};
+    backendRecoveryPending_ = false;
     return d3d11Backend_.get();
 }
 
@@ -307,6 +329,11 @@ D3D11Backend* Dx7DirectDraw::EnsureD3D11Backend() {
 D3D11Backend* Dx7DirectDraw::GetD3D11Backend() const {
     std::lock_guard<std::mutex> backendLock(backendMutex_);
     return d3d11Backend_.get();
+}
+
+bool Dx7DirectDraw::HasPendingBlastMaskSnapshotForTest() const {
+    std::lock_guard<std::mutex> backendLock(backendMutex_);
+    return pendingBlastMaskSnapshot_.valid;
 }
 
 void Dx7DirectDraw::ReleaseAllSurfaceGpuResources() {
@@ -965,32 +992,80 @@ HRESULT STDMETHODCALLTYPE Dx7DirectDraw::GetSurfaceFromDC(HDC hdc, IDirectDrawSu
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::RestoreAllSurfaces() {
-    // Release GPU caches and clear surfaceLost_ across all live surfaces and their implicit
-    // chain members (backbuffers and mipmap sublevels) so intact CPU pixels re-upload cleanly.
-    if (surfaceRegistry_) {
-        std::vector<Dx7Surface*> snapshot = surfaceRegistry_->SnapshotSurfaces();
-        for (Dx7Surface* s : snapshot) {
-            s->Restore();
-            s->Release();
+    // Declared outside backendMutex_ so snapshotted surface refs are always released
+    // outside backendMutex_, SurfaceRegistry::mutex, and all surface mutexes.
+    struct SurfaceSnapshotGuard {
+        std::vector<Dx7Surface*> surfaces;
+        ~SurfaceSnapshotGuard() noexcept {
+            for (Dx7Surface* s : surfaces) {
+                if (s) {
+                    s->Release();
+                }
+            }
         }
-    }
+    } snapshotGuard;
 
-    std::lock_guard<std::mutex> backendLock(backendMutex_);
-    if (d3d11Backend_ && d3d11Backend_->IsDeviceLost()) {
-        BW_LOG_INFO("IDirectDraw7::RestoreAllSurfaces recovering lost D3D11 device");
-        d3d11Backend_->Shutdown();
-        d3d11Backend_.reset();
-        if (!EnsureD3D11BackendLocked()) {
-            return kDDERR_GENERIC;
+    try {
+        std::lock_guard<std::mutex> backendLock(backendMutex_);
+        const bool deviceLost = d3d11Backend_ && d3d11Backend_->IsDeviceLost();
+        const bool needsRecovery = deviceLost || backendRecoveryPending_;
+
+        if (surfaceRegistry_) {
+            snapshotGuard.surfaces = surfaceRegistry_->SnapshotSurfaces();
+            if (needsRecovery) {
+                // Device-lost path: release all live surface GPU resources and clear
+                // surfaceLost_ across all implicit chain members strictly BEFORE
+                // D3D11Backend::Shutdown() destroys the ID3D11Device.
+                for (Dx7Surface* s : snapshotGuard.surfaces) {
+                    s->RestoreChain(/*releaseGpuResources=*/true);
+                }
+            } else {
+                // Non-device-lost path: clear surfaceLost_ across all implicit chain
+                // members while preserving live GPU resources (especially gpuAuthoritative
+                // RTT surfaces so they do not revert to stale CPU pixels).
+                for (Dx7Surface* s : snapshotGuard.surfaces) {
+                    s->RestoreChain(/*releaseGpuResources=*/false);
+                }
+            }
         }
-    }
 
-    return kDD_OK;
+        if (needsRecovery) {
+            if (d3d11Backend_) {
+                BW_LOG_INFO("IDirectDraw7::RestoreAllSurfaces recovering lost D3D11 device");
+                // Wait for and detach active bridge persistence callbacks BEFORE draining
+                // pending bridge ops and transferring the CPU grid via zero-alloc swap.
+                BlastMaskCpuSnapshot snapshot{};
+                if (d3d11Backend_->DetachAndTakeBlastMaskSnapshot(snapshot)) {
+                    pendingBlastMaskSnapshot_ = std::move(snapshot);
+                } else {
+                    pendingBlastMaskSnapshot_ = BlastMaskCpuSnapshot{};
+                }
+                backendRecoveryPending_ = true;
+                d3d11Backend_->Shutdown();
+                d3d11Backend_.reset();
+            } else {
+                BW_LOG_INFO("IDirectDraw7::RestoreAllSurfaces retrying D3D11 backend recreation");
+            }
+
+            bool outOfMemory = false;
+            if (!EnsureD3D11BackendLocked(&outOfMemory)) {
+                return outOfMemory ? kDDERR_OUTOFMEMORY : kDDERR_GENERIC;
+            }
+        }
+
+        return kDD_OK;
+    } catch (const std::bad_alloc&) {
+        BW_LOG_ERROR("IDirectDraw7::RestoreAllSurfaces failed: out of memory");
+        return kDDERR_OUTOFMEMORY;
+    } catch (...) {
+        BW_LOG_ERROR("IDirectDraw7::RestoreAllSurfaces failed: unexpected exception");
+        return kDDERR_GENERIC;
+    }
 }
 
 HRESULT STDMETHODCALLTYPE Dx7DirectDraw::TestCooperativeLevel() {
     std::lock_guard<std::mutex> backendLock(backendMutex_);
-    if (d3d11Backend_ && d3d11Backend_->IsDeviceLost()) {
+    if (backendRecoveryPending_ || (d3d11Backend_ && d3d11Backend_->IsDeviceLost())) {
         return kDDERR_SURFACELOST;
     }
     return kDD_OK;

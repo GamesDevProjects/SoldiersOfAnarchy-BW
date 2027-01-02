@@ -18,6 +18,7 @@
 #include <cstring>
 #include <cwctype>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -220,6 +221,45 @@ float SafeSampleTerrainHeightSeh(
         return SamplePauseTerrainHeight(landscape, x, y, fallbackZ);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return fallbackZ;
+    }
+}
+
+std::string WidePathToUtf8(const std::wstring& wide) noexcept {
+    if (wide.empty() || wide.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+        return {};
+    }
+    try {
+        const int required = WideCharToMultiByte(
+            CP_UTF8,
+            0,
+            wide.data(),
+            static_cast<int>(wide.size()),
+            nullptr,
+            0,
+            nullptr,
+            nullptr
+        );
+        if (required <= 0) {
+            return {};
+        }
+        std::string out(static_cast<size_t>(required), '\0');
+        const int written = WideCharToMultiByte(
+            CP_UTF8,
+            0,
+            wide.data(),
+            static_cast<int>(wide.size()),
+            out.data(),
+            required,
+            nullptr,
+            nullptr
+        );
+        if (written <= 0) {
+            return {};
+        }
+        out.resize(static_cast<size_t>(written));
+        return out;
+    } catch (...) {
+        return {};
     }
 }
 
@@ -538,9 +578,11 @@ HRESULT __fastcall HookedMissionSave(
             if (!sidecarPath.empty()) {
                 const bool ok = GetRenderPassBridgeClient().SaveBlastMask(sidecarPath.c_str());
                 if (g_blastDebugLog.load(std::memory_order_acquire)) {
-                    BW_LOG_INFO("BlastCutout: SaveBlastMask(%ls) -> %d", sidecarPath.c_str(), ok ? 1 : 0);
+                    const std::string sidecarUtf8 = WidePathToUtf8(sidecarPath);
+                    BW_LOG_INFO("BlastCutout: SaveBlastMask(%s) -> %d", sidecarUtf8.c_str(), ok ? 1 : 0);
                 } else if (!ok) {
-                    BW_LOG_WARN("BlastCutout: SaveBlastMask failed for '%ls'.", sidecarPath.c_str());
+                    const std::string sidecarUtf8 = WidePathToUtf8(sidecarPath);
+                    BW_LOG_WARN("BlastCutout: SaveBlastMask failed for '%s'.", sidecarUtf8.c_str());
                 }
             }
         }
@@ -590,7 +632,8 @@ HRESULT __fastcall HookedMissionLoad(
             if (!sidecarPath.empty()) {
                 sidecarLoaded = GetRenderPassBridgeClient().LoadBlastMask(sidecarPath.c_str());
                 if (g_blastDebugLog.load(std::memory_order_acquire)) {
-                    BW_LOG_INFO("BlastCutout: LoadBlastMask(%ls) -> %d", sidecarPath.c_str(), sidecarLoaded ? 1 : 0);
+                    const std::string sidecarUtf8 = WidePathToUtf8(sidecarPath);
+                    BW_LOG_INFO("BlastCutout: LoadBlastMask(%s) -> %d", sidecarUtf8.c_str(), sidecarLoaded ? 1 : 0);
                 }
             }
         }

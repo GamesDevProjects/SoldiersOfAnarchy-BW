@@ -33138,6 +33138,722 @@ void TestAuditC3VfxPoolsAndDedup() {
     EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
 }
 
+void TestAuditC4BlastMaskAndSurfaceRestore() {
+    using namespace bw::dx7;
+    using namespace bw::dx7_bridge;
+    using BwDD7 = bw::dx7::IDirectDraw7;
+    using BwSurf7 = bw::dx7::IDirectDrawSurface7;
+    using BwDesc2 = bw::dx7::DDSURFACEDESC2;
+    using BwCaps2 = bw::dx7::DDSCAPS2;
+
+    ResetBridgeState();
+    const int64_t baselineDevs = Dx7Direct3DDevice::GetLiveDeviceCount();
+    const int64_t baselineSurfs = Dx7Surface::GetLiveSurfaceCount();
+    const int64_t baselineVbs = Dx7VertexBuffer::GetLiveVertexBufferCount();
+    const int64_t baselineGpu = D3D11Backend::GetLiveGpuResourceCount();
+
+    auto fillSolidArgb32 = [](BwSurf7* surf, uint32_t argb) {
+        BwDesc2 ld{};
+        ld.dwSize = sizeof(ld);
+        if (surf->Lock(nullptr, &ld, kDDLOCK_WAIT | kDDLOCK_WRITEONLY, nullptr) != kDD_OK) return false;
+        for (DWORD y = 0; y < ld.dwHeight; ++y) {
+            auto* row = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ld.lpSurface) + y * ld.lPitch);
+            for (DWORD x = 0; x < ld.dwWidth; ++x) {
+                row[x] = argb;
+            }
+        }
+        return surf->Unlock(nullptr) == kDD_OK;
+    };
+
+    auto readbackR8Texel = [](D3D11Backend* backend, ID3D11Texture2D* tex, uint32_t tx, uint32_t ty, uint8_t& outVal) -> bool {
+        outVal = 0u;
+        if (!backend || !tex || tx >= kBlastMaskSize || ty >= kBlastMaskSize) {
+            return false;
+        }
+        auto lock = backend->AcquireContextLock();
+        ID3D11Device* dev = backend->GetDevice();
+        ID3D11DeviceContext* ctx = backend->GetContext();
+        if (!dev || !ctx) {
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        tex->GetDesc(&desc);
+        if (desc.Format != DXGI_FORMAT_R8_UNORM || desc.Width != kBlastMaskSize || desc.Height != kBlastMaskSize) {
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC stDesc = desc;
+        stDesc.Usage = D3D11_USAGE_STAGING;
+        stDesc.BindFlags = 0u;
+        stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        stDesc.MiscFlags = 0u;
+        ID3D11Texture2D* staging = nullptr;
+        if (FAILED(dev->CreateTexture2D(&stDesc, nullptr, &staging)) || !staging) {
+            return false;
+        }
+        ctx->CopyResource(staging, tex);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        const HRESULT hr = ctx->Map(staging, 0u, D3D11_MAP_READ, 0u, &mapped);
+        if (FAILED(hr) || !mapped.pData) {
+            staging->Release();
+            return false;
+        }
+        const auto* bytes = static_cast<const uint8_t*>(mapped.pData);
+        outVal = bytes[static_cast<size_t>(ty) * mapped.RowPitch + tx];
+        ctx->Unmap(staging, 0u);
+        staging->Release();
+        return true;
+    };
+
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / L"bw_audit_c4_blast_restore_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    // 1. SaveSidecar checks IsValidMapBound BEFORE !anyBurn so uninitialized bounds never
+    //    delete an existing sidecar, while valid bounds + !anyBurn still deletes stale sidecars.
+    {
+        const std::filesystem::path sidecarPath = tmpDir / L"preserve_guard.sav.bwscorch";
+
+        Dx7BlastMask writer;
+        writer.SetMapBounds(256.0f, 256.0f);
+        EXPECT(writer.StampCircle(BwDx7BlastStamp{{64.0f, 96.0f}, 6.0f, 1.0f, 111u, 0u}));
+        EXPECT(writer.SaveSidecar(sidecarPath.c_str()));
+        EXPECT(std::filesystem::exists(sidecarPath));
+
+        std::vector<uint8_t> origBytes;
+        {
+            std::ifstream ifs(sidecarPath, std::ios::binary);
+            origBytes.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        }
+        EXPECT(!origBytes.empty());
+
+        // Fresh mask has uninitialized 0x0 bounds and !hasAnyBurn_: must return false and NOT delete.
+        Dx7BlastMask uninitMask;
+        EXPECT(!uninitMask.HasAnyBurn());
+        EXPECT(!uninitMask.SaveSidecar(sidecarPath.c_str()));
+        EXPECT(std::filesystem::exists(sidecarPath));
+
+        std::vector<uint8_t> afterBytes;
+        {
+            std::ifstream ifs(sidecarPath, std::ios::binary);
+            afterBytes.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        }
+        EXPECT(afterBytes == origBytes);
+
+        // Once valid bounds are set on the empty mask, SaveSidecar deletes the stale sidecar.
+        uninitMask.SetMapBounds(256.0f, 256.0f);
+        EXPECT(!uninitMask.HasAnyBurn());
+        EXPECT(uninitMask.SaveSidecar(sidecarPath.c_str()));
+        EXPECT(!std::filesystem::exists(sidecarPath));
+    }
+
+    // 2. Device-lost RestoreAllSurfaces preserves Dx7BlastMask CPU grid, hasAnyBurn_, and map bounds
+    //    (draining pending bridge ops before teardown), marks gpuFullDirty_, re-uploads to new GPU,
+    //    and releases all live surface GPU resources before D3D11Backend::Shutdown().
+    {
+        ResetBridgeState();
+        BwDD7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (dd7) {
+            auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+            D3D11BackendOptions opts{};
+            opts.forceWarp = true;
+            opts.overrideVSync = true;
+            opts.vsyncValue = false;
+            ddImpl->ConfigureD3D11Backend(opts);
+            EXPECT(dd7->SetDisplayMode(320, 200, 32, 60, 0) == kDD_OK);
+
+            D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+            EXPECT(backend != nullptr && backend->IsInitialized());
+
+            // Create primary + backbuffer flip chain, mipmap chain, and a gpuAuthoritative RTT.
+            BwDesc2 pd{};
+            pd.dwSize = sizeof(pd);
+            pd.dwFlags = kDDSD_CAPS | kDDSD_BACKBUFFERCOUNT;
+            pd.ddsCaps.dwCaps = kDDSCAPS_PRIMARYSURFACE | kDDSCAPS_FLIP | kDDSCAPS_COMPLEX | kDDSCAPS_3DDEVICE;
+            pd.dwBackBufferCount = 1;
+            BwSurf7* primary = nullptr;
+            BwSurf7* back = nullptr;
+            EXPECT(dd7->CreateSurface(&pd, &primary, nullptr) == kDD_OK);
+            if (primary) {
+                BwCaps2 bbCaps{};
+                bbCaps.dwCaps = kDDSCAPS_BACKBUFFER;
+                EXPECT(primary->GetAttachedSurface(&bbCaps, &back) == kDD_OK);
+            }
+
+            BwDesc2 rd{};
+            rd.dwSize = sizeof(rd);
+            rd.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            rd.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+            rd.dwWidth = 32;
+            rd.dwHeight = 32;
+            rd.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+            BwSurf7* rtt = nullptr;
+            BwSurf7* srcColor = nullptr;
+            EXPECT(dd7->CreateSurface(&rd, &rtt, nullptr) == kDD_OK);
+            rd.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN;
+            EXPECT(dd7->CreateSurface(&rd, &srcColor, nullptr) == kDD_OK);
+
+            if (backend && primary && back && rtt && srcColor) {
+                Dx7Surface* priImpl = Dx7Surface::FromInterface(primary);
+                Dx7Surface* backImpl = Dx7Surface::FromInterface(back);
+                Dx7Surface* rttImpl = Dx7Surface::FromInterface(rtt);
+                Dx7Surface* srcImpl = Dx7Surface::FromInterface(srcColor);
+
+                EXPECT(fillSolidArgb32(srcColor, 0xFF00FF00u));
+                EXPECT(backend->SyncSurfaceTexture(priImpl) != nullptr);
+                EXPECT(backend->RenderSurfaceToSurface(srcImpl, rttImpl, nullptr, nullptr));
+                EXPECT(backend->RenderSurfaceToSurface(srcImpl, backImpl, nullptr, nullptr));
+                EXPECT(priImpl->HasGpuResources());
+                EXPECT(backImpl->HasGpuResources());
+                EXPECT(rttImpl->HasGpuResources() && rttImpl->IsGpuAuthoritative());
+
+                // Drain stamp A, then leave stamp B pending in dx7_bridge across device-lost.
+                SetBridgeMapBounds(256.0f, 256.0f);
+                const BwDx7BlastStamp stA{{64.0f, 96.0f}, 6.0f, 1.0f, 1001u, 0u};
+                SubmitBridgeBlastStamps(&stA, 1u);
+                EXPECT(backend->DrainAndSyncBlastMask());
+                EXPECT(backend->GetBlastMask().GetGpuFullUploadCount() == 1u);
+
+                const BwDx7BlastStamp stB{{180.0f, 140.0f}, 6.0f, 1.0f, 2002u, 0u};
+                SubmitBridgeBlastStamps(&stB, 1u);
+
+                priImpl->SetLost(true);
+                backImpl->SetLost(true);
+                rttImpl->SetLost(true);
+                backend->SimulateDeviceLostForTest();
+                EXPECT(dd7->TestCooperativeLevel() == kDDERR_SURFACELOST);
+
+                EXPECT(dd7->RestoreAllSurfaces() == kDD_OK);
+                EXPECT(dd7->TestCooperativeLevel() == kDD_OK);
+                EXPECT(!ddImpl->HasPendingBlastMaskSnapshotForTest());
+
+                // Device-lost path released all surface GPU resources and cleared surfaceLost_.
+                EXPECT(!priImpl->HasGpuResources() && primary->IsLost() == kDD_OK);
+                EXPECT(!backImpl->HasGpuResources() && back->IsLost() == kDD_OK);
+                EXPECT(!rttImpl->HasGpuResources() && !rttImpl->IsGpuAuthoritative() && rtt->IsLost() == kDD_OK);
+
+                D3D11Backend* recovered = ddImpl->GetD3D11Backend();
+                EXPECT(recovered != nullptr && recovered->IsInitialized());
+                if (recovered) {
+                    EXPECT(recovered->GetDevice() != nullptr);
+                    EXPECT(recovered->GetBlastMask().GetGpuFullUploadCount() == 0u);
+                    EXPECT(recovered->GetBlastMask().HasAnyBurn());
+                    EXPECT(recovered->GetBlastMask().IsGpuFullDirty());
+                    float rw = 0.0f, rh = 0.0f;
+                    EXPECT(recovered->GetBlastMask().GetMapBounds(rw, rh) && rw == 256.0f && rh == 256.0f);
+
+                    uint8_t valA = 0u, valB = 0u;
+                    EXPECT(recovered->GetBlastMask().SampleWorld(64.0f, 96.0f, valA) && valA == 255u);
+                    EXPECT(recovered->GetBlastMask().SampleWorld(180.0f, 140.0f, valB) && valB == 255u);
+
+                    // Next DrainAndSyncBlastMask must perform a full GPU upload onto the recreated device.
+                    EXPECT(recovered->DrainAndSyncBlastMask());
+                    EXPECT(recovered->GetBlastMask().GetGpuFullUploadCount() == 1u);
+                    EXPECT(!recovered->GetBlastMask().IsGpuFullDirty());
+
+                    uint8_t gpuA = 0u, gpuB = 0u;
+                    const uint32_t txA = static_cast<uint32_t>((64.0f / 256.0f) * kBlastMaskSize);
+                    const uint32_t tyA = static_cast<uint32_t>((96.0f / 256.0f) * kBlastMaskSize);
+                    const uint32_t txB = static_cast<uint32_t>((180.0f / 256.0f) * kBlastMaskSize);
+                    const uint32_t tyB = static_cast<uint32_t>((140.0f / 256.0f) * kBlastMaskSize);
+                    EXPECT(readbackR8Texel(recovered, recovered->GetBlastMask().GetTexture(), txA, tyA, gpuA) && gpuA == 255u);
+                    EXPECT(readbackR8Texel(recovered, recovered->GetBlastMask().GetTexture(), txB, tyB, gpuB) && gpuB == 255u);
+
+                    // Sidecar save right after device-lost recovery preserves all burns.
+                    const std::filesystem::path postLossSidecar = tmpDir / L"post_loss.sav.bwscorch";
+                    EXPECT(SaveBridgeBlastMask(postLossSidecar.c_str()));
+                    EXPECT(std::filesystem::exists(postLossSidecar));
+                    Dx7BlastMask verifyLoad;
+                    EXPECT(verifyLoad.LoadSidecar(postLossSidecar.c_str()));
+                    uint8_t ldA = 0u, ldB = 0u;
+                    EXPECT(verifyLoad.SampleWorld(64.0f, 96.0f, ldA) && ldA == 255u);
+                    EXPECT(verifyLoad.SampleWorld(180.0f, 140.0f, ldB) && ldB == 255u);
+                }
+
+                // Bounds-only preservation (valid bounds, no burns yet) also survives device-lost.
+                ClearBridgeBlastMask();
+                SetBridgeMapBounds(320.0f, 320.0f);
+                if (recovered) {
+                    EXPECT(recovered->DrainAndSyncBlastMask());
+                    EXPECT(!recovered->GetBlastMask().HasAnyBurn());
+                    recovered->SimulateDeviceLostForTest();
+                    EXPECT(dd7->RestoreAllSurfaces() == kDD_OK);
+                    D3D11Backend* recoveredBoundsOnly = ddImpl->GetD3D11Backend();
+                    EXPECT(recoveredBoundsOnly != nullptr);
+                    if (recoveredBoundsOnly) {
+                        float bw = 0.0f, bh = 0.0f;
+                        EXPECT(recoveredBoundsOnly->GetBlastMask().GetMapBounds(bw, bh) && bw == 320.0f && bh == 320.0f);
+                        EXPECT(!recoveredBoundsOnly->GetBlastMask().HasAnyBurn());
+                        EXPECT(recoveredBoundsOnly->GetBlastMask().IsGpuFullDirty());
+                        // Post-recovery stamp succeeds without resending SetMapBounds.
+                        const BwDx7BlastStamp stAfter{{100.0f, 100.0f}, 5.0f, 1.0f, 3003u, 0u};
+                        EXPECT(recoveredBoundsOnly->GetBlastMask().StampCircle(stAfter));
+                        EXPECT(recoveredBoundsOnly->GetBlastMask().HasAnyBurn());
+                    }
+                }
+            }
+
+            if (srcColor) srcColor->Release();
+            if (rtt) rtt->Release();
+            if (back) back->Release();
+            if (primary) primary->Release();
+            dd7->Release();
+        }
+    }
+
+    // 3. Fallback CPU snapshot survives failed EnsureD3D11BackendLocked() during RestoreAllSurfaces(),
+    //    and restores cleanly on both a subsequent RestoreAllSurfaces() retry and an EnsureD3D11Backend() retry.
+    {
+        ResetBridgeState();
+        BwDD7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (dd7) {
+            auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+            D3D11BackendOptions opts{};
+            opts.forceWarp = true;
+            opts.overrideVSync = true;
+            opts.vsyncValue = false;
+            ddImpl->ConfigureD3D11Backend(opts);
+
+            D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+            EXPECT(backend != nullptr);
+            if (backend) {
+                SetBridgeMapBounds(256.0f, 256.0f);
+                const BwDx7BlastStamp stA{{48.0f, 64.0f}, 6.0f, 1.0f, 4001u, 0u};
+                SubmitBridgeBlastStamps(&stA, 1u);
+                EXPECT(backend->DrainAndSyncBlastMask());
+
+                // Leave stamp B pending before device loss + simulated backend init failure.
+                const BwDx7BlastStamp stB{{120.0f, 128.0f}, 6.0f, 1.0f, 4002u, 0u};
+                SubmitBridgeBlastStamps(&stB, 1u);
+
+                backend->SimulateDeviceLostForTest();
+                opts.forceInitFailureForTest = true;
+                ddImpl->ConfigureD3D11Backend(opts);
+
+                // First RestoreAllSurfaces fails recreation, retains fallback snapshot, stays lost.
+                EXPECT(dd7->RestoreAllSurfaces() == kDDERR_GENERIC);
+                EXPECT(ddImpl->GetD3D11Backend() == nullptr);
+                EXPECT(dd7->TestCooperativeLevel() == kDDERR_SURFACELOST);
+                EXPECT(ddImpl->HasPendingBlastMaskSnapshotForTest());
+
+                // Stamp C queued while backend is unavailable.
+                const BwDx7BlastStamp stC{{200.0f, 200.0f}, 6.0f, 1.0f, 4003u, 0u};
+                SubmitBridgeBlastStamps(&stC, 1u);
+
+                // Second failing retry still preserves the fallback snapshot.
+                EXPECT(dd7->RestoreAllSurfaces() == kDDERR_GENERIC);
+                EXPECT(ddImpl->GetD3D11Backend() == nullptr);
+                EXPECT(ddImpl->HasPendingBlastMaskSnapshotForTest());
+
+                // Allow backend init again and retry RestoreAllSurfaces -> restores A, B, and drains C.
+                opts.forceInitFailureForTest = false;
+                ddImpl->ConfigureD3D11Backend(opts);
+                EXPECT(dd7->RestoreAllSurfaces() == kDD_OK);
+                EXPECT(dd7->TestCooperativeLevel() == kDD_OK);
+                EXPECT(!ddImpl->HasPendingBlastMaskSnapshotForTest());
+
+                D3D11Backend* recovered = ddImpl->GetD3D11Backend();
+                EXPECT(recovered != nullptr && recovered->IsInitialized());
+                if (recovered) {
+                    float rw = 0.0f, rh = 0.0f;
+                    EXPECT(recovered->GetBlastMask().GetMapBounds(rw, rh) && rw == 256.0f && rh == 256.0f);
+                    EXPECT(recovered->GetBlastMask().HasAnyBurn());
+                    EXPECT(recovered->GetBlastMask().IsGpuFullDirty());
+                    uint8_t vA = 0u, vB = 0u, vC = 0u;
+                    EXPECT(recovered->GetBlastMask().SampleWorld(48.0f, 64.0f, vA) && vA == 255u);
+                    EXPECT(recovered->GetBlastMask().SampleWorld(120.0f, 128.0f, vB) && vB == 255u);
+                    EXPECT(recovered->DrainAndSyncBlastMask());
+                    EXPECT(recovered->GetBlastMask().GetGpuFullUploadCount() == 1u);
+                    EXPECT(recovered->GetBlastMask().SampleWorld(200.0f, 200.0f, vC) && vC == 255u);
+
+                    // Also verify recovery via EnsureD3D11Backend() after a failed RestoreAllSurfaces().
+                    recovered->SimulateDeviceLostForTest();
+                    opts.forceInitFailureForTest = true;
+                    ddImpl->ConfigureD3D11Backend(opts);
+                    EXPECT(dd7->RestoreAllSurfaces() == kDDERR_GENERIC);
+                    EXPECT(ddImpl->HasPendingBlastMaskSnapshotForTest());
+                    EXPECT(dd7->TestCooperativeLevel() == kDDERR_SURFACELOST);
+
+                    opts.forceInitFailureForTest = false;
+                    ddImpl->ConfigureD3D11Backend(opts);
+                    D3D11Backend* viaEnsure = ddImpl->EnsureD3D11Backend();
+                    EXPECT(viaEnsure != nullptr && viaEnsure->IsInitialized());
+                    EXPECT(!ddImpl->HasPendingBlastMaskSnapshotForTest());
+                    EXPECT(dd7->TestCooperativeLevel() == kDD_OK);
+                    if (viaEnsure) {
+                        EXPECT(viaEnsure->GetBlastMask().HasAnyBurn());
+                        EXPECT(viaEnsure->GetBlastMask().IsGpuFullDirty());
+                        uint8_t vA2 = 0u, vC2 = 0u;
+                        EXPECT(viaEnsure->GetBlastMask().SampleWorld(48.0f, 64.0f, vA2) && vA2 == 255u);
+                        EXPECT(viaEnsure->GetBlastMask().SampleWorld(200.0f, 200.0f, vC2) && vC2 == 255u);
+                    }
+                }
+            }
+
+            dd7->Release();
+        }
+    }
+
+    // 4. Non-device-lost RestoreAllSurfaces clears surfaceLost_ across all implicit chain members
+    //    while preserving live GPU resources of gpuAuthoritative RTT surfaces (never reverting to
+    //    stale CPU pixels).
+    {
+        ResetBridgeState();
+        BwDD7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (dd7) {
+            auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+            D3D11BackendOptions opts{};
+            opts.forceWarp = true;
+            opts.overrideVSync = true;
+            opts.vsyncValue = false;
+            ddImpl->ConfigureD3D11Backend(opts);
+            EXPECT(dd7->SetDisplayMode(320, 200, 32, 60, 0) == kDD_OK);
+
+            D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+            EXPECT(backend != nullptr && backend->IsInitialized());
+
+            // Primary + implicit backbuffer flip chain.
+            BwDesc2 pd{};
+            pd.dwSize = sizeof(pd);
+            pd.dwFlags = kDDSD_CAPS | kDDSD_BACKBUFFERCOUNT;
+            pd.ddsCaps.dwCaps = kDDSCAPS_PRIMARYSURFACE | kDDSCAPS_FLIP | kDDSCAPS_COMPLEX | kDDSCAPS_3DDEVICE;
+            pd.dwBackBufferCount = 1;
+            BwSurf7* primary = nullptr;
+            BwSurf7* back = nullptr;
+            EXPECT(dd7->CreateSurface(&pd, &primary, nullptr) == kDD_OK);
+            if (primary) {
+                BwCaps2 bbCaps{};
+                bbCaps.dwCaps = kDDSCAPS_BACKBUFFER;
+                EXPECT(primary->GetAttachedSurface(&bbCaps, &back) == kDD_OK);
+            }
+
+            // Mipmap chain (mip0 + implicit mip1).
+            BwDesc2 md{};
+            md.dwSize = sizeof(md);
+            md.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            md.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_MIPMAP | kDDSCAPS_COMPLEX;
+            md.dwWidth = 16;
+            md.dwHeight = 16;
+            md.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+            BwSurf7* mip0 = nullptr;
+            EXPECT(dd7->CreateSurface(&md, &mip0, nullptr) == kDD_OK);
+
+            // Standalone gpuAuthoritative RTT + color sources.
+            BwDesc2 rd{};
+            rd.dwSize = sizeof(rd);
+            rd.dwFlags = kDDSD_CAPS | kDDSD_WIDTH | kDDSD_HEIGHT | kDDSD_PIXELFORMAT;
+            rd.ddsCaps.dwCaps = kDDSCAPS_TEXTURE | kDDSCAPS_3DDEVICE | kDDSCAPS_VIDEOMEMORY;
+            rd.dwWidth = 32;
+            rd.dwHeight = 32;
+            rd.ddpfPixelFormat = MakePixelFormat(PixelFormat::A8R8G8B8);
+            BwSurf7* rtt = nullptr;
+            BwSurf7* srcGreen = nullptr;
+            BwSurf7* srcCyan = nullptr;
+            EXPECT(dd7->CreateSurface(&rd, &rtt, nullptr) == kDD_OK);
+            rd.ddsCaps.dwCaps = kDDSCAPS_OFFSCREENPLAIN;
+            EXPECT(dd7->CreateSurface(&rd, &srcGreen, nullptr) == kDD_OK);
+            EXPECT(dd7->CreateSurface(&rd, &srcCyan, nullptr) == kDD_OK);
+
+            if (backend && primary && back && mip0 && rtt && srcGreen && srcCyan) {
+                Dx7Surface* priImpl = Dx7Surface::FromInterface(primary);
+                Dx7Surface* backImpl = Dx7Surface::FromInterface(back);
+                Dx7Surface* mip0Impl = Dx7Surface::FromInterface(mip0);
+                Dx7Surface* mip1Impl = mip0Impl ? mip0Impl->GetNextMipLevel() : nullptr;
+                Dx7Surface* rttImpl = Dx7Surface::FromInterface(rtt);
+                Dx7Surface* srcGreenImpl = Dx7Surface::FromInterface(srcGreen);
+                Dx7Surface* srcCyanImpl = Dx7Surface::FromInterface(srcCyan);
+                EXPECT(mip1Impl != nullptr);
+
+                // Seed stale CPU colors (RED on rtt, BLUE on back) and render live GPU colors (GREEN, CYAN).
+                EXPECT(fillSolidArgb32(rtt, 0xFFFF0000u));
+                EXPECT(fillSolidArgb32(back, 0xFF0000FFu));
+                EXPECT(fillSolidArgb32(srcGreen, 0xFF00FF00u));
+                EXPECT(fillSolidArgb32(srcCyan, 0xFF00FFFFu));
+
+                EXPECT(backend->RenderSurfaceToSurface(srcGreenImpl, rttImpl, nullptr, nullptr));
+                EXPECT(backend->RenderSurfaceToSurface(srcCyanImpl, backImpl, nullptr, nullptr));
+                EXPECT(backend->SyncSurfaceTexture(mip0Impl) != nullptr);
+
+                EXPECT(rttImpl->IsGpuAuthoritative() && rttImpl->HasGpuResources());
+                EXPECT(backImpl->IsGpuAuthoritative() && backImpl->HasGpuResources());
+                EXPECT(mip0Impl->HasGpuResources());
+
+                ID3D11Texture2D* const rttTexBefore = rttImpl->GetGpuTexture();
+                ID3D11Texture2D* const backTexBefore = backImpl->GetGpuTexture();
+                ID3D11Texture2D* const mip0TexBefore = mip0Impl->GetGpuTexture();
+                EXPECT(rttTexBefore != nullptr && backTexBefore != nullptr && mip0TexBefore != nullptr);
+
+                // Mark implicit chain members lost while the D3D11 device remains healthy.
+                priImpl->SetLost(true);
+                backImpl->SetLost(true);
+                mip0Impl->SetLost(true);
+                if (mip1Impl) mip1Impl->SetLost(true);
+                EXPECT(primary->IsLost() == kDDERR_SURFACELOST);
+                EXPECT(back->IsLost() == kDDERR_SURFACELOST);
+                EXPECT(mip0->IsLost() == kDDERR_SURFACELOST);
+                if (mip1Impl) EXPECT(mip1Impl->IsLost() == kDDERR_SURFACELOST);
+
+                // Non-device-lost RestoreAllSurfaces clears surfaceLost_ across all implicit children
+                // without destroying live GPU resources of gpuAuthoritative RTT surfaces.
+                EXPECT(dd7->TestCooperativeLevel() == kDD_OK);
+                EXPECT(dd7->RestoreAllSurfaces() == kDD_OK);
+
+                EXPECT(primary->IsLost() == kDD_OK);
+                EXPECT(back->IsLost() == kDD_OK);
+                EXPECT(mip0->IsLost() == kDD_OK);
+                if (mip1Impl) EXPECT(mip1Impl->IsLost() == kDD_OK);
+                EXPECT(rtt->IsLost() == kDD_OK);
+
+                EXPECT(rttImpl->IsGpuAuthoritative());
+                EXPECT(rttImpl->GetGpuTexture() == rttTexBefore);
+                EXPECT(backImpl->IsGpuAuthoritative());
+                EXPECT(backImpl->GetGpuTexture() == backTexBefore);
+                EXPECT(mip0Impl->GetGpuTexture() == mip0TexBefore);
+
+                // Verify live GPU pixels were NOT reverted to stale RED / BLUE CPU pixels.
+                std::vector<uint8_t> rb;
+                uint32_t rw = 0u, rh = 0u;
+                const bool rbRttOk = backend->ReadbackTexture2D(rttImpl->GetGpuTexture(), 0u, rb, rw, rh);
+                EXPECT(rbRttOk && rw == 32u && rh == 32u && rb.size() >= static_cast<size_t>(rw) * rh * 4u);
+                if (rbRttOk && rw > 16u && rh > 16u && rb.size() >= static_cast<size_t>(rw) * rh * 4u) {
+                    EXPECT(PixelNear(&rb[(16u * rw + 16u) * 4u], 0, 255, 0, 255));
+                }
+
+                rb.clear();
+                rw = 0u;
+                rh = 0u;
+                const bool rbBackOk = backend->ReadbackTexture2D(backImpl->GetGpuTexture(), 0u, rb, rw, rh);
+                EXPECT(rbBackOk && rw == 320u && rh == 200u && rb.size() >= static_cast<size_t>(rw) * rh * 4u);
+                if (rbBackOk && rw > 32u && rh > 32u && rb.size() >= static_cast<size_t>(rw) * rh * 4u) {
+                    EXPECT(PixelNear(&rb[(32u * rw + 32u) * 4u], 0, 255, 255, 255));
+                }
+            }
+
+            if (srcCyan) srcCyan->Release();
+            if (srcGreen) srcGreen->Release();
+            if (rtt) rtt->Release();
+            if (mip0) mip0->Release();
+            if (back) back->Release();
+            if (primary) primary->Release();
+            dd7->Release();
+        }
+    }
+
+    // 5. std::bad_alloc during backend recreation is translated to kDDERR_OUTOFMEMORY across
+    //    COM RestoreAllSurfaces(), preserving the fallback CPU snapshot for subsequent retry.
+    {
+        ResetBridgeState();
+        BwDD7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (dd7) {
+            auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+            D3D11BackendOptions opts{};
+            opts.forceWarp = true;
+            opts.overrideVSync = true;
+            opts.vsyncValue = false;
+            ddImpl->ConfigureD3D11Backend(opts);
+
+            D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+            EXPECT(backend != nullptr);
+            if (backend) {
+                SetBridgeMapBounds(256.0f, 256.0f);
+                const BwDx7BlastStamp stOomA{{72.0f, 80.0f}, 6.0f, 1.0f, 5001u, 0u};
+                SubmitBridgeBlastStamps(&stOomA, 1u);
+                EXPECT(backend->DrainAndSyncBlastMask());
+
+                const BwDx7BlastStamp stOomB{{160.0f, 176.0f}, 6.0f, 1.0f, 5002u, 0u};
+                SubmitBridgeBlastStamps(&stOomB, 1u);
+
+                backend->SimulateDeviceLostForTest();
+                opts.forceInitBadAllocForTest = true;
+                ddImpl->ConfigureD3D11Backend(opts);
+
+                // Must never propagate std::bad_alloc out of COM; returns kDDERR_OUTOFMEMORY and retains fallback.
+                EXPECT(dd7->RestoreAllSurfaces() == kDDERR_OUTOFMEMORY);
+                EXPECT(ddImpl->GetD3D11Backend() == nullptr);
+                EXPECT(dd7->TestCooperativeLevel() == kDDERR_SURFACELOST);
+                EXPECT(ddImpl->HasPendingBlastMaskSnapshotForTest());
+
+                // Clearing the early OOM condition allows retry to recover both stamps cleanly.
+                // Also verify a LATE OOM (after D3D11 device, pipelines, passes, blastMask GPU
+                // resources, and RefreshSkinnedCharFastFlagsLocked have all succeeded) still leaves
+                // the fallback CPU snapshot untouched and recovers cleanly on the next retry.
+                opts.forceInitBadAllocForTest = false;
+                opts.forceLateInitBadAllocForTest = true;
+                ddImpl->ConfigureD3D11Backend(opts);
+                EXPECT(dd7->RestoreAllSurfaces() == kDDERR_OUTOFMEMORY);
+                EXPECT(ddImpl->GetD3D11Backend() == nullptr);
+                EXPECT(dd7->TestCooperativeLevel() == kDDERR_SURFACELOST);
+                EXPECT(ddImpl->HasPendingBlastMaskSnapshotForTest());
+
+                opts.forceLateInitBadAllocForTest = false;
+                ddImpl->ConfigureD3D11Backend(opts);
+                EXPECT(dd7->RestoreAllSurfaces() == kDD_OK);
+                EXPECT(dd7->TestCooperativeLevel() == kDD_OK);
+                EXPECT(!ddImpl->HasPendingBlastMaskSnapshotForTest());
+
+                D3D11Backend* recovered = ddImpl->GetD3D11Backend();
+                EXPECT(recovered != nullptr && recovered->IsInitialized());
+                if (recovered) {
+                    EXPECT(recovered->GetBlastMask().HasAnyBurn());
+                    EXPECT(recovered->GetBlastMask().IsGpuFullDirty());
+                    uint8_t vA = 0u, vB = 0u;
+                    EXPECT(recovered->GetBlastMask().SampleWorld(72.0f, 80.0f, vA) && vA == 255u);
+                    EXPECT(recovered->GetBlastMask().SampleWorld(160.0f, 176.0f, vB) && vB == 255u);
+                }
+            }
+
+            dd7->Release();
+        }
+    }
+
+    // 6. Concurrent LoadBridgeBlastMask racing with device-lost RestoreAllSurfaces():
+    //    RestoreAllSurfaces must wait for the active LoadBridgeBlastMask callback and detach
+    //    callbacks BEFORE draining bridge ops and taking the CPU snapshot, so a load that
+    //    returns true is never overwritten by the pre-load mask on the recreated backend.
+    {
+        ResetBridgeState();
+        const std::filesystem::path concurrentSidecar = tmpDir / L"concurrent_load.sav.bwscorch";
+        {
+            Dx7BlastMask sidecarWriter;
+            sidecarWriter.SetMapBounds(256.0f, 256.0f);
+            EXPECT(sidecarWriter.StampCircle(BwDx7BlastStamp{{192.0f, 64.0f}, 6.0f, 1.0f, 6001u, 0u}));
+            EXPECT(sidecarWriter.SaveSidecar(concurrentSidecar.c_str()));
+            EXPECT(std::filesystem::exists(concurrentSidecar));
+        }
+
+        BwDD7* dd7 = nullptr;
+        EXPECT(CreateDirectDrawEx(nullptr, reinterpret_cast<void**>(&dd7), kIID_IDirectDraw7, nullptr) == kDD_OK);
+        if (dd7) {
+            auto* ddImpl = static_cast<Dx7DirectDraw*>(dd7);
+            D3D11BackendOptions opts{};
+            opts.forceWarp = true;
+            opts.overrideVSync = true;
+            opts.vsyncValue = false;
+            ddImpl->ConfigureD3D11Backend(opts);
+
+            D3D11Backend* backend = ddImpl->EnsureD3D11Backend();
+            EXPECT(backend != nullptr);
+            if (backend) {
+                // Seed the live backend with an OLD stamp at (48, 48).
+                SetBridgeMapBounds(256.0f, 256.0f);
+                const BwDx7BlastStamp stOld{{48.0f, 48.0f}, 6.0f, 1.0f, 6002u, 0u};
+                SubmitBridgeBlastStamps(&stOld, 1u);
+                EXPECT(backend->DrainAndSyncBlastMask());
+                uint8_t checkOld = 0u;
+                EXPECT(backend->GetBlastMask().SampleWorld(48.0f, 48.0f, checkOld) && checkOld == 255u);
+
+                struct ConcurrentLoadSync {
+                    HANDLE loadEntered = nullptr;
+                    HANDLE loadProceed = nullptr;
+                    HANDLE restoreReachedDetach = nullptr;
+                    HANDLE restoreFinished = nullptr;
+                } sync{};
+                sync.loadEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                sync.loadProceed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                sync.restoreReachedDetach = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                sync.restoreFinished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                EXPECT(sync.loadEntered != nullptr && sync.loadProceed != nullptr &&
+                       sync.restoreReachedDetach != nullptr && sync.restoreFinished != nullptr);
+
+                if (sync.loadEntered && sync.loadProceed &&
+                    sync.restoreReachedDetach && sync.restoreFinished) {
+                    backend->SetBlastLoadEnterHookForTest(
+                        [](void* raw) {
+                            auto* s = static_cast<ConcurrentLoadSync*>(raw);
+                            SetEvent(s->loadEntered);
+                            (void)WaitForSingleObject(s->loadProceed, 5000u);
+                        },
+                        &sync
+                    );
+                    backend->SetBlastSnapshotBeforeDetachHookForTest(
+                        [](void* raw) {
+                            auto* s = static_cast<ConcurrentLoadSync*>(raw);
+                            SetEvent(s->restoreReachedDetach);
+                        },
+                        &sync
+                    );
+
+                    backend->SimulateDeviceLostForTest();
+
+                    std::atomic<bool> loadOk{false};
+                    std::atomic<bool> restoreDone{false};
+                    std::atomic<HRESULT> restoreHr{E_FAIL};
+
+                    std::thread loadThread([&]() {
+                        loadOk.store(LoadBridgeBlastMask(concurrentSidecar.c_str()), std::memory_order_release);
+                    });
+
+                    // Wait until LoadBridgeBlastMask is deterministically inside OnBridgeBlastLoad
+                    // (holding g_blastCbMutex, BEFORE LoadSidecar swaps grid_).
+                    const DWORD waitEntered = WaitForSingleObject(sync.loadEntered, 5000u);
+                    EXPECT(waitEntered == WAIT_OBJECT_0);
+
+                    std::thread restoreThread([&]() {
+                        restoreHr.store(dd7->RestoreAllSurfaces(), std::memory_order_release);
+                        restoreDone.store(true, std::memory_order_release);
+                        SetEvent(sync.restoreFinished);
+                    });
+
+                    // Explicitly wait until restoreThread reaches DetachAndTakeBlastMaskSnapshot(),
+                    // then verify it stays blocked on ClearBlastPersistenceCallbacks until loadThread finishes.
+                    const DWORD waitDetach = WaitForSingleObject(sync.restoreReachedDetach, 5000u);
+                    EXPECT(waitDetach == WAIT_OBJECT_0);
+                    EXPECT(WaitForSingleObject(sync.restoreFinished, 40u) == WAIT_TIMEOUT);
+                    EXPECT(!restoreDone.load(std::memory_order_acquire));
+
+                    SetEvent(sync.loadProceed);
+                    loadThread.join();
+                    restoreThread.join();
+
+                    EXPECT(loadOk.load(std::memory_order_acquire));
+                    EXPECT(restoreHr.load(std::memory_order_acquire) == kDD_OK);
+
+                    D3D11Backend* recovered = ddImpl->GetD3D11Backend();
+                    EXPECT(recovered != nullptr && recovered->IsInitialized());
+                    if (recovered) {
+                        EXPECT(recovered->GetBlastMask().HasAnyBurn());
+                        EXPECT(recovered->GetBlastMask().IsGpuFullDirty());
+
+                        // Recreated backend must hold the sidecar stamp at (192, 64), NOT the stale (48, 48).
+                        uint8_t valLoaded = 0u, valStale = 255u;
+                        EXPECT(recovered->GetBlastMask().SampleWorld(192.0f, 64.0f, valLoaded) && valLoaded == 255u);
+                        EXPECT(recovered->GetBlastMask().SampleWorld(48.0f, 48.0f, valStale) && valStale == 0u);
+
+                        EXPECT(recovered->DrainAndSyncBlastMask());
+                        uint8_t gpuLoaded = 0u, gpuStale = 255u;
+                        const uint32_t txLoaded = static_cast<uint32_t>((192.0f / 256.0f) * kBlastMaskSize);
+                        const uint32_t tyLoaded = static_cast<uint32_t>((64.0f / 256.0f) * kBlastMaskSize);
+                        const uint32_t txStale = static_cast<uint32_t>((48.0f / 256.0f) * kBlastMaskSize);
+                        const uint32_t tyStale = static_cast<uint32_t>((48.0f / 256.0f) * kBlastMaskSize);
+                        EXPECT(readbackR8Texel(recovered, recovered->GetBlastMask().GetTexture(), txLoaded, tyLoaded, gpuLoaded) && gpuLoaded == 255u);
+                        EXPECT(readbackR8Texel(recovered, recovered->GetBlastMask().GetTexture(), txStale, tyStale, gpuStale) && gpuStale == 0u);
+                    }
+                }
+
+                if (sync.loadEntered) CloseHandle(sync.loadEntered);
+                if (sync.loadProceed) CloseHandle(sync.loadProceed);
+                if (sync.restoreReachedDetach) CloseHandle(sync.restoreReachedDetach);
+                if (sync.restoreFinished) CloseHandle(sync.restoreFinished);
+            }
+
+            dd7->Release();
+        }
+    }
+
+    ResetBridgeState();
+    std::filesystem::remove_all(tmpDir, ec);
+
+    EXPECT(Dx7Direct3DDevice::GetLiveDeviceCount() == baselineDevs);
+    EXPECT(Dx7Surface::GetLiveSurfaceCount() == baselineSurfs);
+    EXPECT(Dx7VertexBuffer::GetLiveVertexBufferCount() == baselineVbs);
+    EXPECT(D3D11Backend::GetLiveGpuResourceCount() == baselineGpu);
+}
+
 } // namespace
 
 int main() {
@@ -33231,6 +33947,7 @@ int main() {
     TestAchievementsToastOverlayAndWarp();
     TestAuditBatch3RendererVfxQuickfixes();
     TestAuditC3VfxPoolsAndDedup();
+    TestAuditC4BlastMaskAndSurfaceRestore();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "bw_dx7_tests FAILED with %d failure(s)\n", g_failures);

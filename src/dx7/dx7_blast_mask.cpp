@@ -225,7 +225,9 @@ void Dx7BlastMask::SetMapBoundsLocked(float worldWidth, float worldHeight) noexc
     }
     if (worldWidth_ > 0.0f && worldHeight_ > 0.0f &&
         (std::fabs(worldWidth - worldWidth_) > 0.5f || std::fabs(worldHeight - worldHeight_) > 0.5f)) {
-        std::fill(grid_.begin(), grid_.end(), uint8_t{0});
+        if (grid_.size() == kBlastMaskTexelCount) {
+            std::fill(grid_.begin(), grid_.end(), uint8_t{0});
+        }
         hasAnyBurn_ = false;
         dirtyValid_ = false;
         gpuFullDirty_ = true;
@@ -247,7 +249,8 @@ bool Dx7BlastMask::GetMapBounds(float& outWorldWidth, float& outWorldHeight) con
 }
 
 bool Dx7BlastMask::StampCircleLocked(const BwDx7BlastStamp& stamp) noexcept {
-    if (!IsValidMapBound(worldWidth_) || !IsValidMapBound(worldHeight_)) {
+    if (grid_.size() != kBlastMaskTexelCount ||
+        !IsValidMapBound(worldWidth_) || !IsValidMapBound(worldHeight_)) {
         return false;
     }
     if (!std::isfinite(stamp.pos[0]) || !std::isfinite(stamp.pos[1]) ||
@@ -381,7 +384,9 @@ bool Dx7BlastMask::StampCircle(const BwDx7BlastStamp& stamp) noexcept {
 
 void Dx7BlastMask::ClearLocked() noexcept {
     if (hasAnyBurn_ || dirtyValid_) {
-        std::fill(grid_.begin(), grid_.end(), uint8_t{0});
+        if (grid_.size() == kBlastMaskTexelCount) {
+            std::fill(grid_.begin(), grid_.end(), uint8_t{0});
+        }
         hasAnyBurn_ = false;
         dirtyValid_ = false;
         gpuFullDirty_ = true;
@@ -403,13 +408,17 @@ uint8_t Dx7BlastMask::SampleTexel(uint32_t x, uint32_t y) const noexcept {
         return 0u;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    if (grid_.size() != kBlastMaskTexelCount) {
+        return 0u;
+    }
     return grid_[static_cast<size_t>(y) * kBlastMaskSize + x];
 }
 
 bool Dx7BlastMask::SampleWorld(float worldX, float worldY, uint8_t& outValue) const noexcept {
     outValue = 0u;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!IsValidMapBound(worldWidth_) || !IsValidMapBound(worldHeight_) ||
+    if (grid_.size() != kBlastMaskTexelCount ||
+        !IsValidMapBound(worldWidth_) || !IsValidMapBound(worldHeight_) ||
         !std::isfinite(worldX) || !std::isfinite(worldY)) {
         return false;
     }
@@ -430,6 +439,71 @@ bool Dx7BlastMask::SampleWorld(float worldX, float worldY, uint8_t& outValue) co
     return true;
 }
 
+bool Dx7BlastMask::TakeCpuSnapshot(BlastMaskCpuSnapshot& outSnapshot) noexcept {
+    outSnapshot = BlastMaskCpuSnapshot{};
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool hasBounds = IsValidMapBound(worldWidth_) && IsValidMapBound(worldHeight_);
+    if (!hasBounds && !hasAnyBurn_) {
+        return false;
+    }
+    if (hasAnyBurn_ && grid_.size() != kBlastMaskTexelCount) {
+        return false;
+    }
+    outSnapshot.worldWidth = worldWidth_;
+    outSnapshot.worldHeight = worldHeight_;
+    outSnapshot.hasAnyBurn = hasAnyBurn_;
+    if (hasAnyBurn_) {
+        outSnapshot.grid.swap(grid_);
+    }
+    outSnapshot.valid = true;
+
+    worldWidth_ = 0.0f;
+    worldHeight_ = 0.0f;
+    hasAnyBurn_ = false;
+    dirtyValid_ = false;
+    gpuFullDirty_ = true;
+    return true;
+}
+
+bool Dx7BlastMask::AdoptCpuSnapshot(BlastMaskCpuSnapshot& snapshot) noexcept {
+    if (!snapshot.valid) {
+        return false;
+    }
+    const bool hasValidBounds =
+        IsValidMapBound(snapshot.worldWidth) && IsValidMapBound(snapshot.worldHeight);
+    if (!hasValidBounds && !snapshot.hasAnyBurn) {
+        return false;
+    }
+    if (snapshot.hasAnyBurn && snapshot.grid.size() != kBlastMaskTexelCount) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (snapshot.hasAnyBurn) {
+            grid_.swap(snapshot.grid);
+        } else {
+            if (grid_.size() != kBlastMaskTexelCount) {
+                return false;
+            }
+            std::fill(grid_.begin(), grid_.end(), uint8_t{0});
+        }
+        worldWidth_ = hasValidBounds ? snapshot.worldWidth : 0.0f;
+        worldHeight_ = hasValidBounds ? snapshot.worldHeight : 0.0f;
+        hasAnyBurn_ = snapshot.hasAnyBurn;
+        dirtyValid_ = false;
+        gpuFullDirty_ = true;
+    }
+
+    snapshot = BlastMaskCpuSnapshot{};
+    return true;
+}
+
+bool Dx7BlastMask::IsGpuFullDirty() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return gpuFullDirty_;
+}
+
 void Dx7BlastMask::ApplyPendingOps(const PendingBlastOps& ops) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     if (ops.hasClear) {
@@ -443,13 +517,17 @@ void Dx7BlastMask::ApplyPendingOps(const PendingBlastOps& ops) noexcept {
     }
 }
 
-bool Dx7BlastMask::DrainBridgeOps() {
-    PendingBlastOps ops{};
-    if (!DrainPendingBlastOps(ops)) {
+bool Dx7BlastMask::DrainBridgeOps() noexcept {
+    try {
+        PendingBlastOps ops{};
+        if (!DrainPendingBlastOps(ops)) {
+            return false;
+        }
+        ApplyPendingOps(ops);
+        return true;
+    } catch (...) {
         return false;
     }
-    ApplyPendingOps(ops);
-    return true;
 }
 
 bool Dx7BlastMask::SaveSidecar(const wchar_t* path) {
@@ -469,9 +547,14 @@ bool Dx7BlastMask::SaveSidecar(const wchar_t* path) {
         anyBurn = hasAnyBurn_;
         snapW = worldWidth_;
         snapH = worldHeight_;
-        if (anyBurn) {
+        if (anyBurn && IsValidMapBound(snapW) && IsValidMapBound(snapH)) {
             gridCopy = grid_;
         }
+    }
+
+    if (!IsValidMapBound(snapW) || !IsValidMapBound(snapH)) {
+        BW_LOG_WARN("Dx7BlastMask::SaveSidecar skipped: invalid map bounds");
+        return false;
     }
 
     if (!anyBurn) {
@@ -486,11 +569,6 @@ bool Dx7BlastMask::SaveSidecar(const wchar_t* path) {
             }
         }
         return true;
-    }
-
-    if (!IsValidMapBound(snapW) || !IsValidMapBound(snapH)) {
-        BW_LOG_WARN("Dx7BlastMask::SaveSidecar skipped: invalid map bounds");
-        return false;
     }
 
     std::vector<uint8_t> payload;
@@ -764,6 +842,9 @@ bool Dx7BlastMask::SyncToGpu(ID3D11Device* device, ID3D11DeviceContext* context)
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    if (grid_.size() != kBlastMaskTexelCount) {
+        return false;
+    }
     if (gpuFullDirty_) {
         context->UpdateSubresource(tex_, 0u, nullptr, grid_.data(), kBlastMaskSize, 0u);
         gpuFullDirty_ = false;

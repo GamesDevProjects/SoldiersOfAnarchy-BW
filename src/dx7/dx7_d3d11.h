@@ -34,6 +34,9 @@ struct D3D11BackendOptions {
     bool overrideVSync = false;
     bool vsyncValue = true;
     bool forceFeatureLevel100 = false;
+    bool forceInitFailureForTest = false;
+    bool forceInitBadAllocForTest = false;
+    bool forceLateInitBadAllocForTest = false;
 };
 
 struct D3D11SurfaceSyncStats {
@@ -163,7 +166,12 @@ public:
 
     // Initializes ID3D11Device, immediate context, DXGI factory, and present quad shaders.
     // Safe to call repeatedly when already initialized.
-    bool Initialize(const D3D11BackendOptions& options);
+    // When initialBlastMask is provided and valid, adopts it strictly before registering
+    // bridge persistence callbacks (and leaves it untouched if initialization fails).
+    bool Initialize(
+        const D3D11BackendOptions& options,
+        BlastMaskCpuSnapshot* initialBlastMask = nullptr
+    );
 
     // Deterministically releases swapchain, shaders, pipeline states, context, and device.
     // Callers should release all live surface GPU resources prior to calling Shutdown().
@@ -336,6 +344,10 @@ public:
 
     // Stage 5.6 world-space blast/fire burn mask sync & BlastMaskCB (b5) upload helpers.
     bool DrainAndSyncBlastMask();
+    bool DetachAndTakeBlastMaskSnapshot(BlastMaskCpuSnapshot& outSnapshot) noexcept;
+    using BlastTestHook = void(*)(void* userData);
+    void SetBlastLoadEnterHookForTest(BlastTestHook hook, void* userData) noexcept;
+    void SetBlastSnapshotBeforeDetachHookForTest(BlastTestHook hook, void* userData) noexcept;
     bool UpdateBlastMaskConstants(const BlastMaskConstants& cb);
     void ClearBlastMaskConstantsIfActive() noexcept;
 
@@ -1016,6 +1028,10 @@ private:
 
     mutable std::atomic<bool> deviceLost_{false};
     std::atomic<bool> forceDepthSrvFailureForTest_{false};
+    std::atomic<BlastTestHook> blastLoadEnterHookForTest_{nullptr};
+    std::atomic<void*> blastLoadEnterHookUserDataForTest_{nullptr};
+    std::atomic<BlastTestHook> blastSnapshotBeforeDetachHookForTest_{nullptr};
+    std::atomic<void*> blastSnapshotBeforeDetachHookUserDataForTest_{nullptr};
     std::atomic<bool> skinnedCharReadyFast_{false};
     std::atomic<bool> hdContentEnabledFast_{true};
 #ifdef BW_ENABLE_CAPTURE_AB

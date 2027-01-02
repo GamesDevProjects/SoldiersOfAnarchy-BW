@@ -83,6 +83,16 @@ uint32_t ComputeCrc32(const uint8_t* data, size_t size) noexcept;
 void EncodePackBitsRle(const uint8_t* src, size_t srcSize, std::vector<uint8_t>& outEncoded);
 bool DecodePackBitsRle(const uint8_t* src, size_t srcSize, uint8_t* dst, size_t expectedDstSize) noexcept;
 
+// CPU-authoritative snapshot used to preserve blast mask state across D3D11 device-lost
+// backend recreation (including retry fallback if recreation fails).
+struct BlastMaskCpuSnapshot {
+    std::vector<uint8_t> grid;
+    float worldWidth = 0.0f;
+    float worldHeight = 0.0f;
+    bool hasAnyBurn = false;
+    bool valid = false;
+};
+
 // CPU-authoritative 1024x1024 world-space explosion & fire burn mask with dirty-rect
 // R8_UNORM D3D11 synchronization and atomic PackBits-RLE + CRC-32 sidecar persistence.
 // Internal backend resource (does not touch D3D11Backend::g_liveGpuResourceCount).
@@ -103,11 +113,17 @@ public:
     uint8_t SampleTexel(uint32_t x, uint32_t y) const noexcept;
     bool SampleWorld(float worldX, float worldY, uint8_t& outValue) const noexcept;
 
+    // Snapshot transfer for device-lost backend recreation.
+    // TakeCpuSnapshot and AdoptCpuSnapshot transfer the 1 MiB grid via O(1) swap (zero alloc, noexcept).
+    bool TakeCpuSnapshot(BlastMaskCpuSnapshot& outSnapshot) noexcept;
+    bool AdoptCpuSnapshot(BlastMaskCpuSnapshot& snapshot) noexcept;
+    bool IsGpuFullDirty() const noexcept;
+
     // Applies drained bridge ops strictly in causal order: clear -> bounds -> stamps.
     void ApplyPendingOps(const PendingBlastOps& ops) noexcept;
 
     // Drains pending bridge ops from dx7_bridge and applies them atomically to the CPU grid.
-    bool DrainBridgeOps();
+    bool DrainBridgeOps() noexcept;
 
     // Atomic PackBits-RLE + IEEE CRC-32 sidecar persistence (.bwscorch).
     // SaveSidecar drains pending bridge ops first and deletes stale sidecar when empty.

@@ -511,6 +511,24 @@ void Dx7Surface::ReleaseChainGpuResources() noexcept {
     }
 }
 
+void Dx7Surface::RestoreChain(bool releaseGpuResources) noexcept {
+    if (chain_ != nullptr) {
+        for (Dx7Surface* member : chain_->members) {
+            if (member) {
+                member->surfaceLost_.store(false, std::memory_order_release);
+                if (releaseGpuResources) {
+                    member->ReleaseGpuResources();
+                }
+            }
+        }
+    } else {
+        surfaceLost_.store(false, std::memory_order_release);
+        if (releaseGpuResources) {
+            ReleaseGpuResources();
+        }
+    }
+}
+
 ID3D11Texture2D* Dx7Surface::GetGpuTexture() const {
     std::lock_guard<std::mutex> lock(gpuMutex_);
     return gpuCache_.texture;
@@ -1988,17 +2006,7 @@ HRESULT STDMETHODCALLTYPE Dx7Surface::ReleaseDC(HDC hDC) {
 }
 
 HRESULT STDMETHODCALLTYPE Dx7Surface::Restore() {
-    if (chain_ != nullptr) {
-        for (Dx7Surface* member : chain_->members) {
-            if (member) {
-                member->surfaceLost_.store(false, std::memory_order_release);
-                member->ReleaseGpuResources();
-            }
-        }
-    } else {
-        surfaceLost_.store(false, std::memory_order_release);
-        ReleaseGpuResources();
-    }
+    RestoreChain(/*releaseGpuResources=*/true);
     return kDD_OK;
 }
 

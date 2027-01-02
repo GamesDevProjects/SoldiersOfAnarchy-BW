@@ -227,6 +227,7 @@ public:
     GpuCache& GpuCacheRef() noexcept { return gpuCache_; }
     void ReleaseGpuResources() noexcept;
     void ReleaseChainGpuResources() noexcept;
+    void RestoreChain(bool releaseGpuResources) noexcept;
     ID3D11Texture2D* GetGpuTexture() const;
     ID3D11ShaderResourceView* GetGpuSrv() const;
     ID3D11RenderTargetView* GetGpuRtv() const;
